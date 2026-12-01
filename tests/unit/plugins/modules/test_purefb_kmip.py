@@ -686,3 +686,165 @@ class TestBlankNames:
         )
         module.exit_json.assert_not_called()
         blade.post_kmip.assert_not_called()
+
+
+# What the array answers when a pattern matches no object.
+NO_MATCH = "KMIP server was not found."
+
+# Names the array reads as a list of names, with its answer to a read of
+# them when it has none of the objects.
+LISTS = [
+    ("kmip1,kmip2", NOT_FOUND),
+    ("kmip1, kmip2", NOT_FOUND),
+    ("kmip1,", NOT_FOUND),
+    (",kmip1", NOT_FOUND),
+    (",", INVALID),
+    ("realm1::kmip1,realm1::kmip2", NOT_FOUND),
+    ("kmip1,kmip*", NO_MATCH),
+]
+
+# Names the array reads as a pattern.
+PATTERNS = ["kmip*", "*", "*kmip1", "k*p1", "realm1::kmip*", "realm1::*"]
+
+# Names the array reads as the name of one object.
+ONE_NAME = [
+    "kmip1",
+    "KMIP1",
+    "kmip-1",
+    "kmip_1",
+    "kmip.1",
+    "realm1::kmip1",
+    "REALM1::Kmip1",
+    " kmip1 ",
+]
+
+
+def _one_name_message(name):
+    return (
+        "name '{0}' is not the name of one KMIP server object: the array "
+        "reads a comma as a separator of names and * as a pattern.".format(name)
+    )
+
+
+def _run_main_login(module, blade):
+    """Run main() and return the login mock, to see whether it was used."""
+    with patch(MODULE_PATH + ".AnsibleModule", return_value=module), patch(
+        MODULE_PATH + ".get_system", return_value=blade
+    ) as login:
+        with pytest.raises(SystemExit):
+            main()
+    return login
+
+
+class TestOneName:
+    """A name the array reads as several names is refused before any request."""
+
+    def _refused(self, module, blade, name):
+        login = _run_main_login(module, blade)
+        module.fail_json.assert_called_once_with(msg=_one_name_message(name))
+        module.exit_json.assert_not_called()
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("name, answer", LISTS)
+    def test_list_of_unknown_names_is_refused(self, name, answer, state, check_mode):
+        module = _module(
+            name=name, state=state, uris=["1.1.1.1:5696"], ca_certificate="ca1"
+        )
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=answer)
+        self._refused(module, blade, name)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("name", PATTERNS)
+    def test_pattern_without_a_match_is_refused(self, name, state, check_mode):
+        module = _module(
+            name=name, state=state, uris=["1.1.1.1:5696"], ca_certificate="ca1"
+        )
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=NO_MATCH)
+        self._refused(module, blade, name)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("name", ["kmip1,kmip2", "kmip*"])
+    def test_name_that_reads_two_objects_reaches_neither(self, name, state, check_mode):
+        """A read of such a name returns every object it names."""
+        second = _current()
+        second.name = "kmip2"
+        module = _module(name=name, state=state, uris=["9.9.9.9:5696"])
+        module.check_mode = check_mode
+        blade = _blade(items=[_current(), second])
+        self._refused(module, blade, name)
+
+    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("name", ["kmip1,kmip2", "kmip*"])
+    def test_refusal_does_not_wait_for_a_read_the_array_refuses(self, name, state):
+        module = _module(
+            name=name, state=state, uris=["1.1.1.1:5696"], ca_certificate="ca1"
+        )
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=REFUSED)
+        self._refused(module, blade, name)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ONE_NAME)
+    def test_one_name_is_read_as_given(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=NOT_FOUND)
+        login = _run_main_login(module, blade)
+        login.assert_called_once_with(module)
+        blade.get_kmip.assert_called_once_with(names=[name])
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["kmip1", "realm1::kmip1"])
+    def test_one_name_is_deleted_under_that_name(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        current = _current()
+        current.name = name
+        blade = _blade(items=[current])
+        _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        if check_mode:
+            blade.delete_kmip.assert_not_called()
+        else:
+            blade.delete_kmip.assert_called_once_with(names=[name])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["kmip1", "realm1::kmip1"])
+    @patch(MODULE_PATH + ".KmipServer")
+    def test_one_name_is_created_under_that_name(self, mock_kmip, name, check_mode):
+        module = _module(name=name, uris=["1.1.1.1:5696"], ca_certificate="ca1")
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=NOT_FOUND)
+        _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        if check_mode:
+            blade.post_kmip.assert_not_called()
+        else:
+            blade.post_kmip.assert_called_once_with(
+                names=[name], kmip_server=mock_kmip.return_value
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_blank_name_is_left_to_the_array(self):
+        module = _module(name="", state="absent")
+        blade = _blade()
+        blade.get_kmip.return_value = _response(400, message=INVALID)
+        login = _run_main_login(module, blade)
+        login.assert_called_once_with(module)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read KMIP object . Error: " + INVALID
+        )

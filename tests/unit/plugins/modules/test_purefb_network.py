@@ -1925,13 +1925,12 @@ class TestSwitchWithoutAServerNamesTheDefaultServer:
         mock_patch.assert_called_once_with(services=[service])
         module.exit_json.assert_called_once_with(changed=True)
 
-    @pytest.mark.parametrize("server", [None, ""])
-    def test_task_that_does_not_change_the_service_sends_nothing(
-        self, mock_get, mock_patch, server
+    def test_task_that_states_no_service_and_no_server_sends_nothing(
+        self, mock_get, mock_patch
     ):
-        """The default server goes with a change of services only."""
+        """A task about the address alone leaves the server alone."""
         mock_get.return_value = _bare_iface(["data"])
-        module = _module(services="data", attached_server=server)
+        module = _module()
         blade = _blade()
         _modify(module, blade)
         blade.patch_network_interfaces.assert_not_called()
@@ -2021,6 +2020,232 @@ class TestSwitchWithoutAServerNamesTheDefaultServer:
         blade = _blade()
         _modify(module, blade)
         mock_patch.assert_called_once_with(services=["sts"])
+
+
+# ---------------------------------------------------------------------------
+# A data or sts interface that the array reports without a server
+# ---------------------------------------------------------------------------
+
+
+def _unreported_iface(services, address="10.0.0.10"):
+    """An interface of an array that does not report the servers of its
+    interfaces: the answer has no attached_servers and no rdma_enabled
+    field, although the array has the default server."""
+    iface = Mock(spec=["name", "address", "services", "type"])
+    iface.name = "vip1"
+    iface.address = address
+    iface.services = services
+    iface.type = "vip"
+    return iface
+
+
+@patch(MODULE_PATH + ".get_error_message", _message)
+@patch(MODULE_PATH + ".LooseVersion", _version)
+@patch(MODULE_PATH + ".NetworkInterfacePatch")
+@patch(MODULE_PATH + ".get_iface")
+class TestInterfaceWithoutAServerIsGivenTheDefaultServer:
+    """An array-level data or sts interface that the array reports with an
+    empty list of servers is handed to _array_server by a task that states
+    the service or an empty server. A task that states neither, an
+    interface in a realm and an array that does not report the servers of
+    its interfaces are left alone."""
+
+    @pytest.mark.parametrize("server", [None, ""])
+    @pytest.mark.parametrize("service", ["data", "sts"])
+    def test_task_that_states_the_service_it_has(
+        self, mock_get, mock_patch, service, server
+    ):
+        mock_get.return_value = _bare_iface([service])
+        module = _module(services=service, attached_server=server)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        mock_patch.assert_called_once_with(attached_servers=DEFAULT_SERVER_REF)
+        blade.patch_network_interfaces.assert_called_once_with(
+            names=["vip1"], network_interface=mock_patch.return_value
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("current", ["data", "sts"])
+    def test_task_that_states_an_empty_server_only(self, mock_get, mock_patch, current):
+        """On data and sts an empty string is the default server."""
+        mock_get.return_value = _bare_iface([current])
+        module = _module(attached_server="")
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        mock_patch.assert_called_once_with(attached_servers=DEFAULT_SERVER_REF)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"services": "data"},
+            {"services": "data", "attached_server": ""},
+            {"attached_server": ""},
+        ],
+    )
+    def test_check_mode_reports_the_change_and_sends_nothing(
+        self, mock_get, mock_patch, params
+    ):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(**params)
+        module.check_mode = True
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_default_server_is_not_looked_up(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(services="data")
+        blade = _server_blade()
+        _modify(module, blade)
+        blade.get_servers.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_other_changes_go_in_the_same_request(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"], address="10.0.0.9")
+        module = _module(address="10.0.0.10", services="data")
+        blade = _blade()
+        _modify(module, blade)
+        assert blade.patch_network_interfaces.call_count == 1
+        mock_patch.assert_called_once_with(
+            address="10.0.0.10", attached_servers=DEFAULT_SERVER_REF
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_server_named_in_the_task_is_the_one_sent(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(services="data", attached_server="fred")
+        blade = _server_blade("fred")
+        _modify(module, blade)
+        mock_patch.assert_called_once_with(attached_servers=[{"name": "fred"}])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_address_change_alone_leaves_the_server_alone(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"], address="10.0.0.9")
+        module = _module(address="10.0.0.10")
+        blade = _blade()
+        _modify(module, blade)
+        mock_patch.assert_called_once_with(address="10.0.0.10")
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "current,params",
+        [
+            ("replication", {"services": "replication"}),
+            ("replication", {"attached_server": ""}),
+            ("egress-only", {"services": "egress-only"}),
+            ("egress-only", {"attached_server": ""}),
+        ],
+    )
+    def test_service_that_takes_no_default_server_gets_none(
+        self, mock_get, mock_patch, current, params
+    ):
+        mock_get.return_value = _bare_iface([current])
+        module = _module(**params)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("attached", ["_array_server", "fred"])
+    @pytest.mark.parametrize("service", ["data", "sts"])
+    def test_interface_that_has_a_server_is_unchanged(
+        self, mock_get, mock_patch, service, attached
+    ):
+        mock_get.return_value = _iface(
+            attached=attached, services=[service], rdma=False
+        )
+        module = _module(services=service)
+        blade = _blade()
+        _modify(module, blade)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("server", [None, ""])
+    @pytest.mark.parametrize("service", ["data", "sts"])
+    def test_interface_in_a_realm_is_never_given_the_default_server(
+        self, mock_get, mock_patch, service, server
+    ):
+        """The default server is an array-level server."""
+        mock_get.return_value = _realm_iface(
+            name="realm1::vip1", attached=None, services=[service]
+        )
+        module = _module(name="realm1::vip1", services=service, attached_server=server)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"services": "data"},
+            {"services": "data", "attached_server": ""},
+            {"attached_server": ""},
+        ],
+    )
+    def test_array_that_does_not_report_servers_is_sent_nothing(
+        self, mock_get, mock_patch, params
+    ):
+        """Such an array answers without the field for every interface, so
+        the answer does not say that the interface has no server."""
+        mock_get.return_value = _unreported_iface(["data"])
+        module = _module(**params)
+        blade = _blade()
+        _modify(module, blade, "2.17")
+        module.fail_json.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "current,service", [("replication", "data"), ("data", "sts")]
+    )
+    def test_array_that_does_not_report_servers_is_sent_the_services_only(
+        self, mock_get, mock_patch, current, service
+    ):
+        mock_get.return_value = _unreported_iface([current])
+        module = _module(services=service)
+        blade = _blade()
+        _modify(module, blade, "2.17")
+        module.fail_json.assert_not_called()
+        mock_patch.assert_called_once_with(services=[service])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("version", ["2.15", None])
+    def test_rest_version_without_servers_is_sent_nothing(
+        self, mock_get, mock_patch, version
+    ):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(services="data")
+        blade = _blade()
+        _modify(module, blade, version)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_first_rest_version_with_servers(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(services="data")
+        blade = _blade()
+        _modify(module, blade, "2.16")
+        mock_patch.assert_called_once_with(attached_servers=DEFAULT_SERVER_REF)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_request_is_reported(self, mock_get, mock_patch):
+        mock_get.return_value = _bare_iface(["data"])
+        module = _module(services="data")
+        blade = _blade()
+        blade.patch_network_interfaces.return_value = _error("boom")
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to modify Interface vip1. Error: boom"
+        )
+        module.exit_json.assert_not_called()
 
 
 @patch(MODULE_PATH + ".get_error_message", _message)
@@ -2119,3 +2344,44 @@ class TestMainSwitchWithoutAServer:
         module.fail_json.assert_called_once()
         assert "a server of realm realm1" in module.fail_json.call_args[1]["msg"]
         blade.patch_network_interfaces.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("params", [{"services": "data"}, {"attached_server": ""}])
+    def test_data_interface_without_a_server_is_given_the_default_server(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, params, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _bare_iface(["data"]),
+            check_mode=check_mode,
+            **params
+        )
+        module.fail_json.assert_not_called()
+        if check_mode:
+            blade.patch_network_interfaces.assert_not_called()
+        else:
+            mock_patch.assert_called_once_with(attached_servers=DEFAULT_SERVER_REF)
+            blade.patch_network_interfaces.assert_called_once_with(
+                names=["vip1"], network_interface=mock_patch.return_value
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "params,changed",
+        [({"services": "data"}, False), ({"services": "sts"}, True)],
+    )
+    def test_array_that_does_not_report_servers_is_not_sent_one(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, params, changed
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _unreported_iface(["data"]),
+            version="2.17",
+            **params
+        )
+        module.fail_json.assert_not_called()
+        if changed:
+            mock_patch.assert_called_once_with(services=["sts"])
+        else:
+            blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)

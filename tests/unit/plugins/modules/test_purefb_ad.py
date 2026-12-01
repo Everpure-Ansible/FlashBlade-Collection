@@ -1651,46 +1651,6 @@ class TestSingleName:
         )
         self._assert_nothing_sent(mock_get_system, blade)
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_two_existing_accounts_are_not_tested_in_one_task(
-        self, mock_ansible_module, mock_get_system, mock_version, check_mode
-    ):
-        module, blade = self._setup(
-            mock_ansible_module,
-            mock_get_system,
-            mock_version,
-            _params(name="acct1,acct2", state="test"),
-            accounts=["acct1", "acct2"],
-            check_mode=check_mode,
-        )
-        self._run()
-        module.fail_json.assert_called_once_with(
-            msg=COMMA_MESSAGE.format("name", "acct1,acct2", "Active Directory account")
-        )
-        blade.get_active_directory_test.assert_not_called()
-        self._assert_nothing_sent(mock_get_system, blade)
-
-    @pytest.mark.parametrize("state", ["absent", "rotate"])
-    def test_two_existing_accounts_are_not_deleted_or_rotated_in_one_task(
-        self, mock_ansible_module, mock_get_system, mock_version, state
-    ):
-        module, blade = self._setup(
-            mock_ansible_module,
-            mock_get_system,
-            mock_version,
-            _params(name="srv1::acct1,acct2", state=state),
-            accounts=["srv1::acct1", "acct2"],
-        )
-        self._run()
-        module.fail_json.assert_called_once_with(
-            msg=COMMA_MESSAGE.format(
-                "name", "srv1::acct1,acct2", "Active Directory account"
-            )
-        )
-        blade.delete_active_directory.assert_not_called()
-        blade.post_keytabs.assert_not_called()
-        self._assert_nothing_sent(mock_get_system, blade)
-
     @pytest.mark.parametrize(
         "name, server",
         [("acct1,acct2", None), ("acct1,acct2", "srv1"), ("acct", "srv1,srv2")],

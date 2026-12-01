@@ -7368,6 +7368,136 @@ class TestPurefbFs:
         assert self._written_names(mock_blade) == []
         mock_module.exit_json.assert_called_once_with(changed=False)
 
+    # ---- a comma in policy ----
+
+    MULTIPLE = "Cannot {0} multiple policies at the same time"
+
+    def _policy_list_answers(self, mock_blade):
+        """The array on which every policy of a comma-separated value
+        exists: the read answers 200 with one item for each name, nothing is
+        attached, and a membership request for more than one policy is
+        refused."""
+        mock_blade.get_policies.return_value = self._ok(Mock(), Mock())
+        mock_blade.get_policies_file_systems.return_value = self._ok()
+        mock_blade.post_policies_file_systems.return_value = self._refused(
+            self.MULTIPLE.format("add a file system to")
+        )
+        mock_blade.delete_policies_file_systems.return_value = self._refused(
+            self.MULTIPLE.format("remove a file system from")
+        )
+
+    def _assert_policy_list_refused(self, params, found, check_mode, policy):
+        mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+            params, found, check_mode=check_mode, prepare=self._policy_list_answers
+        )
+
+        mock_module.fail_json.assert_called_once()
+        msg = mock_module.fail_json.call_args.kwargs["msg"]
+        assert msg.startswith("policy {0} is not the name of one policy".format(policy))
+        assert "comma" in msg
+        assert lookups == []
+        assert mock_blade.mock_calls == []
+        mock_module.exit_json.assert_not_called()
+
+    def test_main_policy_with_a_comma_is_refused_outside_a_realm(self):
+        """A comma makes the value a list of names. The task fails before
+        the array is contacted, for a new and an existing filesystem, for an
+        attach and a detach, and in check mode."""
+        for policy in ("snap1,snap2", "snap1, snap2", "snap1,", ",snap1"):
+            for found in ({}, self._namesakes(array_level={}, in_realm={})):
+                for policy_state in ("present", "absent"):
+                    for check_mode in (False, True):
+                        params = self._fu_params(
+                            name="prod-fs",
+                            size="1G",
+                            policy=policy,
+                            policy_state=policy_state,
+                        )
+                        self._assert_policy_list_refused(
+                            params, found, check_mode, policy
+                        )
+
+    def test_main_policy_with_a_comma_is_refused_in_a_realm(self):
+        """The same for a filesystem in a realm, named either way. The value
+        is refused whether the check of the realm would accept it, as it does
+        a policy of the realm followed by an array-level one, or not."""
+        policies = (
+            "production-realm::snap1,production-realm::snap2",
+            "production-realm::snap1,snap2",
+            "snap1,production-realm::snap2",
+            "other-realm::snap1,production-realm::snap2",
+        )
+        for policy in policies:
+            for found in ({}, self._namesakes(array_level={}, in_realm={})):
+                for policy_state in ("present", "absent"):
+                    for check_mode in (False, True):
+                        options = {"policy": policy, "policy_state": policy_state}
+                        by_option = self._realm_params(size="1G", **options)
+                        by_name = self._fu_params(
+                            name=self.REALM_FS, size="1G", **options
+                        )
+                        for params in (by_option, by_name):
+                            self._assert_policy_list_refused(
+                                params, found, check_mode, policy
+                            )
+
+    def test_main_policy_with_a_comma_does_not_block_a_delete(self):
+        """policy is not used with state absent, so the value is not read."""
+        for name in ("prod-fs", self.REALM_FS):
+            found = self._namesakes(array_level={}, in_realm={})
+            params = self._fu_params(name=name, state="absent", policy="snap1,snap2")
+            mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                params, found, prepare=self._policy_list_answers
+            )
+
+            mock_module.fail_json.assert_not_called()
+            assert self._written_names(mock_blade) == [name]
+            mock_blade.get_policies.assert_not_called()
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_main_one_policy_is_attached_and_detached_as_before(self):
+        """A name without a comma takes the path it took: one membership
+        request for the filesystem that was named, in a realm and outside."""
+        scopes = (("prod-fs", "snap1"), (self.REALM_FS, "production-realm::snap1"))
+        actions = (
+            ("present", False, "post_policies_file_systems"),
+            ("absent", True, "delete_policies_file_systems"),
+        )
+        for name, policy in scopes:
+            for policy_state, attached, request in actions:
+                for check_mode in (False, True):
+
+                    def answers(mock_blade, attached=attached):
+                        members = [Mock()] if attached else []
+                        mock_blade.get_policies.return_value = self._ok(Mock())
+                        mock_blade.get_policies_file_systems.return_value = self._ok(
+                            *members
+                        )
+                        for write in self.WRITES:
+                            getattr(mock_blade, write).return_value = self._ok()
+
+                    params = self._fu_params(
+                        name=name, policy=policy, policy_state=policy_state
+                    )
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params,
+                        self._namesakes(array_level={}, in_realm={}),
+                        check_mode=check_mode,
+                        prepare=answers,
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_blade.get_policies.assert_called_once_with(names=[policy])
+                    mock_blade.get_policies_file_systems.assert_called_once_with(
+                        policy_names=[policy], member_names=[name]
+                    )
+                    assert self._writes(mock_blade) == ([] if check_mode else [request])
+                    if not check_mode:
+                        getattr(mock_blade, request).assert_called_once_with(
+                            policy_names=[policy], member_names=[name]
+                        )
+                    mock_module.exit_json.assert_called_once_with(changed=True)
+
     def test_main_contradicting_realm_is_refused_for_an_eradicate(self):
         found = {"other-realm::prod-fs": self._existing_fs(destroyed=True)}
         for check_mode in (False, True):

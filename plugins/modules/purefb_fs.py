@@ -195,6 +195,9 @@ options:
   policy:
     description:
       - Filesystem policy to assign to or remove from a filesystem.
+      - The name of one policy. A name that holds a comma fails the task
+        before anything is read or changed, as the array reads a comma as a
+        separator of names. Use one task for each policy.
       - A WORM data policy cannot be attached this way, use I(worm_policy)
         when creating the filesystem.
       - A filesystem in a realm only takes policies of the same realm, and a
@@ -781,6 +784,24 @@ def _check_legacy_policy_options(module):
             "realm. Attach policies to an export of the filesystem with the "
             "purefb_export module.".format(", ".join(given), fs_name)
         )
+
+
+def _check_policy_name(module):
+    """Refuse a ``policy`` that is not the name of one policy.
+
+    The array reads a comma as a separator of names. A read of such a value
+    answers when every policy on the list exists, while a filesystem is
+    attached to, or detached from, one policy per request, and the check of
+    the realm takes the value for one name. The task therefore fails before
+    the array is contacted, in check mode too.
+    """
+    policy = module.params.get("policy")
+    if module.params["state"] != "present" or not policy or "," not in policy:
+        return
+    module.fail_json(
+        msg="policy {0} is not the name of one policy: the array reads a comma "
+        "as a separator of names. Use one task for each policy.".format(policy)
+    )
 
 
 def _check_policy_scope(module, fs_name, option):
@@ -2032,6 +2053,7 @@ def main():
     # Every later read and write uses module.params["name"].
     module.params["name"] = _resolve_name(module)
     _check_legacy_policy_options(module)
+    _check_policy_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if module.params.get("quiesce") is not None or module.params.get("abort_quiesce"):

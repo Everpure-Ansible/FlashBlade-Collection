@@ -555,6 +555,167 @@ class TestPurefbUserpolicyRefusedReads:
         )
 
 
+class TestPurefbUserpolicyAbsentWithoutUser:
+    """state=absent for a user that does not exist, or whose account does not
+    exist, reports no change with a message: nothing can be attached to such a
+    user. The array answers both cases with the same words."""
+
+    MESSAGE = "Account User {0} does not exist, so it has no access policies to remove."
+
+    def _unchanged(self, array, username, **params):
+        module = _run(array, state="absent", **params)
+
+        result = _exit(module)
+        assert result["changed"] is False
+        assert result["policy_list"] == []
+        assert result["msg"] == self.MESSAGE.format(username)
+        # the user decides: no policy is looked up and nothing is written
+        array.blade.get_object_store_access_policies.assert_not_called()
+        array.blade.get_object_store_access_policies_object_store_users.assert_not_called()
+        array.delete.assert_not_called()
+        array.post.assert_not_called()
+
+    def test_user_missing_in_an_existing_account(self):
+        for check_mode in (False, True):
+            self._unchanged(
+                _array(), "myaccount/nouser", name="nouser", check_mode=check_mode
+            )
+
+    def test_account_missing(self):
+        for check_mode in (False, True):
+            self._unchanged(
+                _array(),
+                "noaccount/myuser",
+                account="noaccount",
+                check_mode=check_mode,
+            )
+
+    def test_realm_forms(self):
+        """A user, an account and a realm that do not exist."""
+        for account, name in (
+            (REALM_ACCOUNT, "nouser"),
+            ("myrealm::noaccount", "myuser"),
+            ("norealm::myaccount", "myuser"),
+        ):
+            for check_mode in (False, True):
+                self._unchanged(
+                    _array(),
+                    account + "/" + name,
+                    account=account,
+                    name=name,
+                    policy=[READ, REALM_POLICY],
+                    check_mode=check_mode,
+                )
+
+    def test_policies_are_not_looked_up(self):
+        """A policy that does not exist is not reported: the user comes first."""
+        self._unchanged(
+            _array(),
+            "noaccount/myuser",
+            account="noaccount",
+            policy=[READ, "noaccount/nopol"],
+        )
+
+    def test_bare_account_name_is_not_completed_with_a_realm(self):
+        """myrealm::other2 exists, other2 does not: its user keeps its policy."""
+        array = _array()
+        array.add_user("myrealm::other2/myuser")
+        array.attach("myrealm::other2/myuser", READ)
+
+        self._unchanged(array, "other2/myuser", account="other2", policy=[READ])
+
+        assert array.policies_of("myrealm::other2/myuser") == [READ]
+
+    def test_answer_without_the_user(self):
+        """An answer of 200 that holds no user is a user that does not exist."""
+        array = _array()
+        array.blade.get_object_store_users.side_effect = lambda **kwargs: _ok([])
+
+        self._unchanged(array, "myaccount/myuser")
+
+    def test_second_run_of_a_teardown(self):
+        """Remove the policies, delete the user, remove the policies again."""
+        array = _array()
+        array.attach("myaccount/myuser", READ)
+        task = dict(policy=[READ, "myaccount/second-policy"], state="absent")
+
+        first = _exit(_run(array, **task))
+        del array.users["myaccount/myuser"]
+        second = _exit(_run(array, **task))
+        third = _exit(_run(array, check_mode=True, **task))
+
+        assert (first["changed"], second["changed"], third["changed"]) == (
+            True,
+            False,
+            False,
+        )
+        assert "msg" not in first
+        assert second["msg"] == third["msg"] == self.MESSAGE.format("myaccount/myuser")
+        assert array.delete.call_count == 1
+
+    def test_context_goes_with_the_user_read(self):
+        array = _array()
+
+        self._unchanged(
+            array, "noaccount/myuser", account="noaccount", context="array1"
+        )
+
+        assert array.contexts == [["array1"]]
+
+    def test_refused_user_read_still_fails(self):
+        """Only "does not exist" means absent: any other answer fails the task."""
+        for check_mode in (False, True):
+            array = _array()
+            array.refuse["users"] = REFUSED
+
+            module = _run(array, state="absent", check_mode=check_mode)
+
+            assert _failure(module) == (
+                "Failed to get account user myaccount/myuser. Error: " + REFUSED
+            )
+            array.delete.assert_not_called()
+
+    def test_present_and_show_still_fail(self):
+        for account, name in (
+            ("myaccount", "nouser"),
+            ("noaccount", "myuser"),
+            ("myrealm::noaccount", "myuser"),
+        ):
+            for state in ("present", "show"):
+                for check_mode in (False, True):
+                    array = _array()
+
+                    module = _run(
+                        array,
+                        account=account,
+                        name=name,
+                        state=state,
+                        check_mode=check_mode,
+                        policy=[READ],
+                    )
+
+                    assert _failure(module) == (
+                        "Account User {0}/{1} does not exist".format(account, name)
+                    )
+                    array.post.assert_not_called()
+
+    def test_existing_user_gets_no_message(self):
+        """The unchanged removal from a user that exists is as it was."""
+        array = _array()
+        array.attach("myaccount/myuser", LIST)
+
+        result = _exit(_run(array, policy=[READ], state="absent"))
+
+        assert result == dict(changed=False, policy_list=[LIST])
+
+    def test_unknown_policy_of_an_existing_user_still_fails(self):
+        array = _array()
+
+        module = _run(array, policy=["myaccount/nopol"], state="absent")
+
+        assert _failure(module) == "Access policy myaccount/nopol does not exist."
+
+
 class TestPurefbUserpolicyCheckMode:
     """Check mode sends nothing and reports what a run does."""
 

@@ -43,6 +43,9 @@ options:
     description:
     - Define whether the Access Policy should be added or deleted
     - Option to list all available policies
+    - With I(state=absent) a user that does not exist, or whose account does
+      not exist, has no policies to remove. The task reports no change and
+      says so in C(msg).
     default: present
     choices: [ absent, present, show ]
     type: str
@@ -129,6 +132,7 @@ policy_list:
   - If no user specified returns all available access policies
   - For I(state=present) and I(state=absent) this is the list the task leaves
     the user with, in check mode the list it would leave.
+  - Empty when I(state=absent) names a user that does not exist.
   returned: always
   type: list
   elements: str
@@ -195,21 +199,22 @@ def _account_id(obj):
 
 
 def _get_user(module, blade, username, ctx):
-    """Return the object store user, or fail with the reason it cannot be read."""
+    """Return the object store user, or None when it does not exist.
+
+    The array gives the same answer for a user that does not exist and for
+    the user of an account that does not exist. A read it refuses for any
+    other reason fails the task with that reason.
+    """
     res = blade.get_object_store_users(names=[username], **ctx)
     if res.status_code == 200:
         users = list(res.items)
-        if users:
-            return users[0]
-    else:
-        reason = get_error_message(res)
-        if "does not exist" not in reason:
-            module.fail_json(
-                msg="Failed to get account user {0}. Error: {1}".format(
-                    username, reason
-                )
-            )
-    module.fail_json(msg="Account User {0} does not exist".format(username))
+        return users[0] if users else None
+    reason = get_error_message(res)
+    if "does not exist" not in reason:
+        module.fail_json(
+            msg="Failed to get account user {0}. Error: {1}".format(username, reason)
+        )
+    return None
 
 
 def _get_policy(module, blade, policy, ctx):
@@ -404,6 +409,17 @@ def main():
     if module.params["account"] and module.params["name"]:
         username = module.params["account"] + "/" + module.params["name"]
         user = _get_user(module, blade, username, _context_kwargs(module, api_version))
+        if user is None and state == "absent":
+            # Nothing can be attached to a user that does not exist, so there
+            # is nothing to remove: the same answer in check mode and in a run.
+            module.exit_json(
+                changed=False,
+                policy_list=[],
+                msg="Account User {0} does not exist, so it has no access "
+                "policies to remove.".format(username),
+            )
+        if user is None:
+            module.fail_json(msg="Account User {0} does not exist".format(username))
     if state == "show":
         list_policy(module, blade)
     elif state == "present":

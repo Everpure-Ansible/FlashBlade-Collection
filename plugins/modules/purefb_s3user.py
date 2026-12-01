@@ -36,13 +36,16 @@ options:
     - C(keystate) enables or disables the access key named by I(key_name), as
       I(enable_key) says. The task fails when the user or the access key does
       not exist.
+    - C(absent) and C(remove_key) report no change, with a message, when the
+      object store account does not exist.
     default: present
     choices: [ absent, present, remove_key, keystate ]
     type: str
   name:
     description:
     - The name of object store user
-    - A task names one user. A list of names is refused.
+    - A task names one user. A list of names, or a name with a C(*), is
+      refused.
     type: str
     required: true
   account:
@@ -69,7 +72,8 @@ options:
     description:
     - Access key to be modified
     - Required when I(state) is C(keystate) or C(remove_key).
-    - A task names one access key. A list of names is refused.
+    - A task names one access key. A list of names, or a name with a C(*),
+      is refused.
     - The access key must belong to the user named by I(name) and I(account).
       The task fails, and changes nothing, when it belongs to another user.
     - The access key of a user of an account in a realm is named
@@ -113,6 +117,12 @@ options:
     - For a user of an account in a realm, a policy of that account is named
       C(realm::account/policy). The policies the array ships keep their names,
       for example C(pure:policy/object-read).
+    - Every policy is read before anything is written. The task fails, in
+      check mode too, when a policy does not exist or belongs to another
+      object store account than the user, and no user is created. The same
+      check is made when the user already exists.
+    - Each entry names one policy. A list of names in one entry, or an entry
+      with a C(*), is refused.
     type: list
     elements: str
     version_added: "1.6.0"
@@ -270,6 +280,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
+BUILT_IN_POLICIES = "pure:policy/"
+FULL_ACCESS = "pure:policy/full-access"
 
 
 def _context_kwargs(module, api_version):
@@ -305,18 +317,37 @@ def _owner(key):
 def _one_name(module, option):
     """Fail unless an option holds the name of exactly one object.
 
-    The array reads a comma as a separator of names. It answers a read of
-    such a list with every object on it and refuses to change more than
-    one of them in a request, so a list is refused before anything is read.
+    The array reads a comma as a separator of names and * as a pattern. It
+    answers a read of such a name with every object that matches, so a list
+    or a pattern is refused before anything is read.
     """
     value = module.params[option]
     if not value or not value.strip():
         module.fail_json(msg="{0} must not be empty.".format(option))
-    if "," in value:
+    if "," in value or "*" in value:
         module.fail_json(
             msg="{0} names more than one object ({1}). A task takes one name; "
-            "the array reads a comma as a separator of names.".format(option, value)
+            "the array reads a comma as a separator of names and * as a "
+            "pattern.".format(option, value)
         )
+
+
+def _one_policy_each(module):
+    """Fail unless every entry of policy holds the name of one access policy.
+
+    The array reads a comma as a separator of names and * as a pattern, for
+    access policies too: such an entry would be read as one policy and
+    attached as several.
+    """
+    for policy in module.params["policy"] or []:
+        if not policy or not policy.strip():
+            module.fail_json(msg="policy must not hold an empty entry.")
+        if "," in policy or "*" in policy:
+            module.fail_json(
+                msg="policy entry {0} names more than one object. Each entry is "
+                "one access policy; the array reads a comma as a separator of "
+                "names and * as a pattern.".format(policy)
+            )
 
 
 def _qualify_key(module, option):
@@ -423,6 +454,75 @@ def _key_facts(module, user, key):
         "access_key_id": getattr(key, "access_key_id", None)
         or key.name.rpartition("::")[2],
     }
+
+
+def _checked_policies(module, blade, api_version, account):
+    """Return the names of the access policies of the task, each policy once.
+
+    Every policy is read before anything is written, so a task that fails
+    here has created nothing and check mode gives the answer of a real run.
+    A policy the array does not know fails the task, and so does a policy
+    of another object store account than the user's: the array attaches
+    only the policies of the user's own account and the policies it ships,
+    which belong to no account. The array matches names without regard to
+    case, so the id decides whether two entries are the same policy.
+    """
+    user = _user_name(module)
+    account_id = getattr(account, "id", None)
+    wanted = []
+    seen = set()
+    for name in module.params["policy"] or []:
+        res = blade.get_object_store_access_policies(
+            names=[name], **_context_kwargs(module, api_version)
+        )
+        policy = _checked_item(module, res, "access policy {0}".format(name))
+        if policy is None:
+            hint = ""
+            if (
+                _realm_of(module.params["account"])
+                and "::" not in name
+                and not name.strip().lower().startswith(BUILT_IN_POLICIES)
+            ):
+                hint = (
+                    " A policy of an account in a realm is named "
+                    "realm::account/policy."
+                )
+            module.fail_json(
+                msg="Access policy {0} does not exist. Nothing was "
+                "changed.{1}".format(name, hint)
+            )
+        owner = getattr(policy, "account", None)
+        owner_id = getattr(owner, "id", None)
+        if owner_id and account_id and owner_id != account_id:
+            module.fail_json(
+                msg="Access policy {0} cannot be attached to object store user "
+                "{1}: it belongs to object store account {2}. A user takes the "
+                "policies of its own account and the policies the array ships. "
+                "Nothing was changed.".format(name, user, getattr(owner, "name", None))
+            )
+        key = getattr(policy, "id", None) or name.lower()
+        if key not in seen:
+            seen.add(key)
+            wanted.append(name)
+    return wanted
+
+
+def _undo_create(module, blade, api_version, reason):
+    """Remove the user this task has just created and fail with the reason.
+
+    A user that keeps only a part of its policies would be found by the next
+    run, which attaches nothing to a user that exists. The access key the
+    task may have generated goes with the user; it was never returned.
+    """
+    res = blade.delete_object_store_users(
+        names=[_user_name(module)], **_context_kwargs(module, api_version)
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="{0} The user was created and could not be removed again. "
+            "Error: {1}".format(reason, get_error_message(res))
+        )
+    module.fail_json(msg="{0} The user was removed again.".format(reason))
 
 
 def get_s3acc(module, blade):
@@ -606,7 +706,7 @@ def update_s3user(module, blade):
     module.exit_json(changed=changed, s3user_info=s3user_facts)
 
 
-def create_s3user(module, blade):
+def create_s3user(module, blade, policies=None):
     """Create Object Store Account"""
     s3user_facts = {}
     changed = True
@@ -740,27 +840,13 @@ def create_s3user(module, blade):
                         msg="Object Store User {0} creation failed with imported access key. "
                         "Error: {1}".format(user, get_error_message(res))
                     )
-        if module.params["policy"]:
-            # Build the list of valid policies rather than removing from the
-            # list being iterated, which skips the element after each removal.
-            policy_list = []
-            for policy in module.params["policy"]:
-                if (
-                    LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-                    and module.params["context"]
-                ):
-                    res = blade.get_object_store_access_policies(
-                        names=[policy],
-                        context_names=[module.params["context"]],
-                    )
-                else:
-                    res = blade.get_object_store_access_policies(names=[policy])
-                if res.status_code != 200:
-                    module.warn("Policy {0} is not valid. Ignoring...".format(policy))
-                else:
-                    policy_list.append(policy)
+        if policies:
+            # main() has read every policy and refused the ones that cannot be
+            # attached before the user was created. A failure from here on
+            # removes the user again, so a failed task leaves nothing behind
+            # and a rerun does not find a user without its policies.
             username = module.params["account"] + "/" + module.params["name"]
-            for policy in policy_list:
+            for policy in policies:
                 if (
                     LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
                     and module.params["context"]
@@ -775,9 +861,14 @@ def create_s3user(module, blade):
                         member_names=[username], policy_names=[policy]
                     )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to read the access policies of object store "
-                        "user {0}. Error: {1}".format(username, get_error_message(res))
+                    _undo_create(
+                        module,
+                        blade,
+                        api_version,
+                        "Failed to read the access policies of object store "
+                        "user {0}. Error: {1}.".format(
+                            username, get_error_message(res)
+                        ),
                     )
                 if not list(res.items):
                     if (
@@ -799,14 +890,16 @@ def create_s3user(module, blade):
                             )
                         )
                     if res.status_code != 200:
-                        module.warn(
-                            "Failed to add policy {0} to account user {1}. Error: {2}. Skipping...".format(
-                                policy,
-                                username,
-                                get_error_message(res),
-                            )
+                        _undo_create(
+                            module,
+                            blade,
+                            api_version,
+                            "Failed to add policy {0} to account user {1}. "
+                            "Error: {2}.".format(
+                                policy, username, get_error_message(res)
+                            ),
                         )
-            if "pure:policy/full-access" not in policy_list:
+            if not [name for name in policies if _same_name(name, FULL_ACCESS)]:
                 # Older Purity//FB releases added pure:policy/full-access to a
                 # new user by default; current releases add nothing. When an
                 # explicit list is given, drop the default only if it is there.
@@ -963,6 +1056,8 @@ def main():
     state = module.params["state"]
     for option in ("name", "account"):
         _one_name(module, option)
+    if state == "present":
+        _one_policy_each(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -995,6 +1090,24 @@ def main():
 
     s3acc = get_s3acc(module, blade)
     if not s3acc:
+        # An account that does not exist has no users, and so none of their
+        # access keys: there is nothing to remove. get_s3acc() answers None
+        # only when the array says the account does not exist; any other
+        # answer has already failed the task.
+        if state == "absent":
+            module.exit_json(
+                changed=False,
+                msg="Object Store Account {0} does not exist, so it has no user "
+                "{1}.".format(module.params["account"], module.params["name"]),
+            )
+        if state == "remove_key":
+            module.exit_json(
+                changed=False,
+                msg="Object Store Account {0} does not exist, so its user {1} "
+                "has no access key to remove.".format(
+                    module.params["account"], module.params["name"]
+                ),
+            )
         module.fail_json(
             msg="Object Store Account {0} does not exist".format(
                 module.params["account"]
@@ -1003,12 +1116,18 @@ def main():
 
     s3user = get_s3user(module, blade)
 
+    # The policies of the task are settled before the first write and before
+    # the check-mode branch, whether or not the user exists.
+    policies = []
+    if state == "present":
+        policies = _checked_policies(module, blade, api_version, s3acc)
+
     if state == "absent" and s3user:
         delete_s3user(module, blade)
     elif state == "present" and s3user:
         update_s3user(module, blade)
     elif not s3user and state == "present":
-        create_s3user(module, blade)
+        create_s3user(module, blade, policies)
     elif state == "remove_key" and s3user:
         remove_key(module, blade)
     elif state == "keystate":

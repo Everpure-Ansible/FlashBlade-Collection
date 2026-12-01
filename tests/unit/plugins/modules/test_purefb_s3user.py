@@ -86,6 +86,7 @@ SECRET = "synthetic-secret-for-unit-tests"
 NO_ACCOUNT = "Object store account does not exist."
 NO_USER = "Object store user does not exist."
 NO_KEY = "Access key does not exist."
+NO_POLICY = "Policy does not exist."
 KEY_REALM = "User and imported access key must belong to the same realm."
 KEY_TAKEN = "The access key provided already belongs to a user."
 POLICY_ACCOUNT = "Cannot add policy to user in a different account."
@@ -157,6 +158,28 @@ def _named(name):
     return item
 
 
+def _account(name):
+    """An object store account as GET /object-store-accounts returns it."""
+    account = _named(name)
+    account.id = "id-of-" + name.lower()
+    return account
+
+
+def _policy(name, owner=True):
+    """An access policy as GET /object-store-access-policies returns it.
+
+    A policy of an account refers to that account by id and name. A policy
+    the array ships belongs to no account: its reference holds no field.
+    """
+    policy = _named(name)
+    policy.id = "id-of-" + name.lower()
+    if owner and not name.lower().startswith("pure:policy/"):
+        policy.account = _account(name.rpartition("/")[0])
+    else:
+        policy.account = Mock(spec=[])
+    return policy
+
+
 def _key(name, user, enabled=True, secret=None):
     """An access key as GET /object-store-access-keys returns it."""
     key = Mock()
@@ -179,15 +202,21 @@ class _Array:
     in the realm of the user or the name is taken. A comma separates
     names: a read of users or access keys answers every object on the
     list, and a request that would create a second user, or change or
-    delete a second access key, is refused. refuse maps a blade method to
-    a message: that call then answers 400 with it.
+    delete a second access key, is refused. An access policy is named
+    account/policy and belongs to that account; a read of a comma list
+    answers every policy on it. A policy is attached only to a user of
+    its own account, a policy the array ships to any user. refuse maps a
+    blade method to a message: that call then answers 400 with it.
     """
 
-    def __init__(self, accounts=("acc1",), users=(), keys=(), policies=()):
+    def __init__(
+        self, accounts=("acc1",), users=(), keys=(), policies=(), policy_owner=True
+    ):
         self.accounts = list(accounts)
         self.users = list(users)
         self.keys = dict((key.name, key) for key in keys)
         self.policies = list(policies)
+        self.policy_owner = policy_owner
         self.attached = set()
         self.refuse = {}
         self.generated = 0
@@ -239,7 +268,7 @@ class _Array:
         if "" in kwargs["names"]:
             return _error(NO_NAME)
         found = self._find(self.accounts, kwargs["names"][0])
-        return _ok([_named(found)]) if found else _error(NO_ACCOUNT)
+        return _ok([_account(found)]) if found else _error(NO_ACCOUNT)
 
     def _get_object_store_users(self, **kwargs):
         found = [self._find(self.users, name) for name in self._split(kwargs["names"])]
@@ -260,6 +289,7 @@ class _Array:
         self.users.remove(found)
         for name in [n for n, k in self.keys.items() if k.user.name == found]:
             del self.keys[name]
+        self.attached = set(pair for pair in self.attached if pair[0] != found)
         return _ok()
 
     def _get_object_store_access_keys(self, **kwargs):
@@ -314,25 +344,44 @@ class _Array:
         return _ok()
 
     def _get_object_store_access_policies(self, **kwargs):
-        found = self._find(self.policies, kwargs["names"][0])
-        if found:
-            return _ok([_named(found)])
-        return _error("Object store access policy does not exist.")
+        found = [
+            self._find(self.policies, name) for name in self._split(kwargs["names"])
+        ]
+        if None in found:
+            return _error(NO_POLICY)
+        return _ok(
+            [
+                _policy(name, self.policy_owner)
+                for name in self.policies
+                if name in found
+            ]
+        )
+
+    def _attachment(self, kwargs):
+        """The attachment a request names, as it is held, or None."""
+        wanted = (kwargs["member_names"][0].lower(), kwargs["policy_names"][0].lower())
+        for pair in self.attached:
+            if (pair[0].lower(), pair[1].lower()) == wanted:
+                return pair
+        return None
 
     def _get_object_store_users_object_store_access_policies(self, **kwargs):
-        pair = (kwargs["member_names"][0], kwargs["policy_names"][0])
-        return _ok([_named(pair[1])] if pair in self.attached else [])
+        pair = self._attachment(kwargs)
+        return _ok([_named(pair[1])] if pair else [])
 
     def _post_object_store_access_policies_object_store_users(self, **kwargs):
-        user, policy = kwargs["member_names"][0], kwargs["policy_names"][0]
-        if "/" in policy and not policy.startswith("pure:policy/"):
+        user = kwargs["member_names"][0]
+        policy = self._find(self.policies, kwargs["policy_names"][0])
+        if not policy:
+            return _error(NO_POLICY)
+        if not policy.lower().startswith("pure:policy/"):
             if policy.rpartition("/")[0].lower() != user.rpartition("/")[0].lower():
                 return _error(POLICY_ACCOUNT)
         self.attached.add((user, policy))
         return _ok()
 
     def _delete_object_store_access_policies_object_store_users(self, **kwargs):
-        self.attached.discard((kwargs["member_names"][0], kwargs["policy_names"][0]))
+        self.attached.discard(self._attachment(kwargs))
         return _ok()
 
     def enabled(self, name):
@@ -564,22 +613,12 @@ class TestUsers:
         assert _changed(module) is True
         assert array.attached == set([("rz::acc1/user1", "rz::acc1/pol1")])
 
-    def test_unknown_policy_is_skipped_with_a_warning(self):
-        array = _Array(policies=["pure:policy/object-read"])
-        module = _module(policy=["nope", "pure:policy/object-read"])
+    def test_create_with_a_shipped_policy_in_a_realm(self):
+        array = _Array(accounts=["rz::acc1"], policies=["pure:policy/object-read"])
+        module = _module(account="rz::acc1", policy=["pure:policy/object-read"])
         _run(module, array)
         assert _changed(module) is True
-        assert _warnings(module) == ["Policy nope is not valid. Ignoring..."]
-        assert array.attached == set([("acc1/user1", "pure:policy/object-read")])
-
-    def test_policy_of_another_account_is_skipped_with_a_warning(self):
-        array = _Array(accounts=["acc1", "rz::acc1"], policies=["rz::acc1/pol1"])
-        module = _module(policy=["rz::acc1/pol1"])
-        _run(module, array)
-        assert _changed(module) is True
-        assert array.attached == set()
-        assert len(_warnings(module)) == 1
-        assert POLICY_ACCOUNT in _warnings(module)[0]
+        assert array.attached == set([("rz::acc1/user1", "pure:policy/object-read")])
 
     def test_default_full_access_is_dropped_for_an_explicit_list(self):
         array = _Array(policies=["pure:policy/object-read"])
@@ -1303,6 +1342,371 @@ class TestOneName:
             array.blade.get_object_store_access_keys.assert_not_called()
             _no_writes(array.blade)
 
+    def test_pattern_names_are_refused(self):
+        cases = (
+            (dict(state="absent", name="user*"), "name"),
+            (dict(state="absent", account="acc*"), "account"),
+            (dict(state="present", name="*"), "name"),
+            (dict(state="remove_key", key_name="PSFBI*"), "key_name"),
+            (dict(state="keystate", key_name="*", enable_key=False), "key_name"),
+            (dict(imported_key="PSFBI*", imported_secret=SECRET), "imported_key"),
+        )
+        for overrides, option in cases:
+            for check_mode in (False, True):
+                array = _Array(
+                    users=["acc1/user1", "acc1/user2"],
+                    keys=[_key(KEY_A, "acc1/user1"), _key(KEY_B, "acc1/user2")],
+                )
+                module = _module(check_mode=check_mode, **overrides)
+                _run(module, array)
+                message = _failure(module)
+                assert message.startswith(option + " names more than one object")
+                assert "* as a pattern" in message
+                array.blade.get_object_store_users.assert_not_called()
+                array.blade.get_object_store_access_keys.assert_not_called()
+                _no_writes(array.blade)
+                assert array.users == ["acc1/user1", "acc1/user2"]
+                assert sorted(array.keys) == [KEY_A, KEY_B]
+
+
+class TestPolicies:
+    """The policies of a task are settled before anything is written."""
+
+    READ = "pure:policy/object-read"
+
+    def _array(self, users=()):
+        return _Array(
+            accounts=["acc1", "acc2", "rz::acc1"],
+            users=users,
+            policies=[self.READ, "acc1/pol1", "acc2/pol1", "rz::acc1/pol1"],
+        )
+
+    def _refused(self, message, account="acc1", users=(), **overrides):
+        """Run a task that must fail before any write, in both modes."""
+        for check_mode in (False, True):
+            array = self._array(users=users)
+            module = _module(check_mode=check_mode, account=account, **overrides)
+            _run(module, array)
+            assert message in _failure(module)
+            assert _warnings(module) == []
+            _no_writes(array.blade)
+            assert array.users == list(users)
+            assert array.attached == set()
+
+    def test_unknown_policy_fails_before_the_user_is_created(self):
+        self._refused(
+            "Access policy acc1/nope does not exist. Nothing was changed.",
+            policy=["acc1/nope"],
+        )
+        self._refused(
+            "Access policy rz::acc1/nope does not exist. Nothing was changed.",
+            account="rz::acc1",
+            policy=["rz::acc1/nope"],
+        )
+
+    def test_one_unknown_policy_stops_the_whole_task(self):
+        for policy in ([self.READ, "acc1/nope"], ["acc1/nope", self.READ]):
+            self._refused(
+                "Access policy acc1/nope does not exist.",
+                policy=policy,
+                access_key=True,
+            )
+
+    def test_unknown_policy_names_the_realm_form(self):
+        hint = "A policy of an account in a realm is named realm::account/policy."
+        self._refused(hint, account="rz::acc1", policy=["acc9/pol1"])
+        for account, policy in (
+            ("rz::acc1", "rz::acc1/nope"),
+            ("rz::acc1", "pure:policy/nope"),
+            ("acc1", "acc1/nope"),
+        ):
+            array = self._array()
+            module = _module(account=account, policy=[policy])
+            _run(module, array)
+            assert hint not in _failure(module)
+
+    def test_policy_of_another_account_fails_before_the_user_is_created(self):
+        self._refused(
+            "Access policy acc2/pol1 cannot be attached to object store user "
+            "acc1/user1: it belongs to object store account acc2.",
+            policy=["acc2/pol1"],
+        )
+
+    def test_policy_outside_the_realm_of_the_user_is_refused(self):
+        self._refused(
+            "Access policy acc1/pol1 cannot be attached to object store user "
+            "rz::acc1/user1: it belongs to object store account acc1.",
+            account="rz::acc1",
+            policy=["acc1/pol1"],
+        )
+        self._refused(
+            "Access policy rz::acc1/pol1 cannot be attached to object store user "
+            "acc1/user1: it belongs to object store account rz::acc1.",
+            policy=[self.READ, "rz::acc1/pol1"],
+        )
+
+    def test_existing_user_gets_the_same_check(self):
+        users = ["acc1/user1"]
+        self._refused("acc1/nope does not exist", users=users, policy=["acc1/nope"])
+        self._refused(
+            "it belongs to object store account acc2",
+            users=users,
+            policy=["acc2/pol1"],
+        )
+
+    def test_existing_user_with_valid_policies_is_unchanged(self):
+        array = self._array(users=["acc1/user1"])
+        module = _module(policy=[self.READ, "acc1/pol1"])
+        _run(module, array)
+        assert _changed(module) is False
+        _no_writes(array.blade)
+        assert array.attached == set()
+
+    def test_check_mode_reads_the_policies_and_sends_nothing(self):
+        array = self._array()
+        module = _module(check_mode=True, policy=[self.READ, "acc1/pol1"])
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.blade.get_object_store_access_policies.call_count == 2
+        _no_writes(array.blade)
+
+    def test_a_policy_named_twice_is_attached_once(self):
+        array = self._array()
+        module = _module(policy=[self.READ, self.READ.upper(), "ACC1/Pol1"])
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.attached == set(
+            [("acc1/user1", self.READ), ("acc1/user1", "acc1/pol1")]
+        )
+        attach = array.blade.post_object_store_access_policies_object_store_users
+        assert attach.call_count == 2
+
+    def test_answer_without_a_policy_is_a_missing_policy(self):
+        array = self._array()
+        array.blade.get_object_store_access_policies.side_effect = lambda **kw: _ok()
+        module = _module(policy=[self.READ])
+        _run(module, array)
+        assert "Access policy pure:policy/object-read does not exist" in _failure(
+            module
+        )
+        _no_writes(array.blade)
+
+    def test_list_or_pattern_in_a_policy_entry_is_refused(self):
+        cases = (
+            ["pure:policy/object-read,pure:policy/object-list"],
+            [self.READ, "pure:policy/object-*"],
+            ["*"],
+        )
+        for policy in cases:
+            for users in ([], ["acc1/user1"]):
+                for check_mode in (False, True):
+                    array = self._array(users=users)
+                    module = _module(check_mode=check_mode, policy=policy)
+                    _run(module, array)
+                    message = _failure(module)
+                    assert "names more than one object" in message
+                    assert message.startswith("policy entry " + policy[-1])
+                    array.blade.get_object_store_accounts.assert_not_called()
+                    array.blade.get_object_store_access_policies.assert_not_called()
+                    _no_writes(array.blade)
+
+    def test_empty_policy_entry_is_refused(self):
+        for policy in ([""], [self.READ, " "], [None]):
+            array = self._array()
+            module = _module(check_mode=True, policy=policy)
+            _run(module, array)
+            assert _failure(module) == "policy must not hold an empty entry."
+            array.blade.get_object_store_accounts.assert_not_called()
+
+    def test_policy_is_not_looked_at_in_other_states(self):
+        array = self._array(users=["acc1/user1"])
+        module = _module(state="absent", policy=["acc1/nope,*"])
+        _run(module, array)
+        assert _changed(module) is True
+        array.blade.get_object_store_access_policies.assert_not_called()
+        assert array.users == []
+
+    def test_refused_attach_removes_the_user_again(self):
+        array = self._array()
+        array.refuse["post_object_store_access_policies_object_store_users"] = REFUSED
+        module = _module(access_key=True, policy=[self.READ])
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to add policy pure:policy/object-read to account user "
+            "acc1/user1. Error: " + REFUSED + ". The user was removed again."
+        )
+        assert _warnings(module) == []
+        assert array.users == []
+        assert array.keys == {}
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["acc1/user1"]
+        )
+
+    def test_second_attach_refused_leaves_no_user_with_half_its_policies(self):
+        array = self._array()
+        attach = array.blade.post_object_store_access_policies_object_store_users
+        accept = attach.side_effect
+
+        def refuse_the_second(**kwargs):
+            if attach.call_count > 1:
+                return _error(REFUSED)
+            return accept(**kwargs)
+
+        attach.side_effect = refuse_the_second
+        module = _module(policy=[self.READ, "acc1/pol1"])
+        _run(module, array)
+        message = _failure(module)
+        assert "Failed to add policy acc1/pol1" in message
+        assert message.endswith("The user was removed again.")
+        assert array.users == []
+        assert array.attached == set()
+
+    def test_policy_the_array_refuses_without_an_account_reference(self):
+        # An answer that does not say which account a policy belongs to
+        # leaves the decision to the array; its refusal undoes the create.
+        array = _Array(
+            accounts=["acc1", "acc2"], policies=["acc2/pol1"], policy_owner=False
+        )
+        module = _module(policy=["acc2/pol1"])
+        _run(module, array)
+        message = _failure(module)
+        assert POLICY_ACCOUNT in message
+        assert message.endswith("The user was removed again.")
+        assert array.users == []
+
+    def test_failed_removal_after_a_refused_attach_is_reported(self):
+        array = self._array()
+        array.refuse["post_object_store_access_policies_object_store_users"] = REFUSED
+        array.refuse["delete_object_store_users"] = "User is in use."
+        module = _module(policy=[self.READ])
+        _run(module, array)
+        message = _failure(module)
+        assert "Failed to add policy pure:policy/object-read" in message
+        assert "The user was created and could not be removed again." in message
+        assert message.endswith("Error: User is in use.")
+        assert array.users == ["acc1/user1"]
+
+    def test_full_access_named_in_another_case_is_kept(self):
+        array = _Array(policies=["pure:policy/full-access"])
+        post_user = array.blade.post_object_store_users.side_effect
+
+        def post_with_default(**kwargs):
+            array.attached.add((kwargs["names"][0], "pure:policy/full-access"))
+            return post_user(**kwargs)
+
+        array.blade.post_object_store_users.side_effect = post_with_default
+        module = _module(policy=["PURE:POLICY/Full-Access"])
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.attached == set([("acc1/user1", "pure:policy/full-access")])
+        detach = array.blade.delete_object_store_access_policies_object_store_users
+        detach.assert_not_called()
+
+    def test_fleet_context_is_passed_to_the_policy_calls(self):
+        array = self._array()
+        array.refuse["post_object_store_access_policies_object_store_users"] = REFUSED
+        module = _module(policy=[self.READ], context="fb2")
+        _run(module, array)
+        assert REFUSED in _failure(module)
+        array.blade.get_object_store_access_policies.assert_called_once_with(
+            names=[self.READ], context_names=["fb2"]
+        )
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["acc1/user1"], context_names=["fb2"]
+        )
+
+    def test_checked_policies_without_ids(self):
+        policy = Mock(spec=["name"])
+        policy.name = "pure:policy/object-read"
+        blade = Mock()
+        blade.get_object_store_access_policies.return_value = _ok([policy])
+        module = _module(policy=[self.READ, self.READ.upper(), "pure:policy/x"])
+        with patch(MOD + ".LooseVersion", RealLooseVersion):
+            wanted = purefb_s3user._checked_policies(
+                module, blade, "2.30", Mock(spec=["name"])
+            )
+        assert wanted == [self.READ, "pure:policy/x"]
+        module.fail_json.assert_not_called()
+
+
+class TestMissingAccount:
+    """A removing state without the account is no change; the rest fails."""
+
+    def test_absent_without_the_account_is_unchanged(self):
+        for account in ("acc1", "rz::acc1"):
+            for check_mode in (False, True):
+                array = _Array(accounts=[])
+                module = _module(check_mode=check_mode, account=account, state="absent")
+                _run(module, array)
+                assert _changed(module) is False
+                assert module.exit_json.call_args[1]["msg"] == (
+                    "Object Store Account {0} does not exist, so it has no user "
+                    "user1.".format(account)
+                )
+                array.blade.get_object_store_users.assert_not_called()
+                _no_writes(array.blade)
+
+    def test_remove_key_without_the_account_is_unchanged(self):
+        for account in ("acc1", "rz::acc1"):
+            for check_mode in (False, True):
+                array = _Array(accounts=[], keys=[_key(KEY_A, "acc2/user1")])
+                module = _module(
+                    check_mode=check_mode,
+                    account=account,
+                    state="remove_key",
+                    key_name=KEY_A,
+                )
+                _run(module, array)
+                assert _changed(module) is False
+                assert module.exit_json.call_args[1]["msg"] == (
+                    "Object Store Account {0} does not exist, so its user user1 "
+                    "has no access key to remove.".format(account)
+                )
+                array.blade.get_object_store_access_keys.assert_not_called()
+                _no_writes(array.blade)
+                assert sorted(array.keys) == [KEY_A]
+
+    def test_absent_names_the_account_as_the_array_holds_it(self):
+        array = _Array(accounts=[])
+        module = _module(account="ACC1", state="absent")
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"].startswith(
+            "Object Store Account acc1 does not exist"
+        )
+
+    def test_answer_without_an_account_is_a_missing_account(self):
+        array = _Array()
+        array.blade.get_object_store_accounts.side_effect = lambda **kw: _ok()
+        module = _module(state="absent")
+        _run(module, array)
+        assert _changed(module) is False
+        assert "does not exist" in module.exit_json.call_args[1]["msg"]
+
+    def test_other_states_fail_without_the_account(self):
+        cases = (
+            dict(state="present"),
+            dict(state="present", access_key=True),
+            dict(state="present", policy=["pure:policy/object-read"]),
+            dict(state="keystate", key_name=KEY_A, enable_key=False),
+        )
+        for overrides in cases:
+            for check_mode in (False, True):
+                array = _Array(accounts=[], policies=["pure:policy/object-read"])
+                module = _module(check_mode=check_mode, **overrides)
+                _run(module, array)
+                assert _failure(module) == "Object Store Account acc1 does not exist"
+                _no_writes(array.blade)
+
+    def test_missing_user_of_an_existing_account_has_no_message(self):
+        for state in ("absent", "remove_key"):
+            array = _Array()
+            module = _module(state=state, key_name=KEY_A)
+            _run(module, array)
+            assert _changed(module) is False
+            assert "msg" not in module.exit_json.call_args[1]
+            _no_writes(array.blade)
+
 
 class TestKeyFacts:
     """s3user_info carries the key name and the access key ID."""
@@ -1439,7 +1843,36 @@ class TestCheckedReads:
         message = _failure(module)
         assert "Failed to read the access policies" in message
         assert REFUSED in message
+        assert message.endswith("The user was removed again.")
         assert array.attached == set()
+        assert array.users == []
+
+    def test_refused_policy_read(self):
+        for users in ([], ["acc1/user1"]):
+            for check_mode in (False, True):
+                array = _Array(users=users, policies=["pure:policy/object-read"])
+                array.refuse["get_object_store_access_policies"] = REFUSED
+                module = _module(
+                    check_mode=check_mode, policy=["pure:policy/object-read"]
+                )
+                _run(module, array)
+                assert _failure(module) == (
+                    "Failed to read access policy pure:policy/object-read. "
+                    "Error: " + REFUSED
+                )
+                assert _warnings(module) == []
+                _no_writes(array.blade)
+
+    def test_refused_account_read_is_not_a_missing_account(self):
+        for state in ("absent", "remove_key"):
+            array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
+            array.refuse["get_object_store_accounts"] = REFUSED
+            module = _module(state=state, key_name=KEY_A)
+            _run(module, array)
+            message = _failure(module)
+            assert REFUSED in message
+            assert "does not exist" not in message
+            _no_writes(array.blade)
 
 
 class TestHelpers:
@@ -1472,6 +1905,7 @@ class TestHelpers:
             ("", "name must not be empty."),
             (" ", "name must not be empty."),
             ("a,b", "name names more than one object (a,b)."),
+            ("a*", "name names more than one object (a*)."),
         )
         for value, message in cases:
             module = _module(name=value)

@@ -42,12 +42,18 @@ options:
     description:
     - Define state of remote credential
     - With C(absent), a credential that does not exist is no change. That
-      includes a credential of a I(target) that the array reports as not
-      existing; the returned message then names the target. To a
-      realm-scoped administrator the array reports a target that is not
-      shared with its realm as not existing.
+      includes the credential of a I(target) that does not exist. When the
+      array answers that it has no array connection and no target of that
+      name, and no such credential, the task reports no change and the
+      returned message names the target.
+    - The array gives a realm-scoped administrator that same answer for a
+      target that is not shared with its realm, and for a connected array
+      that is given by its management address. The module cannot tell these
+      from a target that does not exist, so it reports no change for them as
+      well. Nothing is deleted.
     - A I(target) that exists but is not connected fails the task in either
-      state.
+      state. So does a I(target) that is not the name of one target, because
+      it is empty or holds a comma or C(*).
     default: present
     choices: [ absent, present ]
     type: str
@@ -243,14 +249,24 @@ def _exit_when_target_is_missing(module, blade):
     """End state absent with no change when the array has no such target
 
     The array is asked for the target by name, as an array connection and as
-    a target. Only when it answers "does not exist" to both is there no
-    target, and so no credential to delete: the task ends unchanged with a
-    message that names the target. To a realm-scoped administrator the array
-    gives that answer for a target that is not shared with its realm as
-    well. With any other answer this returns and the task fails as it does
-    for state present.
+    a target, and then for the credential itself. Only when it answers "does
+    not exist" to all three is there nothing to delete: the task ends
+    unchanged with a message that names the target. With any other answer
+    this returns and the task fails as it does for state present, so a
+    credential that the array shows is never reported as absent.
+
+    A name that is empty or holds a comma or * is not asked for: the array
+    would read a list of names or a pattern, which is no answer about one
+    target.
+
+    The array gives a realm-scoped administrator the same three answers for
+    a target that is not shared with its realm, and for a connected array
+    given by its management address, as for a target that does not exist.
+    The module cannot tell these apart; the state option says so.
     """
     target = module.params["target"]
+    if not target.strip() or "," in target or "*" in target:
+        return
     kwargs = _context_kwargs(module, blade)
     if not _does_not_exist(
         module,
@@ -263,6 +279,8 @@ def _exit_when_target_is_missing(module, blade):
         blade.get_targets(names=[target], **kwargs),
         "target {0}".format(target),
     ):
+        return
+    if get_remote_cred(module, blade):
         return
     msg = "Target {0} does not exist, so it has no remote credential {1}.".format(
         target, module.params["name"]

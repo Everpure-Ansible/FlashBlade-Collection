@@ -603,7 +603,71 @@ class TestAbsentWithoutTarget:
             call(remote_names=["target9"]),
         ]
         assert blade.get_targets.call_args_list == [call(), call(names=["target9"])]
+
+    def test_the_array_is_asked_for_the_credential_as_well(self):
+        blade = _blade()
+        for check_mode in (True, False):
+            _apply(
+                blade,
+                name="realm1::cred1",
+                target="target9",
+                state="absent",
+                check_mode=check_mode,
+            )
+        assert blade.get_object_store_remote_credentials.call_args_list == [
+            call(names=["target9/realm1::cred1"]),
+            call(names=["target9/realm1::cred1"]),
+        ]
+
+    def test_credential_the_array_shows_is_not_reported_absent(self):
+        """Not seen on an array: a credential without a target that is shown.
+
+        The task must not end as "nothing to delete" while the array answers
+        with the credential, so it fails as it does without this rule.
+        """
+        blade = _blade(creds=[("target9/cred1", KEY)])
+        for check_mode in (True, False):
+            module = _apply(
+                blade, target="target9", state="absent", check_mode=check_mode
+            )
+            assert _failure(module) == (
+                "Selected target target9 is not connected, "
+                "or is not visible to this user."
+            )
+        _no_writes(blade)
+        assert _stored(blade) == {"target9/cred1": KEY}
+
+    def test_refused_read_of_the_credential(self):
+        blade = _blade()
+        blade.get_object_store_remote_credentials.side_effect = lambda **kw: _error(
+            NOT_PERMITTED
+        )
+        for check_mode in (True, False):
+            module = _apply(
+                blade, target="target9", state="absent", check_mode=check_mode
+            )
+            assert _failure(module) == (
+                "Failed to get remote credential target9/cred1. "
+                "Error: Operation not permitted."
+            )
+
+    def test_target_that_is_not_one_name_still_fails(self):
+        """A list, a pattern or an empty name is not asked for by name."""
+        blade = _blade(creds=[("target1/cred1", KEY)])
+        for target in ("target8,target9", "target1,target9", "target9*", "*", " ", ""):
+            for check_mode in (True, False):
+                module = _apply(
+                    blade, target=target, state="absent", check_mode=check_mode
+                )
+                assert _failure(module) == (
+                    "Selected target {0} is not connected, "
+                    "or is not visible to this user.".format(target)
+                )
+        assert blade.get_array_connections.call_args_list == [call()] * 12
+        assert blade.get_targets.call_args_list == [call()] * 12
         blade.get_object_store_remote_credentials.assert_not_called()
+        _no_writes(blade)
+        assert _stored(blade) == {"target1/cred1": KEY}
 
     def test_needs_no_keys(self):
         blade = _blade()
@@ -730,6 +794,9 @@ class TestAbsentWithoutTarget:
             call(context_names=["fb-east"]),
             call(names=["target9"], context_names=["fb-east"]),
         ]
+        blade.get_object_store_remote_credentials.assert_called_once_with(
+            names=["target9/cred1"], context_names=["fb-east"]
+        )
 
     def test_no_fleet_context_before_rest_2_17(self):
         blade = _blade()
@@ -746,13 +813,26 @@ class TestAbsentWithoutTarget:
             call(remote_names=["target9"]),
         ]
         assert blade.get_targets.call_args_list == [call(), call(names=["target9"])]
+        blade.get_object_store_remote_credentials.assert_called_once_with(
+            names=["target9/cred1"]
+        )
 
     def test_state_documents_the_rule(self):
         documentation = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)
         state = " ".join(documentation["options"]["state"]["description"])
-        assert "reports as not existing" in state
+        assert "no array connection and no target of that name" in state
+        assert "and no such credential" in state
         assert "names the target" in state
         assert "not connected fails the task in either state" in state
+        assert "is empty or holds a comma or C(*)" in state
+
+    def test_state_documents_what_a_realm_scoped_administrator_is_answered(self):
+        documentation = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)
+        state = " ".join(documentation["options"]["state"]["description"])
+        assert "a target that is not shared with its realm" in state
+        assert "given by its management address" in state
+        assert "cannot tell these from a target that does not exist" in state
+        assert "Nothing is deleted" in state
         description = " ".join(documentation["description"])
         assert "a I(target) that does not exist is not a failure" in description
 
@@ -1040,11 +1120,50 @@ class TestRealmScopedAdministrator:
         _no_writes(blade)
 
     def test_absent_on_a_target_that_is_not_shared(self):
-        """The array reports such a target as not existing."""
-        blade = _blade(realm_admin="realm1")
-        module = _apply(blade, name="realm1::cred1", target="target2", state="absent")
-        assert _unchanged_message(module) == _no_target("target2", "realm1::cred1")
+        """The array reports such a target, and its credentials, as not existing."""
+        blade = _blade(creds=[("target2/cred1", KEY)], realm_admin="realm1")
+        for name in ("realm1::cred1", "cred1"):
+            for check_mode in (True, False):
+                module = _apply(
+                    blade,
+                    name=name,
+                    target="target2",
+                    state="absent",
+                    check_mode=check_mode,
+                )
+                assert _unchanged_message(module) == _no_target("target2", name)
         _no_writes(blade)
+        assert _stored(blade) == {"target2/cred1": KEY}
+
+    def test_absent_on_a_credential_shown_without_its_target(self):
+        """Not seen on an array: the credential is shown, its target is not.
+
+        The array's answer for the credential decides, so the task fails.
+        """
+        blade = _blade(creds=[("target2/realm1::cred1", KEY)], realm_admin="realm1")
+        for check_mode in (True, False):
+            module = _apply(
+                blade,
+                name="realm1::cred1",
+                target="target2",
+                state="absent",
+                check_mode=check_mode,
+            )
+            assert _failure(module) == (
+                "Selected target target2 is not connected, "
+                "or is not visible to this user. A remote credential in a realm "
+                "needs an S3 target that is shared with the realm."
+            )
+        _no_writes(blade)
+        assert _stored(blade) == {"target2/realm1::cred1": KEY}
+
+    def test_absent_on_the_connected_array_by_its_management_address(self):
+        """An address is no name: the array answers "does not exist" for it."""
+        blade = _blade(creds=[("arrayb/cred1", KEY)], realm_admin="realm1")
+        module = _apply(blade, target="10.10.10.30", state="absent", check_mode=True)
+        assert _unchanged_message(module) == _no_target("10.10.10.30")
+        _no_writes(blade)
+        assert _stored(blade) == {"arrayb/cred1": KEY}
 
     def test_absent_on_the_connected_array_still_fails(self):
         """Asked by name the array answers 200 and no item, not "does not exist"."""

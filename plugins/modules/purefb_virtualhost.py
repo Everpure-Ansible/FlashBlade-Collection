@@ -29,11 +29,12 @@ description:
   this module never creates a virtual host without an attached server and
   never detaches the last server from one. Use I(state=absent) to remove a
   virtual host.
-- A virtual host in a realm is named C(realm::host). Its servers and a new
-  name are given in the same form and belong to the same realm. A
-  realm-scoped administrator must use the realm-qualified names as well. A
-  bare name is not placed in, or resolved to, the realm of the
-  administrator.
+- A virtual host in a realm is named C(realm::host). Its servers are given
+  in the same form and belong to the same realm. A new name is given in
+  the same form, or as a bare name, which is taken as a name in the realm
+  of the virtual host. A realm-scoped administrator must use the
+  realm-qualified form for I(name) and I(servers) as well. A bare name is
+  not placed in, or resolved to, the realm of the administrator.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
@@ -95,8 +96,10 @@ options:
     - New name for the Object Store Virtual Host.
     - A rename cannot move a virtual host into or out of a realm. The new
       name of a realm-scoped virtual host is given as C(realm::newname)
-      with the realm of I(name), and the new name of an array-scoped
-      virtual host without a realm. Any other new name is refused before
+      with the realm of I(name), or as a bare name, which is taken as a
+      name in that realm. The new name of an array-scoped virtual host is
+      given without a realm. A new name in another realm, or a realm on
+      the new name of an array-scoped virtual host, is refused before
       anything is changed.
     - Names are not case sensitive, so a new name that differs from
       I(name) only in letter case is not a rename. The array refuses a new
@@ -170,10 +173,12 @@ EXAMPLES = r"""
     fb_url: 10.10.10.2
     api_token: T-68618f31-0c9e-4e57-aa44-5306a2cf10e3
 
+# A bare new name is a name in the realm of the virtual host, so this is
+# the same request as rename "tenant1::acme-object".
 - name: Rename realm-scoped Object Store Virtual Host within its realm
   everpure.flashblade.purefb_virtualhost:
     name: "tenant1::acme-s3"
-    rename: "tenant1::acme-object"
+    rename: "acme-object"
     fb_url: 10.10.10.2
     api_token: T-68618f31-0c9e-4e57-aa44-5306a2cf10e3
 
@@ -293,16 +298,23 @@ def _check_scope(module):
     are settled here from the task alone, before anything is read or
     written, so check mode agrees with a real run, no option is applied
     before another one is refused, and the look-up of a rename that was
-    already done cannot find a namesake in another scope. A bare name is
-    never completed with a realm. The wildcard is not a server object and
-    is left to the array, an empty name to _validate_servers.
+    already done cannot find a namesake in another scope. A bare new name
+    for a virtual host in a realm is a name in that realm: it is completed
+    with the realm of name here, so every later step works with the
+    qualified name. Nothing else is completed with a realm: not name, not
+    a server, and not a new name that is blank. The wildcard is not a
+    server object and is left to the array, an empty name to
+    _validate_servers.
     """
     name = module.params["name"]
     realm = _realm_of(name)
     rename = module.params["rename"]
+    if rename and realm.strip() and "::" not in rename and rename.strip():
+        rename = "{0}::{1}".format(realm.strip(), rename.strip())
+        module.params["rename"] = rename
     if rename and not _same_realm(name, rename):
         if realm:
-            hint = "Give the new name as {0}::<name>".format(realm)
+            hint = "Give the new name as {0}::<name> or without a realm".format(realm)
         else:
             hint = "Give the new name without a realm"
         module.fail_json(
@@ -963,6 +975,8 @@ def main():
     if managed:
         _single_name(module, "rename")
         _check_scope(module)
+        # A bare new name for a virtual host in a realm is now qualified.
+        rename = module.params["rename"]
     vhost = _find_host(module, blade, name, ctx)
     if managed and rename and not _same_name(rename, name):
         # _check_scope has settled that the new name is in the scope of the

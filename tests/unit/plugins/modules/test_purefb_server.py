@@ -70,7 +70,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
-from plugins.modules.purefb_server import delete_server, main
+from plugins.modules.purefb_server import main
 
 
 class _Version:
@@ -248,23 +248,6 @@ def _run_main(params, blade, api_version="2.30", check_mode=False, has_sdk=True)
     return module
 
 
-def _run_delete(params, blade, servers, api_version="2.30", check_mode=False):
-    """Run delete_server() on the servers a lookup of the name returned."""
-    module = Mock()
-    module.params = params
-    module.check_mode = check_mode
-    module.exit_json = Mock(side_effect=SystemExit)
-    module.fail_json = Mock(side_effect=SystemExit)
-    with patch(
-        "plugins.modules.purefb_server.get_error_message", _error_message
-    ), patch("plugins.modules.purefb_server.LooseVersion", _Version):
-        try:
-            delete_server(module, blade, api_version, servers)
-        except SystemExit:
-            pass
-    return module
-
-
 class TestPurefbServer:
     """Test cases for purefb_server module"""
 
@@ -329,19 +312,29 @@ class TestPurefbServer:
                 assert module.fail_json.call_args == real.fail_json.call_args
 
     def test_list_of_two_servers_is_not_deleted(self):
-        """Two servers the array would return for a list are left alone"""
-        blade = _delete_blade()
-        blade.get_servers.return_value = _response(
-            200, [_server(name="aserver", server_id=OTHER_ID), _server()]
-        )
+        """Two servers the array would return for a list are left alone, the
+        one a virtual host is attached to included, whatever their order"""
+        for name in ("aserver,myserver", "myserver,aserver"):
+            for check_mode in (False, True):
+                blade = _delete_blade(
+                    [_vhost("acme-s3", _attached("myserver", SERVER_ID))]
+                )
+                blade.get_servers.return_value = _response(
+                    200, [_server(name="aserver", server_id=OTHER_ID), _server()]
+                )
 
-        module = _run_main(_base_params(name="aserver,myserver", state="absent"), blade)
+                module = _run_main(
+                    _base_params(name=name, state="absent"),
+                    blade,
+                    check_mode=check_mode,
+                )
 
-        blade.get_servers.assert_not_called()
-        blade.get_object_store_virtual_hosts.assert_not_called()
-        blade.delete_servers.assert_not_called()
-        module.exit_json.assert_not_called()
-        assert "one server" in module.fail_json.call_args[1]["msg"]
+                blade.get_servers.assert_not_called()
+                blade.get_object_store_virtual_hosts.assert_not_called()
+                blade.delete_servers.assert_not_called()
+                module.exit_json.assert_not_called()
+                module.fail_json.assert_called_once()
+                assert "one server" in module.fail_json.call_args[1]["msg"]
 
     def test_list_of_two_servers_is_not_updated(self):
         """A DNS change is not sent to the servers of a list"""
@@ -997,7 +990,8 @@ class TestPurefbServer:
     # ---------------- delete: every server the name resolves to ----------------
 
     def test_delete_checks_every_server_the_lookup_returned(self):
-        """The guard checks each server it is given, whatever its position"""
+        """Should the lookup of the name return more than one server, each of
+        them is checked, whatever its position"""
         vhosts = [_vhost("acme-s3", _attached("myserver", SERVER_ID))]
         params = _base_params(name="aserver", state="absent")
         for found in (
@@ -1006,9 +1000,11 @@ class TestPurefbServer:
         ):
             for check_mode in (False, True):
                 blade = _delete_blade(vhosts)
+                blade.get_servers.return_value = _response(200, found)
 
-                module = _run_delete(params, blade, found, check_mode=check_mode)
+                module = _run_main(params, blade, check_mode=check_mode)
 
+                blade.get_servers.assert_called_once_with(names=["aserver"])
                 blade.get_object_store_virtual_hosts.assert_called_once_with()
                 blade.delete_servers.assert_not_called()
                 module.exit_json.assert_not_called()
@@ -1028,13 +1024,13 @@ class TestPurefbServer:
                 )
             ]
         )
-
-        module = _run_delete(
-            _base_params(state="absent"),
-            blade,
-            [_server(name="aserver", server_id=OTHER_ID), _server()],
+        blade.get_servers.return_value = _response(
+            200, [_server(name="aserver", server_id=OTHER_ID), _server()]
         )
 
+        module = _run_main(_base_params(name="aserver", state="absent"), blade)
+
+        blade.get_servers.assert_called_once_with(names=["aserver"])
         blade.delete_servers.assert_not_called()
         module.fail_json.assert_called_once()
         msg = module.fail_json.call_args[1]["msg"]

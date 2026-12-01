@@ -364,8 +364,8 @@ def _virtual_hosts_of_server(module, blade, servers):
     and never counts as another one.
 
     ``servers`` is every server the lookup of the name returned. Server
-    names are not case sensitive and a name holding a comma matches more
-    than one server, so each of them is compared, by ID and by name.
+    names are not case sensitive, so each of them is compared, by ID and by
+    name.
     """
     name = module.params["name"]
     res = blade.get_object_store_virtual_hosts()

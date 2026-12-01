@@ -45,7 +45,7 @@ options:
       array can be addressed for virtual hosted-style S3 requests.
     - A realm-scoped virtual host is named C(realm::host). Such a name
       cannot contain dots and the array requires I(hostname) for it.
-    - Names are not case sensitive. A name is never completed with a realm.
+    - Names are not case sensitive. I(name) is never completed with a realm.
     - This is the name of one virtual host. A name with a C(*) or a comma,
       which the array reads as a pattern or as a list of names, is refused,
       for I(rename) as well.

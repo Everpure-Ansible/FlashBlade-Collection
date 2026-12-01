@@ -2289,6 +2289,107 @@ class TestBareNewName:
         assert "has no default object store server" in msg
         _no_writes(blade)
 
+    # ---------------- every form of the new name, in any letter case
+
+    @pytest.mark.parametrize(
+        "name,rename,old,new",
+        [
+            (
+                "tenant1::acme-s3",
+                "acme-object",
+                "tenant1::acme-s3",
+                "tenant1::acme-object",
+            ),
+            (
+                "TENANT1::ACME-S3",
+                "Acme-Object",
+                "tenant1::acme-s3",
+                "tenant1::Acme-Object",
+            ),
+            (
+                "tenant1::acme-s3",
+                "TENANT1::Acme-Object",
+                "tenant1::acme-s3",
+                "tenant1::Acme-Object",
+            ),
+            ("acme-s3", "acme-object", "acme-s3", "acme-object"),
+        ],
+    )
+    def test_rename_request_holds_the_name_alone_and_is_not_repeated(
+        self, name, rename, old, new
+    ):
+        """Whatever the form of the new name, the rename sends no list of
+        servers, the host keeps the servers it had, and a second run finds
+        the host under its new name with nothing left to do"""
+        hosts = _namesakes()
+        hosts[old].attached_servers = _server_refs(
+            ["tenant1::s3srv", "tenant1::s3srv2"]
+            if "::" in old
+            else ["tenant_a", "tenant_b"]
+        )
+        servers = _attached(_blade(hosts), old)
+        module = _module(name=name, rename=rename)
+        blade = _blade(hosts)
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=[old], object_store_virtual_host={"name": new}
+        )
+        assert _changed(module) is True
+        assert old not in blade.hosts
+        assert _attached(blade, new) == servers
+        for check_mode in (False, True):
+            module = _module(check_mode=check_mode, name=name, rename=rename)
+            again = _blade(blade.hosts)
+            _run(module, again)
+            _no_writes(again)
+            assert _changed(module) is False
+            assert _attached(again, new) == servers
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name,rename",
+        [("tenant1::acme-s3", "ACME-OBJECT"), ("TENANT1::ACME-S3", "acme-object")],
+    )
+    def test_bare_new_name_in_another_case_onto_a_host_of_the_realm_refused(
+        self, check_mode, name, rename
+    ):
+        """The other host of the realm has the new name in any letter case"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-object"] = _vhost(
+            "tenant1::acme-object", servers=["tenant1::s3srv2"]
+        )
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            rename=rename,
+            hostname="new.acme.com",
+            servers=["tenant1::s3srv2"],
+        )
+        blade = _blade(hosts)
+        _run(module, blade)
+        assert "already exists" in _failure(module)
+        _untouched(blade)
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv2"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name,rename",
+        [("tenant1::acme-old", "ACME-S3"), ("TENANT1::ACME-OLD", "acme-s3")],
+    )
+    def test_bare_new_name_already_done_in_another_case(self, check_mode, name, rename):
+        """name is gone and the realm has the new name in another letter case:
+        nothing to do, and the host found is guarded like any other"""
+        module = _module(check_mode=check_mode, name=name, rename=rename)
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        _untouched(blade)
+        assert _changed(module) is False
+        module = _module(check_mode=check_mode, name=name, rename=rename, servers=[])
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert "servers cannot be an empty list" in _failure(module)
+        _untouched(blade)
+
 
 class TestServerScope:
     """A virtual host is only attached to servers of its own scope"""

@@ -70,7 +70,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
-from plugins.modules.purefb_server import main
+from plugins.modules.purefb_server import delete_server, main
 
 
 class _Version:
@@ -230,7 +230,7 @@ def _run_main(params, blade, api_version="2.30", check_mode=False, has_sdk=True)
         "plugins.modules.purefb_server.AnsibleModule", return_value=module
     ) as mock_ansible_module, patch(
         "plugins.modules.purefb_server.get_system", return_value=blade
-    ), patch(
+    ) as mock_get_system, patch(
         "plugins.modules.purefb_server.get_rest_api_version", return_value=api_version
     ), patch(
         "plugins.modules.purefb_server.get_error_message", _error_message
@@ -244,6 +244,24 @@ def _run_main(params, blade, api_version="2.30", check_mode=False, has_sdk=True)
         except SystemExit:
             pass
     module.ansible_module = mock_ansible_module
+    module.get_system = mock_get_system
+    return module
+
+
+def _run_delete(params, blade, servers, api_version="2.30", check_mode=False):
+    """Run delete_server() on the servers a lookup of the name returned."""
+    module = Mock()
+    module.params = params
+    module.check_mode = check_mode
+    module.exit_json = Mock(side_effect=SystemExit)
+    module.fail_json = Mock(side_effect=SystemExit)
+    with patch(
+        "plugins.modules.purefb_server.get_error_message", _error_message
+    ), patch("plugins.modules.purefb_server.LooseVersion", _Version):
+        try:
+            delete_server(module, blade, api_version, servers)
+        except SystemExit:
+            pass
     return module
 
 
@@ -265,6 +283,142 @@ class TestPurefbServer:
         assert kwargs["mutually_exclusive"] == [
             ["local_directory_service", "create_local_directory_service"]
         ]
+
+    # ---------------- name: one server ----------------
+
+    COMMA_NAMES = (
+        "aserver,myserver",
+        "myserver,noserver",
+        "myserver,",
+        ",myserver",
+        "aserver, myserver",
+        "realm1::aserver,realm1::myserver",
+        "myserver,realm1::myserver",
+    )
+
+    def test_name_with_a_comma_is_refused_before_the_array_is_contacted(self):
+        """A list of names never reaches the array, whatever the state"""
+        for name in self.COMMA_NAMES:
+            for state in ("present", "absent"):
+                blade = _delete_blade()
+
+                module = _run_main(_base_params(name=name, state=state), blade)
+
+                module.get_system.assert_not_called()
+                assert blade.mock_calls == []
+                module.exit_json.assert_not_called()
+                module.fail_json.assert_called_once_with(
+                    msg="name must be the name of one server: in {0} the array "
+                    "reads a comma as a separator of names.".format(name)
+                )
+
+    def test_name_with_a_comma_is_refused_in_check_mode(self):
+        """Check mode gives the refusal of the real run"""
+        for name in self.COMMA_NAMES:
+            for state in ("present", "absent"):
+                blade = _delete_blade()
+                params = _base_params(name=name, state=state)
+
+                module = _run_main(params, blade, check_mode=True)
+                real = _run_main(params, _delete_blade())
+
+                module.get_system.assert_not_called()
+                assert blade.mock_calls == []
+                module.exit_json.assert_not_called()
+                module.fail_json.assert_called_once()
+                assert module.fail_json.call_args == real.fail_json.call_args
+
+    def test_list_of_two_servers_is_not_deleted(self):
+        """Two servers the array would return for a list are left alone"""
+        blade = _delete_blade()
+        blade.get_servers.return_value = _response(
+            200, [_server(name="aserver", server_id=OTHER_ID), _server()]
+        )
+
+        module = _run_main(_base_params(name="aserver,myserver", state="absent"), blade)
+
+        blade.get_servers.assert_not_called()
+        blade.get_object_store_virtual_hosts.assert_not_called()
+        blade.delete_servers.assert_not_called()
+        module.exit_json.assert_not_called()
+        assert "one server" in module.fail_json.call_args[1]["msg"]
+
+    def test_list_of_two_servers_is_not_updated(self):
+        """A DNS change is not sent to the servers of a list"""
+        blade = Mock()
+        blade.get_servers.return_value = _response(
+            200,
+            [
+                _server(dns=("management",)),
+                _server(dns=(), name="zserver", server_id=OTHER_ID),
+            ],
+        )
+        blade.patch_servers.return_value = _response(200)
+
+        module = _run_main(_base_params(name="myserver,zserver", dns=["mydns"]), blade)
+
+        blade.get_servers.assert_not_called()
+        blade.patch_servers.assert_not_called()
+        module.exit_json.assert_not_called()
+        assert "one server" in module.fail_json.call_args[1]["msg"]
+
+    def test_list_with_a_missing_server_creates_nothing(self):
+        """A list the array answers as missing is not taken for a new server"""
+        for check_mode in (False, True):
+            blade = Mock()
+            blade.get_servers.return_value = _absent()
+            blade.post_servers.return_value = _response(200)
+
+            module = _run_main(
+                _base_params(name="myserver,noserver", dns=["mydns"]),
+                blade,
+                check_mode=check_mode,
+            )
+
+            blade.get_servers.assert_not_called()
+            blade.post_servers.assert_not_called()
+            module.exit_json.assert_not_called()
+            module.fail_json.assert_called_once()
+
+    def test_comma_is_refused_after_the_sdk_check(self):
+        """A missing SDK is reported first, as for any other task"""
+        module = _run_main(_base_params(name="aserver,myserver"), Mock(), has_sdk=False)
+
+        module.fail_json.assert_called_once_with(
+            msg="py-pure-client sdk is required for this module"
+        )
+
+    def test_single_names_reach_the_array(self):
+        """A name without a comma is looked up as it is written"""
+        for name in ("myserver", "MYSERVER", "realm1::myserver", "my-server_1"):
+            blade = Mock()
+            blade.get_servers.return_value = _absent()
+
+            module = _run_main(_base_params(name=name, state="absent"), blade)
+
+            module.get_system.assert_called_once()
+            blade.get_servers.assert_called_once_with(names=[name])
+            module.fail_json.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_asterisk_in_a_name_is_left_to_the_array(self):
+        """The array does not read * as a pattern for servers: such a name
+        matches no server, so nothing is deleted"""
+        for name in ("my*", "*", "realm1::*"):
+            for check_mode in (False, True):
+                blade = _delete_blade()
+                blade.get_servers.return_value = _absent()
+
+                module = _run_main(
+                    _base_params(name=name, state="absent"),
+                    blade,
+                    check_mode=check_mode,
+                )
+
+                blade.get_servers.assert_called_once_with(names=[name])
+                blade.delete_servers.assert_not_called()
+                module.fail_json.assert_not_called()
+                assert module.exit_json.call_args[1]["changed"] is False
 
     # ---------------- create ----------------
 
@@ -842,26 +996,25 @@ class TestPurefbServer:
 
     # ---------------- delete: every server the name resolves to ----------------
 
-    def test_delete_checks_every_server_the_name_matches(self):
-        """A name holding a comma matches several servers and each one is checked"""
+    def test_delete_checks_every_server_the_lookup_returned(self):
+        """The guard checks each server it is given, whatever its position"""
         vhosts = [_vhost("acme-s3", _attached("myserver", SERVER_ID))]
-        params = _base_params(name="aserver,myserver", state="absent")
+        params = _base_params(name="aserver", state="absent")
         for found in (
             [_server(name="aserver", server_id=OTHER_ID), _server()],
             [_server(), _server(name="zserver", server_id=OTHER_ID)],
         ):
             for check_mode in (False, True):
                 blade = _delete_blade(vhosts)
-                blade.get_servers.return_value = _response(200, found)
 
-                module = _run_main(params, blade, check_mode=check_mode)
+                module = _run_delete(params, blade, found, check_mode=check_mode)
 
-                blade.get_servers.assert_called_once_with(names=["aserver,myserver"])
+                blade.get_object_store_virtual_hosts.assert_called_once_with()
                 blade.delete_servers.assert_not_called()
                 module.exit_json.assert_not_called()
                 module.fail_json.assert_called_once()
                 msg = module.fail_json.call_args[1]["msg"]
-                assert "Server aserver,myserver was not deleted" in msg
+                assert "Server aserver was not deleted" in msg
                 assert "only server attached to acme-s3:" in msg
 
     def test_delete_of_all_servers_of_a_virtual_host_leaves_it_none(self):
@@ -875,11 +1028,12 @@ class TestPurefbServer:
                 )
             ]
         )
-        blade.get_servers.return_value = _response(
-            200, [_server(name="aserver", server_id=OTHER_ID), _server()]
-        )
 
-        module = _run_main(_base_params(name="aserver,myserver", state="absent"), blade)
+        module = _run_delete(
+            _base_params(state="absent"),
+            blade,
+            [_server(name="aserver", server_id=OTHER_ID), _server()],
+        )
 
         blade.delete_servers.assert_not_called()
         module.fail_json.assert_called_once()

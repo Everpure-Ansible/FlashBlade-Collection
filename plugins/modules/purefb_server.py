@@ -48,6 +48,8 @@ options:
     description:
     - Name of the server
     - A server in a realm is named C(realm::server).
+    - This is the name of one server. A name with a comma, which the array
+      reads as a list of names, is refused.
     type: str
     required: true
   state:
@@ -231,6 +233,22 @@ def _same_names(first, second):
     """Compare two lists of names as the array matches them, whatever the
     case"""
     return set(name.lower() for name in first) == set(name.lower() for name in second)
+
+
+def _single_name(module):
+    """Refuse a name that the array does not read as the name of one server.
+
+    In a request the array reads a comma as a separator of names, so such a
+    name is a list of servers, or one server named with a stray comma. This
+    module manages the one server that has the name given, so the name is
+    refused before any request and in check mode as well.
+    """
+    name = module.params["name"]
+    if "," in name:
+        module.fail_json(
+            msg="name must be the name of one server: in {0} the array reads "
+            "a comma as a separator of names.".format(name)
+        )
 
 
 def _get_servers(module, blade):
@@ -601,6 +619,8 @@ def main():
     )
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+    # Decided from the name alone, before the array is contacted
+    _single_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):

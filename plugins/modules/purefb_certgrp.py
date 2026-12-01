@@ -39,6 +39,8 @@ options:
       without the realm is a different group at array level.
     - A realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
+    - A task manages one certificate group. A name with a C(*) or a comma,
+      which the array reads as a pattern or as a list of names, is refused.
     type: str
     required: true
   certificates:
@@ -138,6 +140,27 @@ def _names(value):
     return names
 
 
+def _check_name(module):
+    """Fail when name is a list of certificate group names or a pattern.
+
+    The array reads a comma as the separator of a list of names and a * as
+    a pattern, so such a name addresses every group of the list, or every
+    group the pattern matches, while a task reads, compares and reports
+    one group. It is refused before the array is asked, in check mode too.
+    """
+    name = module.params["name"]
+    if "," in name:
+        module.fail_json(
+            msg="Certificate group {0} is a list of names: a comma separates "
+            "names, and a task manages one certificate group.".format(name)
+        )
+    if "*" in name:
+        module.fail_json(
+            msg="Certificate group {0} is a pattern: the array reads * as any "
+            "characters, and a task manages one certificate group.".format(name)
+        )
+
+
 def _check_certificate_realms(module):
     """Fail when certificates names a certificate the group cannot hold.
 
@@ -149,27 +172,27 @@ def _check_certificate_realms(module):
     anything is read or written. The array matches names without regard to
     case, so the realms are compared that way.
     """
-    certificates = _names(module.params["certificates"])
-    for group in _names(module.params["name"]):
-        realm = _realm_of(group)
-        for certificate in certificates:
-            if _realm_of(certificate).lower() == realm.lower():
-                continue
-            if realm:
-                module.fail_json(
-                    msg=(
-                        "Certificate {0} is not in realm {1}. Certificate group "
-                        "{2} can only hold certificates of its own realm, named "
-                        "{1}::<certificate>."
-                    ).format(certificate, realm, group)
-                )
+    # the array ignores white space around a name
+    group = module.params["name"].strip()
+    realm = _realm_of(group)
+    for certificate in _names(module.params["certificates"]):
+        if _realm_of(certificate).lower() == realm.lower():
+            continue
+        if realm:
             module.fail_json(
                 msg=(
-                    "Certificate {0} is in a realm. Certificate group {1} is not "
-                    "in a realm and can only hold certificates that are not in "
-                    "one either."
-                ).format(certificate, group)
+                    "Certificate {0} is not in realm {1}. Certificate group "
+                    "{2} can only hold certificates of its own realm, named "
+                    "{1}::<certificate>."
+                ).format(certificate, realm, group)
             )
+        module.fail_json(
+            msg=(
+                "Certificate {0} is in a realm. Certificate group {1} is not "
+                "in a realm and can only hold certificates that are not in "
+                "one either."
+            ).format(certificate, group)
+        )
 
 
 def _check_realm(module, blade):
@@ -184,32 +207,28 @@ def _check_realm(module, blade):
     task.
     """
     name = module.params["name"]
-    realms = []
-    for group in _names(name):
-        realm = _realm_of(group)
-        if realm and realm.lower() not in [known.lower() for known in realms]:
-            realms.append(realm)
-    if not realms or LooseVersion(REALM_API_VERSION) > LooseVersion(
+    # the array ignores white space around a name
+    realm = _realm_of(name.strip())
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(
         get_rest_api_version(blade)
     ):
         return
-    for realm in realms:
-        res = blade.get_realms(names=[realm])
-        if res.status_code == 200:
-            items = list(res.items)
-            if not items:
-                error = "Realm does not exist."
-            elif getattr(items[0], "destroyed", False) is True:
-                error = "Realm has been destroyed."
-            else:
-                continue
+    res = blade.get_realms(names=[realm])
+    if res.status_code == 200:
+        items = list(res.items)
+        if not items:
+            error = "Realm does not exist."
+        elif getattr(items[0], "destroyed", False) is True:
+            error = "Realm has been destroyed."
         else:
-            error = get_error_message(res)
-            if "does not exist" not in str(error).lower():
-                continue
-        module.fail_json(
-            msg="Failed to create certificate group {0}. Error: {1}".format(name, error)
-        )
+            return
+    else:
+        error = get_error_message(res)
+        if "does not exist" not in str(error).lower():
+            return
+    module.fail_json(
+        msg="Failed to create certificate group {0}. Error: {1}".format(name, error)
+    )
 
 
 def _group_exists(module, blade):
@@ -346,6 +365,7 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
+    _check_name(module)
     _check_certificate_realms(module)
     blade = get_system(module)
 

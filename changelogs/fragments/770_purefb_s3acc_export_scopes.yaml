@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_s3acc_export - ``state=absent`` with an account and a server that are not in the same
+    realm is now refused, as with ``state=present``, instead of reporting no change.
+  - purefb_s3acc_export - a ``policy`` named with another realm than the account is now refused
+    in check mode and in a real run, where check mode reported a change that the array refuses.

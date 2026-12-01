@@ -81,6 +81,7 @@ CERT_NOT_FOUND = "Certificate does not exist."
 REALM_NOT_FOUND = "Realm does not exist."
 REALM_DESTROYED = "Realm has been destroyed."
 REALM_MISMATCH = "Realms for Certificate ({0}) and Certificate group ({1}) don't match"
+NO_NAME = "Missing or invalid parameter."
 
 GROUP = "ca-group"
 REALM_GROUP = "realm1::ca-group"
@@ -173,6 +174,8 @@ def _blade(groups=None, realms=("realm1", "realm2"), destroyed=(), hidden=()):
         return None
 
     def _get_groups(names):
+        if not _read(names):
+            return _error(NO_NAME)
         stored = _find(_read(names)[0], state)
         if stored is None:
             return _error(GROUP_NOT_FOUND)
@@ -720,6 +723,29 @@ class TestPurefbCertgrpNameForms:
                 "named realm1::<certificate>."
             )
         assert blade.method_calls == []
+
+    def test_empty_group_name_is_answered_by_the_array(self):
+        # no group is named, so there is no realm to hold the certificates
+        # to: the array's answer to the read is reported
+        blade = _twins()
+        for name in ("", "  "):
+            for state in ("present", "absent"):
+                for check_mode in (True, False):
+                    module = _run(
+                        blade,
+                        check_mode=check_mode,
+                        name=name,
+                        state=state,
+                        certificates=["realm1::ca1"],
+                    )
+                    assert _failure(module) == (
+                        "Failed to read certificate group "
+                        + name
+                        + ". Error: "
+                        + NO_NAME
+                    )
+        assert _writes(blade) == []
+        assert sorted(blade.groups) == sorted([GROUP, REALM_GROUP, OTHER_GROUP])
 
 
 LIST_NAMES = (

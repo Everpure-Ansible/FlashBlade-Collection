@@ -174,6 +174,9 @@ def _check_certificate_realms(module):
     """
     # the array ignores white space around a name
     group = module.params["name"].strip()
+    if not group:
+        # no group is named: that is the array's to answer
+        return
     realm = _realm_of(group)
     for certificate in _names(module.params["certificates"]):
         if _realm_of(certificate).lower() == realm.lower():

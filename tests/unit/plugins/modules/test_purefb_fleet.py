@@ -1154,16 +1154,25 @@ def _run_refused(params, blade, check_mode=False):
 
 
 def _run_member_url(
-    params, blade, remote, check_mode=False, remote_version="2.30", login_error=None
+    params,
+    blade,
+    remote,
+    check_mode=False,
+    remote_version="2.30",
+    login_error=None,
+    version_error=None,
 ):
     """Run main() for the member_url paths with the remote client patched.
 
     ``login_error`` is raised by the SDK client constructor instead of
-    returning ``remote``.
+    returning ``remote``; ``version_error`` is raised by the read of the
+    REST version of ``remote``.
     """
     module = _module(params, check_mode)
 
     def _version(system):
+        if system is remote and version_error is not None:
+            raise version_error
         return remote_version if system is remote else "2.30"
 
     with patch(MODULE + ".AnsibleModule", return_value=module), patch(
@@ -1692,25 +1701,26 @@ class TestFleetMemberApiHidden:
                         _remote("array2"),
                         check_mode=True,
                     )[0]
-                    assert module.no_log_values == {token}
+                    assert module.no_log_values == {given, token}
 
     def test_every_part_of_a_member_api_with_whitespace_inside_is_masked(self):
+        given = FB_TOKEN + "\n" + FA_TOKEN + "\n"
         module = _run_member_url(
-            _member_url_params(member_api=FB_TOKEN + "\n" + FA_TOKEN + "\n"),
+            _member_url_params(member_api=given),
             _fleet_blade(),
             _remote("array2"),
             check_mode=True,
         )[0]
-        assert module.no_log_values == {FB_TOKEN, FA_TOKEN}
+        assert module.no_log_values == {given, FB_TOKEN, FA_TOKEN}
 
-    def test_no_value_is_masked_for_a_member_api_without_text(self):
-        for member_api in [None, "", " \n"]:
+    def test_no_value_is_masked_for_an_absent_or_empty_member_api(self):
+        for member_api in [None, ""]:
             blade = Mock()
             blade.get_fleets.return_value = _response([])
             module = _run_main(
                 _base_params(
                     state="absent",
-                    member_url="array2.example.com" if member_api else None,
+                    member_url=None if member_api is None else "array2.example.com",
                     member_api=member_api,
                 ),
                 blade,
@@ -1734,3 +1744,140 @@ class TestFleetMemberApiHidden:
             )
             # AnsibleModule replaces each of these values in that message
             assert token in module.no_log_values
+
+
+CONNECTION_ERROR = (
+    "HTTPSConnectionPool(host='array2.example.com', port=443): Max retries "
+    "exceeded with url: /api/2.30/arrays (Caused by ProtocolError('Connection "
+    "aborted.', RemoteDisconnected('Remote end closed connection without "
+    "response')))"
+)
+CONNECTION_FAILURE = (
+    "Failed to connect to remote array array2.example.com. Error: " + CONNECTION_ERROR
+)
+
+
+class TestFleetKeyHidden:
+    """The fleet key stays out of what the module reports"""
+
+    def _blade(self, key):
+        blade = _fleet_blade()
+        blade.post_fleets_fleet_key.return_value = _response([_fleet_key(key)])
+        return blade
+
+    def test_fleet_key_is_masked_once_it_is_obtained(self):
+        for token in [FB_TOKEN, FA_TOKEN]:
+            for key in ["fleet-key-1", "fleet-key-1\n", " fleet-key-1\t"]:
+                remote = _remote("array2")
+                module = _run_member_url(
+                    _member_url_params(member_api=token), self._blade(key), remote
+                )[0]
+                assert module.no_log_values == {token, key, "fleet-key-1"}
+                remote.post_fleets_members.assert_called_once()
+                module.exit_json.assert_called_once_with(changed=True)
+
+    def test_no_fleet_key_is_masked_when_none_is_requested(self):
+        joined = [_member("local", is_local=True), _member("array2", "joined")]
+        for blade, check_mode in [
+            (_fleet_blade(), True),
+            (_fleet_blade(joined), False),
+        ]:
+            module = _run_member_url(
+                _member_url_params(member_api=FB_TOKEN),
+                blade,
+                _remote("array2"),
+                check_mode=check_mode,
+            )[0]
+            assert module.no_log_values == {FB_TOKEN}
+            blade.post_fleets_fleet_key.assert_not_called()
+
+    def test_refused_join_that_repeats_the_fleet_key_is_covered_by_the_masking(self):
+        for key in ["fleet-key-1", "fleet-key-1\n"]:
+            remote = _remote("array2")
+            remote.post_fleets_members.return_value = _error_response(
+                "Fleet key fleet-key-1 is not valid."
+            )
+            module = _run_member_url(_member_url_params(), self._blade(key), remote)[0]
+            module.fail_json.assert_called_once_with(
+                "Array array2 failed to join fleet fleet1. "
+                "Error: Fleet key fleet-key-1 is not valid."
+            )
+            # AnsibleModule replaces each of these values in that message
+            assert "fleet-key-1" in module.no_log_values
+            module.exit_json.assert_not_called()
+
+    def test_join_that_raises_is_reported_not_raised(self):
+        for token in [FB_TOKEN, FA_TOKEN]:
+            remote = _remote("array2")
+            remote.post_fleets_members.side_effect = Exception(CONNECTION_ERROR)
+            module = _run_member_url(
+                _member_url_params(member_api=token), self._blade("fleet-key-1"), remote
+            )[0]
+            module.fail_json.assert_called_once_with(msg=CONNECTION_FAILURE)
+            assert "fleet-key-1" in module.no_log_values
+            module.exit_json.assert_not_called()
+
+    def test_join_body_that_raises_with_the_fleet_key_is_reported_not_raised(self):
+        error = "1 validation error for FleetMemberPostMembers: key 'fleet-key-1'"
+        remote = _remote("array2")
+        with patch(MODULE + ".FleetMemberPostMembers", side_effect=ValueError(error)):
+            module = _run_member_url(
+                _member_url_params(), self._blade("fleet-key-1\n"), remote
+            )[0]
+        module.fail_json.assert_called_once_with(
+            msg="Failed to connect to remote array array2.example.com. Error: " + error
+        )
+        assert "fleet-key-1" in module.no_log_values
+        remote.post_fleets_members.assert_not_called()
+        module.exit_json.assert_not_called()
+
+
+class TestFleetMemberUrlConnection:
+    """A request to the array at member_url that raises is reported, not raised"""
+
+    def test_read_of_the_remote_name_that_raises_is_reported(self):
+        joined = [_member("local", is_local=True), _member("array2", "joined")]
+        for token in [FB_TOKEN, FA_TOKEN]:
+            for state in ["present", "absent"]:
+                for check_mode in [False, True]:
+                    blade = _fleet_blade(joined if state == "absent" else None)
+                    remote = _remote("array2")
+                    remote.get_arrays.side_effect = Exception(CONNECTION_ERROR)
+                    module = _run_member_url(
+                        _member_url_params(state=state, member_api=token),
+                        blade,
+                        remote,
+                        check_mode=check_mode,
+                    )[0]
+                    module.fail_json.assert_called_once_with(msg=CONNECTION_FAILURE)
+                    module.exit_json.assert_not_called()
+                    assert module.no_log_values == {token}
+                    remote.post_fleets_members.assert_not_called()
+                    blade.get_fleets_members.assert_not_called()
+                    _assert_no_write(blade)
+
+    def test_read_of_the_remote_rest_version_that_raises_is_reported(self):
+        for check_mode in [False, True]:
+            blade = _fleet_blade()
+            remote = _remote("array2")
+            module = _run_member_url(
+                _member_url_params(member_api=FB_TOKEN),
+                blade,
+                remote,
+                check_mode=check_mode,
+                version_error=Exception(CONNECTION_ERROR),
+            )[0]
+            module.fail_json.assert_called_once_with(msg=CONNECTION_FAILURE)
+            module.exit_json.assert_not_called()
+            remote.get_arrays.assert_not_called()
+            _assert_no_write(blade)
+
+    def test_remote_array_name_fails_on_a_read_that_raises(self):
+        module = _module(_member_url_params())
+        remote = _remote()
+        remote.get_arrays.side_effect = Exception(CONNECTION_ERROR)
+        try:
+            _remote_array_name(module, remote)
+        except SystemExit:
+            pass
+        module.fail_json.assert_called_once_with(msg=CONNECTION_FAILURE)

@@ -1324,10 +1324,16 @@ def _blade(export=None):
 
 
 def _run(module, blade):
-    """Run main() for the given task against the given array."""
+    """Run main() for the given task against the given array.
+
+    Returns the double of get_system, which tells whether the array was
+    contacted at all.
+    """
     with ExitStack() as stack:
         stack.enter_context(patch(MODULE + ".AnsibleModule", return_value=module))
-        stack.enter_context(patch(MODULE + ".get_system", return_value=blade))
+        get_system = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=blade)
+        )
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
         stack.enter_context(
             patch(MODULE + ".get_error_message", side_effect=_error_message)
@@ -1344,6 +1350,7 @@ def _run(module, blade):
             main()
         except SystemExit:
             pass
+        return get_system
 
 
 def _lookups(blade):
@@ -1459,16 +1466,19 @@ class TestPurefbS3accExportRealm:
         )
         assert module.exit_json.call_args[1]["changed"] is False
 
-    def test_absent_with_mixed_scopes_reports_no_change(self):
-        """An export that cannot exist is absent"""
+    def test_absent_with_mixed_scopes_is_refused(self):
+        """A task that names an export that cannot exist is refused for
+        state=absent as well, instead of reporting no change"""
         module = _module(account="tenant1::acme", server="fb-01", state="absent")
         blade = _blade()
 
         _run(module, blade)
 
-        module.fail_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "same realm" in module.fail_json.call_args[1]["msg"]
+        blade.get_object_store_account_exports.assert_not_called()
         blade.delete_object_store_account_exports.assert_not_called()
-        assert module.exit_json.call_args[1]["changed"] is False
+        module.exit_json.assert_not_called()
 
     # ---------------- one account, one server, one policy ----------------
 
@@ -2082,3 +2092,374 @@ class TestPurefbS3accExportOneExport:
         module.fail_json.assert_not_called()
         blade.delete_object_store_account_exports.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is False
+
+
+def _refusal(**params):
+    """Run a task that is expected to be refused from its names alone.
+
+    Returns the message of the refusal, after checking that it is the only
+    outcome of the task and that the array was not contacted.
+    """
+    module = _module(**params)
+    blade = _blade(_export("acme", "fb-01", "acme-export"))
+
+    get_system = _run(module, blade)
+
+    module.fail_json.assert_called_once()
+    module.exit_json.assert_not_called()
+    get_system.assert_not_called()
+    assert not blade.method_calls
+    return module.fail_json.call_args[1]["msg"]
+
+
+class TestPurefbS3accExportScopes:
+    """Scopes of the account, the server and the policy, decided from the
+    names before the array is contacted"""
+
+    # ---------------- account and server, state=absent ----------------
+
+    def test_absent_realm_account_on_array_server_is_refused(self):
+        """An export of a realm account on a server outside of the realm
+        cannot exist: the task is refused instead of reporting no change"""
+        msg = _refusal(account="tenant1::acme", server="fb-01", state="absent")
+
+        assert "tenant1::acme is in realm tenant1" in msg
+        assert "server fb-01 is not in a realm" in msg
+        assert "tenant1::<server>" in msg
+
+    def test_absent_realm_account_on_the_default_server_is_refused(self):
+        """The default server is not in a realm"""
+        msg = _refusal(account="tenant1::acme", server="_array_server", state="absent")
+
+        assert "server _array_server is not in a realm" in msg
+        assert "tenant1::<server>" in msg
+
+    def test_absent_array_account_on_realm_server_is_refused(self):
+        """An account outside of any realm has no export on a realm server"""
+        msg = _refusal(account="acme", server="tenant1::fb-01", state="absent")
+
+        assert "account acme is not in a realm" in msg
+        assert "server tenant1::fb-01 is in realm tenant1" in msg
+        assert "tenant1::<account>" in msg
+
+    def test_absent_account_and_server_of_two_realms_is_refused(self):
+        """Two different realms are two different scopes"""
+        msg = _refusal(account="tenant1::acme", server="tenant2::fb-01", state="absent")
+
+        assert "is in realm tenant1" in msg
+        assert "is in realm tenant2" in msg
+        assert "<server>" not in msg
+        assert "<account>" not in msg
+
+    def test_mixed_scopes_get_one_message_in_every_state_and_mode(self):
+        """Check mode and a real run agree, and so do the two states"""
+        messages = set()
+        for state in ("absent", "present"):
+            for check_mode in (True, False):
+                messages.add(
+                    _refusal(
+                        check_mode=check_mode,
+                        account="tenant1::acme",
+                        server="fb-01",
+                        policy="tenant1::acme-export",
+                        state=state,
+                    )
+                )
+
+        assert len(messages) == 1
+
+    def test_absent_mixed_scopes_with_a_pattern_is_refused(self):
+        """The scopes are told from the names, whatever else they hold"""
+        msg = _refusal(account="tenant1::acm*", server="fb-01", state="absent")
+
+        assert "tenant1::acm* is in realm tenant1" in msg
+
+    def test_absent_mixed_scopes_are_judged_without_the_blanks(self):
+        """Blanks around a name are not part of it"""
+        msg = _refusal(account=" tenant1::acme ", server="fb-01 ", state="absent")
+
+        assert msg.startswith(
+            "Object store account tenant1::acme is in realm tenant1 and "
+            "server fb-01 is not in a realm."
+        )
+
+    def test_absent_same_realm_in_another_letter_case_is_removed(self):
+        """The array matches the realm of a name without regard to case"""
+        export = _export("tenant1::acme", "tenant1::fb-01", "tenant1::acme-export")
+        module = _module(
+            account="TENANT1::acme", server="tenant1::fb-01", state="absent"
+        )
+        blade = _blade(export)
+
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.delete_object_store_account_exports.assert_called_once_with(
+            names=["tenant1::fb-01::tenant1::acme"]
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_absent_in_one_scope_still_reports_no_change_without_an_export(self):
+        """An export that is not there is absent, in a realm and outside"""
+        for account, server in (
+            ("acme", "fb-01"),
+            ("acme", "_array_server"),
+            ("tenant1::acme", "tenant1::fb-01"),
+        ):
+            for check_mode in (True, False):
+                module = _module(
+                    check_mode=check_mode,
+                    account=account,
+                    server=server,
+                    state="absent",
+                )
+                blade = _blade()
+
+                get_system = _run(module, blade)
+
+                module.fail_json.assert_not_called()
+                get_system.assert_called_once_with(module)
+                blade.get_object_store_account_exports.assert_called_once_with(
+                    filter="member.name='{0}' and server.name='{1}'".format(
+                        account, server
+                    )
+                )
+                blade.delete_object_store_account_exports.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+
+    # ---------------- names are judged before the array is contacted ----------------
+
+    def test_present_refusals_are_made_before_the_array_is_contacted(self):
+        """An empty name, a list, a pattern and mixed scopes need no array"""
+        for params in (
+            {"account": "tenant1::acme", "server": "fb-01", "policy": "acme-export"},
+            {"account": "acme", "server": "tenant1::fb-01", "policy": "acme-export"},
+            {"account": "acme,beta", "policy": "acme-export"},
+            {"server": "fb-*", "policy": "acme-export"},
+            {"server": " ", "policy": "acme-export"},
+            {"policy": "  "},
+        ):
+            for check_mode in (True, False):
+                _refusal(check_mode=check_mode, **params)
+
+    # ---------------- policy named with a realm ----------------
+
+    def test_present_policy_of_another_realm_is_refused(self):
+        """An export in a realm does not use the policy of another realm"""
+        msg = _refusal(
+            account="tenant1::acme",
+            server="tenant1::fb-01",
+            policy="tenant2::acme-export",
+        )
+
+        assert msg.startswith(
+            "S3 export policy tenant2::acme-export is in realm tenant2 and "
+            "object store account tenant1::acme is in realm tenant1."
+        )
+        assert "tenant1::<policy>" in msg
+
+    def test_present_realm_policy_for_an_array_level_account_is_refused(self):
+        """An export outside of any realm does not use a realm policy"""
+        msg = _refusal(account="acme", server="fb-01", policy="tenant1::acme-export")
+
+        assert msg.startswith(
+            "S3 export policy tenant1::acme-export is in realm tenant1 and "
+            "object store account acme is not in a realm."
+        )
+        assert msg.endswith("Use a policy that is not in a realm.")
+
+    def test_present_realm_policy_on_the_default_server_is_refused(self):
+        """The default export of an account is not re-pointed at a realm
+        policy"""
+        msg = _refusal(
+            account="acme", server="_array_server", policy="tenant1::acme-export"
+        )
+
+        assert "object store account acme is not in a realm" in msg
+
+    def test_policy_of_another_realm_gets_one_message_in_both_modes(self):
+        """Check mode does not report a change the array refuses"""
+        for params in (
+            {
+                "account": "tenant1::acme",
+                "server": "tenant1::fb-01",
+                "policy": "tenant2::acme-export",
+            },
+            {"policy": "tenant1::acme-export"},
+            {"policy": "tenant1::acme-export", "enabled": False},
+        ):
+            messages = {
+                _refusal(check_mode=check_mode, **params)
+                for check_mode in (True, False)
+            }
+
+            assert len(messages) == 1
+            assert messages.pop().startswith("S3 export policy ")
+
+    def test_repoint_at_the_policy_of_another_realm_is_refused(self):
+        """An existing export is not re-pointed either: nothing is read or
+        sent, so the export keeps its policy and its state"""
+        export = _export("tenant1::acme", "tenant1::fb-01", "tenant1::acme-export")
+        for check_mode in (True, False):
+            module = _module(
+                check_mode=check_mode,
+                account="tenant1::acme",
+                server="tenant1::fb-01",
+                policy="tenant2::acme-export",
+                enabled=False,
+            )
+            blade = _blade(export)
+
+            get_system = _run(module, blade)
+
+            module.fail_json.assert_called_once()
+            assert "tenant2::acme-export is in realm tenant2" in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            get_system.assert_not_called()
+            blade.get_s3_export_policies.assert_not_called()
+            blade.patch_object_store_account_exports.assert_not_called()
+            module.exit_json.assert_not_called()
+
+    def test_policy_realm_is_judged_without_the_blanks(self):
+        """Blanks around the policy name are not part of it"""
+        msg = _refusal(policy=" tenant1::acme-export ")
+
+        assert msg.startswith("S3 export policy tenant1::acme-export is in realm")
+
+    def test_account_and_server_are_judged_before_the_policy(self):
+        """A task that mixes the scopes of account and server is told so"""
+        msg = _refusal(
+            account="tenant1::acme", server="fb-01", policy="tenant2::acme-export"
+        )
+
+        assert msg.startswith("Object store account tenant1::acme is in realm")
+
+    def test_policy_that_is_a_list_is_told_so_first(self):
+        """A list of policies is refused as a list, whatever its realms"""
+        msg = _refusal(policy="tenant1::acme-export,tenant2::acme-export")
+
+        assert msg.startswith("policy tenant1::acme-export,tenant2::acme-export is")
+
+    def test_policy_of_the_realm_in_another_letter_case_is_sent(self):
+        """The array matches the realm of a name without regard to case"""
+        module = _module(
+            account="tenant1::acme",
+            server="tenant1::fb-01",
+            policy="TENANT1::acme-export",
+        )
+        blade = _blade()
+
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.post_object_store_account_exports.assert_called_once_with(
+            member_names=["tenant1::acme"],
+            policy_names=["TENANT1::acme-export"],
+            object_store_account_export={"server": {"name": "tenant1::fb-01"}},
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_policy_without_a_realm_is_left_to_the_array(self):
+        """A bare policy name tells no scope: a real run sends it and check
+        mode looks it up, for an export in a realm and for one outside"""
+        for account, server in (
+            ("tenant1::acme", "tenant1::fb-01"),
+            ("acme", "fb-01"),
+        ):
+            for policy in ("acme-export", BUILT_IN_POLICY):
+                module = _module(account=account, server=server, policy=policy)
+                blade = _blade()
+
+                _run(module, blade)
+
+                module.fail_json.assert_not_called()
+                blade.post_object_store_account_exports.assert_called_once_with(
+                    member_names=[account],
+                    policy_names=[policy],
+                    object_store_account_export={"server": {"name": server}},
+                )
+                assert module.exit_json.call_args[1]["changed"] is True
+
+                module = _module(
+                    check_mode=True, account=account, server=server, policy=policy
+                )
+                blade = _blade()
+
+                _run(module, blade)
+
+                module.fail_json.assert_not_called()
+                blade.get_s3_export_policies.assert_called_once_with(names=[policy])
+                blade.post_object_store_account_exports.assert_not_called()
+                assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_repoint_at_the_built_in_policy_whatever_the_scope(self):
+        """The built-in policy is not in a realm and serves every export"""
+        for account, server, policy in (
+            ("tenant1::acme", "tenant1::fb-01", "tenant1::acme-export"),
+            ("acme", "fb-01", "acme-export"),
+        ):
+            export = _export(account, server, policy)
+            module = _module(account=account, server=server, policy=BUILT_IN_POLICY)
+            blade = _blade(export)
+
+            _run(module, blade)
+
+            module.fail_json.assert_not_called()
+            blade.patch_object_store_account_exports.assert_called_once_with(
+                names=[export.name],
+                object_store_account_export={"policy": {"name": BUILT_IN_POLICY}},
+            )
+            assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_absent_does_not_judge_the_policy(self):
+        """state=absent uses no policy: the export is removed whatever the
+        task gives as one"""
+        export = _export("tenant1::acme", "tenant1::fb-01", "tenant1::acme-export")
+        module = _module(
+            account="tenant1::acme",
+            server="tenant1::fb-01",
+            policy="tenant2::acme-export",
+            state="absent",
+        )
+        blade = _blade(export)
+
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.delete_object_store_account_exports.assert_called_once_with(
+            names=["tenant1::fb-01::tenant1::acme"]
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_check_policy_scope(self):
+        """Only a policy named with another realm than the account fails"""
+        check = s3acc_export_module._check_policy_scope
+        for account, policy in (
+            ("acme", None),
+            ("acme", ""),
+            ("acme", "acme-export"),
+            ("acme", BUILT_IN_POLICY),
+            ("tenant1::acme", None),
+            ("tenant1::acme", "acme-export"),
+            ("tenant1::acme", BUILT_IN_POLICY),
+            ("tenant1::acme", "tenant1::acme-export"),
+            ("tenant1::acme", "Tenant1::acme-export"),
+        ):
+            module = _module(account=account, policy=policy)
+
+            check(module)
+
+            module.fail_json.assert_not_called()
+        for account, policy in (
+            ("acme", "tenant1::acme-export"),
+            ("tenant1::acme", "tenant2::acme-export"),
+            ("tenant1::acme", "tenant2::" + BUILT_IN_POLICY),
+        ):
+            module = _module(account=account, policy=policy)
+            try:
+                check(module)
+            except SystemExit:
+                pass
+
+            module.fail_json.assert_called_once()

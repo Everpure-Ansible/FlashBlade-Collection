@@ -281,17 +281,25 @@ def _validate_members(module):
     members = module.params["members"]
     if not members:
         return
-    seen = set()
+    seen = {}
     arrays = 0
     for member in members:
         key = _member_key(member["type"], member["name"])
-        if key in seen:
+        if seen.get(key) == member["name"]:
             module.fail_json(
                 msg="Duplicate member (name={0}, type={1}) in members".format(
                     member["name"], member["type"]
                 )
             )
-        seen.add(key)
+        if key in seen:
+            module.fail_json(
+                msg=(
+                    "Duplicate member in members: {0} and {1} are the same "
+                    "{2}. Member names are compared without regard to "
+                    "letter case."
+                ).format(seen[key], member["name"], member["type"])
+            )
+        seen[key] = member["name"]
         if member["type"] == "array":
             arrays += 1
         elif member["name"].lower() in PROTECTED_ADMINS:
@@ -345,8 +353,9 @@ def _get_members(module, blade, ctx_kwargs):
 
 
 def _get_member_current_policy(module, blade, member_type, member_name, ctx_kwargs):
-    """Name of the policy the member is attached to, or None.
+    """Where the member is attached, or None.
 
+    Returns (policy name, member name), both as the array stores them.
     A failed lookup fails the task - treating it as "no conflict" would
     silently skip the preflight this call exists for.
     """
@@ -362,7 +371,9 @@ def _get_member_current_policy(module, blade, member_type, member_name, ctx_kwar
             )
         )
     items = list(res.items)
-    return items[0].policy.name if items else None
+    if not items:
+        return None
+    return (items[0].policy.name, items[0].member.name)
 
 
 def _desired_ssh_config(module):
@@ -453,15 +464,17 @@ def _validate_members_exist(module, blade, members, ctx_kwargs):
 def _find_member_conflicts(module, blade, members, ctx_kwargs):
     """Read-only lookup of members attached to a different policy.
 
-    Returns a list of (member_type, member_name, other_policy_name).
+    Returns a list of (member_type, member_name, other_policy_name,
+    stored_member_name): the member as the task names it and as the array
+    stores it on the other policy.
     """
     conflicts = []
     for member_type, member_name in sorted(members):
-        other = _get_member_current_policy(
+        attachment = _get_member_current_policy(
             module, blade, member_type, member_name, ctx_kwargs
         )
-        if other and other.lower() != module.params["name"].lower():
-            conflicts.append((member_type, member_name, other))
+        if attachment and attachment[0] != module.params["name"]:
+            conflicts.append((member_type, member_name) + attachment)
     return conflicts
 
 
@@ -474,8 +487,8 @@ def _fail_on_member_conflicts(module, conflicts):
                 "replace_existing=true to move them."
             ).format(
                 ", ".join(
-                    "{0} {1} (attached to {2})".format(mtype, mname, other)
-                    for mtype, mname, other in conflicts
+                    "{0} {1} (attached to {2})".format(*conflict[:3])
+                    for conflict in conflicts
                 )
             )
         )
@@ -543,14 +556,17 @@ def reconcile_members(module, blade, ctx_kwargs):
     # no atomic move (member-side POSTs refuse an attached member just
     # like the policy-side one), so a moved member is unavoidably
     # unattached between its own two calls - but only between those two,
-    # and a failure orphans at most that one member.
-    conflict_by_member = {(mtype, mname): other for mtype, mname, other in conflicts}
+    # and a failure orphans at most that one member. The detach names the
+    # member as the array stores it, the attach as the task writes it.
+    conflict_by_member = dict((conflict[:2], conflict[2:]) for conflict in conflicts)
     for member_type, member_name in sorted(to_add):
-        other = conflict_by_member.get((member_type, member_name))
+        other, stored_name = conflict_by_member.get(
+            (member_type, member_name), (None, None)
+        )
         if other:
             res = blade.delete_management_authentication_policies_members(
                 policy_names=[other],
-                member_names=[member_name],
+                member_names=[stored_name],
                 member_types=[MEMBER_TYPE_API[member_type]],
                 **ctx_kwargs,
             )

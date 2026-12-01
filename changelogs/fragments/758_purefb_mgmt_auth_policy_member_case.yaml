@@ -3,3 +3,5 @@ bugfixes:
     no longer detached and attached again on every run.
   - purefb_mgmt_auth_policy - one member listed twice in different letter case is refused as a
     duplicate.
+  - purefb_mgmt_auth_policy - the array is found as a member when its name is written in
+    another letter case.

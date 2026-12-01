@@ -7442,18 +7442,154 @@ class TestPurefbFs:
                             )
 
     def test_main_policy_with_a_comma_does_not_block_a_delete(self):
-        """policy is not used with state absent, so the value is not read."""
+        """Neither policy option is used with state absent, so the value is
+        not read, whatever it holds."""
+        options = (
+            {"policy": "snap1,snap2"},
+            {"policy": "snap*"},
+            {"worm_policy": "worm1,worm2"},
+            {"worm_policy": "worm*"},
+        )
         for name in ("prod-fs", self.REALM_FS):
-            found = self._namesakes(array_level={}, in_realm={})
-            params = self._fu_params(name=name, state="absent", policy="snap1,snap2")
-            mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
-                params, found, prepare=self._policy_list_answers
-            )
+            for option in options:
+                found = self._namesakes(array_level={}, in_realm={})
+                params = self._fu_params(name=name, state="absent", **option)
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, found, prepare=self._policy_list_answers
+                )
 
-            mock_module.fail_json.assert_not_called()
-            assert self._written_names(mock_blade) == [name]
-            mock_blade.get_policies.assert_not_called()
-            mock_module.exit_json.assert_called_once_with(changed=True)
+                mock_module.fail_json.assert_not_called()
+                assert self._written_names(mock_blade) == [name]
+                mock_blade.get_policies.assert_not_called()
+                mock_blade.get_policies_file_systems.assert_not_called()
+                mock_blade.get_worm_data_policies.assert_not_called()
+                mock_blade.get_file_systems_worm_data_policies.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    # ---- a * in policy, a comma or a * in worm_policy ----
+
+    def _assert_not_one_policy(self, params, found, check_mode, option, prepare):
+        """The task fails from the value of ``option`` alone: no filesystem
+        is looked up and the array receives no request."""
+        mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+            params, found, check_mode=check_mode, prepare=prepare
+        )
+
+        mock_module.fail_json.assert_called_once()
+        msg = mock_module.fail_json.call_args.kwargs["msg"]
+        assert msg.startswith(
+            "{0} {1} is not the name of one policy".format(option, params[option])
+        )
+        assert "pattern" in msg
+        assert lookups == []
+        assert mock_blade.mock_calls == []
+        mock_module.exit_json.assert_not_called()
+
+    def _policy_pattern_answers(self, mock_blade):
+        """The array on which a pattern matches two policies and no
+        membership of the filesystem: both reads answer 200. The membership
+        requests keep no answer, a pattern is never sent to them."""
+        mock_blade.get_policies.return_value = self._ok(Mock(), Mock())
+        mock_blade.get_policies_file_systems.return_value = self._ok()
+
+    def test_main_policy_with_a_star_is_refused(self):
+        """A * makes the value a pattern, which the array also matches
+        across the realm separator. The task fails before the array is
+        contacted, for a new and an existing filesystem, for an attach and a
+        detach, in a realm and outside, and in check mode."""
+        in_realm = ("production-realm::snap*", "production-realm::*", "*snap1")
+        cases = [("prod-fs", None, policy) for policy in ("snap*", "*", "*snap1")]
+        cases += [(self.REALM_FS, None, policy) for policy in in_realm]
+        cases += [("prod-fs", "production-realm", policy) for policy in in_realm]
+        for name, realm, policy in cases:
+            for found in ({}, self._namesakes(array_level={}, in_realm={})):
+                for policy_state in ("present", "absent"):
+                    for check_mode in (False, True):
+                        params = self._fu_params(
+                            name=name,
+                            realm=realm,
+                            size="1G",
+                            policy=policy,
+                            policy_state=policy_state,
+                        )
+                        self._assert_not_one_policy(
+                            params,
+                            found,
+                            check_mode,
+                            "policy",
+                            self._policy_pattern_answers,
+                        )
+
+    def _worm_name_answers(self, mock_blade):
+        """The array on which every WORM data policy of a comma-separated
+        value exists: the policy read answers 200 with one item for each
+        name, and takes a * as part of a name that no policy has. The
+        existing filesystem has the first policy of the list."""
+
+        def read(names, **kwargs):
+            if "*" in names[0]:
+                return self._refused("Worm data policy does not exist.")
+            listed = [name for name in names[0].split(",") if name.strip()]
+            return self._ok(*[Mock() for name in listed])
+
+        mock_blade.get_worm_data_policies.side_effect = read
+        mock_blade.get_file_systems_worm_data_policies.return_value = (
+            self._worm_members("worm1")
+        )
+
+    def test_main_worm_policy_with_a_comma_or_a_star_is_refused(self):
+        """worm_policy is the name of one WORM data policy too. A list would
+        pass the existence read and reach the create request as it is; both
+        are refused before the array is contacted, for a new and an existing
+        filesystem, in a realm and outside, and in check mode."""
+        outside = ("worm1,worm2", "worm1, worm2", "worm1,", ",worm1", "worm*", "*")
+        in_realm = (
+            "production-realm::worm1,production-realm::worm2",
+            "production-realm::worm1,worm2",
+            "production-realm::worm*",
+        )
+        cases = [("prod-fs", None, policy) for policy in outside]
+        cases += [(self.REALM_FS, None, policy) for policy in in_realm]
+        cases += [("prod-fs", "production-realm", policy) for policy in in_realm]
+        for name, realm, policy in cases:
+            for found in ({}, self._namesakes(array_level={}, in_realm={})):
+                for check_mode in (False, True):
+                    params = self._fu_params(
+                        name=name, realm=realm, size="1G", worm_policy=policy
+                    )
+                    self._assert_not_one_policy(
+                        params,
+                        found,
+                        check_mode,
+                        "worm_policy",
+                        self._worm_name_answers,
+                    )
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_main_refuses_a_list_or_a_pattern_before_the_login(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """The value alone decides, so the task fails before it logs in."""
+        values = (
+            {"policy": "snap1,snap2"},
+            {"policy": "snap*"},
+            {"worm_policy": "worm1,worm2"},
+            {"worm_policy": "worm*"},
+        )
+        for option in values:
+            for check_mode in (False, True):
+                mock_module = Mock()
+                mock_module.check_mode = check_mode
+                mock_module.params = self._fu_params(name="prod-fs", **option)
+                mock_module.fail_json.side_effect = SystemExit(1)
+                mock_ansible_module.return_value = mock_module
+
+                with pytest.raises(SystemExit):
+                    main()
+
+                mock_module.fail_json.assert_called_once()
+                mock_get_system.assert_not_called()
 
     def test_main_one_policy_is_attached_and_detached_as_before(self):
         """A name without a comma takes the path it took: one membership

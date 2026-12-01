@@ -195,9 +195,10 @@ options:
   policy:
     description:
       - Filesystem policy to assign to or remove from a filesystem.
-      - The name of one policy. A name that holds a comma fails the task
-        before anything is read or changed, as the array reads a comma as a
-        separator of names. Use one task for each policy.
+      - The name of one policy. A name that holds a comma or C(*) fails the
+        task before anything is read or changed, as the array reads a comma
+        as a separator of names and C(*) as a pattern. Use one task for each
+        policy.
       - A WORM data policy cannot be attached this way, use I(worm_policy)
         when creating the filesystem.
       - A filesystem in a realm only takes policies of the same realm, and a
@@ -221,6 +222,8 @@ options:
     description:
       - Name of the WORM data policy to attach when the filesystem is created.
         Snapshot and other filesystem policies are attached with I(policy).
+      - The name of one policy. A name that holds a comma or C(*) fails the
+        task before anything is read or changed.
       - A WORM data policy can only be attached at creation time and cannot be
         changed or removed afterwards. The module fails if an existing
         filesystem has a different WORM data policy, or none.
@@ -787,21 +790,27 @@ def _check_legacy_policy_options(module):
 
 
 def _check_policy_name(module):
-    """Refuse a ``policy`` that is not the name of one policy.
+    """Refuse a ``policy`` or ``worm_policy`` that is not the name of one
+    policy.
 
-    The array reads a comma as a separator of names. A read of such a value
-    answers when every policy on the list exists, while a filesystem is
-    attached to, or detached from, one policy per request, and the check of
-    the realm takes the value for one name. The task therefore fails before
-    the array is contacted, in check mode too.
+    The array reads a comma as a separator of names and ``*`` as a pattern.
+    A read of such a value answers for the policies it stands for, and the
+    check of the realm takes the value for one name, so the task could
+    reach a policy that it does not name. It therefore fails before the
+    array is contacted, in check mode too. Neither option is used with
+    ``state=absent``.
     """
-    policy = module.params.get("policy")
-    if module.params["state"] != "present" or not policy or "," not in policy:
+    if module.params["state"] != "present":
         return
-    module.fail_json(
-        msg="policy {0} is not the name of one policy: the array reads a comma "
-        "as a separator of names. Use one task for each policy.".format(policy)
-    )
+    for option in ("policy", "worm_policy"):
+        value = module.params.get(option)
+        if not value or not ("," in value or "*" in value):
+            continue
+        hint = " Use one task for each policy." if option == "policy" else ""
+        module.fail_json(
+            msg="{0} {1} is not the name of one policy: the array reads a comma "
+            "as a separator of names and * as a pattern.{2}".format(option, value, hint)
+        )
 
 
 def _check_policy_scope(module, fs_name, option):

@@ -1641,13 +1641,14 @@ def _assert_no_policy_call(blade):
 @patch("plugins.modules.purefb_bucket_access.get_system")
 @patch("plugins.modules.purefb_bucket_access.AnsibleModule")
 class TestOneNamedBucket:
-    """Only the bucket that has the name asked for is taken.
+    """A task manages the policy of the one bucket it names.
 
-    GET /buckets reads a name as a pattern (bk* finds bkt) and a comma as
-    the separator of a list of names, and answers with every bucket that
-    matches. The policy endpoints take the name of one bucket, so the task
-    fails before a policy is read or written rather than act on a bucket it
-    did not name.
+    GET /buckets reads * in a name as a pattern (bk* finds bkt) and a comma
+    as the separator of a list of names, ignoring an empty entry (bkt, finds
+    bkt), and answers with every bucket that matches. No bucket name holds
+    either character, so such a name is refused before the array is
+    contacted. A bucket the array returns under another name is never
+    taken either.
     """
 
     @pytest.mark.parametrize(
@@ -1661,16 +1662,21 @@ class TestOneNamedBucket:
         ],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_pattern_that_finds_another_bucket_is_refused(
+    @pytest.mark.parametrize(
+        "name",
+        ["bkt,", ",bkt", "bkt,bkt2", "realm1::bkt,", ",realm1::bkt", " bkt , ", ","],
+    )
+    def test_name_with_a_comma_is_refused_before_the_array_is_contacted(
         self,
         mock_ansible_module,
         mock_get_system,
         mock_spec,
         mock_version,
+        name,
         check_mode,
         task,
     ):
-        module = _module(name="bk*", **task)
+        module = _module(name=name, **task)
         module.check_mode = check_mode
         blade = _blade(rule_exists=True)
         _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
@@ -1678,26 +1684,82 @@ class TestOneNamedBucket:
         _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
 
         assert module.fail_json.call_args[1]["msg"] == (
-            "bk* is not the name of one bucket: the array matches it to bucket "
-            "bkt. A pattern or a list of names is not accepted, a task manages "
-            "the policy of one bucket."
+            "Bucket name {0} holds a comma, which the array reads as the "
+            "separator of a list of names. A task manages the policy of one "
+            "bucket.".format(name)
         )
+        mock_get_system.assert_not_called()
+        blade.get_buckets.assert_not_called()
         _assert_no_policy_call(blade)
 
     @pytest.mark.parametrize(
-        "name, found",
+        "task",
         [
-            ("*", ["bkt", "bkt2"]),
-            ("bkt,bkt2", ["bkt", "bkt2"]),
-            ("bkt2,bkt", ["bkt", "bkt2"]),
-            ("realm1::*", ["realm1::bkt", "realm1::other"]),
-            ("*::bkt", ["realm1::bkt", "realm2::bkt"]),
+            {},
+            {"state": "absent"},
+            {"state": "absent", "rule": None},
+            {"policy_type": "cors"},
+            {"policy_type": "cors", "state": "absent", "rule": None},
         ],
     )
-    def test_name_that_finds_several_buckets_is_refused(
-        self, mock_ansible_module, mock_get_system, mock_spec, mock_version, name, found
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["bk*", "*", "realm1::*", "*::bkt", "realm1::bk*"])
+    def test_pattern_is_refused_before_the_array_is_contacted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        name,
+        check_mode,
+        task,
     ):
-        module = _module(name=name, state="absent", rule=None)
+        module = _module(name=name, **task)
+        module.check_mode = check_mode
+        blade = _blade(rule_exists=True)
+        _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket name {0} holds a *, which the array reads as a pattern. "
+            "A task manages the policy of one bucket.".format(name)
+        )
+        mock_get_system.assert_not_called()
+        blade.get_buckets.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    def test_name_is_checked_before_the_effect(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(name="bkt,", effect="deny")
+        blade = _blade()
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert "holds a comma" in module.fail_json.call_args[1]["msg"]
+        mock_get_system.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "found, matched",
+        [
+            (["bkt2"], "bucket bkt2"),
+            (["bkt2", "bkt3"], "2 buckets"),
+            (["realm1::bkt"], "bucket realm1::bkt"),
+        ],
+    )
+    @pytest.mark.parametrize("task", [{}, {"state": "absent", "rule": None}])
+    def test_bucket_returned_under_another_name_is_not_taken(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        found,
+        matched,
+    ):
+        module = _module(**task)
         blade = _blade(rule_exists=True)
         blade.get_buckets.return_value = _response(
             200, [_bucket(bucket) for bucket in found]
@@ -1705,9 +1767,9 @@ class TestOneNamedBucket:
 
         _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
 
-        assert module.fail_json.call_args[1]["msg"].startswith(
-            "{0} is not the name of one bucket: the array matches it to 2 "
-            "buckets.".format(name)
+        assert module.fail_json.call_args[1]["msg"] == (
+            "bkt is not the name of one bucket: the array matches it to {0}. "
+            "A task manages the policy of the one bucket it names.".format(matched)
         )
         _assert_no_policy_call(blade)
 
@@ -1715,8 +1777,7 @@ class TestOneNamedBucket:
         "name, stored",
         [
             (" bkt ", "bkt"),
-            ("bkt,", "bkt"),
-            (",bkt", "bkt"),
+            ("BKT", "bkt"),
             (" REALM1::Bkt ", REALM_BUCKET),
         ],
     )
@@ -1740,3 +1801,203 @@ class TestOneNamedBucket:
         )
         assert _write_sequence(blade, _ACCESS_RULES) == []
         module.exit_json.assert_called_once_with(changed=False)
+
+
+# state absent, per policy kind and with or without a rule: the task and the
+# words its message uses for what the missing bucket does not have.
+_ABSENT_TASKS = [
+    ({"state": "absent"}, "access policy rule rule1"),
+    ({"state": "absent", "rule": None}, "access policy"),
+    ({"state": "absent", "policy_type": "cors"}, "CORS policy rule rule1"),
+    ({"state": "absent", "policy_type": "cors", "rule": None}, "CORS policy"),
+]
+
+
+@patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
+@patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", True)
+@patch("plugins.modules.purefb_bucket_access.get_rest_api_version", return_value="2.30")
+@patch("plugins.modules.purefb_bucket_access.purefb_argument_spec", return_value={})
+@patch("plugins.modules.purefb_bucket_access.get_system")
+@patch("plugins.modules.purefb_bucket_access.AnsibleModule")
+class TestAbsentWithoutBucket:
+    """state absent on a bucket that does not exist is no change.
+
+    A bucket that does not exist, or whose account does not exist, is read
+    as 400 "Bucket does not exist." It has no policy and no rule, so a
+    delete reports no change with a message that names the bucket. Any
+    other answer to the bucket read fails the task as it does for present.
+    """
+
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [BUCKET, REALM_BUCKET, "realm2::bkt"])
+    def test_missing_bucket_is_no_change_with_a_message(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        name,
+        check_mode,
+        task,
+        what,
+    ):
+        module = _module(name=name, **task)
+        module.check_mode = check_mode
+        blade = _blade(rule_exists=True)
+        _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
+        blade.get_buckets.return_value = _response(400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Bucket does not exist.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="Bucket {0} does not exist, so it has no {1}.".format(name, what),
+        )
+        module.fail_json.assert_not_called()
+        blade.get_buckets.assert_called_once_with(names=[name], destroyed=False)
+        _assert_no_policy_call(blade)
+
+    def test_fleet_context_reaches_the_bucket_read(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(context="array-b", state="absent")
+        blade = _blade()
+        blade.get_buckets.return_value = _response(400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Bucket does not exist.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        blade.get_buckets.assert_called_once_with(
+            names=[BUCKET], destroyed=False, context_names=["array-b"]
+        )
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="Bucket bkt does not exist, so it has no access policy rule rule1.",
+        )
+
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_destroyed_bucket_still_fails(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        check_mode,
+        task,
+        what,
+    ):
+        module = _module(**task)
+        module.check_mode = check_mode
+        blade = _blade(rule_exists=True)
+        blade.get_buckets.return_value = _response(400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Bucket has been destroyed.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket bkt does not exist, or is destroyed."
+        )
+        module.exit_json.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize(
+        "status, error",
+        [
+            (403, "Operation not permitted."),
+            (400, "Bucket was not found."),
+            (400, "Missing or invalid parameter."),
+        ],
+    )
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    def test_any_other_refusal_of_the_bucket_read_still_fails(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        what,
+        status,
+        error,
+    ):
+        module = _module(**task)
+        blade = _blade(rule_exists=True)
+        blade.get_buckets.return_value = _response(status)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value=error,
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read bucket bkt. Error: {0}".format(error)
+        )
+        module.exit_json.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    def test_empty_bucket_read_still_fails(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(state="absent")
+        blade = _blade()
+        blade.get_buckets.return_value = _response(200, [])
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket bkt does not exist, or is destroyed."
+        )
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("policy_type", ["access", "cors"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_on_a_missing_bucket_still_fails(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        check_mode,
+        policy_type,
+    ):
+        module = _module(policy_type=policy_type)
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_buckets.return_value = _response(400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Bucket does not exist.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket bkt does not exist, or is destroyed."
+        )
+        module.exit_json.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize("name", [BUCKET, REALM_BUCKET])
+    def test_existing_bucket_is_still_deleted_from(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version, name
+    ):
+        module = _module(name=name, state="absent")
+        blade = _blade(bucket=name, rule_exists=True)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _write_sequence(blade, _ACCESS_RULES) == [("delete", RULE)]
+        module.exit_json.assert_called_once_with(changed=True)

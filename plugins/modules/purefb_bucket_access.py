@@ -29,6 +29,8 @@ options:
   state:
     description:
     - Create or delete policy or rule.
+    - With C(absent), a bucket that does not exist has no policy, so the task
+      reports no change and says so in its message.
     default: present
     type: str
     choices: [ absent, present ]
@@ -41,7 +43,8 @@ options:
   name:
     description:
     - Name of Object Store bucket the policy applies to.
-    - The name of one bucket is needed. A pattern or a list of names is
+    - A task manages the policy of one bucket. A name with a C(*) or a
+      comma, which the array reads as a pattern or as a list of names, is
       refused.
     - For a bucket in a realm use C(realm::bucket). A realm-scoped
       administrator must use the realm-qualified name; a bare name is not
@@ -322,6 +325,9 @@ def _check_actions(module, blade, api_version):
 # What the array answers when it is asked for a bucket that is missing or
 # destroyed; any other failed read of the bucket is reported as it is.
 _NO_BUCKET_ERRORS = ("does not exist", "has been destroyed")
+# Only this answer means that there is no such bucket. A destroyed bucket
+# still exists and can be recovered.
+_BUCKET_MISSING = "does not exist"
 
 
 def _leaf(name):
@@ -329,23 +335,52 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _check_one_name(module):
+    """Fail when name is a list of bucket names or a pattern.
+
+    The array reads a comma as the separator of a list of names, ignoring
+    an empty entry, and * as a pattern, and a read answers with every
+    bucket that matches. A task manages the policy of one bucket, and no
+    bucket name holds either character, so such a name is refused before
+    the array is asked.
+    """
+    name = module.params["name"]
+    if "," in name:
+        module.fail_json(
+            msg="Bucket name {0} holds a comma, which the array reads as the "
+            "separator of a list of names. A task manages the policy of one "
+            "bucket.".format(name)
+        )
+    if "*" in name:
+        module.fail_json(
+            msg="Bucket name {0} holds a *, which the array reads as a pattern. "
+            "A task manages the policy of one bucket.".format(name)
+        )
+
+
 def _named_bucket(name, items):
     """Return the bucket called name from the answer to a look-up, or None.
 
-    The array reads a name as a pattern (*) and a comma as the separator of
-    a list of names, and answers with every bucket that matches. Only a
-    bucket that has the name asked for is taken, never one the array
-    returned because it matches that name in some other way. Letter case,
-    blanks around the name and an empty entry of a list are ignored, as
-    the array ignores them.
+    Only a bucket that has the name asked for is taken, never one the
+    array returned for another reason. Letter case and blanks around the
+    name are ignored, as the array ignores them.
     """
-    wanted = [part.strip().lower() for part in name.split(",") if part.strip()]
-    if len(wanted) != 1:
-        return None
+    wanted = name.strip().lower()
     for item in items:
-        if str(getattr(item, "name", "")).lower() == wanted[0]:
+        if str(getattr(item, "name", "")).lower() == wanted:
             return item
     return None
+
+
+def _no_bucket_message(module):
+    """Return what a delete reports when the bucket does not exist"""
+    kind = _ACCESS_RULES if module.params["policy_type"] == "access" else _CORS_RULES
+    what = kind["label"]
+    if module.params["rule"]:
+        what = "{0} rule {1}".format(what, module.params["rule"])
+    return "Bucket {0} does not exist, so it has no {1}.".format(
+        module.params["name"], what
+    )
 
 
 def _stored_bucket_name(module, blade, api_version):
@@ -357,6 +392,10 @@ def _stored_bucket_name(module, blade, api_version):
     the array matches to other buckets fails the task: the policy
     endpoints take the name of one bucket, and a task never acts on a
     bucket it did not name.
+
+    A bucket that does not exist has no policy and no rule, so a delete
+    then ends here with no change and a message that names the bucket.
+    Any other refusal of the read fails the task in every state.
     """
     bucket = module.params["name"]
     res = blade.get_buckets(
@@ -367,6 +406,8 @@ def _stored_bucket_name(module, blade, api_version):
         items = list(res.items)
     else:
         error = get_error_message(res)
+        if module.params["state"] == "absent" and _BUCKET_MISSING in str(error).lower():
+            module.exit_json(changed=False, msg=_no_bucket_message(module))
         if not any(text in str(error).lower() for text in _NO_BUCKET_ERRORS):
             module.fail_json(
                 msg="Failed to read bucket {0}. Error: {1}".format(bucket, error)
@@ -383,8 +424,9 @@ def _stored_bucket_name(module, blade, api_version):
             matched = "{0} buckets".format(len(items))
         module.fail_json(
             msg="{0} is not the name of one bucket: the array matches it to {1}. "
-            "A pattern or a list of names is not accepted, a task manages the "
-            "policy of one bucket.".format(bucket, matched)
+            "A task manages the policy of the one bucket it names.".format(
+                bucket, matched
+            )
         )
     return found.name
 
@@ -833,6 +875,7 @@ def main():
     state = module.params["state"]
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+    _check_one_name(module)
     if (
         state == "present"
         and module.params["policy_type"] == "access"

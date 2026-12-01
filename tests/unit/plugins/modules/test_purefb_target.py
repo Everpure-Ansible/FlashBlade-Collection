@@ -12,6 +12,7 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
 import yaml
 
 # Mock multiprocessing context for Windows
@@ -75,6 +76,7 @@ from plugins.modules.purefb_target import main
 MOD = "plugins.modules.purefb_target"
 NOT_PERMITTED = "Operation not permitted."
 SAME_ADDRESS = "Target already exists with same connection address"
+PATTERN_NAMES = ("acme-s3,other", "acme-s3,", ",acme-s3", "acme-*", "*")
 ARRAY_INTERFACES = (
     ("vir0", ["management"]),
     ("datavip", ["data"]),
@@ -529,14 +531,14 @@ class TestRealmScopedAdministrator:
 
 
 class TestRealmQualifiedName:
-    """Targets are array-level: a realm::name cannot be created"""
+    """Targets are array-level: a realm::name is refused in every state"""
 
     def test_create_is_refused_before_any_request(self):
-        module = _module(name="tenant1::acme-s3")
+        module = _module(name="realm1::acme-s3")
         blade = _blade()
         get_system = _run(module, blade)
         msg = _failure(module)
-        assert "tenant1::acme-s3" in msg
+        assert "realm1::acme-s3" in msg
         assert "array-level" in msg
         assert "purefb_resource_access" in msg
         get_system.assert_not_called()
@@ -544,40 +546,105 @@ class TestRealmQualifiedName:
         _no_writes(blade)
 
     def test_create_check_mode_is_refused_like_the_real_run(self):
-        module = _module(check_mode=True, name="tenant1::acme-s3")
+        module = _module(check_mode=True, name="realm1::acme-s3")
         blade = _blade()
         get_system = _run(module, blade)
-        assert "tenant1::acme-s3" in _failure(module)
+        assert "realm1::acme-s3" in _failure(module)
         get_system.assert_not_called()
         _no_writes(blade)
 
-    def test_absent_is_a_no_op(self):
-        """No target has such a name, so there is nothing to delete."""
-        module = _module(name="tenant1::acme-s3", state="absent", address=None)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_is_refused_before_any_request(self, check_mode):
+        """Not an unchanged no-op: the target may exist under its own name."""
+        module = _module(
+            check_mode=check_mode,
+            name="realm1::acme-s3",
+            state="absent",
+            address=None,
+        )
         blade = _blade(targets=[("acme-s3", "10.10.10.20")])
-        _run(module, blade)
-        assert _changed(module) is False
+        get_system = _run(module, blade)
+        msg = _failure(module)
+        assert "realm1::acme-s3" in msg
+        assert "array-level" in msg
+        assert "purefb_resource_access" in msg
+        get_system.assert_not_called()
+        blade.get_targets.assert_not_called()
         _no_writes(blade)
 
+    def test_the_refusal_is_the_same_in_every_state(self):
+        present = _module(name="realm1::acme-s3")
+        absent = _module(name="realm1::acme-s3", state="absent", address=None)
+        _run(present, _blade())
+        _run(absent, _blade())
+        assert _failure(present) == _failure(absent)
+        assert "cannot be created" not in _failure(absent)
+
     def test_unqualified_namesake_is_not_touched(self):
-        module = _module(name="tenant1::acme-s3", address="10.10.10.21")
+        module = _module(name="realm1::acme-s3", address="10.10.10.21")
         blade = _blade(targets=[("acme-s3", "10.10.10.20")])
         _run(module, blade)
-        assert "tenant1::acme-s3" in _failure(module)
+        assert "realm1::acme-s3" in _failure(module)
         _no_writes(blade)
 
 
 class TestNameIsOneName:
-    """The name is compared as a whole, in the module: it reaches one target"""
+    """A name the array reads as a list or a pattern is refused in every state"""
 
-    def test_comma_separated_name_matches_no_target(self):
-        """The targets are listed and compared here, never looked up by names."""
-        module = _module(name="acme-s3,other", state="absent", address=None)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", PATTERN_NAMES)
+    def test_create_is_refused_before_any_request(self, name, check_mode):
+        """Such a name is not sent as the name of a new target."""
+        module = _module(check_mode=check_mode, name=name)
+        blade = _blade()
+        get_system = _run(module, blade)
+        msg = _failure(module)
+        assert "'{0}'".format(name) in msg
+        assert "one target" in msg
+        get_system.assert_not_called()
+        blade.get_targets.assert_not_called()
+        blade.get_network_interfaces.assert_not_called()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", PATTERN_NAMES)
+    def test_absent_is_refused_before_any_request(self, name, check_mode):
+        """Not an unchanged no-op while the targets it seems to name exist."""
+        module = _module(check_mode=check_mode, name=name, state="absent", address=None)
+        blade = _blade(targets=[("acme-s3", "10.10.10.20"), ("other", "10.10.10.99")])
+        get_system = _run(module, blade)
+        msg = _failure(module)
+        assert "'{0}'".format(name) in msg
+        assert "one target" in msg
+        get_system.assert_not_called()
+        blade.get_targets.assert_not_called()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("name", PATTERN_NAMES)
+    def test_existing_targets_are_not_changed(self, name):
+        module = _module(name=name, address="10.10.10.21")
         blade = _blade(targets=[("acme-s3", "10.10.10.20"), ("other", "10.10.10.99")])
         _run(module, blade)
-        assert _changed(module) is False
-        blade.get_targets.assert_called_once_with()
+        assert "one target" in _failure(module)
         _no_writes(blade)
+
+    def test_list_of_realm_qualified_names_is_refused(self):
+        module = _module(name="realm1::acme-s3,realm1::other")
+        blade = _blade()
+        get_system = _run(module, blade)
+        assert "one target" in _failure(module)
+        get_system.assert_not_called()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("name", ["acme-s3", "acme_s3", "ACME-S3-2"])
+    def test_plain_name_is_sent_as_written(self, name):
+        module = _module(name=name)
+        blade = _blade()
+        _run(module, blade)
+        assert _changed(module) is True
+        blade.post_targets.assert_called_once_with(
+            names=[name], target={"address": "10.10.10.20"}
+        )
 
     def test_blank_name_matches_no_target(self):
         module = _module(name="", state="absent", address=None)
@@ -602,6 +669,20 @@ class TestModule:
         blade = _blade(targets=[("acme-s3", "10.10.10.20")])
         _run(module, blade)
         assert blade.get_targets.call_count == 1
+
+    def test_targets_are_listed_and_compared_in_the_module(self):
+        """The name is never sent in a read, where the array matches lists."""
+        module = _module(state="absent", address=None)
+        blade = _blade(targets=[("acme-s3", "10.10.10.20")])
+        _run(module, blade)
+        blade.get_targets.assert_called_once_with()
+
+    def test_documentation_names_the_refused_names(self):
+        name = yaml.safe_load(purefb_target.DOCUMENTATION)["options"]["name"]
+        description = " ".join(name["description"])
+        assert "realm-qualified" in description
+        assert "comma" in description
+        assert "C(*)" in description
 
     def test_examples_use_documented_options_only(self):
         documented = set(yaml.safe_load(purefb_target.DOCUMENTATION)["options"])

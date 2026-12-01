@@ -42,8 +42,9 @@ options:
     description:
     - Create, delete or test SNMP manager
     - C(test) sends a test trap to the manager and returns the results as
-      C(test_response). In check mode no test trap is sent and
-      C(test_response) is empty.
+      C(test_response). In check mode no test trap is sent,
+      C(test_response) is empty and a message says that the manager was
+      not tested.
     type: str
     default: present
     choices: [ absent, present, test ]
@@ -331,7 +332,12 @@ def test_manager(module, blade):
     """
     test_response = []
     if module.check_mode:
-        module.exit_json(changed=False, test_response=test_response)
+        module.exit_json(
+            changed=False,
+            test_response=test_response,
+            msg="SNMP manager {0} was not tested: check mode sends no test "
+            "trap.".format(module.params["name"]),
+        )
     res = blade.get_snmp_managers_test(names=[module.params["name"]])
     if res.status_code != 200:
         module.fail_json(

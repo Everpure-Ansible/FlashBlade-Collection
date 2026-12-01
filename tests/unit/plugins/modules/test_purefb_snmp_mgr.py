@@ -83,6 +83,7 @@ LIST_FAILED = "Failed to list SNMP managers. Error: {0}"
 TEST_FAILED = "Failed to test SNMP manager {0}. Error: {1}"
 GET_FAILED = "Failed to get configuration for SNMP manager {0}. Error: {1}"
 NOT_CONFIGURED = "SNMP Manager {0} not configured"
+NOT_TESTED = "SNMP manager {0} was not tested: check mode sends no test trap."
 CREATE_FAILED = "Failed to create {0} SNMP manager manager1. Error: {1}"
 UPDATE_FAILED = "Failed to update {0} SNMP manager manager1. Error: {1}"
 DELETE_FAILED = "Delete SNMP manager manager1 failed. Error: {0}"
@@ -388,12 +389,17 @@ class TestPurefbSnmpMgrTest:
         """The test sends a trap, so check mode returns no result.
 
         Nothing is asked of the array for the test, whatever its answer
-        would have been.
+        would have been. The key test_response stays, as an empty list, and
+        a message says that nothing was sent.
         """
         module = _module(check_mode=True, state="test")
         blade = _blade([_v2c_manager("manager0"), manager()], test=test)
         assert _run(module, blade) == "exit"
-        assert _result(module) == {"changed": False, "test_response": []}
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format("manager1"),
+        }
         blade.get_snmp_managers.assert_called_once_with()
         _nothing_sent(blade)
 

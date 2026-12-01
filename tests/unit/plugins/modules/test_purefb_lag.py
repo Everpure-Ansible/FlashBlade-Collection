@@ -83,6 +83,10 @@ ONE_NAME = (
     "name must be the name of one Link Aggregation Group: in {0} "
     "the array reads a comma as a separator of names."
 )
+NO_PORTS = (
+    "ports must name at least one port when state is present: an empty list "
+    "would leave Link Aggregation Group {0} without a port."
+)
 UPLINK_PORTS = ["CH1.ETH1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"]
 
 
@@ -226,7 +230,7 @@ def _run(module, blade, sdk=True):
         ansible_module = stack.enter_context(
             patch(MOD + ".AnsibleModule", return_value=module)
         )
-        stack.enter_context(patch(MOD + ".get_system", return_value=blade))
+        get_system = stack.enter_context(patch(MOD + ".get_system", return_value=blade))
         stack.enter_context(
             patch(MOD + ".get_error_message", side_effect=_error_message)
         )
@@ -245,7 +249,9 @@ def _run(module, blade, sdk=True):
         except FailJson:
             outcome = "fail"
     assert outcome is not None, "main() ended without exit_json or fail_json"
-    return SimpleNamespace(outcome=outcome, ansible_module=ansible_module)
+    return SimpleNamespace(
+        outcome=outcome, ansible_module=ansible_module, get_system=get_system
+    )
 
 
 def _failure(module):
@@ -445,6 +451,92 @@ class TestPurefbLagName:
         assert _run(module, blade).outcome == "exit"
         assert _result(module) == {"changed": False}
         _no_write(blade)
+
+
+class TestPurefbLagNoPorts:
+    """state=present names at least one port: an empty list is never sent."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("ports", [[], None])
+    @pytest.mark.parametrize("name", ["uplink", "lag2", "lag3", "realm1::lag2"])
+    def test_no_port_is_refused_before_the_array_is_contacted(
+        self, name, ports, check_mode
+    ):
+        """uplink and lag2 exist, so the update is refused as the create is."""
+        module = _module(check_mode=check_mode, name=name, ports=ports)
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == NO_PORTS.format(name)
+        run.get_system.assert_not_called()
+        blade.get_link_aggregation_groups.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["uplink", "lag2"])
+    def test_no_port_is_refused_whatever_the_array_would_answer(self, name, check_mode):
+        """An identity that may not read LAGs gets the same refusal."""
+        module = _module(check_mode=check_mode, name=name, ports=[])
+        blade = _blade(named_read=_error(), list_read=_error())
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == NO_PORTS.format(name)
+        blade.get_link_aggregation_groups.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("ports", [[], None])
+    def test_absent_does_not_need_a_port(self, ports, check_mode):
+        """ports is not used by state=absent, so it is not judged there."""
+        module = _module(
+            check_mode=check_mode, name="lag2", state="absent", ports=ports
+        )
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
+
+    @pytest.mark.parametrize("ports", [[], None])
+    def test_absent_of_a_missing_lag_is_unchanged(self, ports):
+        module = _module(name="lag3", state="absent", ports=ports)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        _no_write(blade)
+
+    @pytest.mark.parametrize("ports", [[], None])
+    def test_absent_of_the_preconfigured_lag_stays_refused(self, ports):
+        module = _module(state="absent", ports=ports)
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == PRECONFIGURED
+        _no_write(blade)
+
+    def test_list_of_names_is_refused_first(self):
+        module = _module(name="lag2,uplink", ports=[])
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == ONE_NAME.format("lag2,uplink")
+        blade.get_link_aggregation_groups.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_one_port_is_enough(self, check_mode):
+        """The smallest list the module accepts reaches the array unchanged."""
+        module = _module(check_mode=check_mode, name="lag2", ports=["CH1.ETH5"])
+        blade = _blade(
+            lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5", "CH1.ETH6"])]
+        )
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module)["changed"] is True
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_link_aggregation_groups.assert_called_once_with(
+                names=["lag2"],
+                link_aggregation_group={"ports": _refs(["CH1.ETH5"])},
+            )
 
 
 class TestPurefbLagCreate:

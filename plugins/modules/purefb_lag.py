@@ -49,6 +49,8 @@ options:
     - To modify required ports for a LAG specify only the ports required
       by the LAG. Any ports currently used by the LAG not specified will be
       disconnected from the LAG.
+    - Required with I(state=present), where at least one port must be
+      given. An empty list is refused.
     type: list
     elements: str
 extends_documentation_fragment:
@@ -151,6 +153,21 @@ def _single_name(module):
         module.fail_json(
             msg="name must be the name of one Link Aggregation Group: in {0} "
             "the array reads a comma as a separator of names.".format(name)
+        )
+
+
+def _ports_given(module):
+    """Refuse state=present when no port is given
+
+    The ports given replace the ports of the LAG, so an empty list would
+    be sent as it is: a new LAG without a port, or an existing LAG that
+    loses every port it holds. The task is refused before anything is read.
+    """
+    if module.params["state"] == "present" and not module.params["ports"]:
+        module.fail_json(
+            msg="ports must name at least one port when state is present: "
+            "an empty list would leave Link Aggregation Group {0} without "
+            "a port.".format(module.params["name"])
         )
 
 
@@ -309,6 +326,8 @@ def main():
 
     # Whatever the state, the task names one LAG.
     _single_name(module)
+    # A LAG that is to exist holds at least one port.
+    _ports_given(module)
     blade = get_system(module)
     state = module.params["state"]
 

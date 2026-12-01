@@ -71,6 +71,8 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.common
     MagicMock()
 )
 
+from ansible.module_utils.common.validation import check_type_list
+
 from plugins.modules.purefb_lag import main, normalize_port
 
 MOD = "plugins.modules.purefb_lag"
@@ -84,10 +86,25 @@ ONE_NAME = (
     "the array reads a comma as a separator of names."
 )
 NO_PORTS = (
-    "ports must name at least one port when state is present: an empty list "
-    "would leave Link Aggregation Group {0} without a port."
+    "ports must name at least one port when state is present, and no entry "
+    "may be empty: the ports given replace the ports of Link Aggregation "
+    "Group {0}."
 )
 UPLINK_PORTS = ["CH1.ETH1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"]
+# Every way a task can give ports without naming a port in each entry.
+NO_PORT_FORMS = [
+    [],
+    None,
+    [""],
+    [" "],
+    ["\t"],
+    ["", ""],
+    ["CH1.ETH5", ""],
+    ["", "CH1.ETH5"],
+    ["CH1.ETH5", " ", "CH1.ETH6"],
+]
+# The same given as a string, which Ansible splits at each comma.
+NO_PORT_STRINGS = ["", " ", ",", "CH1.ETH5,", ",CH1.ETH5", "CH1.ETH5, ,CH1.ETH6"]
 
 
 class ExitJson(Exception):
@@ -454,10 +471,10 @@ class TestPurefbLagName:
 
 
 class TestPurefbLagNoPorts:
-    """state=present names at least one port: an empty list is never sent."""
+    """state=present names a port in every entry: nothing else is sent."""
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("ports", [[], None])
+    @pytest.mark.parametrize("ports", NO_PORT_FORMS)
     @pytest.mark.parametrize("name", ["uplink", "lag2", "lag3", "realm1::lag2"])
     def test_no_port_is_refused_before_the_array_is_contacted(
         self, name, ports, check_mode
@@ -473,10 +490,28 @@ class TestPurefbLagNoPorts:
         _no_write(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("given", NO_PORT_STRINGS)
+    @pytest.mark.parametrize("name", ["uplink", "lag3"])
+    def test_string_without_a_port_is_refused_the_same_way(
+        self, name, given, check_mode
+    ):
+        """The module receives the list Ansible makes of a string."""
+        module = _module(check_mode=check_mode, name=name, ports=check_type_list(given))
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == NO_PORTS.format(name)
+        run.get_system.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("ports", [[], [""], ["CH1.ETH5", " "]])
     @pytest.mark.parametrize("name", ["uplink", "lag2"])
-    def test_no_port_is_refused_whatever_the_array_would_answer(self, name, check_mode):
+    def test_no_port_is_refused_whatever_the_array_would_answer(
+        self, name, ports, check_mode
+    ):
         """An identity that may not read LAGs gets the same refusal."""
-        module = _module(check_mode=check_mode, name=name, ports=[])
+        module = _module(check_mode=check_mode, name=name, ports=ports)
         blade = _blade(named_read=_error(), list_read=_error())
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == NO_PORTS.format(name)
@@ -484,7 +519,7 @@ class TestPurefbLagNoPorts:
         _no_write(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("ports", [[], None])
+    @pytest.mark.parametrize("ports", [[], None, [""], ["CH1.ETH5", " "]])
     def test_absent_does_not_need_a_port(self, ports, check_mode):
         """ports is not used by state=absent, so it is not judged there."""
         module = _module(
@@ -498,7 +533,7 @@ class TestPurefbLagNoPorts:
         else:
             blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
 
-    @pytest.mark.parametrize("ports", [[], None])
+    @pytest.mark.parametrize("ports", [[], None, [""]])
     def test_absent_of_a_missing_lag_is_unchanged(self, ports):
         module = _module(name="lag3", state="absent", ports=ports)
         blade = _blade()
@@ -506,7 +541,7 @@ class TestPurefbLagNoPorts:
         assert _result(module) == {"changed": False}
         _no_write(blade)
 
-    @pytest.mark.parametrize("ports", [[], None])
+    @pytest.mark.parametrize("ports", [[], None, [""]])
     def test_absent_of_the_preconfigured_lag_stays_refused(self, ports):
         module = _module(state="absent", ports=ports)
         blade = _blade()
@@ -514,8 +549,9 @@ class TestPurefbLagNoPorts:
         assert _failure(module) == PRECONFIGURED
         _no_write(blade)
 
-    def test_list_of_names_is_refused_first(self):
-        module = _module(name="lag2,uplink", ports=[])
+    @pytest.mark.parametrize("ports", [[], [""]])
+    def test_list_of_names_is_refused_first(self, ports):
+        module = _module(name="lag2,uplink", ports=ports)
         blade = _blade()
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == ONE_NAME.format("lag2,uplink")

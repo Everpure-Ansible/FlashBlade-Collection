@@ -1,2 +1,3 @@
 bugfixes:
-  - purefb_syslog - ``state=test`` no longer sends the syslog test in check mode.
+  - purefb_syslog - ``state=test`` in check mode no longer sends the syslog test and returns an empty
+    ``test_response``.

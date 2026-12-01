@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
+import yaml
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -75,7 +76,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
-from plugins.modules.purefb_syslog import main
+from plugins.modules.purefb_syslog import main, RETURN
 
 MOD = "plugins.modules.purefb_syslog"
 REFUSED = "Operation not permitted."
@@ -190,6 +191,15 @@ def _reported(server="syslog1", name="CH1.FM1", **fields):
     }
     reported.update(fields)
     return reported
+
+
+def _not_tested(server="syslog1"):
+    """What state=test returns in check mode: no results and the reason."""
+    return {
+        "changed": False,
+        "test_response": [],
+        "msg": NOT_TESTED.format(server),
+    }
 
 
 def _valid(items):
@@ -796,9 +806,7 @@ class TestPurefbSyslogTestCheckMode:
         module = _module(check_mode=True, state="test")
         blade = _blade()
         assert _run(module, blade, api_version=api_version).outcome == "exit"
-        result = _result(module)
-        assert result == {"changed": False, "msg": NOT_TESTED.format("syslog1")}
-        assert "test_response" not in result
+        assert _result(module) == _not_tested()
         blade.get_syslog_servers.assert_called_once_with()
         _no_test(blade)
         _no_write(blade)
@@ -809,10 +817,7 @@ class TestPurefbSyslogTestCheckMode:
         module = _module(check_mode=True, name=name, state="test")
         blade = _blade()
         assert _run(module, blade).outcome == "exit"
-        assert _result(module) == {
-            "changed": False,
-            "msg": NOT_TESTED.format("syslog1"),
-        }
+        assert _result(module) == _not_tested()
         _no_test(blade)
         _no_write(blade)
 
@@ -822,7 +827,7 @@ class TestPurefbSyslogTestCheckMode:
         module = _module(check_mode=True, name=name, state="test")
         blade = _blade(servers=[_server(), _server("syslog2"), _server("syslog3")])
         assert _run(module, blade).outcome == "exit"
-        assert _result(module) == {"changed": False, "msg": NOT_TESTED.format(name)}
+        assert _result(module) == _not_tested(name)
         _no_test(blade)
         _no_write(blade)
 
@@ -831,12 +836,18 @@ class TestPurefbSyslogTestCheckMode:
         module = _module(check_mode=True, state="test")
         blade = _blade(test=_error())
         assert _run(module, blade).outcome == "exit"
-        assert _result(module) == {
-            "changed": False,
-            "msg": NOT_TESTED.format("syslog1"),
-        }
+        assert _result(module) == _not_tested()
         _no_test(blade)
         _no_write(blade)
+
+    def test_check_mode_returns_an_empty_list_of_results(self):
+        """A task that reads test_response finds a list in check mode too."""
+        module = _module(check_mode=True, state="test")
+        assert _run(module, _blade()).outcome == "exit"
+        result = _result(module)
+        assert result["test_response"] == []
+        assert isinstance(result["test_response"], list)
+        assert result["msg"] == NOT_TESTED.format("syslog1")
 
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_realm_style_name_is_not_the_server_of_that_leaf(self, check_mode):
@@ -873,6 +884,14 @@ class TestPurefbSyslogTestCheckMode:
         assert "msg" not in result
         blade.get_syslog_servers_test.assert_called_once_with()
         _no_write(blade)
+
+    def test_return_documents_test_response(self):
+        """RETURN lists the fields of a result and says what check mode returns."""
+        returned = yaml.safe_load(RETURN)["test_response"]
+        assert returned["type"] == "list"
+        assert returned["elements"] == "dict"
+        assert sorted(returned["contains"]) == sorted(_reported())
+        assert "Empty in check mode" in " ".join(returned["description"].split())
 
 
 class TestPurefbSyslogArguments:

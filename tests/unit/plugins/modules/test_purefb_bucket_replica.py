@@ -1357,3 +1357,56 @@ class TestPurefbBucketReplicaCascading:
         module.fail_json.assert_not_called()
         module.warn.assert_not_called()
         blade.delete_bucket_replica_links.assert_called_once()
+
+    @patch("plugins.modules.purefb_bucket_replica.HAS_PYPURECLIENT", True)
+    @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
+    @patch("plugins.modules.purefb_bucket_replica.ReferenceWritable")
+    @patch("plugins.modules.purefb_bucket_replica.BucketReplicaLink")
+    @patch("plugins.modules.purefb_bucket_replica.get_system")
+    @patch("plugins.modules.purefb_bucket_replica.AnsibleModule")
+    def test_main_update_with_a_fleet_context_carries_no_cascading(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_rl,
+        mock_ref,
+        mock_loose_version,
+    ):
+        """The update sent for a fleet member holds no cascading setting either"""
+        mock_loose_version.return_value.__le__ = Mock(return_value=True)
+        module = _module(_base_params(paused=True, cascading=True, context="array2"))
+        blade = _blade(link=_link())
+        mock_ansible_module.return_value = module
+        mock_get_system.return_value = blade
+        try:
+            main()
+        except SystemExit:
+            pass
+
+        module.fail_json.assert_not_called()
+        blade.patch_bucket_replica_links.assert_called_once()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["context_names"] == ["array2"]
+        mock_rl.assert_called_once_with(
+            paused=True, remote_credentials=mock_ref.return_value
+        )
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_link_without_a_cascading_value_does_not_cascade(self):
+        """A link the array returns without the setting counts as not cascading"""
+        blade = _blade(link=_link(cascading=None))
+        module, mocks = _main(params=_base_params(cascading=False), blade=blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+        blade = _blade(link=_link(cascading=None))
+        module, mocks = _main(params=_base_params(cascading=True), blade=blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is False

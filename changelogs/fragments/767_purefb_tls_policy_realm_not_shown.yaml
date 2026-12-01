@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_tls_policy - a new policy in a realm that the user of the task is not shown now fails
+    in check mode too, where it used to report a change.

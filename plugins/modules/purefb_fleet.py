@@ -813,6 +813,12 @@ def main():
         supports_check_mode=True,
     )
 
+    # no_log masks member_api exactly as it was given. An error text can show
+    # the value without the whitespace around it (a trailing newline, for
+    # one), so each part of the value between whitespace is masked as well.
+    if module.params["member_api"]:
+        module.no_log_values.update(module.params["member_api"].split())
+
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
     # members adds and member_name removes; reject the other state before any

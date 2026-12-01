@@ -150,6 +150,8 @@ def _module(params, check_mode=False):
     module.fail_json = Mock(side_effect=SystemExit)
     module.params = params
     module.check_mode = check_mode
+    # the values AnsibleModule masks in everything the module reports
+    module.no_log_values = set()
     return module
 
 
@@ -1533,6 +1535,17 @@ FA_TOKEN = "11111111-2222-3333-4444-555555555555"
 LOGIN_ERROR = "Failed to retrieve session token with error: Unauthorized (401)"
 
 
+class PureError(Exception):
+    """The exception of the SDK: its text starts with the name of the class"""
+
+    def __init__(self, reason=None):
+        self.reason = reason
+        super(PureError, self).__init__()
+
+    def __str__(self):
+        return "PureError: {0}".format(self.reason)
+
+
 def _argument_spec():
     """The argument specification main() hands to AnsibleModule"""
     module = _module(_base_params(state="absent"))
@@ -1632,11 +1645,11 @@ class TestFleetMemberApiHidden:
                         blade,
                         remote,
                         check_mode=check_mode,
-                        login_error=Exception(LOGIN_ERROR),
+                        login_error=PureError(LOGIN_ERROR),
                     )
                     module.fail_json.assert_called_once_with(
                         msg="Failed to connect to remote array array2.example.com. "
-                        "Error: " + LOGIN_ERROR
+                        "Error: PureError: " + LOGIN_ERROR
                     )
                     module.exit_json.assert_not_called()
                     assert mock_fb.Client.call_count + mock_fa.Client.call_count == 1
@@ -1668,3 +1681,56 @@ class TestFleetMemberApiHidden:
             assert used.Client.call_args[1]["api_token"] == token
             unused.Client.assert_not_called()
             module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_api_is_masked_without_the_whitespace_around_it(self):
+        for token in [FB_TOKEN, FA_TOKEN]:
+            for given in [token, token + "\n", token + "\r\n", "  " + token + "\t"]:
+                for state in ["present", "absent"]:
+                    module = _run_member_url(
+                        _member_url_params(state=state, member_api=given),
+                        _fleet_blade(),
+                        _remote("array2"),
+                        check_mode=True,
+                    )[0]
+                    assert module.no_log_values == {token}
+
+    def test_every_part_of_a_member_api_with_whitespace_inside_is_masked(self):
+        module = _run_member_url(
+            _member_url_params(member_api=FB_TOKEN + "\n" + FA_TOKEN + "\n"),
+            _fleet_blade(),
+            _remote("array2"),
+            check_mode=True,
+        )[0]
+        assert module.no_log_values == {FB_TOKEN, FA_TOKEN}
+
+    def test_no_value_is_masked_for_a_member_api_without_text(self):
+        for member_api in [None, "", " \n"]:
+            blade = Mock()
+            blade.get_fleets.return_value = _response([])
+            module = _run_main(
+                _base_params(
+                    state="absent",
+                    member_url="array2.example.com" if member_api else None,
+                    member_api=member_api,
+                ),
+                blade,
+            )
+            assert module.no_log_values == set()
+            module.exit_json.assert_called_once_with(changed=False)
+
+    def test_login_error_that_prints_the_token_is_covered_by_the_masking(self):
+        # the text http.client raises for a header value that ends in a newline
+        for token in [FB_TOKEN, FA_TOKEN]:
+            error = "Invalid header value b'{0}\\n'".format(token)
+            module = _run_member_url(
+                _member_url_params(member_api=token + "\n"),
+                _fleet_blade(),
+                _remote("array2"),
+                login_error=ValueError(error),
+            )[0]
+            module.fail_json.assert_called_once_with(
+                msg="Failed to connect to remote array array2.example.com. "
+                "Error: " + error
+            )
+            # AnsibleModule replaces each of these values in that message
+            assert token in module.no_log_values

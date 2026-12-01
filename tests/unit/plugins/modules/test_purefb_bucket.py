@@ -73,6 +73,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
+from plugins.module_utils.common import human_to_bytes as real_human_to_bytes
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_bucket import (
     main,
@@ -1831,9 +1832,31 @@ NOT_A_SIZE = [
 
 def _not_a_size(quota):
     return (
-        "Quota {0} is not a size: use a whole number followed by a unit (B, K, "
-        "M, G, T or P), for example 10G, or 0 for an unlimited bucket.".format(quota)
+        'Quota "{0}" is not a size. Use a whole number followed directly by one '
+        "unit letter (B, K, M, G, T or P), for example 500B, 10G or 2T, or 0 for "
+        "an unlimited bucket.".format(quota)
     )
+
+
+# every form of a size, with the number of bytes it stands for
+SIZES = [
+    ("1B", 1),
+    ("500B", 500),
+    ("500b", 500),
+    ("10K", 10240),
+    ("10k", 10240),
+    ("10M", 10485760),
+    ("10m", 10485760),
+    ("10G", 10737418240),
+    ("10g", 10737418240),
+    ("010G", 10737418240),
+    ("10T", 10995116277760),
+    ("10t", 10995116277760),
+    ("10P", 11258999068426240),
+    ("10p", 11258999068426240),
+    ("8191P", 9222246136947933184),
+    ("9223372036854775807B", 9223372036854775807),
+]
 
 
 class TestQuotaText:
@@ -1940,6 +1963,47 @@ class TestQuotaText:
         again = _module(quota=quota)
         _run(again, array)
         assert _changed(again) is False
+
+    @pytest.mark.parametrize("quota,limit", SIZES)
+    def test_every_form_of_a_size_keeps_its_number_of_bytes(self, quota, limit):
+        # the helper of the collection itself, not the stand-in of these tests
+        assert real_human_to_bytes(quota) == limit
+        module = _module(quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=real_human_to_bytes):
+            _check_quota(module)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("quota", NOT_A_SIZE + ["1024", "10Gb", " ", "0 ", "10G\n"])
+    def test_refused_text_is_what_the_helper_reads_as_zero(self, quota):
+        # nothing that stands for a number of bytes is refused
+        assert real_human_to_bytes(quota) == 0
+        module = _module(quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=real_human_to_bytes):
+            with pytest.raises(SystemExit):
+                _check_quota(module)
+        assert module.fail_json.call_args[1]["msg"] == _not_a_size(quota)
+
+    @pytest.mark.parametrize(
+        "name,account", [("new", "bar"), ("tenant1::new", "tenant1::bar")]
+    )
+    @pytest.mark.parametrize("quota,limit", SIZES)
+    def test_size_is_sent_as_its_number_of_bytes(self, quota, limit, name, account):
+        array = _twins()
+        module = _module(name=name, account=account, quota=quota)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("POST")[0]["quota_limit"] == str(limit)
+        assert array.bucket(name).quota_limit == limit
+        # the same text on the bucket that now exists changes nothing
+        again = _module(name=name, account=account, quota=quota)
+        _run(again, array)
+        assert _changed(again) is False
+        # and replaces another limit with the same number of bytes
+        array.bucket(name).quota_limit = 5
+        update = _module(name=name, account=account, quota=quota)
+        _run(update, array)
+        assert _changed(update) is True
+        assert array.sent("PATCH")[-1]["quota_limit"] == str(limit)
 
     @pytest.mark.parametrize("quota", [None, ""])
     def test_no_quota_asks_for_nothing(self, quota):

@@ -88,9 +88,14 @@ options:
       - User byte quota in B, K, M, G, T or P units.
       - Range must be between 1 byte and 9.22 exabytes.
       - Setting to 0 will allow the bucket size to be unlimited.
-      - The value is C(0) or a whole number followed by one of the units,
-        for example C(10G). Anything else, such as a number without a unit,
-        fails the task before the array is contacted.
+      - A size is a whole number followed directly by one unit letter, in
+        either letter case, for example C(500B), C(10G) or C(10g). The units
+        are multiples of 1024, so C(1K) is 1024 bytes.
+      - An unlimited bucket is asked for with C(0) alone, without a unit.
+      - Any other text fails the task before the array is contacted. That
+        includes a number without a unit (C(10)), a unit of two letters
+        (C(10GB)), a decimal number (C(1.5G)) and a blank anywhere in the
+        value (C(10 G)).
       - If not provided when the bucket is created, the default bucket quota
         of the object store account is used.
     type: str
@@ -466,19 +471,22 @@ def _check_quota(module):
     """Fail when quota is not a size the module can read.
 
     A quota is 0, for an unlimited bucket, or a whole number followed by one
-    of the units B, K, M, G, T and P, in either letter case. Any other text,
-    such as a number without a unit, cannot be converted to bytes. It is
-    not taken for 0, which would remove the quota of an existing bucket, but
-    refused before the array is asked, so check mode and a real run agree.
+    of the units B, K, M, G, T and P, in either letter case. That is every
+    text human_to_bytes converts to a number of bytes. Any other text, such
+    as a number without a unit, a unit of two letters or a decimal number,
+    is converted to 0. It is not taken for 0, which would remove the quota
+    of an existing bucket, but refused before the array is asked, so check
+    mode and a real run agree. The text is shown in quotes, so that a blank
+    in it can be seen.
     """
     quota = module.params["quota"]
     if not quota or quota == "0":
         return
     if not (quota[:-1].isdecimal() and quota[-1].upper() in QUOTA_UNITS):
         module.fail_json(
-            msg="Quota {0} is not a size: use a whole number followed by a "
-            "unit (B, K, M, G, T or P), for example 10G, or 0 for an "
-            "unlimited bucket.".format(quota)
+            msg='Quota "{0}" is not a size. Use a whole number followed '
+            "directly by one unit letter (B, K, M, G, T or P), for example "
+            "500B, 10G or 2T, or 0 for an unlimited bucket.".format(quota)
         )
     if human_to_bytes(quota) > MAX_QUOTA:
         module.fail_json(msg="Quota must not exceed 9.22 exabytes")

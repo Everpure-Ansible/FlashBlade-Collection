@@ -1,7 +1,6 @@
 bugfixes:
-  - purefb_bucket - a ``quota`` that is neither ``0`` nor a whole number followed by a unit, such
-    as ``10``, now fails instead of being read as ``0``, which removed the quota of an existing
-    bucket.
+  - purefb_bucket - a ``quota`` that is not ``0`` or a whole number followed by one unit letter,
+    such as ``10`` or ``10GB``, now fails instead of removing the quota of an existing bucket.
 minor_changes:
   - purefb_bucket - ``state=absent`` now reports no change, with a message, instead of failing
     when the object store account does not exist.

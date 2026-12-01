@@ -716,6 +716,8 @@ ONE_NAME = [
     "realm1::kmip1",
     "REALM1::Kmip1",
     " kmip1 ",
+    "kmip?",
+    "kmip[12]",
 ]
 
 
@@ -848,3 +850,18 @@ class TestOneName:
         module.fail_json.assert_called_once_with(
             msg="Failed to read KMIP object . Error: " + INVALID
         )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["kmip1", "kmip1,kmip2", "kmip*"])
+    def test_missing_sdk_is_reported_before_the_name_is_judged(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _blade()
+        with patch(MODULE_PATH + ".HAS_PYPURECLIENT", False):
+            login = _run_main_login(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="py-pure-client sdk is required for this module"
+        )
+        module.exit_json.assert_not_called()
+        login.assert_not_called()
+        assert blade.method_calls == []

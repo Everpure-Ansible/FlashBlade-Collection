@@ -664,6 +664,15 @@ class TestModule:
         assert _failure(module) == "py-pure-client sdk is required for this module"
         get_system.assert_not_called()
 
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("name", ["acme-s3,other", "acme-*", "realm1::acme-s3"])
+    def test_missing_sdk_is_reported_before_the_name_is_judged(self, name, state):
+        module = _module(name=name, state=state)
+        blade = _blade()
+        get_system = _run(module, blade, has_sdk=False)
+        assert _failure(module) == "py-pure-client sdk is required for this module"
+        get_system.assert_not_called()
+
     def test_targets_are_read_once(self):
         module = _module(address="10.10.10.21")
         blade = _blade(targets=[("acme-s3", "10.10.10.20")])

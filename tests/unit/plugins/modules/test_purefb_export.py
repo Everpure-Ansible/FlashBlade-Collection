@@ -851,9 +851,11 @@ class TestArrayRefusalOfAPolicy:
         )
 
     def test_create_refused_for_an_array_level_export(self):
+        """A policy named with a realm never reaches the array for such an
+        export; should the array refuse another one, the advice fits."""
         blade = _blade()
         blade.post_file_system_exports.return_value = _error(SAME_REALM)
-        module, body, login = _run(blade, export_policy="tenant1::nfs1")
+        module, body, login = _run(blade, export_policy="nfs1")
         assert _failed(module) == (
             "Failed to create export exp1 for fs1. Error: " + SAME_REALM + ". "
             "The export is not in a realm: use a policy that is not in a realm either."
@@ -1026,3 +1028,283 @@ class TestNamesAddressOneObject:
         assert _failed(module) == "{0} cannot be empty.".format(option)
         login.assert_not_called()
         assert blade.method_calls == []
+
+
+REALM_SMB = dict(REALM, type="SMB")
+NOT_IN_A_REALM = (
+    " The export is not in a realm: use a policy that is not in a realm either."
+)
+IN_TENANT1 = (
+    " The export is in realm tenant1: use a policy of that realm, named "
+    "tenant1::<policy>"
+)
+
+
+class TestPolicyOfAnotherRealm:
+    """A policy named with a realm serves only the exports of that realm."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "task, said",
+        [
+            (
+                {"export_policy": "tenant1::nfs1"},
+                "export_policy tenant1::nfs1 is a policy of realm tenant1."
+                + NOT_IN_A_REALM,
+            ),
+            (
+                dict(REALM, export_policy="tenant2::nfs1"),
+                "export_policy tenant2::nfs1 is a policy of realm tenant2."
+                + IN_TENANT1
+                + ".",
+            ),
+            (
+                {"type": "SMB", "client_policy": "tenant1::client1"},
+                "client_policy tenant1::client1 is a policy of realm tenant1."
+                + NOT_IN_A_REALM,
+            ),
+            (
+                {"type": "SMB", "share_policy": "tenant1::share1"},
+                "share_policy tenant1::share1 is a policy of realm tenant1."
+                + NOT_IN_A_REALM,
+            ),
+            (
+                dict(REALM_SMB, client_policy="tenant2::client1"),
+                "client_policy tenant2::client1 is a policy of realm tenant2."
+                + IN_TENANT1
+                + ", or a built-in policy.",
+            ),
+            (
+                dict(
+                    REALM_SMB,
+                    client_policy="tenant1::client1",
+                    share_policy="tenant2::share1",
+                ),
+                "share_policy tenant2::share1 is a policy of realm tenant2."
+                + IN_TENANT1
+                + ", or a built-in policy.",
+            ),
+        ],
+    )
+    def test_policy_of_another_realm_fails(self, task, said, state, check_mode):
+        """Check mode reported a create that the array refuses, and for a
+        realm that the caller cannot see the policy was reported missing."""
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=check_mode, state=state, **task)
+        assert _failed(module) == said
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_change_to_another_realm_fails(self, check_mode):
+        """Check mode reported a policy change that the array refuses."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, export_policy="tenant1::nfs2"
+        )
+        assert _failed(module) == (
+            "export_policy tenant1::nfs2 is a policy of realm tenant1." + NOT_IN_A_REALM
+        )
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    def test_realm_of_the_policy_in_another_case_is_the_same_realm(self):
+        blade = _blade()
+        module, body, login = _run(blade, export_policy="TENANT1::nfs1", **REALM)
+        assert _changed(module) is True
+        sent = blade.post_file_system_exports.call_args[1]
+        assert sent["policy_names"] == ["TENANT1::nfs1"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_without_a_realm_is_left_to_the_array(self, check_mode):
+        """A name without a realm may be a built-in policy, which serves
+        every realm, so the array decides."""
+        blade = _blade()
+        task = dict(REALM, export_policy="nfs1")
+        module, body, login = _run(blade, check_mode=check_mode, **task)
+        assert _changed(module) is True
+        assert _writes(blade) == ([] if check_mode else ["post_file_system_exports"])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_built_in_policies_named_for_a_realm_export(self, check_mode):
+        blade = _blade()
+        task = dict(
+            REALM_SMB,
+            client_policy="_smb_client_allow_everyone",
+            share_policy="_smb_share_allow_everyone",
+        )
+        module, body, login = _run(blade, check_mode=check_mode, **task)
+        assert _changed(module) is True
+        if not check_mode:
+            sent = blade.post_file_system_exports.call_args[1]
+            assert sent["member_names"] == ["tenant1::fs1"]
+            assert sent["policy_names"] == ["_smb_client_allow_everyone"]
+            assert sent["file_system_export"]["share_policy"] == {
+                "name": "_smb_share_allow_everyone"
+            }
+
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"export_policy": "nfs1", "share_policy": "tenant1::share1"},
+            {"export_policy": "nfs1", "client_policy": "tenant1::client1"},
+            {"type": "SMB", "export_policy": "tenant1::nfs1"},
+        ],
+    )
+    def test_a_policy_of_the_other_protocol_is_not_judged(self, task):
+        """A task does not use the policy options of the other protocol."""
+        blade = _blade()
+        module, body, login = _run(blade, **task)
+        assert _changed(module) is True
+        assert _writes(blade) == ["post_file_system_exports"]
+
+    def test_a_name_with_an_empty_realm_is_left_to_the_array(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade, check_mode=True, export_policy="::nfs1", **REALM
+        )
+        assert _failed(module).startswith("NFS export policy ::nfs1 does not exist.")
+
+    def test_file_system_and_server_scope_is_judged_first(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade,
+            check_mode=True,
+            filesystem="tenant1::fs1",
+            export_policy="tenant2::nfs1",
+        )
+        assert "server _array_server is not in a realm" in _failed(module)
+
+
+NO_EXPORT = (
+    "Cannot rename export exp1 to exp2: file system {0} has no {1} export "
+    "exp1 on server {2}."
+)
+
+
+class TestRenameOfAMissingExport:
+    """A rename whose export does not exist is settled by the new name: an
+    export that has it was renamed by an earlier run, anything else fails."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, said",
+        [
+            ({}, NO_EXPORT.format("fs1", "NFS", "_array_server")),
+            (REALM, NO_EXPORT.format("tenant1::fs1", "NFS", "tenant1::srv1")),
+            ({"type": "SMB"}, NO_EXPORT.format("fs1", "SMB", "_array_server")),
+            (
+                {"export_policy": "nfs1"},
+                NO_EXPORT.format("fs1", "NFS", "_array_server"),
+            ),
+        ],
+    )
+    def test_neither_export_exists_fails(self, task, said, check_mode):
+        """The task reported ok with nothing renamed."""
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp2", **task)
+        assert _failed(module) == said
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            {"filesystem": "tenant1::fs1", "server": "tenant1::srv1"},
+            {"server": "srv1"},
+            {
+                "protocol": "SMB",
+                "policy": "_smb_client_allow_everyone",
+                "share_policy": "_smb_share_allow_everyone",
+            },
+        ],
+    )
+    def test_new_name_on_another_export_is_not_the_renamed_one(self, other):
+        """Only the export of this file system, server and protocol counts."""
+        blade = _blade([_export(export_name="exp2", **other)])
+        module, body, login = _run(blade, check_mode=True, rename="exp2")
+        assert _failed(module) == NO_EXPORT.format("fs1", "NFS", "_array_server")
+        assert _writes(blade) == []
+
+    def test_same_name_as_rename_for_a_missing_export_fails(self):
+        blade = _blade()
+        module, body, login = _run(blade, rename="exp1", export_policy="nfs1")
+        assert _failed(module) == (
+            "Cannot rename export exp1 to exp1: file system fs1 has no NFS "
+            "export exp1 on server _array_server."
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, renamed",
+        [
+            ({}, _export(export_name="exp2")),
+            (
+                REALM,
+                _export(
+                    export_name="exp2",
+                    filesystem="tenant1::fs1",
+                    server="tenant1::srv1",
+                    policy="tenant1::nfs1",
+                ),
+            ),
+        ],
+    )
+    def test_export_that_has_the_new_name_is_unchanged(self, task, renamed, check_mode):
+        """The second run of a rename, next to a namesake in the other scope."""
+        namesake = _export(
+            export_name="exp2", filesystem="tenant2::fs1", server="tenant2::srv1"
+        )
+        blade = _blade([namesake, renamed])
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp2", **task)
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    def test_nothing_else_is_applied_to_an_export_renamed_before(self):
+        blade = _blade([_export(export_name="exp2")])
+        module, body, login = _run(blade, rename="exp2", export_policy="nfs2")
+        assert _changed(module) is False
+        assert _writes(blade) == []
+        blade.get_nfs_export_policies.assert_not_called()
+
+    def test_failed_read_of_the_new_name_is_reported(self):
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = [
+            _response(),
+            _error("Internal error.", 500),
+        ]
+        module, body, login = _run(blade, rename="exp2")
+        assert _failed(module) == (
+            "Failed to read export exp2 of file system fs1. Error: Internal error."
+        )
+
+    def test_lookup_of_the_new_name_carries_the_context(self):
+        blade = _blade([_export(export_name="exp2")])
+        module, body, login = _run(blade, rename="exp2", context="array2")
+        assert _changed(module) is False
+        calls = blade.get_file_system_exports.call_args_list
+        assert len(calls) == 2
+        assert "export_name='exp2'" in calls[1][1]["filter"]
+        assert calls[1][1]["context_names"] == ["array2"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_existing_export_is_renamed_as_before(self, check_mode):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp2")
+        assert _changed(module) is True
+        assert blade.get_file_system_exports.call_count == 1
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.patch_file_system_exports.assert_called_once_with(
+                names=["_array_server::NFS::exp1"],
+                file_system_export={"export_name": "exp2"},
+            )
+
+    def test_absent_with_rename_for_a_missing_export_is_unchanged(self):
+        """rename is not used by state=absent, as before."""
+        blade = _blade()
+        module, body, login = _run(blade, state="absent", rename="exp2")
+        assert _changed(module) is False
+        assert blade.get_file_system_exports.call_count == 1

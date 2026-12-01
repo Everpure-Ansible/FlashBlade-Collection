@@ -1,3 +1,3 @@
 bugfixes:
-  - purefb_tls_policy - a new policy in a realm that the user of the task is not shown now fails
-    in check mode too, where it used to report a change.
+  - purefb_tls_policy - a new policy in a realm that is not visible to the credentials in use
+    now fails before anything is written, in check mode too, where it used to report a change.

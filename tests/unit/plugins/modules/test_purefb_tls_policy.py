@@ -2356,8 +2356,11 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
                 appliance_certificate="nosuch::tls-cert",
             )
             assert outcome == "fail"
-            assert "cannot be created in realm nosuch" in result["msg"]
-            assert "Realm does not exist." in result["msg"]
+            # the answer of the array is quoted as the array gave it
+            assert result["msg"] == (
+                "TLS policy nosuch::data-tls was not found and cannot be created "
+                "in realm nosuch. Error: Realm does not exist."
+            )
             blade.get_realms.assert_called_once_with(names=["nosuch"])
             assert _writes(blade) == []
 
@@ -2391,7 +2394,11 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
         blade.post_tls_policies.assert_called_once()
 
     def test_realm_the_caller_is_not_shown_fails_before_the_create(self):
-        """A realm-scoped administrator reads another realm as 200 without items"""
+        """A realm-scoped administrator reads another realm as 200 without items
+
+        The array said nothing about the realm, so the message is a statement
+        of the module and quotes no error of the array.
+        """
         for check_mode in (True, False):
             blade = _array(realms=("realm1",), hidden=("realm2",))
             outcome, result = _run(
@@ -2402,9 +2409,12 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
             )
             assert outcome == "fail"
             assert result["msg"] == (
-                "TLS policy realm2::data-tls was not found and cannot be created "
-                "in realm realm2. Error: Realm does not exist."
+                "TLS policy realm2::data-tls was not found and cannot be created: "
+                "realm realm2 was not found or is not visible to the credentials "
+                "in use (the realm read returned no items)."
             )
+            assert "Error:" not in result["msg"]
+            assert "does not exist" not in result["msg"]
             blade.get_realms.assert_called_once_with(names=["realm2"])
             assert _writes(blade) == []
 
@@ -2419,8 +2429,8 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
                 network_interfaces=[],
             )
             assert outcome == "fail"
-            assert "cannot be created in realm REALM2" in result["msg"]
-            assert "Realm does not exist." in result["msg"]
+            assert "TLS policy REALM2::data-tls was not found" in result["msg"]
+            assert "realm REALM2 was not found or is not visible" in result["msg"]
             assert _writes(blade) == []
 
     def test_realm_not_shown_outranks_the_missing_certificate(self):
@@ -2433,7 +2443,7 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
                 min_tls_version="1.3",
             )
             assert outcome == "fail"
-            assert "Realm does not exist." in result["msg"]
+            assert "realm realm2 was not found or is not visible" in result["msg"]
             assert "appliance_certificate" not in result["msg"]
             assert _writes(blade) == []
 
@@ -2448,7 +2458,7 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
             network_interfaces=["realm2::vip1"],
         )
         assert outcome == "fail"
-        assert "Realm does not exist." in result["msg"]
+        assert "realm realm2 was not found or is not visible" in result["msg"]
         blade.get_network_interfaces.assert_not_called()
         assert _writes(blade) == []
 

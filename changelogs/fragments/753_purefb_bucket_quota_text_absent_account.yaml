@@ -4,3 +4,5 @@ bugfixes:
 minor_changes:
   - purefb_bucket - ``state=absent`` now reports no change, with a message, instead of failing
     when the object store account does not exist.
+  - purefb_bucket - ``state=absent`` no longer checks ``quota``, which it does not use, so a value
+    above 9.22 exabytes no longer fails the task.

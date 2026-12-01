@@ -1794,10 +1794,9 @@ class TestArguments:
         assert array.client.get_buckets.call_count == 0
         assert array.writes == []
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_quota_above_the_maximum(self, state):
+    def test_quota_above_the_maximum(self):
         array = _twins()
-        module = _module(quota="9000P", state=state)
+        module = _module(quota="9000P")
         _run(module, array)
         assert _failure(module) == "Quota must not exceed 9.22 exabytes"
         assert array.writes == []
@@ -1929,19 +1928,74 @@ class TestQuotaText:
         assert name not in array.buckets
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state,eradicate,destroyed", ADDRESSED)
-    def test_text_is_refused_in_every_state(
-        self, state, eradicate, destroyed, check_mode
-    ):
+    @pytest.mark.parametrize("destroyed", [False, True])
+    @pytest.mark.parametrize("quota", ["10", "10GB", " "])
+    def test_text_is_refused_with_state_present(self, quota, destroyed, check_mode):
+        # also for a destroyed bucket, which state present would recover
         array = _twins()
         array.bucket("foo").destroyed = destroyed
-        module = _module(
-            check_mode=check_mode, state=state, eradicate=eradicate, quota="10"
-        )
+        module = _module(check_mode=check_mode, quota=quota)
         _run(module, array)
-        assert _failure(module) == _not_a_size("10")
+        assert _failure(module) == _not_a_size(quota)
         assert array.client.mock_calls == []
         assert array.bucket("foo").destroyed is destroyed
+
+    @pytest.mark.parametrize("quota", NOT_A_SIZE + ["9000P"])
+    def test_state_absent_does_not_read_the_quota(self, quota):
+        module = _module(state="absent", quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=_human_to_bytes) as convert:
+            _check_quota(module)
+        module.fail_json.assert_not_called()
+        convert.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "eradicate,destroyed,changed,verbs",
+        [
+            (False, False, True, ["PATCH"]),
+            (True, False, True, ["PATCH", "DELETE"]),
+            (False, True, False, []),
+            (True, True, True, ["DELETE"]),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "name,account", [("foo", "bar"), ("tenant1::foo", "tenant1::bar")]
+    )
+    @pytest.mark.parametrize("quota", ["10", "10GB", "1.5G", " ", "9000P"])
+    def test_state_absent_removes_the_bucket_whatever_the_quota(
+        self, quota, name, account, eradicate, destroyed, changed, verbs, check_mode
+    ):
+        array = _twins()
+        array.bucket(name).destroyed = destroyed
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state="absent",
+            eradicate=eradicate,
+            quota=quota,
+        )
+        _run(module, array)
+        assert _changed(module) is changed
+        assert [write[0] for write in array.writes] == ([] if check_mode else verbs)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("quota", ["10", "10GB", "9000P"])
+    def test_state_absent_without_the_account_whatever_the_quota(
+        self, quota, check_mode
+    ):
+        array = _twins()
+        module = _module(
+            check_mode=check_mode,
+            name="new",
+            account="nope",
+            state="absent",
+            quota=quota,
+        )
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account("nope", "new")
+        assert array.writes == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_size_above_the_maximum_is_decided_before_the_array_is_asked(

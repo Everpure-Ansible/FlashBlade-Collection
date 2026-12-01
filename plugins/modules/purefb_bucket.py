@@ -96,6 +96,7 @@ options:
         includes a number without a unit (C(10)), a unit of two letters
         (C(10GB)), a decimal number (C(1.5G)) and a blank anywhere in the
         value (C(10 G)).
+      - With I(state=absent) the quota is not used and is not checked.
       - If not provided when the bucket is created, the default bucket quota
         of the object store account is used.
     type: str
@@ -478,9 +479,12 @@ def _check_quota(module):
     of an existing bucket, but refused before the array is asked, so check
     mode and a real run agree. The text is shown in quotes, so that a blank
     in it can be seen.
+
+    Only state present uses the quota. With state absent it plays no part,
+    so it is not read and cannot fail the removal of a bucket.
     """
     quota = module.params["quota"]
-    if not quota or quota == "0":
+    if module.params["state"] != "present" or not quota or quota == "0":
         return
     if not (quota[:-1].isdecimal() and quota[-1].upper() in QUOTA_UNITS):
         module.fail_json(
@@ -1206,8 +1210,8 @@ def main():
             "per bucket."
         )
 
-    # Decided from the names and the quota text alone, before the array is
-    # asked or changed
+    # Decided from the names and, for state present, the quota text alone,
+    # before the array is asked or changed
     _check_one_name(module)
     _check_same_realm(module)
     _check_quota(module)

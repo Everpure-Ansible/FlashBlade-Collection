@@ -93,6 +93,7 @@ DATE_2031 = 1924992000000
 
 # The messages of Purity//FB 4.8.8
 NO_BUCKET = "Bucket does not exist."
+NO_MATCH = "Bucket was not found."
 NO_RULE = "Lifecycle rule does not exist."
 NO_SUCH_BUCKET = (
     "The specified bucket does not exist. (Service: Amazon S3; Status Code: 404; "
@@ -159,7 +160,8 @@ class _Array:
 
     It answers the bucket and lifecycle rule requests the way Purity//FB 4.8.8
     does: a bucket name is a pattern and is matched whatever its letter case,
-    a comma separates names, a blank around a bucket name is dropped and a
+    a name without a bucket is answered with "does not exist" and a pattern
+    without one with "was not found", a comma separates names, a blank around a bucket name is dropped and a
     blank name is refused, a rule name is matched exactly, a rule is changed
     only under the stored spelling of its bucket name, the rules of a
     destroyed bucket are hidden, a zero for the previous versions is refused
@@ -255,7 +257,7 @@ class _Array:
                 if fnmatch(stored.lower(), wanted.strip().lower())
             ]
             if not matches:
-                return _response(400, error=NO_BUCKET)
+                return _response(400, error=NO_MATCH if "*" in wanted else NO_BUCKET)
             found.extend(matches)
         return _response(items=found)
 
@@ -376,6 +378,22 @@ def _changed(module):
     return module.exit_json.call_args[1]["changed"]
 
 
+def _unchanged_message(module):
+    """The message of a task that ended unchanged, None when it gave none"""
+    assert not module.fail_json.called, module.fail_json.call_args
+    result = module.exit_json.call_args[1]
+    assert result["changed"] is False
+    assert sorted(result) in (["changed"], ["changed", "msg"])
+    return result.get("msg")
+
+
+def _pattern_failure(bucket):
+    return (
+        "Specified bucket {0} does not exist: the array read the name as a "
+        "pattern. Give the name of one bucket.".format(bucket)
+    )
+
+
 def _failure(module):
     assert module.fail_json.called, "the task did not fail"
     return module.fail_json.call_args[1]["msg"]
@@ -452,22 +470,32 @@ class TestGetBucket:
         assert bucket is None
         module.fail_json.assert_not_called()
 
+    def _refused(self, array, **params):
+        module = _module(**params)
+        with _helpers(), pytest.raises(SystemExit):
+            lifecycle._get_bucket(module, array.blade, "2.30")
+        return module.fail_json.call_args[1]["msg"]
+
     def test_pattern_is_not_a_bucket(self):
         """The array answers a pattern with the buckets it matches"""
         array = _Array(buckets=("bkt", "bkt2"))
-        module, bucket = self._get(array, bucket="bk*")
-        assert bucket is None
+        assert self._refused(array, bucket="bk*") == _pattern_failure("bk*")
 
     def test_pattern_that_matches_one_bucket_is_not_that_bucket(self):
         array = _Array(buckets=("bkt", "realm1::other"))
-        module, bucket = self._get(array, bucket="bk*")
-        assert bucket is None
+        assert self._refused(array, bucket="bk*") == _pattern_failure("bk*")
 
-    def test_empty_answer_is_none(self):
+    def test_pattern_without_a_match_is_not_a_missing_bucket(self):
+        array = _Array(buckets=("bkt",))
+        assert self._refused(array, bucket="zz*") == (
+            "Failed to read bucket zz*. Error: Bucket was not found."
+        )
+
+    def test_empty_answer_is_not_a_missing_bucket(self):
+        """Only the words of the array make a bucket a missing one"""
         array = _Array()
         array.blade.get_buckets = Mock(return_value=_response(200, items=[]))
-        module, bucket = self._get(array)
-        assert bucket is None
+        assert self._refused(array) == _pattern_failure("bkt")
 
     def test_refused_read_is_reported(self):
         array = _Array()
@@ -989,7 +1017,26 @@ class TestNames:
             bucket=bucket,
             keep_previous_for="30d",
         )
-        assert _failure(module) == "Specified bucket {0} does not exist".format(bucket)
+        assert _failure(module) == _pattern_failure(bucket)
+        array.blade.get_lifecycle_rules.assert_not_called()
+        assert array.writes() == 0
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("bucket", ["zz*", "realm1::zz*", "*::zz"])
+    def test_pattern_without_a_match_is_refused(self, bucket, state, check_mode):
+        """The array does not answer it with the words of a missing bucket"""
+        array = self._array()
+        module = _run(
+            array,
+            check_mode=check_mode,
+            state=state,
+            bucket=bucket,
+            keep_previous_for="30d",
+        )
+        assert _failure(module) == (
+            "Failed to read bucket {0}. Error: Bucket was not found.".format(bucket)
+        )
         array.blade.get_lifecycle_rules.assert_not_called()
         assert array.writes() == 0
 
@@ -1093,10 +1140,13 @@ class TestBucket:
     """The bucket has to exist, and to be live for a new or changed rule"""
 
     @pytest.mark.parametrize("bucket", ["nope", "realm1::bkt", "zznorealm::bkt"])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_missing_bucket(self, state, bucket):
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_bucket(self, check_mode, bucket):
+        """A rule cannot be created or changed without its bucket"""
         array = _Array(buckets=("bkt",))
-        module = _run(array, state=state, bucket=bucket, keep_previous_for="2d")
+        module = _run(
+            array, check_mode=check_mode, bucket=bucket, keep_previous_for="2d"
+        )
         assert _failure(module) == "Specified bucket {0} does not exist".format(bucket)
         assert array.writes() == 0
 
@@ -1157,7 +1207,7 @@ class TestBucket:
             rules={"bkt2/rule1": {"keep_previous_version_for": 2 * DAY}},
         )
         module = _run(array, bucket="bkt2", state="absent")
-        assert _changed(module) is False
+        assert _unchanged_message(module) is None
         assert array.writes() == 0
 
     def test_live_bucket_of_a_realm_with_a_destroyed_namesake(self):
@@ -1165,6 +1215,130 @@ class TestBucket:
         module = _run(array, bucket="realm1::bkt", keep_previous_for="2d")
         assert _changed(module) is True
         assert sorted(array.rules) == ["realm1::bkt/rule1"]
+
+
+class TestAbsentWithoutBucket:
+    """state=absent changes nothing when the array says the bucket does not exist"""
+
+    @staticmethod
+    def _array():
+        return _Array(
+            buckets=("bkt", "realm1::bkt", "realm1::only"),
+            rules={
+                "bkt/rule1": {"keep_previous_version_for": 9 * DAY},
+                "realm1::bkt/rule1": {"keep_previous_version_for": 2 * DAY},
+                "realm1::only/rule1": {"keep_previous_version_for": 4 * DAY},
+            },
+        )
+
+    @staticmethod
+    def _message(bucket, name="rule1"):
+        return "Bucket {0} does not exist, so it has no lifecycle rule {1}.".format(
+            bucket, name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "bucket",
+        ["nope", "NOPE", "realm1::nope", "zznorealm::bkt", "realm2::bkt", "only"],
+    )
+    def test_missing_bucket_is_no_change(self, bucket, check_mode):
+        """At array level, in a realm, in a realm that does not exist, and a
+        bare name that only a realm has
+        """
+        array = self._array()
+        module = _run(array, check_mode=check_mode, state="absent", bucket=bucket)
+        assert _unchanged_message(module) == self._message(bucket)
+        array.blade.get_buckets.assert_called_once_with(names=[bucket])
+        array.blade.get_lifecycle_rules.assert_not_called()
+        assert array.writes() == 0
+        assert len(array.rules) == 3
+
+    def test_message_names_the_rule(self):
+        array = self._array()
+        module = _run(array, state="absent", bucket="realm1::nope", name="rule9")
+        assert _unchanged_message(module) == self._message("realm1::nope", "rule9")
+
+    def test_other_options_do_not_matter(self):
+        array = self._array()
+        module = _run(
+            array,
+            state="absent",
+            bucket="nope",
+            keep_previous_for="2d",
+            keep_current_until="2031-01-01",
+            prefix="logs/",
+            enabled=False,
+        )
+        assert _unchanged_message(module) == self._message("nope")
+        module.warn.assert_not_called()
+
+    def test_teardown_run_twice(self):
+        """The rule is deleted, the bucket goes, and the same task runs again"""
+        array = self._array()
+        params = {"bucket": "realm1::bkt", "state": "absent"}
+        module = _run(array, **params)
+        assert _changed(module) is True
+        assert "msg" not in module.exit_json.call_args[1]
+        del array.buckets["realm1::bkt"]
+        for check_mode in (True, False):
+            module = _run(array, check_mode=check_mode, **params)
+            assert _unchanged_message(module) == self._message("realm1::bkt")
+        assert array.writes() == 1
+        assert sorted(array.rules) == ["bkt/rule1", "realm1::only/rule1"]
+
+    def test_context_is_passed(self):
+        array = self._array()
+        module = _run(array, state="absent", bucket="nope", context="array2")
+        assert _unchanged_message(module) == self._message("nope")
+        array.blade.get_buckets.assert_called_once_with(
+            names=["nope"], context_names=["array2"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_still_fails(self, check_mode):
+        array = self._array()
+        module = _run(
+            array, check_mode=check_mode, bucket="realm1::nope", keep_current_for="7d"
+        )
+        assert _failure(module) == "Specified bucket realm1::nope does not exist"
+        assert array.writes() == 0
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("error", [REFUSED, NO_MATCH, NO_NAME, "Internal error."])
+    def test_any_other_answer_still_fails(self, error, check_mode):
+        """Only the words of a missing bucket make the task end unchanged"""
+        array = self._array()
+        array.refuse["get_buckets"] = error
+        module = _run(array, check_mode=check_mode, state="absent", bucket="nope")
+        assert _failure(module) == "Failed to read bucket nope. Error: " + error
+        array.blade.get_lifecycle_rules.assert_not_called()
+        assert array.writes() == 0
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_pattern_that_matches_buckets_still_fails(self, check_mode):
+        array = self._array()
+        module = _run(array, check_mode=check_mode, state="absent", bucket="realm1::*")
+        assert _failure(module) == _pattern_failure("realm1::*")
+        assert array.writes() == 0
+        assert len(array.rules) == 3
+
+    def test_missing_rule_of_a_bucket_gives_no_message(self):
+        array = self._array()
+        module = _run(array, state="absent", bucket="realm1::bkt", name="rule9")
+        assert _unchanged_message(module) is None
+        assert array.writes() == 0
+
+    def test_namesakes_of_a_missing_bucket_keep_their_rules(self):
+        array = self._array()
+        module = _run(array, state="absent", bucket="realm2::bkt")
+        assert _unchanged_message(module) == self._message("realm2::bkt")
+        assert sorted(array.rules) == [
+            "bkt/rule1",
+            "realm1::bkt/rule1",
+            "realm1::only/rule1",
+        ]
+        array.blade.delete_lifecycle_rules.assert_not_called()
 
 
 class TestOptions:

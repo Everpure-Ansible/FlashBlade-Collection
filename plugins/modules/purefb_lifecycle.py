@@ -27,6 +27,10 @@ options:
   state:
     description:
     - Create or delete lifecycle rule
+    - C(absent) reports no change, with a message, when the array says that
+      the bucket does not exist, which is also its answer when the account
+      or the realm of the bucket does not exist. Any other failure to read
+      the bucket fails the task.
     default: present
     type: str
     choices: [ absent, present ]
@@ -204,11 +208,13 @@ def _duration(module, option):
 
 
 def _get_bucket(module, blade, api_version):
-    """Return the bucket named by the task, or None when it does not exist.
+    """Return the bucket named by the task, or None when the array says that
+    it does not exist.
 
     The array reads a name as a pattern and answers with every bucket that
     matches, whatever the letter case of the name. Only the bucket that has
-    the name asked for is taken, never one that matches it some other way.
+    the name asked for is taken, never one that matches it some other way:
+    an answer without that bucket fails the task.
     """
     name = module.params["bucket"]
     res = blade.get_buckets(names=[name], **_context_kwargs(module, api_version))
@@ -222,7 +228,10 @@ def _get_bucket(module, blade, api_version):
     for bucket in list(res.items):
         if str(bucket.name).strip().lower() == name.strip().lower():
             return bucket
-    return None
+    module.fail_json(
+        msg="Specified bucket {0} does not exist: the array read the name as a "
+        "pattern. Give the name of one bucket.".format(name)
+    )
 
 
 def _get_rule(module, blade, api_version):
@@ -535,6 +544,13 @@ def main():
 
     bucket = _get_bucket(module, blade, api_version)
     if not bucket:
+        if state == "absent":
+            # A bucket that does not exist has no rule left to delete
+            module.exit_json(
+                changed=False,
+                msg="Bucket {0} does not exist, so it has no lifecycle rule "
+                "{1}.".format(module.params["bucket"], module.params["name"]),
+            )
         module.fail_json(
             msg="Specified bucket {0} does not exist".format(module.params["bucket"])
         )

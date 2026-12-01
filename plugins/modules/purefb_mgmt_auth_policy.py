@@ -112,6 +112,9 @@ options:
         - An admin is named without a realm prefix, whatever the scope of
           its management access policies. Admins are array-level objects,
           so a realm-qualified name (C(realm::name)) matches no admin.
+        - Member names are compared without regard to letter case, as the
+          array does, so a member written in another letter case than the
+          array stores is the same member.
         type: str
         required: true
       type:
@@ -265,6 +268,15 @@ def _validate_methods(module):
             module.fail_json(msg="Duplicate method in {0}".format(param))
 
 
+def _member_key(member_type, member_name):
+    """Key a member is compared by.
+
+    The array matches member names without regard to letter case and
+    returns the stored spelling, so the spelling of the task is no drift.
+    """
+    return (member_type, member_name.lower())
+
+
 def _validate_members(module):
     members = module.params["members"]
     if not members:
@@ -272,7 +284,7 @@ def _validate_members(module):
     seen = set()
     arrays = 0
     for member in members:
-        key = (member["type"], member["name"])
+        key = _member_key(member["type"], member["name"])
         if key in seen:
             module.fail_json(
                 msg="Duplicate member (name={0}, type={1}) in members".format(
@@ -430,7 +442,9 @@ def _validate_members_exist(module, blade, members, ctx_kwargs):
                         "Member array {0} could not be verified. " "Error: {1}"
                     ).format(member_name, get_error_message(res))
                 )
-            if not any(array.name == member_name for array in res.items):
+            if not any(
+                array.name.lower() == member_name.lower() for array in res.items
+            ):
                 module.fail_json(
                     msg="Member array {0} does not exist.".format(member_name)
                 )
@@ -446,7 +460,7 @@ def _find_member_conflicts(module, blade, members, ctx_kwargs):
         other = _get_member_current_policy(
             module, blade, member_type, member_name, ctx_kwargs
         )
-        if other and other != module.params["name"]:
+        if other and other.lower() != module.params["name"].lower():
             conflicts.append((member_type, member_name, other))
     return conflicts
 
@@ -476,15 +490,24 @@ def reconcile_members(module, blade, ctx_kwargs):
     if desired_list is None:
         return False
 
-    desired = set((member["type"], member["name"]) for member in desired_list)
-    current = _get_members(module, blade, ctx_kwargs)
+    # Compared by _member_key: a member is attached under the spelling of
+    # the task and detached under the spelling the array stores.
+    desired = dict(
+        (_member_key(member["type"], member["name"]), (member["type"], member["name"]))
+        for member in desired_list
+    )
+    current = dict(
+        (_member_key(*member), member)
+        for member in _get_members(module, blade, ctx_kwargs)
+    )
 
-    to_add = desired - current
+    to_add = set(member for key, member in desired.items() if key not in current)
     to_remove = set(
         member
-        for member in current - desired
+        for key, member in current.items()
+        if key not in desired
         # Never detach exempt users, even if the array reports them.
-        if not (member[0] == "admin" and member[1].lower() in PROTECTED_ADMINS)
+        and not (member[0] == "admin" and member[1].lower() in PROTECTED_ADMINS)
     )
 
     # Existence and conflict checks run in check mode too so that check

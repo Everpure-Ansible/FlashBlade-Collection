@@ -237,6 +237,32 @@ def _members_exist(mock_blade, arrays=("fb1",)):
     mock_blade.get_arrays.return_value = _ok_response(items)
 
 
+def _stored_members(attached, elsewhere=None, policy="ssh-mfa"):
+    """Members GET of an array: names are matched without regard to letter
+    case and every answer carries the stored spelling.
+
+    attached lists (resource_type, stored name) of the policy asked for;
+    elsewhere maps (resource_type, stored name) to another policy.
+    """
+    elsewhere = elsewhere or {}
+
+    def _side_effect(**kwargs):
+        if "policy_names" in kwargs:
+            return _ok_response(
+                [_member_item(policy, rtype, name) for rtype, name in attached]
+            )
+        asked = (kwargs["member_types"][0], kwargs["member_names"][0].lower())
+        for rtype, name in attached:
+            if (rtype, name.lower()) == asked:
+                return _ok_response([_member_item(policy, rtype, name)])
+        for (rtype, name), other in elsewhere.items():
+            if (rtype, name.lower()) == asked:
+                return _ok_response([_member_item(other, rtype, name)])
+        return _ok_response([])
+
+    return _side_effect
+
+
 class TestPurefbMgmtAuthPolicy:
     """Test cases for purefb_mgmt_auth_policy module"""
 
@@ -1372,5 +1398,283 @@ class TestPurefbMgmtAuthPolicy:
         )
         assert reconcile_members(module, blade, {}) is False
         blade.get_admins.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    # ==== letter case: members are compared the way the array matches them ====
+
+    def test_documentation_says_member_names_ignore_letter_case(self):
+        """The member name says how names are compared"""
+        doc = yaml.safe_load(DOCUMENTATION)
+        member = doc["options"]["members"]["suboptions"]["name"]
+        text = " ".join(member["description"])
+        assert "without regard to letter case" in text
+
+    @pytest.mark.parametrize(
+        "mtype, first, second",
+        [
+            ("admin", "alice", "Alice"),
+            ("admin", "ALICE", "alice"),
+            ("array", "fb1", "FB1"),
+        ],
+    )
+    def test_validate_members_rejects_two_spellings_of_one_member(
+        self, mtype, first, second
+    ):
+        """One member written twice in different letter case is a duplicate"""
+        module = _mock_module(
+            members=[
+                {"name": first, "type": mtype},
+                {"name": second, "type": mtype},
+            ]
+        )
+        with pytest.raises(SystemExit):
+            _validate_members(module)
+        module.fail_json.assert_called_once_with(
+            msg="Duplicate member (name={0}, type={1}) in members".format(second, mtype)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_two_spellings_of_one_member_fail_before_the_array_is_contacted(
+        self, check_mode
+    ):
+        """The duplicate is decided from the names alone, so check mode and
+        the real run fail alike and the array is never asked"""
+        module = _mock_module(
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": "ALICE", "type": "admin"},
+            ]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        _run_main(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Duplicate member (name=ALICE, type=admin) in members"
+        )
+        module.exit_json.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "mtype, rtype, task_name, stored",
+        [
+            ("admin", "admins", "Alice", "alice"),
+            ("admin", "admins", "ALICE", "alice"),
+            ("array", "arrays", "FB1", "fb1"),
+        ],
+    )
+    def test_attached_member_in_another_letter_case_is_unchanged(
+        self, mtype, rtype, task_name, stored, check_mode
+    ):
+        """The array answers with the stored spelling of a member. The same
+        member written in another letter case is neither detached nor
+        attached again, and no lookup is made for it"""
+        module = _mock_module(members=[{"name": task_name, "type": mtype}])
+        module.check_mode = check_mode
+        blade = Mock()
+        members_get = blade.get_management_authentication_policies_members
+        members_get.side_effect = _stored_members([(rtype, stored)])
+        assert reconcile_members(module, blade, {}) is False
+        members_get.assert_called_once_with(policy_names=["ssh-mfa"])
+        blade.get_admins.assert_not_called()
+        blade.get_arrays.assert_not_called()
+        module.fail_json.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rerun_with_members_in_another_letter_case_changes_nothing(
+        self, check_mode
+    ):
+        """A whole run on an existing policy whose members are written in
+        another letter case reports no change and writes nothing"""
+        module = _mock_module(
+            members=[
+                {"name": "Alice", "type": "admin"},
+                {"name": "FB1", "type": "array"},
+            ]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies.return_value = _ok_response(
+            [_mock_policy(allowed=["password"])]
+        )
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice"), ("arrays", "fb1")])
+        )
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_surplus_member_is_detached_under_its_stored_spelling(self, check_mode):
+        """Only the member the task does not list is detached, under the
+        name the array stores. The listed member, written in another letter
+        case, stays attached"""
+        module = _mock_module(members=[{"name": "ALICE", "type": "admin"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice"), ("admins", "bob")])
+        )
+        delete = blade.delete_management_authentication_policies_members
+        delete.return_value = _ok_response()
+        assert reconcile_members(module, blade, {}) is True
+        blade.get_admins.assert_not_called()
+        module.fail_json.assert_not_called()
+        blade.post_management_authentication_policies_members.assert_not_called()
+        if check_mode:
+            delete.assert_not_called()
+        else:
+            delete.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["bob"],
+                member_types=["admins"],
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_the_missing_member_is_attached(self, check_mode):
+        """With one listed member attached under another letter case, only
+        the missing member is looked up and attached, under the spelling of
+        the task"""
+        module = _mock_module(
+            members=[
+                {"name": "ALICE", "type": "admin"},
+                {"name": "Carol", "type": "admin"},
+            ]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        _members_exist(blade)
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice")])
+        )
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _ok_response()
+        assert reconcile_members(module, blade, {}) is True
+        blade.get_admins.assert_called_once_with(names=["Carol"])
+        module.fail_json.assert_not_called()
+        blade.delete_management_authentication_policies_members.assert_not_called()
+        if check_mode:
+            post.assert_not_called()
+        else:
+            post.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["Carol"],
+                member_types=["admins"],
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_member_in_another_letter_case_exists(self, check_mode):
+        """The name of the array is matched without regard to letter case
+        when the module verifies that the member exists"""
+        module = _mock_module(members=[{"name": "FB1", "type": "array"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        _members_exist(blade, arrays=("fb1",))
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _ok_response()
+        assert reconcile_members(module, blade, {}) is True
+        module.fail_json.assert_not_called()
+        blade.delete_management_authentication_policies_members.assert_not_called()
+        if check_mode:
+            post.assert_not_called()
+        else:
+            post.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["FB1"],
+                member_types=["arrays"],
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_member_in_another_letter_case_reports_its_conflict(self, check_mode):
+        """An array named in another letter case that is attached to another
+        policy is refused with the name of that policy, before any write"""
+        module = _mock_module(members=[{"name": "FB1", "type": "array"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        _members_exist(blade, arrays=("fb1",))
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([], {("arrays", "fb1"): "default-authentication-policy"})
+        )
+        with pytest.raises(SystemExit):
+            reconcile_members(module, blade, {})
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "array FB1 (attached to default-authentication-policy)" in msg
+        assert "replace_existing=true" in msg
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    def test_policy_named_in_another_letter_case_is_not_a_conflict(self):
+        """The member lookup answers with the stored name of the policy. The
+        policy of the task written in another letter case is not another
+        policy, so the member is not reported as a conflict"""
+        module = _mock_module(
+            name="SSH-MFA", members=[{"name": "alice", "type": "admin"}]
+        )
+        module.check_mode = True
+        blade = Mock()
+        _members_exist(blade)
+        blade.get_management_authentication_policies_members.side_effect = (
+            _members_side_effect([], {"alice": "ssh-mfa"})
+        )
+        assert reconcile_members(module, blade, {}) is True
+        module.fail_json.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_qualified_member_in_another_letter_case_matches_no_admin(
+        self, check_mode
+    ):
+        """Letter case aside, a realm-qualified name is still not the name
+        of the attached admin: it is looked up as given, the array knows no
+        such admin and the task fails before any write"""
+        name = REALM_ADMIN.upper()
+        module = _mock_module(members=[{"name": name, "type": "admin"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice")])
+        )
+        blade.get_admins.return_value = _refused(NO_ADMIN)
+        with patch(MOD + ".get_error_message", side_effect=_first_message):
+            with pytest.raises(SystemExit):
+                reconcile_members(module, blade, {})
+        blade.get_admins.assert_called_once_with(names=[name])
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Member admin {0} does not exist or could not be verified. "
+                "Error: {1}"
+            ).format(name, NO_ADMIN)
+        )
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_member_in_its_stored_spelling_is_unchanged(self, check_mode):
+        """Array-level regression: members written as the array stores them
+        are left alone"""
+        module = _mock_module(
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": "fb1", "type": "array"},
+            ]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice"), ("arrays", "fb1")])
+        )
+        assert reconcile_members(module, blade, {}) is False
+        blade.get_admins.assert_not_called()
+        blade.get_arrays.assert_not_called()
         for write in WRITES:
             getattr(blade, write).assert_not_called()

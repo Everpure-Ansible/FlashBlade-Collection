@@ -38,6 +38,9 @@ options:
     - A realm-scoped administrator must use the realm-qualified name; a
       bare name is not placed in, or resolved to, the administrator's
       realm.
+    - A policy cannot be created in a realm that does not exist, has been
+      destroyed or is not shown to the user of the task. Such a task
+      fails, in check mode too.
     - This is the name of one policy. The array reads C(*) in a name as a
       pattern and a comma as a separator of names, so a name that holds
       either is refused.
@@ -348,10 +351,17 @@ def _check_reference_scope(module):
 def _check_realm(module, blade, api_version):
     """Fail when a new policy is named into a realm that cannot take it.
 
-    The array refuses to create a policy in a realm that does not exist or
-    has been destroyed, which check mode cannot foresee, so the realm is
-    read before a change is reported. Only a definite answer fails the
-    task; anything else is left to the create request.
+    The array refuses to create a policy in a realm that does not exist, has
+    been destroyed or is not shown to the caller, which check mode cannot
+    foresee, so the realm is read before a change is reported. Only a
+    definite answer fails the task; anything else is left to the create
+    request.
+
+    A realm the caller is not shown is read as an empty list. The caller is
+    not shown a certificate of that realm either, and a policy can only name
+    a certificate of its own realm, so no policy can be created there. Such
+    a realm is reported as one that does not exist, in check mode and in a
+    real run.
 
     The array finds a realm without regard to letter case, but it compares
     the realm of a certificate with the realm prefix as it is written in the
@@ -366,15 +376,17 @@ def _check_realm(module, blade, api_version):
     if res.status_code == 200:
         items = list(res.items)
         if not items:
-            return
-        if getattr(items[0], "destroyed", False) is not True:
+            # a realm outside the scope of the caller is listed as nothing
+            reason = "Realm does not exist."
+        elif getattr(items[0], "destroyed", False) is True:
+            reason = "Realm has been destroyed."
+        else:
             stored = getattr(items[0], "name", None)
             if isinstance(stored, str) and _same_name(stored, realm):
                 module.params["name"] = "{0}::{1}".format(
                     stored, name.rpartition("::")[2]
                 )
             return
-        reason = "Realm has been destroyed."
     else:
         reason = get_error_message(res)
         if "does not exist" not in str(reason).lower():

@@ -46,6 +46,9 @@ options:
       - The task fails, and nothing is changed, when I(name) and I(account)
         are not in the same realm or when the bucket exists and belongs to
         another account.
+      - An account that does not exist fails the task, except with
+        I(state=absent). An account that does not exist has no bucket, so
+        the task then reports no change and says so in its message.
     required: true
     type: str
   versioning:
@@ -85,6 +88,9 @@ options:
       - User byte quota in B, K, M, G, T or P units.
       - Range must be between 1 byte and 9.22 exabytes.
       - Setting to 0 will allow the bucket size to be unlimited.
+      - The value is C(0) or a whole number followed by one of the units,
+        for example C(10G). Anything else, such as a number without a unit,
+        fails the task before the array is contacted.
       - If not provided when the bucket is created, the default bucket quota
         of the object store account is used.
     type: str
@@ -301,6 +307,8 @@ QUOTA_VERSION = "2.8"
 MODE_VERSION = "2.12"
 WORM_VERSION = "2.13"
 CONTEXT_API_VERSION = "2.17"
+MAX_QUOTA = 9223372036854775807
+QUOTA_UNITS = ("B", "K", "M", "G", "T", "P")
 
 
 def _context_kwargs(module, api_version):
@@ -452,6 +460,28 @@ def _check_same_realm(module):
         msg="Bucket {0} cannot belong to Object Store Account {1}: a bucket "
         "and its account must be in the same realm. {2}.".format(name, account, hint)
     )
+
+
+def _check_quota(module):
+    """Fail when quota is not a size the module can read.
+
+    A quota is 0, for an unlimited bucket, or a whole number followed by one
+    of the units B, K, M, G, T and P, in either letter case. Any other text,
+    such as a number without a unit, cannot be converted to bytes. It is
+    not taken for 0, which would remove the quota of an existing bucket, but
+    refused before the array is asked, so check mode and a real run agree.
+    """
+    quota = module.params["quota"]
+    if not quota or quota == "0":
+        return
+    if not (quota[:-1].isdecimal() and quota[-1].upper() in QUOTA_UNITS):
+        module.fail_json(
+            msg="Quota {0} is not a size: use a whole number followed by a "
+            "unit (B, K, M, G, T or P), for example 10G, or 0 for an "
+            "unlimited bucket.".format(quota)
+        )
+    if human_to_bytes(quota) > MAX_QUOTA:
+        module.fail_json(msg="Quota must not exceed 9.22 exabytes")
 
 
 def _same_account(stored, asked, realm):
@@ -1168,9 +1198,11 @@ def main():
             "per bucket."
         )
 
-    # Decided from the names alone, before the array is asked or changed
+    # Decided from the names and the quota text alone, before the array is
+    # asked or changed
     _check_one_name(module)
     _check_same_realm(module)
+    _check_quota(module)
 
     state = module.params["state"]
     blade = get_system(module)
@@ -1191,7 +1223,7 @@ def main():
     elif not module.params["mode"]:
         module.params["mode"] = "classic"
     account = get_s3acc(module, blade)
-    if not account:
+    if not account and state == "present":
         module.fail_json(
             msg="Object Store Account {0} does not exist.".format(
                 module.params["account"]
@@ -1200,11 +1232,23 @@ def main():
     bucket = get_bucket(module, blade)
     if bucket:
         _check_account(module, bucket, account)
-    if (
-        module.params["quota"]
-        and human_to_bytes(module.params["quota"]) > 9223372036854775807
-    ):
-        module.fail_json(msg="Quota must not exceed 9.22 exabytes")
+    if not account:
+        # state is absent. An account that does not exist has no bucket, so
+        # there is nothing to remove. A bucket of that name in another
+        # account has just been refused; one that the array still returns
+        # for the missing account is not touched either.
+        if bucket:
+            module.fail_json(
+                msg="Bucket {0} exists, but the array reports that Object "
+                "Store Account {1} does not exist.".format(
+                    module.params["name"], module.params["account"]
+                )
+            )
+        module.exit_json(
+            changed=False,
+            msg="Object Store Account {0} does not exist, so it has no "
+            "bucket {1}.".format(module.params["account"], module.params["name"]),
+        )
     if module.params["eradicate"] and state == "present":
         module.warn("Eradicate flag ignored without state=absent")
 

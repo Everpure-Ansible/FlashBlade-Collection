@@ -78,6 +78,7 @@ from plugins.modules.purefb_bucket import (
     main,
     _check_account,
     _check_one_name,
+    _check_quota,
     _check_same_realm,
     _get_one,
     _realm_of,
@@ -1771,17 +1772,31 @@ class TestArguments:
         assert "read-only on a bucket" in _failure(module)
         assert array.client.mock_calls == []
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_missing_account(self, state):
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name,account",
+        [
+            ("foo", "nope"),
+            ("new", "nope"),
+            ("tenant1::foo", "tenant1::nope"),
+            ("tenant2::new", "tenant2::nope"),
+        ],
+    )
+    def test_missing_account(self, name, account, check_mode):
         array = _twins()
-        module = _module(account="nope", state=state)
+        module = _module(check_mode=check_mode, name=name, account=account)
         _run(module, array)
-        assert _failure(module) == "Object Store Account nope does not exist."
+        assert _failure(module) == (
+            "Object Store Account {0} does not exist.".format(account)
+        )
+        # nothing can be created in it, so the bucket is not even read
+        assert array.client.get_buckets.call_count == 0
         assert array.writes == []
 
-    def test_quota_above_the_maximum(self):
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_quota_above_the_maximum(self, state):
         array = _twins()
-        module = _module(quota="9000P")
+        module = _module(quota="9000P", state=state)
         _run(module, array)
         assert _failure(module) == "Quota must not exceed 9.22 exabytes"
         assert array.writes == []
@@ -1794,3 +1809,283 @@ class TestArguments:
         module.warn.assert_called_once_with(
             "Eradicate flag ignored without state=absent"
         )
+
+
+# text that is neither 0 nor a whole number followed by one unit
+NOT_A_SIZE = [
+    "10",
+    "00",
+    "1.5G",
+    "10GB",
+    "10 G",
+    " 10G",
+    "10G ",
+    "G",
+    "ten",
+    "-1G",
+    "+1G",
+    "0.0",
+    "10X",
+]
+
+
+def _not_a_size(quota):
+    return (
+        "Quota {0} is not a size: use a whole number followed by a unit (B, K, "
+        "M, G, T or P), for example 10G, or 0 for an unlimited bucket.".format(quota)
+    )
+
+
+class TestQuotaText:
+    """A quota that is not a size is refused instead of being read as 0"""
+
+    @pytest.mark.parametrize(
+        "quota", [None, "", "0", "1B", "10G", "10g", "500k", "3M", "2T", "8191P"]
+    )
+    def test_size_is_accepted(self, quota):
+        module = _module(quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=_human_to_bytes):
+            _check_quota(module)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("quota", NOT_A_SIZE)
+    def test_text_that_is_not_a_size_is_refused(self, quota):
+        module = _module(quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=_human_to_bytes):
+            with pytest.raises(SystemExit):
+                _check_quota(module)
+        assert module.fail_json.call_args[1]["msg"] == _not_a_size(quota)
+
+    @pytest.mark.parametrize("quota", ["8192P", "9000P", "9223372036854775808B"])
+    def test_size_above_the_maximum_is_refused(self, quota):
+        module = _module(quota=quota)
+        with patch(MOD + ".human_to_bytes", side_effect=_human_to_bytes):
+            with pytest.raises(SystemExit):
+                _check_quota(module)
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Quota must not exceed 9.22 exabytes"
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("hard_limit", [None, True])
+    @pytest.mark.parametrize(
+        "name,account,limit",
+        [("foo", "bar", 2 * GIB), ("tenant1::foo", "tenant1::bar", GIB)],
+    )
+    @pytest.mark.parametrize("quota", NOT_A_SIZE)
+    def test_quota_of_an_existing_bucket_is_kept(
+        self, quota, name, account, limit, hard_limit, check_mode
+    ):
+        array = _twins()
+        array.bucket(name).hard_limit_enabled = True
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            quota=quota,
+            hard_limit=hard_limit,
+        )
+        _run(module, array)
+        assert _failure(module) == _not_a_size(quota)
+        # decided from the text: the array is not even asked
+        assert array.client.mock_calls == []
+        assert array.bucket(name).quota_limit == limit
+        assert array.bucket(name).hard_limit_enabled is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name,account", [("new", "bar"), ("tenant1::new", "tenant1::bar")]
+    )
+    @pytest.mark.parametrize("quota", ["10", "10GB", "1.5G"])
+    def test_bucket_is_not_created(self, quota, name, account, check_mode):
+        array = _twins()
+        module = _module(check_mode=check_mode, name=name, account=account, quota=quota)
+        _run(module, array)
+        assert _failure(module) == _not_a_size(quota)
+        assert array.client.mock_calls == []
+        assert name not in array.buckets
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state,eradicate,destroyed", ADDRESSED)
+    def test_text_is_refused_in_every_state(
+        self, state, eradicate, destroyed, check_mode
+    ):
+        array = _twins()
+        array.bucket("foo").destroyed = destroyed
+        module = _module(
+            check_mode=check_mode, state=state, eradicate=eradicate, quota="10"
+        )
+        _run(module, array)
+        assert _failure(module) == _not_a_size("10")
+        assert array.client.mock_calls == []
+        assert array.bucket("foo").destroyed is destroyed
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_size_above_the_maximum_is_decided_before_the_array_is_asked(
+        self, check_mode
+    ):
+        array = _twins()
+        module = _module(check_mode=check_mode, account="nope", quota="9000P")
+        _run(module, array)
+        assert _failure(module) == "Quota must not exceed 9.22 exabytes"
+        assert array.client.mock_calls == []
+
+    @pytest.mark.parametrize("quota,limit", [("3g", 3 * GIB), ("1024m", GIB)])
+    def test_unit_in_lower_case_is_a_size(self, quota, limit):
+        array = _twins()
+        module = _module(quota=quota)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.bucket("foo").quota_limit == limit
+        again = _module(quota=quota)
+        _run(again, array)
+        assert _changed(again) is False
+
+    @pytest.mark.parametrize("quota", [None, ""])
+    def test_no_quota_asks_for_nothing(self, quota):
+        array = _twins()
+        module = _module(quota=quota)
+        _run(module, array)
+        assert _changed(module) is False
+        assert array.bucket("foo").quota_limit == 2 * GIB
+
+
+def _no_account(account, name):
+    return "Object Store Account {0} does not exist, so it has no bucket {1}.".format(
+        account, name
+    )
+
+
+class TestAbsentWithoutAccount:
+    """state absent is not a failure when the account does not exist"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    @pytest.mark.parametrize(
+        "name,account",
+        [
+            ("new", "nope"),
+            ("tenant1::new", "tenant1::nope"),
+            # a realm that does not exist is answered like a missing account
+            ("tenant2::new", "tenant2::bar"),
+            (" new ", " nope "),
+        ],
+    )
+    def test_missing_account_and_bucket_is_unchanged_with_a_message(
+        self, name, account, eradicate, check_mode
+    ):
+        array = _twins()
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state="absent",
+            eradicate=eradicate,
+        )
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account(account, name)
+        assert array.writes == []
+        assert array.client.get_object_store_accounts.call_count == 1
+        assert array.client.get_buckets.call_count == 1
+
+    @pytest.mark.parametrize(
+        "name,account", [("foo", "bar"), ("tenant1::foo", "tenant1::bar")]
+    )
+    def test_second_run_after_the_account_was_removed(self, name, account):
+        array = _twins()
+        params = dict(name=name, account=account, state="absent", eradicate=True)
+        module = _module(**params)
+        _run(module, array)
+        assert _changed(module) is True
+        assert name not in array.buckets
+        del array.accounts[account]
+        again = _module(**params)
+        _run(again, array)
+        assert _changed(again) is False
+        assert again.exit_json.call_args[1]["msg"] == _no_account(account, name)
+        assert [write[0] for write in array.writes] == ["PATCH", "DELETE"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    @pytest.mark.parametrize("destroyed", [False, True])
+    @pytest.mark.parametrize(
+        "name,account,owner",
+        [("foo", "nope", "bar"), ("tenant1::foo", "tenant1::nope", "tenant1::bar")],
+    )
+    def test_bucket_of_another_account_is_refused_and_left_alone(
+        self, name, account, owner, destroyed, eradicate, check_mode
+    ):
+        array = _twins()
+        array.bucket(name).destroyed = destroyed
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state="absent",
+            eradicate=eradicate,
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            "Bucket {0} belongs to Object Store Account {1}, not {2}.".format(
+                name, owner, account
+            )
+        )
+        assert array.writes == []
+        assert array.bucket(name).destroyed is destroyed
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    @pytest.mark.parametrize("destroyed", [False, True])
+    @pytest.mark.parametrize("reference", ["name", "id", "none"])
+    def test_bucket_the_array_returns_for_a_missing_account_is_left_alone(
+        self, reference, destroyed, eradicate, check_mode
+    ):
+        # the array says that the account does not exist and still returns a
+        # bucket that names it, or that names no account at all
+        bucket = _bucket("foo", _account("bar"), destroyed=destroyed)
+        if reference == "id":
+            bucket.account.name = None
+        elif reference == "none":
+            bucket.account = None
+        array = _Array(buckets=[bucket])
+        module = _module(check_mode=check_mode, state="absent", eradicate=eradicate)
+        _run(module, array)
+        assert _failure(module) == (
+            "Bucket foo exists, but the array reports that Object Store Account "
+            "bar does not exist."
+        )
+        assert array.writes == []
+        assert array.bucket("foo").destroyed is destroyed
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_account_read_is_not_a_missing_account(self, check_mode):
+        array = _twins()
+        array.refuse["get_object_store_accounts"] = NOT_PERMITTED
+        module = _module(check_mode=check_mode, state="absent")
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to get Object Store Account bar. Error: Operation not permitted."
+        )
+        assert array.writes == []
+        assert array.bucket("foo").destroyed is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_bucket_read_is_not_a_missing_bucket(self, check_mode):
+        array = _twins()
+        array.refuse["get_buckets"] = NOT_PERMITTED
+        module = _module(check_mode=check_mode, account="nope", state="absent")
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to get Object Store Bucket foo. Error: Operation not permitted."
+        )
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_missing_bucket_of_an_existing_account_has_no_message(self, check_mode):
+        array = _twins()
+        module = _module(check_mode=check_mode, name="new", state="absent")
+        _run(module, array)
+        assert _changed(module) is False
+        assert "msg" not in module.exit_json.call_args[1]
+        assert array.writes == []

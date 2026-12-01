@@ -11,7 +11,7 @@ import sys
 import multiprocessing
 import ctypes
 import fnmatch
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import yaml
 
@@ -82,6 +82,8 @@ ABSENT = "Remote credentials does not exist."
 NO_MATCH = "Remote credentials was not found."
 ONE_NAME = "Cannot process more than one name at a time."
 NOT_PERMITTED = "Operation not permitted."
+NO_TARGET = "Target does not exist."
+NO_CONNECTION = "Array connection does not exist."
 KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
 SECRET = "fakeRemoteSecretNotReal000000000000000000000"
@@ -161,8 +163,10 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
     creds are (full name, access key ID) pairs. The array keeps a remote
     credential under target/name and matches names without regard to case.
     A read takes a comma for the separator of a list of names and * for a
-    pattern; a write takes one name. With realm_admin the array answers an
-    administrator whose management access is limited to that realm.
+    pattern; a write takes one name. Asked for an array connection or a
+    target by name, the array answers "does not exist" when it has none of
+    that name. With realm_admin the array answers an administrator whose
+    management access is limited to that realm.
     """
     blade = Mock()
     blade.creds = dict((name.lower(), (name, key)) for name, key in creds)
@@ -216,12 +220,35 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
         del blade.creds[names[0].lower()]
         return _valid()
 
-    blade.get_array_connections.side_effect = lambda **kw: _valid(
-        [_connection(*connection) for connection in connections]
-    )
-    blade.get_targets.side_effect = lambda **kw: _valid(
-        [_target(*target) for target in targets]
-    )
+    def get_connections(remote_names=None, **kwargs):
+        found = [
+            connection
+            for connection in blade.connections
+            if remote_names is None or connection[0].lower() == remote_names[0].lower()
+        ]
+        if remote_names and not found:
+            return _error(NO_CONNECTION)
+        if realm_admin:
+            # 200 and no item, also for a connection asked for by its name
+            return _valid()
+        return _valid([_connection(*connection) for connection in found])
+
+    def get_targets(names=None, **kwargs):
+        found = [
+            target
+            for target in blade.targets
+            if (names is None or target[0].lower() == names[0].lower())
+            and (realm_admin is None or realm_admin in SHARED.get(target[0], ()))
+        ]
+        if names and not found:
+            # Also the answer for a target that is not shared with the realm
+            return _error(NO_TARGET)
+        return _valid([_target(*target) for target in found])
+
+    blade.connections = list(connections)
+    blade.targets = list(targets)
+    blade.get_array_connections.side_effect = get_connections
+    blade.get_targets.side_effect = get_targets
     blade.get_fleets.side_effect = lambda **kw: _valid()
     blade.get_object_store_remote_credentials.side_effect = get_creds
     blade.post_object_store_remote_credentials.side_effect = post_creds
@@ -231,14 +258,6 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
         # It is refused the fleet, sees no array connection and only the
         # targets that are shared with its realm.
         blade.get_fleets.side_effect = lambda **kw: _error(NOT_PERMITTED)
-        blade.get_array_connections.side_effect = lambda **kw: _valid()
-        blade.get_targets.side_effect = lambda **kw: _valid(
-            [
-                _target(*target)
-                for target in targets
-                if realm_admin in SHARED.get(target[0], ())
-            ]
-        )
     return blade
 
 
@@ -284,6 +303,18 @@ def _failure(module):
     module.fail_json.assert_called_once()
     module.exit_json.assert_not_called()
     return module.fail_json.call_args[1]["msg"]
+
+
+def _unchanged_message(module):
+    """The message of a task that ended unchanged."""
+    assert _changed(module) is False
+    return module.exit_json.call_args[1].get("msg")
+
+
+def _no_target(target, name="cred1"):
+    return "Target {0} does not exist, so it has no remote credential {1}.".format(
+        target, name
+    )
 
 
 def _no_writes(blade):
@@ -458,11 +489,12 @@ class TestTarget:
         module = _apply(blade, target="target9", check_mode=True)
         assert "Selected target target9 is not connected" in _failure(module)
 
-    def test_unknown_target_for_absent(self):
-        blade = _blade(creds=[("target1/cred1", KEY)])
-        module = _apply(blade, target="target9", state="absent")
-        assert "Selected target target9 is not connected" in _failure(module)
-        _no_writes(blade)
+    def test_unknown_target_is_asked_for_by_name_only_for_absent(self):
+        blade = _blade()
+        _apply(blade, target="target9")
+        _apply(blade, target="target9", check_mode=True)
+        assert blade.get_array_connections.call_args_list == [call(), call()]
+        assert blade.get_targets.call_args_list == [call(), call()]
 
     def test_incompatible_array_connection_is_not_connected(self):
         blade = _blade(connections=[("arrayb", "10.10.10.30", "incompatible")])
@@ -545,6 +577,184 @@ class TestTarget:
         blade = _blade()
         module = _apply(blade, target="realm1::target1", check_mode=True)
         assert "has no realm prefix" in _failure(module)
+
+
+class TestAbsentWithoutTarget:
+    """state=absent for a target the array reports as not existing"""
+
+    def test_unknown_target_is_unchanged_with_a_message(self):
+        blade = _blade(creds=[("target1/cred1", KEY)])
+        module = _apply(blade, target="target9", state="absent")
+        assert _unchanged_message(module) == _no_target("target9")
+        _no_writes(blade)
+        assert _stored(blade) == {"target1/cred1": KEY}
+
+    def test_check_mode_agrees_with_the_real_run(self):
+        blade = _blade()
+        module = _apply(blade, target="target9", state="absent", check_mode=True)
+        assert _unchanged_message(module) == _no_target("target9")
+        _no_writes(blade)
+
+    def test_the_array_is_asked_for_the_target_by_name(self):
+        blade = _blade()
+        _apply(blade, target="target9", state="absent")
+        assert blade.get_array_connections.call_args_list == [
+            call(),
+            call(remote_names=["target9"]),
+        ]
+        assert blade.get_targets.call_args_list == [call(), call(names=["target9"])]
+        blade.get_object_store_remote_credentials.assert_not_called()
+
+    def test_needs_no_keys(self):
+        blade = _blade()
+        module = _apply(
+            blade, target="target9", state="absent", access_key=None, secret=None
+        )
+        assert _unchanged_message(module) == _no_target("target9")
+
+    def test_teardown_can_run_again_after_the_target_is_deleted(self):
+        blade = _blade(creds=[("target1/cred1", KEY)])
+        assert _changed(_apply(blade, state="absent")) is True
+        module = _apply(blade, state="absent")
+        assert _unchanged_message(module) is None
+        blade.targets.remove(("target1", "connecting"))
+        module = _apply(blade, state="absent")
+        assert _unchanged_message(module) == _no_target("target1")
+        blade.delete_object_store_remote_credentials.assert_called_once_with(
+            names=["target1/cred1"]
+        )
+
+    def test_message_names_the_target_as_given(self):
+        blade = _blade()
+        module = _apply(blade, target="Target9", state="absent")
+        assert _unchanged_message(module) == _no_target("Target9")
+
+    def test_unknown_management_address(self):
+        blade = _blade()
+        module = _apply(blade, target="10.10.10.99", state="absent")
+        assert _unchanged_message(module) == _no_target("10.10.10.99")
+
+    def test_credential_in_a_realm(self):
+        blade = _blade(creds=[("target1/realm1::cred1", KEY)])
+        module = _apply(blade, name="realm1::cred1", target="target9", state="absent")
+        assert _unchanged_message(module) == _no_target("target9", "realm1::cred1")
+        assert _stored(blade) == {"target1/realm1::cred1": KEY}
+
+    def test_realm_prefix_on_the_target(self):
+        """The array has no target of that name; the message says why."""
+        blade = _blade(creds=[("target1/realm1::cred1", KEY)])
+        for check_mode in (True, False):
+            module = _apply(
+                blade, target="realm1::target1", state="absent", check_mode=check_mode
+            )
+            assert _unchanged_message(module) == (
+                _no_target("realm1::target1") + " The name of a target has no "
+                "realm prefix: for a remote credential in a realm give name as "
+                "realm::name."
+            )
+        _no_writes(blade)
+        assert _stored(blade) == {"target1/realm1::cred1": KEY}
+
+    def test_present_still_fails(self):
+        blade = _blade()
+        for check_mode in (True, False):
+            module = _apply(blade, target="target9", check_mode=check_mode)
+            assert _failure(module) == (
+                "Selected target target9 is not connected, "
+                "or is not visible to this user."
+            )
+        _no_writes(blade)
+
+    def test_array_connection_that_is_not_connected_still_fails(self):
+        """It exists: its credentials cannot be told to be absent."""
+        blade = _blade(
+            creds=[("arrayb/cred1", KEY)],
+            connections=[("arrayb", "10.10.10.30", "incompatible")],
+        )
+        for target in ("arrayb", "ARRAYB", "10.10.10.30"):
+            for check_mode in (True, False):
+                module = _apply(
+                    blade, target=target, state="absent", check_mode=check_mode
+                )
+                assert _failure(module) == (
+                    "Selected target {0} is not connected, "
+                    "or is not visible to this user.".format(target)
+                )
+        _no_writes(blade)
+        assert _stored(blade) == {"arrayb/cred1": KEY}
+
+    def test_array_connection_that_is_not_connected_is_not_asked_for_again(self):
+        blade = _blade(connections=[("arrayb", "10.10.10.30", "incompatible")])
+        _apply(blade, target="10.10.10.30", state="absent")
+        assert blade.get_array_connections.call_args_list == [call()]
+        assert blade.get_targets.call_args_list == [call()]
+
+    def test_refused_read_of_the_array_connection_by_name(self):
+        blade = _blade()
+        listed = blade.get_array_connections.side_effect
+        blade.get_array_connections.side_effect = lambda **kw: (
+            _error(NOT_PERMITTED) if kw else listed()
+        )
+        for check_mode in (True, False):
+            module = _apply(
+                blade, target="target9", state="absent", check_mode=check_mode
+            )
+            assert _failure(module) == (
+                "Failed to get array connection target9. "
+                "Error: Operation not permitted."
+            )
+
+    def test_refused_read_of_the_target_by_name(self):
+        blade = _blade()
+        listed = blade.get_targets.side_effect
+        blade.get_targets.side_effect = lambda **kw: (
+            _error(NOT_PERMITTED) if kw else listed()
+        )
+        for check_mode in (True, False):
+            module = _apply(
+                blade, target="target9", state="absent", check_mode=check_mode
+            )
+            assert _failure(module) == (
+                "Failed to get target target9. Error: Operation not permitted."
+            )
+
+    def test_fleet_context_on_the_reads_by_name(self):
+        blade = _blade()
+        module = _apply(blade, target="target9", state="absent", context="fb-east")
+        assert _unchanged_message(module) == _no_target("target9")
+        assert blade.get_array_connections.call_args_list == [
+            call(context_names=["fb-east"]),
+            call(remote_names=["target9"], context_names=["fb-east"]),
+        ]
+        assert blade.get_targets.call_args_list == [
+            call(context_names=["fb-east"]),
+            call(names=["target9"], context_names=["fb-east"]),
+        ]
+
+    def test_no_fleet_context_before_rest_2_17(self):
+        blade = _blade()
+        module = _apply(
+            blade,
+            target="target9",
+            state="absent",
+            context="fb-east",
+            api_version="2.16",
+        )
+        assert _unchanged_message(module) == _no_target("target9")
+        assert blade.get_array_connections.call_args_list == [
+            call(),
+            call(remote_names=["target9"]),
+        ]
+        assert blade.get_targets.call_args_list == [call(), call(names=["target9"])]
+
+    def test_state_documents_the_rule(self):
+        documentation = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)
+        state = " ".join(documentation["options"]["state"]["description"])
+        assert "reports as not existing" in state
+        assert "names the target" in state
+        assert "not connected fails the task in either state" in state
+        description = " ".join(documentation["description"])
+        assert "a I(target) that does not exist is not a failure" in description
 
 
 class TestOneName:
@@ -813,6 +1023,48 @@ class TestRealmScopedAdministrator:
         blade = _blade(realm_admin="realm1")
         module = _apply(blade, name="realm1::cred1", target="arrayb")
         assert "is not visible to this user" in _failure(module)
+        _no_writes(blade)
+
+    def test_absent_on_a_target_that_does_not_exist(self):
+        blade = _blade(realm_admin="realm1")
+        for name in ("realm1::cred1", "cred1"):
+            for check_mode in (True, False):
+                module = _apply(
+                    blade,
+                    name=name,
+                    target="target9",
+                    state="absent",
+                    check_mode=check_mode,
+                )
+                assert _unchanged_message(module) == _no_target("target9", name)
+        _no_writes(blade)
+
+    def test_absent_on_a_target_that_is_not_shared(self):
+        """The array reports such a target as not existing."""
+        blade = _blade(realm_admin="realm1")
+        module = _apply(blade, name="realm1::cred1", target="target2", state="absent")
+        assert _unchanged_message(module) == _no_target("target2", "realm1::cred1")
+        _no_writes(blade)
+
+    def test_absent_on_the_connected_array_still_fails(self):
+        """Asked by name the array answers 200 and no item, not "does not exist"."""
+        blade = _blade(creds=[("arrayb/cred1", KEY)], realm_admin="realm1")
+        for check_mode in (True, False):
+            module = _apply(
+                blade,
+                name="realm1::cred1",
+                target="arrayb",
+                state="absent",
+                check_mode=check_mode,
+            )
+            assert _failure(module) == (
+                "Selected target arrayb is not connected, "
+                "or is not visible to this user. A remote credential in a realm "
+                "needs an S3 target that is shared with the realm."
+            )
+        assert blade.get_array_connections.call_args_list[-1] == call(
+            remote_names=["arrayb"]
+        )
         _no_writes(blade)
 
 

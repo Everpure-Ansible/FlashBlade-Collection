@@ -374,11 +374,7 @@ def add_fleet_members(module, blade):
     # FlashBlade API tokens start with "T-" so use that to differentiate
     # fleet member platform type
     if "T-" in module.params["member_api"]:
-        remote_system = flashblade.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flashblade.Client, user_agent)
         remote_version = get_rest_api_version(remote_system)
         if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(remote_version):
             module.fail_json(
@@ -386,11 +382,7 @@ def add_fleet_members(module, blade):
                 " to join a fleet".format(MIN_REQUIRED_API_VERSION)
             )
     else:
-        remote_system = flasharray.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flasharray.Client, user_agent)
         remote_version = remote_system.get_rest_version()
         if LooseVersion(MIN_FA_VERSION) > LooseVersion(remote_version):
             module.fail_json(
@@ -455,17 +447,9 @@ def delete_fleet_members(module, blade):
     # FlashBlade API tokens start with "T-" so use that to differentiate
     # fleet member platform type
     if "T-" in module.params["member_api"]:
-        remote_system = flashblade.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flashblade.Client, user_agent)
     else:
-        remote_system = flasharray.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flasharray.Client, user_agent)
     local_name = _remote_array_name(module, remote_system)
     for member in _get_fleet_members(module, blade).values():
         if member.member.name == local_name:
@@ -526,6 +510,27 @@ def _get_fleet_members(module, blade):
             )
         )
     return {member.member.name: member for member in list(res.items)}
+
+
+def _remote_client(module, client, user_agent):
+    """Log in to the array at I(member_url) with I(member_api).
+
+    A login that fails is reported by the module instead of being raised,
+    so that the text of the error passes through the masking of I(member_api)
+    like every other result.
+    """
+    try:
+        return client(
+            target=module.params["member_url"],
+            api_token=module.params["member_api"],
+            user_agent=user_agent,
+        )
+    except Exception as exc:
+        module.fail_json(
+            msg="Failed to connect to remote array {0}. Error: {1}".format(
+                module.params["member_url"], exc
+            )
+        )
 
 
 def _remote_array_name(module, remote_system):
@@ -768,7 +773,7 @@ def main():
                 type="str", default="present", choices=["absent", "present", "create"]
             ),
             member_url=dict(type="str"),
-            member_api=dict(type="str"),
+            member_api=dict(type="str", no_log=True),
             rename=dict(type="str"),
             members=dict(
                 type="list",

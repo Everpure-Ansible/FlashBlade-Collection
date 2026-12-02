@@ -70,6 +70,10 @@ options:
       exists in the same LDS; the module then continues with that user. It
       fails without changing anything when both names exist, or when I(name)
       does not exist and I(new_name) is a built-in user.
+    - The module cannot tell a user that an earlier run renamed from one that
+      never had the old name. When the other options of the task change the
+      user called I(new_name), it warns that this user was taken for the
+      renamed one. A task that changes nothing gives no warning.
     - The array matches user names without regard to case and does not
       rename a user to another spelling of its own name; such a request
       changes nothing.
@@ -564,7 +568,12 @@ def create_user(module, blade, local_ds_name):
     module.exit_json(changed=changed)
 
 
-def update_user(module, blade, local_ds_name, user):
+def update_user(module, blade, local_ds_name, user, renamed_from=None):
+    """Bring ``user`` in line with the task.
+
+    ``renamed_from`` is the task's name when no user has it and ``user`` is
+    the one found under new_name instead.
+    """
     ctx = _context_kwargs(module)
     built_in = bool(getattr(user, "built_in", False))
     current_pg = getattr(user, "primary_group", None)
@@ -683,6 +692,19 @@ def update_user(module, blade, local_ds_name, user):
     membership_changed = bool(add or remove or drop_former_pg)
 
     patch_changed = bool(patch_kwargs)
+    changed = patch_changed or membership_changed
+    if renamed_from and changed:
+        # The user may as well be one that never had the old name. Say which
+        # user the task changes, before the first write and in check mode too.
+        module.warn(
+            "Local user {0} does not exist in local directory service {1}. "
+            "Local user {2} was taken for the user that an earlier run "
+            "renamed, and the other options of the task apply to it.".format(
+                renamed_from,
+                local_ds_name,
+                getattr(user, "name", None) or module.params["name"],
+            )
+        )
     if not module.check_mode:
         # Order-of-ops guard: reconcile memberships BEFORE PATCHing
         # primary_group. The new primary group must already be a membership,
@@ -719,7 +741,7 @@ def update_user(module, blade, local_ds_name, user):
             if remove:
                 _remove_memberships(module, blade, local_ds_name, remove)
 
-    module.exit_json(changed=patch_changed or membership_changed)
+    module.exit_json(changed=changed)
 
 
 def main():
@@ -795,6 +817,7 @@ def main():
         )
 
     new_name = module.params["new_name"]
+    renamed_from = None
     if state == "present" and not user and new_name:
         renamed = _get_user(module, blade, local_ds_name, new_name)
         if renamed:
@@ -809,6 +832,7 @@ def main():
                 )
             # Already renamed: continue with the user that carries new_name.
             user = renamed
+            renamed_from = module.params["name"]
             module.params["name"] = new_name
 
     if state == "absent" and user:
@@ -818,7 +842,7 @@ def main():
     elif state == "present" and not user:
         create_user(module, blade, local_ds_name)
     else:
-        update_user(module, blade, local_ds_name, user)
+        update_user(module, blade, local_ds_name, user, renamed_from)
 
 
 if __name__ == "__main__":

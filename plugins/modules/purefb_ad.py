@@ -491,19 +491,29 @@ def _account_name(module, api_version):
     return "{0}::{1}".format(server, name)
 
 
+def _says_missing(error):
+    """Tell whether the array's message says the named object is missing.
+
+    The wording depends on the Purity//FB version: "... does not exist." or,
+    with the names listed, "... with the following names do not exist: ...".
+    """
+    return "not exist" in str(error).lower()
+
+
 def _get_account(module, blade, name):
     """Return the account called name, or None when it does not exist.
 
-    Only the array's "does not exist" answer reads as absent. Any other
-    failed read fails the task, so that a refused or failed lookup is never
-    followed by an attempt to join the domain again.
+    Only the array's answer that the name does not exist, in either wording,
+    reads as absent. Any other failed read fails the task, so that a refused
+    or failed lookup is never followed by an attempt to join the domain
+    again.
     """
     res = blade.get_active_directory(names=[name])
     if res.status_code == 200:
         items = list(res.items)
         return items[0] if items else None
     error = get_error_message(res)
-    if "does not exist" in str(error).lower():
+    if _says_missing(error):
         return None
     module.fail_json(
         msg="Failed to read Active Directory Account {0}. Error: {1}".format(
@@ -518,19 +528,28 @@ def _check_server(module, blade):
     The server is the one the full name carries, or the default server when
     the task names it in the server option. A plain name on its own is not
     checked.
+
+    A missing server is answered with an error or, depending on the
+    Purity//FB version, with a list that does not hold it. Names are
+    compared without regard to case, as the array does.
     """
     server = _server_of(module.params["name"]) or module.params["server"]
     if not server:
         return
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        return
-    error = get_error_message(res)
-    if "does not exist" in str(error).lower():
-        module.fail_json(
-            msg="Server {0} does not exist on this FlashBlade.".format(server)
-        )
-    module.fail_json(msg="Failed to read server {0}. Error: {1}".format(server, error))
+        if any(
+            str(getattr(item, "name", "")).lower() == server.lower()
+            for item in res.items
+        ):
+            return
+    else:
+        error = get_error_message(res)
+        if not _says_missing(error):
+            module.fail_json(
+                msg="Failed to read server {0}. Error: {1}".format(server, error)
+            )
+    module.fail_json(msg="Server {0} does not exist on this FlashBlade.".format(server))
 
 
 def _check_join_params(module):

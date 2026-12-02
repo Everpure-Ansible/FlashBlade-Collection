@@ -7786,6 +7786,8 @@ REFUSED_TO_A_REALM_ADMIN = (
     "get_api_clients",
     "get_array_connections_path",
     "get_array_connections_performance_replication",
+    "get_arrays_clients_performance",
+    "get_arrays_clients_s3_specific_performance",
     "get_arrays_eula",
     "get_arrays_http_specific_performance",
     "get_arrays_nfs_specific_performance",
@@ -7859,7 +7861,7 @@ REFUSED_TO_A_REALM_ADMIN = (
     "get_workloads_tags",
 )
 
-# every subset but clients, whose reads were not probed as a realm identity
+# every subset but clients, which the tests that need it add
 SUBSETS_FOR_A_REALM_ADMIN = (
     "all",
     "minimum",
@@ -8131,10 +8133,9 @@ class TestPurefbInfoRealmReadBack:
                 "get_hardware": _listing([_Row(name="CH1")]),
             }
         )
-        module = Mock()
-        purefb_info_module._guard_reads(module, client)
+        unserved = purefb_info_module._guard_reads(client)
         assert client.get_keytabs() is failure
-        module.warn.assert_not_called()
+        assert unserved.warning() is None
         with pytest.raises(AttributeError):
             purefb_info_module.generate_kerb_dict(client)
 
@@ -8151,12 +8152,14 @@ class TestPurefbInfoRealmReadBack:
                 "get_access_token": "not-a-response",
             }
         )
-        module = Mock()
-        purefb_info_module._guard_reads(module, client)
+        unserved = purefb_info_module._guard_reads(client)
         assert client.get_dns() is served
         assert client.get_network_interfaces_connectors_settings() is not_enabled
         assert client.get_file_systems(names=["fs1"]) is missing
         assert client.get_access_token() == "not-a-response"
+        # a read the array serves, or fails for want of a feature or of the
+        # object it names, is nothing to warn about
+        assert unserved.warning() is None
         refused = client.get_blades()
         assert refused.status_code == 400
         assert refused.items == []
@@ -8165,7 +8168,8 @@ class TestPurefbInfoRealmReadBack:
             "Operation not permitted."
         ]
         assert client.calls[2] == ("get_file_systems", {"names": ["fs1"]})
-        module.warn.assert_not_called()
+        assert unserved.refused is True
+        assert unserved.failed == {}
 
     def test_capacity_for_an_array_admin_is_unchanged(self):
         def space(**kwargs):
@@ -8618,8 +8622,10 @@ class TestPurefbInfoRefusedReads:
     def test_each_subset_is_gathered_with_a_custom_role(self, subset):
         module, info = _run_main(_custom_role_client(), subset)
         assert isinstance(info, dict)
-        # every read is refused, none fails: nothing to warn about
-        module.warn.assert_not_called()
+        # reads are refused, none fails: one warning, of refused reads only
+        module.warn.assert_called_once()
+        assert module.warn.call_args[0][0].startswith(REFUSED_SECTIONS)
+        assert "failed" not in module.warn.call_args[0][0]
 
     @pytest.mark.parametrize("subset", SUBSETS_FOR_A_REALM_ADMIN + ("clients",))
     def test_each_subset_is_gathered_when_every_read_is_refused(self, subset):
@@ -10296,3 +10302,502 @@ class TestPurefbInfoDirectoryServices:
         message = _fail_main(client, "config")
 
         assert message == "Failed to read {0}. Error: Internal error.".format(what)
+
+
+# The warning of a run. A read the array refuses the credentials in use is
+# named by the section of the result it feeds; a read the array fails and
+# the module reports empty is named with the message of the array. Both are
+# one warning, and a run in which every read is served gives none.
+
+REFUSED_SECTIONS = (
+    "The array refused reads of these sections to the credentials in use, "
+    "so the data of those reads is empty: "
+)
+FAILED_READS = "The array failed these reads, so their data is empty: "
+KEYTABS_FAILED = "keytabs (Unexpected error.)"
+LOCK_SECTIONS = ["file_lock_clients", "file_locks", "file_sessions", "open_files"]
+CONNECTOR_SECTIONS = [
+    "lldp_neighbors",
+    "network_connector_performance",
+    "network_connector_settings",
+    "network_connectors",
+]
+FLEET_SECTIONS = ["fleet", "presets", "storage_class_members", "tgroups", "workloads"]
+POLICY_SECTIONS = [
+    "fleet",
+    "management_access_policies",
+    "management_access_roles",
+    "management_authentication_policies",
+    "network_access_policies",
+    "ssh_ca_policies",
+]
+TELEMETRY_SECTIONS = [
+    "telemetry_collections",
+    "telemetry_policies",
+    "telemetry_targets",
+]
+
+# What an administrator limited to a realm is warned about, by subset: the
+# sections fed by a read of REFUSED_TO_A_REALM_ADMIN, and the keytabs
+WARNED_TO_A_REALM_ADMIN = [
+    ("minimum", ["default"], [KEYTABS_FAILED]),
+    ("config", ["config"], []),
+    ("performance", ["performance"], []),
+    ("capacity", ["capacity"], []),
+    ("network", CONNECTOR_SECTIONS, []),
+    ("lags", ["lag"], []),
+    ("policies", POLICY_SECTIONS, []),
+    ("admins", ["public_keys"], []),
+    ("kerberos", [], [KEYTABS_FAILED]),
+    ("drives", ["drives"], []),
+    ("fleet", FLEET_SECTIONS, []),
+    ("realms", ["resource_accesses"], []),
+    ("locks", LOCK_SECTIONS, []),
+    ("support", ["support"], []),
+    ("connections", ["connections"], []),
+    ("telemetry", TELEMETRY_SECTIONS, []),
+    ("software", ["software"], []),
+    ("clients", ["clients"], []),
+    (
+        "all",
+        sorted(
+            set(
+                ["capacity", "config", "default", "drives", "lag", "performance"]
+                + ["public_keys", "resource_accesses", "software", "support"]
+                + CONNECTOR_SECTIONS
+                + FLEET_SECTIONS
+                + LOCK_SECTIONS
+                + POLICY_SECTIONS
+                + TELEMETRY_SECTIONS
+            )
+        ),
+        [KEYTABS_FAILED],
+    ),
+]
+SERVED_TO_A_REALM_ADMIN = (
+    "subnets",
+    "filesystems",
+    "snapshots",
+    "buckets",
+    "arrays",
+    "replication",
+    "accounts",
+    "ad",
+    "servers",
+    "legal_holds",
+)
+
+
+def _warning(sections=(), failed=()):
+    """The warning that names ``sections`` and the ``failed`` reads"""
+    parts = []
+    if sections:
+        parts.append(REFUSED_SECTIONS + ", ".join(sections) + ".")
+    if failed:
+        parts.append(FAILED_READS + ", ".join(failed) + ".")
+    return " ".join(parts)
+
+
+def _server_error():
+    return _SdkError(500, "Unexpected error.")
+
+
+def _fleet_reads(**overrides):
+    """An array that is a member of fleet fleet1"""
+    reads = dict(
+        get_fleets=_listing([_Row(name="fleet1")]),
+        get_fleets_members=_listing(
+            [_Row(member=_ref("fb1"), status="joined", status_details=None)]
+        ),
+    )
+    reads.update(overrides)
+    return reads
+
+
+class TestPurefbInfoUnservedWarning:
+    """One warning per run for the reads the array did not serve"""
+
+    # (a) nothing to warn about
+
+    @pytest.mark.parametrize("subset", SUBSETS_FOR_A_REALM_ADMIN + ("clients",))
+    def test_no_warning_when_the_array_serves_every_read(self, subset):
+        """Regression: an administrator of the array is not warned, and
+        the result is a plain dictionary."""
+        module, info = _run_main(_array_admin_client(), subset)
+
+        module.warn.assert_not_called()
+        assert info.__class__ is dict
+
+    @pytest.mark.parametrize("subset", SERVED_TO_A_REALM_ADMIN)
+    def test_no_warning_for_a_subset_the_realm_admin_is_served(self, subset):
+        module = _run_main(_realm_admin_client(), subset)[0]
+
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "subset, version",
+        [("drives", "2.4"), ("realms", "2.18"), ("support", "2.15"), ("locks", "2.7")],
+    )
+    def test_a_read_the_rest_version_does_not_have_is_not_named(self, subset, version):
+        """The subset makes no read on an array that is too old for it, so
+        the array refuses none."""
+        client = _realm_admin_client()
+
+        module, info = _run_main(client, subset, version=version)
+
+        assert info == {}
+        assert client.calls == []
+        module.warn.assert_not_called()
+
+    def test_connectors_before_their_rest_version_are_not_named(self):
+        """The network subset of an older array reads the interfaces only;
+        the connector sections it skips are not refused sections."""
+        module, info = _run_main(_realm_admin_client(), "network", version="2.16")
+
+        assert list(info) == ["network"]
+        module.warn.assert_not_called()
+
+    def test_a_feature_that_is_not_set_up_is_not_named(self):
+        client = _array_admin_client(
+            get_network_interfaces_connectors_settings=_SdkError(
+                400, "Congestion control is not enabled."
+            )
+        )
+
+        module, info = _run_main(client, "network")
+
+        assert info["network_connector_settings"] == {}
+        module.warn.assert_not_called()
+
+    def test_samples_read_ten_at_a_time_are_not_named(self):
+        """The query the array finds too wide is read again in tens, and a
+        file system removed since it was listed is left out on purpose."""
+        above_ten = TestPurefbInfoPerformanceAboveTen()
+        client = above_ten._client(
+            get_file_systems_performance=_performance_served_for_ten(
+                FS_QUERY_REFUSED, gone=("realm1::fs12",)
+            )
+        )
+
+        module, info = _run_main(client, "performance")
+
+        assert len(info["performance"]["filesystems"]) == 22
+        module.warn.assert_not_called()
+
+    def test_bucket_destroyed_while_reading_is_not_named(self):
+        """Destroyed buckets have no sample: one destroyed after it was
+        listed is left out as the others are."""
+        above_ten = TestPurefbInfoPerformanceAboveTen()
+        refused = _performance_served_for_ten(
+            BUCKET_QUERY_REFUSED,
+            gone=("bkt3",),
+            gone_message="Bucket has been destroyed.",
+        )
+        client = above_ten._client(
+            get_buckets=_listing(
+                [_Row(name=name, destroyed=False) for name in above_ten.BUCKETS]
+            ),
+            get_buckets_performance=refused,
+            get_buckets_s3_specific_performance=refused,
+        )
+
+        module, info = _run_main(client, "performance")
+
+        assert "bkt3" not in info["performance"]["buckets"]
+        module.warn.assert_not_called()
+
+    # (b) refused reads
+
+    @pytest.mark.parametrize("subset, sections, failed", WARNED_TO_A_REALM_ADMIN)
+    def test_realm_admin_is_warned_once_with_the_sections(
+        self, subset, sections, failed
+    ):
+        """One call names, sorted, the sections of the subset the array
+        refused a read of, and the keytabs it fails to list."""
+        module, info = _run_main(_realm_admin_client(), subset)
+
+        module.warn.assert_called_once_with(_warning(sections, failed))
+        assert info.__class__ is dict
+        for section in sections:
+            assert section in info, section
+
+    def test_refused_read_names_its_section_only(self):
+        """One refused read in a gather of everything: the sections before
+        and after it are not named."""
+        client = _array_admin_client(get_link_aggregation_groups=_refused())
+
+        module, info = _run_main(client, "all")
+
+        module.warn.assert_called_once_with(_warning(["lag"]))
+        assert info["lag"] == {}
+
+    def test_custom_role_is_warned_about_every_section_it_is_refused(self):
+        """A role that may only list the file systems: the file system
+        exports and the junctions are refused, and so are the quota and
+        policy reads of the file systems section."""
+        module, info = _run_main(_custom_role_client(), "filesystems")
+
+        module.warn.assert_called_once_with(
+            _warning(["file_system_exports", "filesystems", "junctions"])
+        )
+        assert list(info["filesystems"]) == ["fs1"]
+
+    def test_read_made_for_the_next_section_is_named_with_it(self):
+        """The policies attached to the file systems are read before the
+        file systems section is built: refused, they name that section."""
+        client = _array_admin_client(
+            get_file_systems=_listing([_file_system_row("fs1")]),
+            get_file_systems_worm_data_policies=_refused(),
+        )
+
+        module, info = _run_main(client, "filesystems")
+
+        module.warn.assert_called_once_with(_warning(["filesystems"]))
+        assert info["filesystems"]["fs1"]["worm_policy"] is None
+
+    @pytest.mark.parametrize("subset", ["config", "all"])
+    @pytest.mark.parametrize(
+        "read", ["get_certificates_uses", "get_rapid_data_locking"]
+    )
+    def test_read_added_to_the_config_section_names_config(self, read, subset):
+        """certificate_uses and rapid_data_locking are added to config
+        after the other sections are gathered."""
+        client = _array_admin_client(**{read: _refused()})
+
+        module, info = _run_main(client, subset)
+
+        module.warn.assert_called_once_with(_warning(["config"]))
+        assert info["config"]["certificate_uses"] == {}
+        assert info["config"]["rapid_data_locking"] == {}
+
+    @pytest.mark.parametrize("subset", ["fleet", "policies", "all"])
+    def test_refused_fleet_member_detail_names_fleet(self, subset):
+        client = _array_admin_client(**_fleet_reads(get_remote_arrays=_refused()))
+
+        module, info = _run_main(client, subset)
+
+        module.warn.assert_called_once_with(_warning(["fleet"]))
+        assert info["fleet"] == {
+            "fleet1": {"members": {"fb1": {"status": "joined", "status_details": None}}}
+        }
+
+    def test_refused_lock_read_names_the_sections_read_with_it(self):
+        client = _array_admin_client(get_file_systems_sessions=_refused())
+
+        module, info = _run_main(client, "locks")
+
+        module.warn.assert_called_once_with(_warning(LOCK_SECTIONS))
+        assert info["file_sessions"] == {}
+
+    def test_refused_smb_client_policies_name_both_of_their_keys(self):
+        client = _array_admin_client(get_smb_client_policies=_refused())
+
+        module, info = _run_main(client, "policies")
+
+        module.warn.assert_called_once_with(
+            _warning(["share_policies", "smb_client_policies"])
+        )
+        assert info["smb_client_policies"] == {}
+        assert info["share_policies"] is info["smb_client_policies"]
+        keys = list(info)
+        position = keys.index("smb_client_policies")
+        assert keys[position : position + 3] == [
+            "smb_client_policies",
+            "share_policies",
+            "smb_share_policies",
+        ]
+
+    # (c) reads the array fails
+
+    def test_keytabs_and_refused_sections_are_one_warning(self):
+        module, info = _run_main(_realm_admin_client(), "minimum")
+
+        module.warn.assert_called_once_with(_warning(["default"], [KEYTABS_FAILED]))
+        assert info["default"]["kerberos_keytabs"] is None
+
+    def test_failed_sample_read_is_named_with_the_message_of_the_array(self):
+        """The file system whose sample the array fails to give is left
+        out, as before, and the read is named once."""
+        above_ten = TestPurefbInfoPerformanceAboveTen()
+        client = above_ten._client(
+            get_file_systems_performance=_performance_served_for_ten(
+                FS_QUERY_REFUSED, broken=("fs11", "realm1::fs2")
+            )
+        )
+
+        module, info = _run_main(client, "performance")
+
+        module.warn.assert_called_once_with(
+            _warning(failed=["file systems performance (Unexpected error.)"])
+        )
+        assert sorted(info["performance"]["filesystems"]) == sorted(
+            name
+            for name in above_ten.FILE_SYSTEMS
+            if name not in ("fs11", "realm1::fs2")
+        )
+
+    def test_failed_protocol_reads_are_named_sorted(self):
+        """An answer that carries no message is named by its status code."""
+        client = _array_admin_client(
+            get_arrays_s3_specific_performance=_server_error(),
+            get_arrays_nfs_specific_performance=_server_error(),
+            get_targets_performance_replication=_Row(
+                status_code=502, errors=None, headers=None
+            ),
+        )
+
+        module, info = _run_main(client, "performance")
+
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=[
+                    "arrays nfs specific performance (Unexpected error.)",
+                    "arrays s3 specific performance (Unexpected error.)",
+                    "targets performance replication (502)",
+                ]
+            )
+        )
+        assert info["performance"]["nfs_ops"] == {}
+        assert info["performance"]["s3_ops"] == {}
+        assert info["performance"]["replication"]["targets"] == {}
+
+    @pytest.mark.parametrize(
+        "subset, read, section, named",
+        [
+            (
+                "clients",
+                "get_arrays_clients_performance",
+                "clients",
+                "arrays clients performance",
+            ),
+            (
+                "network",
+                "get_network_interfaces_connectors_performance",
+                "network_connector_performance",
+                "network interfaces connectors performance",
+            ),
+        ],
+    )
+    def test_failed_performance_read_of_another_subset_is_named(
+        self, subset, read, section, named
+    ):
+        client = _array_admin_client(**{read: _server_error()})
+
+        module, info = _run_main(client, subset)
+
+        module.warn.assert_called_once_with(
+            _warning(failed=[named + " (Unexpected error.)"])
+        )
+        assert info[section] in ({}, {"nfs": {}, "s3": {}, "s3_ops": {}})
+
+    def test_refused_and_failed_reads_are_one_warning(self):
+        """A realm administrator of an array that also fails a read: both
+        sentences, one call."""
+        client = _realm_admin_client(
+            get_arrays_clients_s3_specific_performance=_server_error()
+        )
+
+        module = _run_main(client, "clients")[0]
+
+        module.warn.assert_called_once_with(
+            _warning(
+                ["clients"],
+                ["arrays clients s3 specific performance (Unexpected error.)"],
+            )
+        )
+
+    def test_failed_gather_is_not_warned_about(self):
+        """A read the gather cannot do without fails the module; the
+        refused reads made before it are not reported on top."""
+        client = _array_admin_client(
+            get_arrays_eula=_refused(),
+            get_directory_services_local_directory_services=_SdkError(
+                500, "Internal error."
+            ),
+        )
+        module = Mock()
+        module.params = {"gather_subset": ["config"]}
+        with patch.multiple(
+            purefb_info_module,
+            AnsibleModule=Mock(return_value=module),
+            get_system=Mock(return_value=client),
+            get_rest_api_version=Mock(return_value="2.30"),
+            LooseVersion=_Version,
+        ):
+            main()
+
+        module.fail_json.assert_called_once()
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+
+    # (d) the record itself
+
+    def test_record_of_a_run_without_unserved_reads_has_no_warning(self):
+        unserved = purefb_info_module._Unserved()
+
+        unserved.settle("default")
+
+        assert unserved.sections == set()
+        assert unserved.warning() is None
+
+    def test_refused_read_belongs_to_the_sections_settled_next(self):
+        unserved = purefb_info_module._Unserved()
+        sections = purefb_info_module._Sections(unserved)
+
+        sections["subnet"] = {}
+        unserved.refused = True
+        sections["lag"] = {}
+        sections["network"] = {}
+        unserved.refused = True
+        sections.update({"file_locks": {}, "file_sessions": {}})
+        sections["drives"] = {}
+
+        assert unserved.sections == {"lag", "file_locks", "file_sessions"}
+        assert dict(sections) == {
+            "subnet": {},
+            "lag": {},
+            "network": {},
+            "file_locks": {},
+            "file_sessions": {},
+            "drives": {},
+        }
+        assert unserved.warning() == _warning(["file_locks", "file_sessions", "lag"])
+
+    def test_guard_records_what_it_does_not_serve(self):
+        failure = _server_error()
+        too_wide = _SdkError(400, FS_QUERY_REFUSED)
+        client = _fake_client(
+            {
+                "get_hardware": _refused(),
+                "get_keytabs": failure,
+                "get_arrays_performance": failure,
+                "get_file_systems_performance": too_wide,
+                "get_buckets_performance": _SdkError(400, "Bucket does not exist."),
+                "get_dns": failure,
+                "get_arrays_space": _refused(),
+            }
+        )
+
+        unserved = purefb_info_module._guard_reads(client)
+
+        # passed on untouched, and recorded only when it is a performance read
+        assert client.get_arrays_performance() is failure
+        assert client.get_arrays_performance(protocol="nfs") is failure
+        assert client.get_file_systems_performance() is too_wide
+        assert client.get_buckets_performance(names=["bkt1"]).status_code == 400
+        assert client.get_dns() is failure
+        assert unserved.failed == {"get_arrays_performance": "Unexpected error."}
+        assert unserved.refused is False
+        # answered as an empty listing and recorded
+        assert client.get_keytabs().items == []
+        assert client.get_arrays_space().items == []
+        assert unserved.refused is True
+        assert unserved.failed == {
+            "get_arrays_performance": "Unexpected error.",
+            "get_keytabs": "Unexpected error.",
+        }
+        unserved.settle("capacity")
+        assert unserved.warning() == _warning(
+            ["capacity"],
+            ["arrays performance (Unexpected error.)", KEYTABS_FAILED],
+        )

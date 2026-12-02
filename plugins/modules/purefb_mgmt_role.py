@@ -41,7 +41,7 @@ description:
   the client is created via the I(access_policies) option of
   M(everpure.flashblade.purefb_apiclient) and cannot be changed afterwards.
 author:
-- Pure Storage Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   object:
     description:

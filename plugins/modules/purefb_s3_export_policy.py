@@ -28,7 +28,7 @@ description:
   C(/s3-export-policies) endpoint. The set of rules is reconciled against
   the C(/s3-export-policies/rules) sub-resource on update.
 author:
-- Pure Storage Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

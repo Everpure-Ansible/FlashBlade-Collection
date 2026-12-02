@@ -29,7 +29,7 @@ description:
   via M(everpure.flashblade.purefb_server). Rename and the destroyed /
   eradicate lifecycle are deferred until validated against a live 2.24 array.
 author:
-- Pure Storage Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

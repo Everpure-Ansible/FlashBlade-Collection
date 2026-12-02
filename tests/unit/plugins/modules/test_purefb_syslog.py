@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
+import yaml
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -75,7 +76,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
-from plugins.modules.purefb_syslog import main
+from plugins.modules.purefb_syslog import main, RETURN
 
 MOD = "plugins.modules.purefb_syslog"
 REFUSED = "Operation not permitted."
@@ -92,6 +93,10 @@ ADD_FAILED_OLD = "Failed to add syslog server {0} - {1}. Error: {2}"
 UPDATE_FAILED = "Updating syslog server {0} failed. Error: {1}"
 DELETE_FAILED = "Failed to remove syslog server {0}. Error: {1}"
 TEST_FAILED = "Failed to test syslog server {0}. Error: {1}"
+NOT_TESTED = (
+    "Syslog server {0} was not tested: check mode sends no syslog test, because "
+    "the array tests every configured syslog server."
+)
 UPGRADE = "Purity//FB needs upgrading to support modification of existing syslog server"
 STATES = ["present", "absent", "test"]
 FABRIC = ("CH1.FM1", "CH1.FM2")
@@ -186,6 +191,15 @@ def _reported(server="syslog1", name="CH1.FM1", **fields):
     }
     reported.update(fields)
     return reported
+
+
+def _not_tested(server="syslog1"):
+    """What state=test returns in check mode: no results and the reason."""
+    return {
+        "changed": False,
+        "test_response": [],
+        "msg": NOT_TESTED.format(server),
+    }
 
 
 def _valid(items):
@@ -781,6 +795,103 @@ class TestPurefbSyslogTest:
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == TEST_FAILED.format("syslog1", REFUSED)
         _no_write(blade)
+
+
+class TestPurefbSyslogTestCheckMode:
+    """state=test in check mode sends no test and says so."""
+
+    @pytest.mark.parametrize("api_version", ["2.13", "2.17", "2.30"])
+    def test_check_mode_sends_no_test(self, api_version):
+        """The array would test every configured server, so nothing is sent."""
+        module = _module(check_mode=True, state="test")
+        blade = _blade()
+        assert _run(module, blade, api_version=api_version).outcome == "exit"
+        assert _result(module) == _not_tested()
+        blade.get_syslog_servers.assert_called_once_with()
+        _no_test(blade)
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["SYSLOG1", "SysLog1"] + UNTIDY)
+    def test_check_mode_names_the_server_as_the_array_does(self, name):
+        """The message carries the name of the server as the array spells it."""
+        module = _module(check_mode=True, name=name, state="test")
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == _not_tested()
+        _no_test(blade)
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["syslog1", "syslog2", "syslog3"])
+    def test_check_mode_one_of_several_servers(self, name):
+        """No server is tested, whichever of them the task names."""
+        module = _module(check_mode=True, name=name, state="test")
+        blade = _blade(servers=[_server(), _server("syslog2"), _server("syslog3")])
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == _not_tested(name)
+        _no_test(blade)
+        _no_write(blade)
+
+    def test_check_mode_does_not_ask_for_the_test(self):
+        """A test the array would refuse is not sent either: its answer is unknown."""
+        module = _module(check_mode=True, state="test")
+        blade = _blade(test=_error())
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == _not_tested()
+        _no_test(blade)
+        _no_write(blade)
+
+    def test_check_mode_returns_an_empty_list_of_results(self):
+        """A task that reads test_response finds a list in check mode too."""
+        module = _module(check_mode=True, state="test")
+        assert _run(module, _blade()).outcome == "exit"
+        result = _result(module)
+        assert result["test_response"] == []
+        assert isinstance(result["test_response"], list)
+        assert result["msg"] == NOT_TESTED.format("syslog1")
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_realm_style_name_is_not_the_server_of_that_leaf(self, check_mode):
+        """Syslog servers live at array level: realm1::syslog1 is not configured."""
+        module = _module(check_mode=check_mode, name="realm1::syslog1", state="test")
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == NOT_CONFIGURED.format("realm1::syslog1")
+        _no_test(blade)
+        _no_write(blade)
+
+    def test_refused_read_fails_before_the_check_mode_answer(self):
+        """A check run fails where a real run fails: at the read of the servers."""
+        module = _module(check_mode=True, state="test")
+        blade = _blade(read=_error())
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == LIST_FAILED.format(REFUSED)
+        _no_test(blade)
+        _no_write(blade)
+
+    def test_real_run_sends_the_test(self):
+        """Outside check mode the test is sent once and its results returned."""
+        module = _module(state="test")
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        result = _result(module)
+        assert result == {
+            "changed": False,
+            "test_response": [
+                _reported("syslog1", "CH1.FM1"),
+                _reported("syslog1", "CH1.FM2"),
+            ],
+        }
+        assert "msg" not in result
+        blade.get_syslog_servers_test.assert_called_once_with()
+        _no_write(blade)
+
+    def test_return_documents_test_response(self):
+        """RETURN lists the fields of a result and says what check mode returns."""
+        returned = yaml.safe_load(RETURN)["test_response"]
+        assert returned["type"] == "list"
+        assert returned["elements"] == "dict"
+        assert sorted(returned["contains"]) == sorted(_reported())
+        assert "Empty in check mode" in " ".join(returned["description"].split())
 
 
 class TestPurefbSyslogArguments:

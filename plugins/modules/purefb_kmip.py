@@ -29,6 +29,9 @@ options:
   name:
     description:
     - Name of the KMIP server object
+    - This is the name of one KMIP server object. A name that holds a comma
+      or a C(*), which the array reads as a list of names or as a pattern,
+      is refused.
     type: str
     required: true
   state:
@@ -141,6 +144,24 @@ REFERENCE_PARAMS = {
 def _reference_name(obj, field):
     """Name held by a reference field on a KMIP object, or None."""
     return getattr(getattr(obj, field, None), "name", None)
+
+
+def _single_name(module):
+    """Refuse a name that the array does not read as the name of one object.
+
+    In a request the array reads a comma as a separator of names and a * as
+    a pattern, so such a name can reach several KMIP objects while only the
+    first one read is compared. This module manages the one object that has
+    the name given, so the name is refused before the array is contacted,
+    in check mode as in a real run.
+    """
+    name = module.params["name"]
+    if name and ("," in name or "*" in name):
+        module.fail_json(
+            msg="name '{0}' is not the name of one KMIP server object: the "
+            "array reads a comma as a separator of names and * as a "
+            "pattern.".format(name)
+        )
 
 
 def _does_not_exist(res):
@@ -330,6 +351,7 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    _single_name(module)
     blade = get_system(module)
     state = module.params["state"]
     current_kmip = get_kmip(module, blade)

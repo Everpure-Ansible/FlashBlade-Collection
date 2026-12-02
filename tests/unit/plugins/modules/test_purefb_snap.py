@@ -968,6 +968,182 @@ class TestPurefbSnapMissingFilesystem:
         module.exit_json.assert_not_called()
 
 
+DESTROYED = (
+    "Filesystem {0} is destroyed. A snapshot cannot be created or changed "
+    "until the filesystem is recovered."
+)
+
+
+class TestPurefbSnapDestroyedFilesystem:
+    """A destroyed filesystem: the array destroys its snapshots with it"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    @pytest.mark.parametrize("has_snapshot", [True, False])
+    def test_present_fails(self, has_snapshot, name, check_mode):
+        """Neither a new suffix nor the suffix of a destroyed snapshot is ok"""
+        module = _module(name=name, state="present", target_fs=None)
+        module.check_mode = check_mode
+        snapshots = [_snapshot(name + ".snap", destroyed=True)] if has_snapshot else []
+        blade = _blade(snapshots=snapshots)
+        _run_main(
+            module, blade, _filesystem(name=name, destroyed=True), expect=FailJson
+        )
+        assert _fail_msg(module) == DESTROYED.format(name)
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_without_a_suffix_fails(self, check_mode):
+        module = _module(name="fs1", state="present", suffix=None, target_fs=None)
+        module.check_mode = check_mode
+        blade = _blade()
+        _run_main(
+            module, blade, _filesystem(name="fs1", destroyed=True), expect=FailJson
+        )
+        assert _fail_msg(module) == DESTROYED.format("fs1")
+        blade.post_file_system_snapshots.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("fs1", "fs1"),
+            ("FS1", "fs1"),
+            ("realm1::fs1", "realm1::fs1"),
+            ("REALM1::Fs1", "realm1::fs1"),
+        ],
+    )
+    def test_present_is_decided_from_the_read_of_the_filesystem(
+        self, name, stored, check_mode
+    ):
+        """main() reads the filesystem itself; nothing else is read or sent"""
+        module = _module(name=name, state="present", target_fs=None)
+        module.check_mode = check_mode
+        blade = _blade(target=_filesystem(name=stored, destroyed=True))
+        _run_main(module, blade, None, expect=FailJson, real_read=True)
+        blade.get_file_systems.assert_called_once_with(names=[name])
+        assert _fail_msg(module) == DESTROYED.format(stored)
+        blade.get_file_system_snapshots.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_with_a_target_fails_before_the_connections_are_read(
+        self, check_mode
+    ):
+        module = _module(
+            name="fs1", state="present", now=True, target="remote1", target_fs=None
+        )
+        module.check_mode = check_mode
+        blade = _blade()
+        _run_main(
+            module, blade, _filesystem(name="fs1", destroyed=True), expect=FailJson
+        )
+        assert _fail_msg(module) == DESTROYED.format("fs1")
+        blade.get_array_connections.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    def test_present_on_a_recovered_filesystem_is_unchanged(self, name):
+        """The array recovers the snapshots it destroyed with the filesystem"""
+        module = _module(name=name, state="present", target_fs=None)
+        blade = _blade(snapshots=[_snapshot(name + ".snap")])
+        _run_main(module, blade, _filesystem(name=name))
+        blade.patch_file_system_snapshots.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    def test_present_recovers_a_destroyed_snapshot_of_a_live_filesystem(
+        self, name, check_mode
+    ):
+        module = _module(name=name, state="present", target_fs=None)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(name + ".snap", destroyed=True)])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        _run_main(module, blade, _filesystem(name=name))
+        if check_mode:
+            blade.patch_file_system_snapshots.assert_not_called()
+        else:
+            blade.patch_file_system_snapshots.assert_called_once()
+            assert blade.patch_file_system_snapshots.call_args.kwargs["names"] == [
+                name + ".snap"
+            ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    @pytest.mark.parametrize(
+        "state, suffix, message",
+        [
+            ("restore", "snap", "Snapshot {0}.snap is destroyed. Recover it before"),
+            ("restore", None, "Latest snapshot {0}.snap is destroyed."),
+            ("copy", "snap", "Snapshot {0}.snap is destroyed. Recover it before"),
+            ("copy", None, "Latest snapshot {0}.snap is destroyed."),
+        ],
+    )
+    def test_restore_and_copy_fail_on_the_destroyed_snapshot(
+        self, state, suffix, message, name, check_mode
+    ):
+        """These states keep reporting the snapshot, which is destroyed too"""
+        target_fs = "realm1::fs1-copy" if "::" in name else "fs1-copy"
+        module = _module(name=name, state=state, suffix=suffix, target_fs=target_fs)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(name + ".snap", destroyed=True)])
+        _run_main(
+            module, blade, _filesystem(name=name, destroyed=True), expect=FailJson
+        )
+        assert _fail_msg(module).startswith(message.format(name))
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "state, message",
+        [
+            ("restore", "Filesystem fs1 has no snapshots to restore from."),
+            ("copy", "Filesystem fs1 has no snapshots to copy from."),
+        ],
+    )
+    def test_restore_and_copy_fail_without_any_snapshot(self, state, message):
+        module = _module(name="fs1", state=state, suffix=None, target_fs="fs1-copy")
+        blade = _blade()
+        # The generated suffix names no snapshot; the filesystem owns none
+        blade.get_file_system_snapshots.side_effect = [
+            _response([], 400, SNAP_MISSING),
+            _response([]),
+        ]
+        _run_main(
+            module, blade, _filesystem(name="fs1", destroyed=True), expect=FailJson
+        )
+        assert _fail_msg(module) == message
+        blade.post_file_systems.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    @pytest.mark.parametrize("eradicate", [True, False])
+    def test_absent_acts_on_the_snapshot_alone(self, eradicate, name):
+        """The destroyed snapshot is left alone, or eradicated when asked"""
+        module = _module(name=name, state="absent", eradicate=eradicate, target_fs=None)
+        blade = _blade(
+            snapshots=[_snapshot(name + ".snap", destroyed=True)],
+            target=_filesystem(name=name, destroyed=True),
+        )
+        blade.delete_file_system_snapshots.return_value = _response([])
+        _run_main(module, blade, None, real_read=True)
+        blade.get_file_systems.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        if eradicate:
+            blade.delete_file_system_snapshots.assert_called_once_with(
+                names=[name + ".snap"]
+            )
+        else:
+            blade.delete_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=eradicate)
+
+
 class TestPurefbSnapCreate:
     """state=present for a snapshot that does not exist yet"""
 

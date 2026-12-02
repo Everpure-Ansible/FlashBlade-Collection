@@ -374,25 +374,38 @@ def _check_server(module, blade):
 
     A prefix is prefix, server::prefix or realm::server::prefix. The array
     refuses an import for a server it does not have, so the task fails
-    before anything is sent, in check mode as well.
+    before anything is sent, in check mode as well. Depending on its
+    version the array answers a read of a server it does not have with
+    "does not exist" or with a list that does not hold the server. Names
+    match without regard to case and to white space around them.
+
+    The array reads a comma as a separator of names, so a server part that
+    holds one names no server and is refused before anything is read.
     """
     prefix = module.params["prefix"]
     server = prefix.rpartition("::")[0]
     if not server:
         return
+    if "," in server:
+        module.fail_json(
+            msg="Server {0} named in prefix {1} is not the name of one server: "
+            "the array reads a comma as a separator of names.".format(server, prefix)
+        )
     if LooseVersion(SERVERS_API_VERSION) > LooseVersion(get_rest_api_version(blade)):
         return
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        return
-    if _is_missing(res):
+        wanted = server.strip().lower()
+        if [item for item in list(res.items) if str(item.name).lower() == wanted]:
+            return
+    elif not _is_missing(res):
         module.fail_json(
-            msg="Server {0} named in prefix {1} does not exist.".format(server, prefix)
+            msg="Failed to read server {0}. Error: {1}".format(
+                server, get_error_message(res)
+            )
         )
     module.fail_json(
-        msg="Failed to read server {0}. Error: {1}".format(
-            server, get_error_message(res)
-        )
+        msg="Server {0} named in prefix {1} does not exist.".format(server, prefix)
     )
 
 

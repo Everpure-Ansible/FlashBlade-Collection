@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_keytabs - ``state=import`` fails before anything is sent, in check mode as well, when
+    the prefix names a server that does not exist.

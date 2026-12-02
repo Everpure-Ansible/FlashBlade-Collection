@@ -56,6 +56,12 @@ options:
     - I(copy) creates the new filesystem I(target_fs) from the snapshot.
     - I(present), I(restore) and I(copy) fail when filesystem I(name) does
       not exist. I(absent) reports no change.
+    - I(present) fails when filesystem I(name) is destroyed. The array
+      destroys the snapshots of a filesystem with it and recovers them
+      with it, so recover the filesystem first, with
+      M(everpure.flashblade.purefb_fs). I(restore) and I(copy) fail
+      because the snapshot is destroyed, and I(absent) still acts on the
+      snapshot.
     choices: [ absent, present, restore, copy ]
     default: present
     type: str
@@ -957,11 +963,20 @@ def main():
             # name, but it reads the names of a restore and of a copy as
             # they are written, so the name it has for the filesystem is used
             module.params["name"] = filesystem.name
-    snap = get_fssnapshot(module, blade)
-    if (
+    detach = (
         module.params["detach_policies"] is not None
         or module.params["detach_all_policies"]
-    ):
+    )
+    if state == "present" and filesystem and filesystem.destroyed and not detach:
+        # The array destroys the snapshots of a filesystem with it and
+        # recovers them with it. A detach is decided by the snapshot, which
+        # is the member of the policy
+        module.fail_json(
+            msg="Filesystem {0} is destroyed. A snapshot cannot be created or "
+            "changed until the filesystem is recovered.".format(module.params["name"])
+        )
+    snap = get_fssnapshot(module, blade)
+    if detach:
         detach_snapshot_policies(module, blade, snap)
     if state in ("present", "restore") and not filesystem:
         # Also a filesystem the identity in use cannot see, such as one named
@@ -972,26 +987,12 @@ def main():
                 "restore it" if state == "restore" else "create a snapshot of it",
             )
         )
-    if state == "present" and filesystem and not filesystem.destroyed and not snap:
+    if state == "present" and not snap:
         create_snapshot(module, blade)
-    elif (
-        state == "present"
-        and filesystem
-        and not filesystem.destroyed
-        and snap
-        and not snap.destroyed
-    ):
+    elif state == "present" and not snap.destroyed:
         update_snapshot(module, blade)
-    elif (
-        state == "present"
-        and filesystem
-        and not filesystem.destroyed
-        and snap
-        and snap.destroyed
-    ):
+    elif state == "present":
         recover_snapshot(module, blade)
-    elif state == "present" and filesystem and filesystem.destroyed:
-        update_snapshot(module, blade)
     elif state == "restore" and filesystem:
         restore_snapshot(module, blade, snap)
     elif state == "copy":

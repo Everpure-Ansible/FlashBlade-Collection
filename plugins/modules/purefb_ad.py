@@ -39,6 +39,8 @@ options:
     - A realm-scoped administrator must name a server of its realm, in the
       full name or in I(server); a plain name on its own is not placed in,
       or resolved to, the administrator's realm.
+    - A task manages one account. A name that holds a comma, which the array
+      reads as a list of names, is refused in every I(state).
     type: str
     required: true
   existing:
@@ -147,6 +149,7 @@ options:
     - A server in a realm is named C(realm::server).
     - The module addresses the account as C(server::name). When I(name)
       already is a full name, its server must be the one given here.
+    - This is the name of one server. A value that holds a comma is refused.
     version_added: "1.23.0"
     type: str
   local_only:
@@ -427,6 +430,28 @@ def _server_of(name):
 def _leaf(name):
     """Account part of an account name, without its server and realm."""
     return name.rpartition("::")[2]
+
+
+def _check_single_name(module):
+    """Fail when name or server holds a comma, before the array is contacted.
+
+    In a request the array reads a comma as a separator of names, so such a
+    name addresses several accounts in one request while the module reads
+    and compares only one. The server option becomes part of the account
+    name, so it is held to the same rule.
+    """
+    for option, kind in (
+        ("name", "Active Directory account"),
+        ("server", "server"),
+    ):
+        value = module.params[option]
+        if value and "," in value:
+            module.fail_json(
+                msg=(
+                    "{0} '{1}' holds a comma, which the array reads as a "
+                    "separator of names. Give the name of one {2}."
+                ).format(option, value, kind)
+            )
 
 
 def _account_name(module, api_version):
@@ -851,6 +876,9 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+    # A task addresses one account: settled from the names alone, in every
+    # state and in check mode, before the array is contacted.
+    _check_single_name(module)
     # The CA options need the REST 2.27 models; an older SDK would drop the
     # references silently, so refuse them before the array is contacted.
     ca_params = [param for param in REFERENCE_PARAMS if module.params[param]]

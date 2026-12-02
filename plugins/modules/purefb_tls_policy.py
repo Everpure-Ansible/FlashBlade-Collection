@@ -29,7 +29,7 @@ description:
   C(realm::policy). A policy and the certificate, or certificate group, it
   names must be in the same realm, or both at array level.
 author:
-- Pure Storage Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

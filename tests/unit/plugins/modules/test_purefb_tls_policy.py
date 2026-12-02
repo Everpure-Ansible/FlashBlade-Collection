@@ -2514,21 +2514,21 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
         blade.post_tls_policies.assert_called_once()
 
     def test_new_policy_takes_the_realm_prefix_as_the_array_stores_it(self):
-        """The array refuses RZ1::data-tls with a certificate of realm rz1"""
-        for certificate in ("rz1::tls-cert", "RZ1::tls-cert"):
-            blade = _array(realms=("rz1",))
-            task = dict(name="RZ1::data-tls", appliance_certificate=certificate)
+        """The array refuses REALM1::data-tls with a certificate of realm realm1"""
+        for certificate in ("realm1::tls-cert", "REALM1::tls-cert"):
+            blade = _array(realms=("realm1",))
+            task = dict(name="REALM1::data-tls", appliance_certificate=certificate)
             outcome, result = _run(blade, check_mode=True, **task)
             assert (outcome, result["changed"]) == ("exit", True)
             assert _writes(blade) == []
             outcome, result = _run(blade, **task)
             assert (outcome, result["changed"]) == ("exit", True)
-            blade.get_realms.assert_called_with(names=["RZ1"])
+            blade.get_realms.assert_called_with(names=["REALM1"])
             blade.post_tls_policies.assert_called_once_with(
-                names=["rz1::data-tls"],
+                names=["realm1::data-tls"],
                 policy={"appliance_certificate": {"name": certificate}},
             )
-            assert sorted(blade.policies) == ["rz1::data-tls"]
+            assert sorted(blade.policies) == ["realm1::data-tls"]
             outcome, result = _run(blade, **task)
             assert (outcome, result["changed"]) == ("exit", False)
             blade.post_tls_policies.assert_called_once()

@@ -5,4 +5,4 @@ pytest-ansible>=3.0.0
 
 # required by tests/unit/test_sdk_contract.py, which validates module
 # code against the real SDK models rather than a MagicMock
-py-pure-client >= 1.88.0
+py-pure-client >= 1.97.0

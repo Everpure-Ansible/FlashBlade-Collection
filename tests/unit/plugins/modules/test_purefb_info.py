@@ -1364,10 +1364,10 @@ class TestPurefbInfo:
                 "sp",
             ]
         )
-        saml.name = "PureSSO"
+        saml.name = "CorpSSO"
         saml.enabled = False
         saml.array_url = "https://fb.example.com"
-        saml.prn = "prn::iam:array-id/local::saml-provider/PureSSO"
+        saml.prn = "prn::iam:array-id/local::saml-provider/CorpSSO"
         saml.services = ["management", "object"]
         saml.binding = "none"
         saml.management = Mock(spec=["trust_other_saml_sps_in_fleet"])
@@ -1384,10 +1384,10 @@ class TestPurefbInfo:
         saml.sp = Mock()
         saml.sp.entity_id = "https://sso.example.com/fleet"
         saml.sp.assertion_consumer_url = (
-            "https://fb.example.com/login/saml2/sso/PureSSO"
+            "https://fb.example.com/login/saml2/sso/CorpSSO"
         )
         saml.sp.metadata_url = (
-            "https://fb.example.com/saml2/service-provider-metadata/PureSSO"
+            "https://fb.example.com/saml2/service-provider-metadata/CorpSSO"
         )
         saml.sp.decryption_credential = reference(None)
         saml.sp.signing_credential = reference("sp-signing")
@@ -1396,8 +1396,8 @@ class TestPurefbInfo:
         result = generate_config_dict(mock_blade)
 
         sso = result["saml2sso"]
-        assert sso["name"] == "PureSSO"
-        assert sso["prn"] == "prn::iam:array-id/local::saml-provider/PureSSO"
+        assert sso["name"] == "CorpSSO"
+        assert sso["prn"] == "prn::iam:array-id/local::saml-provider/CorpSSO"
         assert sso["services"] == ["management", "object"]
         assert sso["binding"] == "none"
         assert sso["trust_other_saml_sps_in_fleet"] is True
@@ -1408,11 +1408,11 @@ class TestPurefbInfo:
         assert sso["sp"]["entity_id"] == "https://sso.example.com/fleet"
         assert (
             sso["sp"]["assertion_consumer_url"]
-            == "https://fb.example.com/login/saml2/sso/PureSSO"
+            == "https://fb.example.com/login/saml2/sso/CorpSSO"
         )
         assert (
             sso["sp"]["metadata_url"]
-            == "https://fb.example.com/saml2/service-provider-metadata/PureSSO"
+            == "https://fb.example.com/saml2/service-provider-metadata/CorpSSO"
         )
         assert sso["sp"]["decrypt_cred"] is None
         assert sso["sp"]["sign_cred"] == "sp-signing"
@@ -1450,7 +1450,7 @@ class TestPurefbInfo:
         mock_blade.get_arrays.return_value.items = [mock_array]
 
         saml = Mock(spec=["name", "enabled", "array_url", "idp", "sp"])
-        saml.name = "PureSSO"
+        saml.name = "CorpSSO"
         saml.enabled = True
         saml.array_url = "https://fb.example.com"
         saml.idp = Mock(
@@ -9958,7 +9958,7 @@ class TestPurefbInfoSaml2Providers:
         config = self._config(
             [
                 _saml2_provider(
-                    "PureSSO",
+                    "CorpSSO",
                     ["management"],
                     metadata_url="https://idp.example.com/metadata",
                     verification_certificate=_Row(),
@@ -9973,9 +9973,9 @@ class TestPurefbInfoSaml2Providers:
             ]
         )
 
-        assert list(config["saml2_idps"]) == ["PureSSO", "object-sso"]
-        assert config["saml2sso"] == config["saml2_idps"]["PureSSO"]
-        assert config["saml2sso"]["name"] == "PureSSO"
+        assert list(config["saml2_idps"]) == ["CorpSSO", "object-sso"]
+        assert config["saml2sso"] == config["saml2_idps"]["CorpSSO"]
+        assert config["saml2sso"]["name"] == "CorpSSO"
         shared = config["saml2_idps"]["object-sso"]
         assert shared["services"] == ["object"]
         assert shared["enabled"] is False

@@ -1346,7 +1346,7 @@ class TestPurefbSamlNamePatterns:
         assert "pattern" in module.fail_json.call_args[1]["msg"]
 
     def test_plain_names_pass(self):
-        for name in ("myidp", "My_IdP-2", "PureSSO"):
+        for name in ("myidp", "My_IdP-2", "CorpSSO"):
             module = Mock()
             module.fail_json = Mock(side_effect=SystemExit)
             module.params = _base_params(name=name)

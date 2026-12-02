@@ -34,7 +34,7 @@ description:
   realm-scoped administrator must use the realm-qualified name; a bare name
   is not placed in, or resolved to, the administrator's realm.
 author:
-- Pure Storage Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

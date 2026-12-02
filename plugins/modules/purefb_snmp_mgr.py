@@ -127,6 +127,43 @@ EXAMPLES = r"""
 """
 
 RETURN = r"""
+test_response:
+    description: Results of the SNMP test for the manager I(name), one
+        entry per component that ran it. Empty in check mode, where no
+        test trap is sent.
+    type: list
+    elements: dict
+    returned: when I(state) is C(test)
+    contains:
+        component_address:
+            description: Address of the component that ran the test.
+            type: str
+        component_name:
+            description: Name of the component that ran the test.
+            type: str
+        description:
+            description: Description of the test.
+            type: str
+        destination:
+            description: Destination the test trap was sent to.
+            type: str
+        enabled:
+            description: Whether the tested service is enabled, as the
+                string C(true) or C(false).
+            type: str
+        result_details:
+            description: Additional details about the test result.
+            type: str
+        success:
+            description: Whether the test succeeded, as the string C(true)
+                or C(false).
+            type: str
+        test_type:
+            description: Type of test that was run.
+            type: str
+        resource_name:
+            description: Name of the SNMP manager that was tested.
+            type: str
 """
 
 

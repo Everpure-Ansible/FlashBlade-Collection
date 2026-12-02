@@ -3,4 +3,4 @@ distro
 pycountry
 pytz
 urllib3
-py-pure-client >= 1.88.0
+py-pure-client >= 1.97.0

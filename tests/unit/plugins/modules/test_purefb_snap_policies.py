@@ -483,12 +483,67 @@ class TestPurefbSnapDetach:
             {"detach_policies": None, "detach_all_policies": True},
         ],
     )
-    def test_detach_fails_when_owning_filesystem_is_destroyed(
+    def test_detach_reports_the_snapshot_when_owning_filesystem_is_destroyed(
         self, options, name, check_mode
     ):
-        """The array destroys the snapshots of a filesystem with it, so the
-        filesystem is the one to recover"""
+        """A destroyed filesystem does not change what a detach reports: the
+        snapshot the array destroyed with it"""
         module = _module(name=name, **options)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(name + ".snap", destroyed=True)])
+        _run_main(
+            module,
+            blade,
+            filesystem=_filesystem(name=name, destroyed=True),
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == (
+            "Snapshot {0}.snap is destroyed. Recover it before detaching "
+            "policies.".format(name)
+        )
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    def test_detach_reports_a_missing_snapshot_when_owning_filesystem_is_destroyed(
+        self, name, check_mode
+    ):
+        module = _module(name=name)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[])
+        _run_main(
+            module,
+            blade,
+            filesystem=_filesystem(name=name, destroyed=True),
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == (
+            "Snapshot {0}.snap does not exist, cannot detach policies from "
+            "it.".format(name)
+        )
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    def test_detach_works_when_owning_filesystem_is_destroyed(self):
+        """The snapshot is the member, not its filesystem"""
+        module = _module()
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, filesystem=_filesystem(destroyed=True))
+        blade.delete_file_system_snapshots_policies.assert_called_once_with(
+            member_names=["fs.snap"], policy_names=["pol1"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    def test_present_without_detach_options_fails_when_filesystem_is_destroyed(
+        self, name, check_mode
+    ):
+        """Without a detach option the task is about the snapshot itself"""
+        module = _module(name=name, detach_policies=None)
         module.check_mode = check_mode
         blade = _blade(snapshots=[_snapshot(name + ".snap", destroyed=True)])
         _run_main(
@@ -501,6 +556,7 @@ class TestPurefbSnapDetach:
             "Filesystem {0} is destroyed. A snapshot cannot be created or "
             "changed until the filesystem is recovered.".format(name)
         )
+        blade.get_file_system_snapshots.assert_not_called()
         blade.delete_file_system_snapshots_policies.assert_not_called()
         blade.patch_file_system_snapshots.assert_not_called()
         module.exit_json.assert_not_called()

@@ -963,18 +963,20 @@ def main():
             # name, but it reads the names of a restore and of a copy as
             # they are written, so the name it has for the filesystem is used
             module.params["name"] = filesystem.name
-    if state == "present" and filesystem and filesystem.destroyed:
+    detach = (
+        module.params["detach_policies"] is not None
+        or module.params["detach_all_policies"]
+    )
+    if state == "present" and filesystem and filesystem.destroyed and not detach:
         # The array destroys the snapshots of a filesystem with it and
-        # recovers them with it
+        # recovers them with it. A detach is decided by the snapshot, which
+        # is the member of the policy
         module.fail_json(
             msg="Filesystem {0} is destroyed. A snapshot cannot be created or "
             "changed until the filesystem is recovered.".format(module.params["name"])
         )
     snap = get_fssnapshot(module, blade)
-    if (
-        module.params["detach_policies"] is not None
-        or module.params["detach_all_policies"]
-    ):
+    if detach:
         detach_snapshot_policies(module, blade, snap)
     if state in ("present", "restore") and not filesystem:
         # Also a filesystem the identity in use cannot see, such as one named

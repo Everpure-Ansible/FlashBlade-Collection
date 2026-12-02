@@ -124,7 +124,7 @@ def _base_params(**overrides):
         "target": None,
         "target_bucket": None,
         "paused": False,
-        "cascading": False,
+        "cascading": None,
         "credential": None,
         "context": "",
     }
@@ -201,12 +201,12 @@ class TestPurefbBucketReplica:
         link = _link(status="unhealthy")
         assert get_unhealthy_blocked_changes(module, link) == ["credential"]
 
-    def test_blocked_changes_cascading_refused(self):
-        """Changing cascading is blocked"""
+    def test_blocked_changes_cascading_is_not_a_change(self):
+        """cascading is never sent to an existing link, so it blocks nothing"""
         module = Mock()
         module.params = _base_params(credential=CRED, cascading=True)
         link = _link(status="unhealthy")
-        assert get_unhealthy_blocked_changes(module, link) == ["cascading"]
+        assert get_unhealthy_blocked_changes(module, link) == []
 
     def test_blocked_changes_lists_every_refused_change(self):
         """All blocked changes are named"""
@@ -216,7 +216,6 @@ class TestPurefbBucketReplica:
         assert get_unhealthy_blocked_changes(module, link) == [
             "resume",
             "credential",
-            "cascading",
         ]
 
     # ---------------- main(): unhealthy link ----------------
@@ -250,7 +249,6 @@ class TestPurefbBucketReplica:
         mock_rl.assert_called_once_with(
             paused=True,
             remote_credentials=mock_ref.return_value,
-            cascading_enabled=False,
         )
         mock_ref.assert_called_once_with(name=REMOTE + "/" + CRED)
         module.exit_json.assert_called_once()
@@ -295,20 +293,19 @@ class TestPurefbBucketReplica:
     @patch("plugins.modules.purefb_bucket_replica.get_system")
     @patch("plugins.modules.purefb_bucket_replica.AnsibleModule")
     @patch("plugins.modules.purefb_bucket_replica.HAS_PYPURECLIENT", True)
-    def test_main_refuses_cascading_change_on_unhealthy_link(
+    def test_main_cascading_difference_on_unhealthy_link_is_a_warning(
         self, mock_ansible_module, mock_get_system, mock_loose_version
     ):
-        """Changing cascading on an unhealthy link is refused before any write"""
+        """An unhealthy link is not refused for a cascading value it keeps"""
         module = _module(_base_params(cascading=True))
         blade = _blade(link=_link(status="unhealthy"))
 
         _run(module, blade, mock_ansible_module, mock_get_system, mock_loose_version)
 
+        module.fail_json.assert_not_called()
         blade.patch_bucket_replica_links.assert_not_called()
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "unhealthy" in msg
-        assert "cascading" in msg
+        module.warn.assert_called_once()
+        assert module.exit_json.call_args[1]["changed"] is False
 
     @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
     @patch("plugins.modules.purefb_bucket_replica.get_system")
@@ -379,16 +376,17 @@ class TestPurefbBucketReplica:
     def test_main_updates_healthy_link(
         self, mock_ansible_module, mock_get_system, mock_rl, mock_loose_version
     ):
-        """A healthy link accepts a cascading change"""
-        module = _module(_base_params(cascading=True))
+        """A healthy link is paused; the update carries no cascading setting"""
+        module = _module(_base_params(paused=True))
         blade = _blade(link=_link())
 
         _run(module, blade, mock_ansible_module, mock_get_system, mock_loose_version)
 
         module.fail_json.assert_not_called()
         blade.patch_bucket_replica_links.assert_called_once()
-        assert mock_rl.call_args[1]["cascading_enabled"] is True
-        assert mock_rl.call_args[1]["paused"] is False
+        assert "cascading_enabled" not in mock_rl.call_args[1]
+        assert mock_rl.call_args[1]["paused"] is True
+        module.warn.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is True
 
     @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
@@ -1033,3 +1031,382 @@ class TestPurefbBucketReplicaRealm:
 
         module.fail_json.assert_not_called()
         blade.post_bucket_replica_links.assert_called_once()
+
+
+# ---------------- one bucket and one credential per task ----------------
+
+LIST_OF_NAMES = "is a list of names"
+PATTERN = "is a pattern"
+
+
+def _refused(params, blade, check_mode=False):
+    """Run a task that must be refused from its names; return the message"""
+    module, mocks = _main(params=params, blade=blade, check_mode=check_mode)
+    msg = _failure(module)
+    # decided from the names of the task, before the array is asked
+    mocks["get_system"].assert_not_called()
+    blade.get_bucket_replica_links.assert_not_called()
+    _no_write(blade)
+    module.exit_json.assert_not_called()
+    return msg
+
+
+class TestPurefbBucketReplicaOneName:
+    """A task manages the replica link of one bucket"""
+
+    def test_main_refuses_a_list_of_buckets(self):
+        """The array reads a comma as the separator of a list of names"""
+        msg = _refused(
+            _base_params(name="foo,bar", target=REMOTE, credential=CRED),
+            _blade(link=_link()),
+        )
+
+        assert "Bucket foo,bar " + LIST_OF_NAMES in msg
+
+    def test_main_refuses_a_list_of_buckets_in_check_mode(self):
+        """Check mode reports the refusal, not a change"""
+        msg = _refused(
+            _base_params(name="foo,bar", paused=True),
+            _blade(link=_link()),
+            check_mode=True,
+        )
+
+        assert LIST_OF_NAMES in msg
+
+    def test_main_absent_refuses_a_list_of_buckets(self):
+        """No link is deleted for a list of buckets"""
+        msg = _refused(
+            _base_params(name="foo,bar", state="absent"), _blade(link=_link())
+        )
+
+        assert LIST_OF_NAMES in msg
+
+    def test_main_absent_refuses_a_list_of_buckets_in_check_mode(self):
+        """Check mode does not predict a delete for a list of buckets"""
+        msg = _refused(
+            _base_params(name="foo,bar", state="absent"),
+            _blade(link=_link()),
+            check_mode=True,
+        )
+
+        assert LIST_OF_NAMES in msg
+
+    def test_main_refuses_a_bucket_pattern(self):
+        """The array reads * in a name as a pattern"""
+        msg = _refused(_base_params(name="fo*", paused=True), _blade(link=_link()))
+
+        assert "Bucket fo* " + PATTERN in msg
+
+    def test_main_absent_refuses_a_bucket_pattern(self):
+        """No link is deleted for a pattern, in check mode either"""
+        for check_mode in (False, True):
+            msg = _refused(
+                _base_params(name="fo*", state="absent"),
+                _blade(link=_link()),
+                check_mode=check_mode,
+            )
+
+            assert PATTERN in msg
+
+    def test_main_refuses_a_list_of_realm_buckets(self):
+        """The realm form of a name is a list or a pattern all the same"""
+        blade = _realm_blade(link=_link(credential=REALM_CRED))
+        msg = _refused(
+            _base_params(name="realm1::foo,realm1::bar", credential=REALM_CRED), blade
+        )
+        assert "Bucket realm1::foo,realm1::bar " + LIST_OF_NAMES in msg
+
+        blade = _realm_blade(link=_link(credential=REALM_CRED))
+        msg = _refused(_base_params(name="realm1::fo*", state="absent"), blade)
+        assert "Bucket realm1::fo* " + PATTERN in msg
+
+    def test_main_refuses_a_leading_or_trailing_comma(self):
+        """A comma anywhere in the name makes a list"""
+        for name in (",foo", "foo,"):
+            msg = _refused(_base_params(name=name, paused=True), _blade(link=_link()))
+
+            assert LIST_OF_NAMES in msg
+
+    def test_main_refuses_a_list_of_credentials(self):
+        """A replica link uses one remote credential"""
+        msg = _refused(
+            _base_params(target=REMOTE, credential="cred_1,cred_2"), _blade()
+        )
+
+        assert "Remote credential cred_1,cred_2 " + LIST_OF_NAMES in msg
+
+    def test_main_refuses_a_credential_pattern(self):
+        """A pattern would pick a credential the task did not name"""
+        for check_mode in (False, True):
+            msg = _refused(
+                _base_params(target=REMOTE, credential="cred*"),
+                _blade(),
+                check_mode=check_mode,
+            )
+
+            assert "Remote credential cred* " + PATTERN in msg
+
+    def test_main_refuses_a_credential_pattern_on_an_existing_link(self):
+        """The credential of a link is not changed to a pattern or a list"""
+        blade = _realm_blade(link=_link(paused=True, credential=REALM_CRED))
+        msg = _refused(
+            _base_params(name=REALM_BUCKET, credential="realm1::cred*", paused=True),
+            blade,
+        )
+        assert PATTERN in msg
+
+        blade = _blade(link=_link(paused=True))
+        msg = _refused(_base_params(credential="cred_1,cred_2", paused=True), blade)
+        assert LIST_OF_NAMES in msg
+
+    def test_main_absent_ignores_a_credential_list(self):
+        """Deleting a link reads no credential, so none is checked"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(credential="cred_1,cred_2", state="absent"),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_one_name_is_not_refused(self):
+        """A single bucket and a single credential pass, with their realm"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(target=REMOTE, credential=CRED), blade=blade
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+        blade = _realm_blade(link=_link(credential=REALM_CRED))
+        module, mocks = _main(
+            params=_base_params(name=REALM_BUCKET, credential=REALM_CRED), blade=blade
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+
+# ---------------- cascading is set when the link is created ----------------
+
+
+def _warning(module):
+    """The text of the one warning of a run"""
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
+class TestPurefbBucketReplicaCascading:
+    """cascading is create-only: a different value later is a warning"""
+
+    @patch("plugins.modules.purefb_bucket_replica.purefb_argument_spec")
+    @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
+    @patch("plugins.modules.purefb_bucket_replica.get_system")
+    @patch("plugins.modules.purefb_bucket_replica.AnsibleModule")
+    @patch("plugins.modules.purefb_bucket_replica.HAS_PYPURECLIENT", True)
+    def test_cascading_has_no_default(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, mock_spec
+    ):
+        """An omitted cascading says nothing about an existing link"""
+        mock_spec.return_value = {}
+        module = _module(_base_params(state="absent"))
+
+        _run(module, _blade(), mock_ansible_module, mock_get_system, mock_loose_version)
+
+        argument_spec = mock_ansible_module.call_args[0][0]
+        assert argument_spec["cascading"] == {"type": "bool"}
+
+    def test_main_create_without_cascading_does_not_cascade(self):
+        """A new link is created without cascading unless the task asks"""
+        blade = _blade()
+        module, mocks = _main(
+            params=_base_params(target=REMOTE, credential=CRED, paused=True),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        mocks["post"].assert_called_once_with(cascading_enabled=False, paused=True)
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_create_with_cascading(self):
+        """cascading is sent when the link is created"""
+        for wanted in (True, False):
+            blade = _blade()
+            module, mocks = _main(
+                params=_base_params(target=REMOTE, credential=CRED, cascading=wanted),
+                blade=blade,
+            )
+
+            module.fail_json.assert_not_called()
+            mocks["post"].assert_called_once_with(
+                cascading_enabled=wanted, paused=False
+            )
+            module.warn.assert_not_called()
+
+    def test_main_cascading_true_on_a_link_without_it_is_a_warning(self):
+        """Nothing is sent and nothing is reported as changed"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(target=REMOTE, credential=CRED, cascading=True),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        warning = _warning(module)
+        assert "cascading" in warning
+        assert "bucket foo keeps cascading disabled" in warning
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_cascading_false_on_a_cascading_link_is_a_warning(self):
+        """The other direction is a warning as well"""
+        blade = _blade(link=_link(cascading=True))
+        module, mocks = _main(params=_base_params(cascading=False), blade=blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert "bucket foo keeps cascading enabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_cascading_difference_in_check_mode(self):
+        """Check mode predicts no change, with the same warning"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(cascading=True), blade=blade, check_mode=True
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_cascading_omitted_on_a_cascading_link(self):
+        """A task that does not give cascading leaves a cascading link alone"""
+        blade = _blade(link=_link(cascading=True))
+        module, mocks = _main(
+            params=_base_params(target=REMOTE, credential=CRED), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_cascading_equal_is_silent(self):
+        """The value the link already has is neither a change nor a warning"""
+        for current in (True, False):
+            blade = _blade(link=_link(cascading=current))
+            module, mocks = _main(params=_base_params(cascading=current), blade=blade)
+
+            module.fail_json.assert_not_called()
+            _no_write(blade)
+            module.warn.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_pause_with_a_cascading_difference(self):
+        """The pause is sent without a cascading setting, and the task warns"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(paused=True, cascading=True), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        blade.patch_bucket_replica_links.assert_called_once()
+        mocks["link"].assert_called_once_with(
+            paused=True, remote_credentials=mocks["reference"].return_value
+        )
+        mocks["reference"].assert_called_once_with(name=REMOTE + "/" + CRED)
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_realm_link_cascading_difference_is_a_warning(self):
+        """A link of a realm bucket follows the same rule"""
+        blade = _realm_blade(link=_link(credential=REALM_CRED, cascading=True))
+        module, mocks = _main(
+            params=_base_params(
+                name=REALM_BUCKET, credential=REALM_CRED, cascading=False
+            ),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert "bucket realm1::foo keeps cascading enabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_resume_of_unhealthy_link_names_only_the_resume(self):
+        """A cascading difference is not one of the refused changes"""
+        blade = _blade(link=_link(paused=True, status="unhealthy"))
+        module, mocks = _main(
+            params=_base_params(paused=False, cascading=True), blade=blade
+        )
+
+        msg = _failure(module)
+        assert msg.endswith("refused change(s): resume")
+        _no_write(blade)
+
+    def test_main_absent_ignores_cascading(self):
+        """Deleting a link gives no cascading warning"""
+        blade = _blade(link=_link())
+        module, mocks = _main(
+            params=_base_params(state="absent", cascading=True), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once()
+
+    @patch("plugins.modules.purefb_bucket_replica.HAS_PYPURECLIENT", True)
+    @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
+    @patch("plugins.modules.purefb_bucket_replica.ReferenceWritable")
+    @patch("plugins.modules.purefb_bucket_replica.BucketReplicaLink")
+    @patch("plugins.modules.purefb_bucket_replica.get_system")
+    @patch("plugins.modules.purefb_bucket_replica.AnsibleModule")
+    def test_main_update_with_a_fleet_context_carries_no_cascading(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_rl,
+        mock_ref,
+        mock_loose_version,
+    ):
+        """The update sent for a fleet member holds no cascading setting either"""
+        mock_loose_version.return_value.__le__ = Mock(return_value=True)
+        module = _module(_base_params(paused=True, cascading=True, context="array2"))
+        blade = _blade(link=_link())
+        mock_ansible_module.return_value = module
+        mock_get_system.return_value = blade
+        try:
+            main()
+        except SystemExit:
+            pass
+
+        module.fail_json.assert_not_called()
+        blade.patch_bucket_replica_links.assert_called_once()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["context_names"] == ["array2"]
+        mock_rl.assert_called_once_with(
+            paused=True, remote_credentials=mock_ref.return_value
+        )
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_link_without_a_cascading_value_does_not_cascade(self):
+        """A link the array returns without the setting counts as not cascading"""
+        blade = _blade(link=_link(cascading=None))
+        module, mocks = _main(params=_base_params(cascading=False), blade=blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+        blade = _blade(link=_link(cascading=None))
+        module, mocks = _main(params=_base_params(cascading=True), blade=blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert "keeps cascading disabled" in _warning(module)
+        assert module.exit_json.call_args[1]["changed"] is False

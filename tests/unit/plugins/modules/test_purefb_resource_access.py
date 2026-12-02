@@ -843,7 +843,7 @@ SHAREABLE = [
     ("dns", "dns1"),
     ("targets", "target1"),
     (OIDC, "okta"),
-    (SAML, "PureSSO"),
+    (SAML, "Saml1"),
 ]
 
 
@@ -974,12 +974,12 @@ class TestResourceAccessCheckModeRefusals:
         _nothing_sent(blade)
 
     def test_saml_provider_is_read_in_its_own_case(self):
-        params = _params(resource_type=SAML, resource_name="puresso")
-        blade, module = _check(params, {"realms": ["realm1"], SAML: ["PureSSO"]})
+        params = _params(resource_type=SAML, resource_name="saml1")
+        blade, module = _check(params, {"realms": ["realm1"], SAML: ["Saml1"]})
 
         module.fail_json.assert_called_once_with(
             msg=WOULD_FAIL.format(
-                "realms realm1 and sso/saml2/idps puresso",
+                "realms realm1 and sso/saml2/idps saml1",
                 "Error: SsoSaml2 configuration does not exist.",
             )
         )

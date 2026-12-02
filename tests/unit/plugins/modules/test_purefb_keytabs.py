@@ -737,8 +737,6 @@ class TestImport:
             ("nosrv::kt", "nosrv"),
             ("NOSRV::kt", "NOSRV"),
             ("realm1::nosrv::kt", "realm1::nosrv"),
-            # one name of the list exists: the answer holds that server only
-            ("srv1,nosrv::kt", "srv1,nosrv"),
         ],
     )
     def test_server_missing_from_a_successful_read_fails_in_both_modes(
@@ -757,16 +755,48 @@ class TestImport:
         blade.post_keytabs_upload.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_list_of_servers_is_not_the_server_of_a_prefix(self, tmp_path, check_mode):
-        """A comma makes a list: both servers exist, none has that name"""
-        blade = _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, "srv2"))
+    def test_answer_with_another_server_only_is_a_missing_server(
+        self, tmp_path, check_mode
+    ):
+        """Only a server of the name asked for is the server of the prefix"""
+        blade = _blade(tmp_path)
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _response([_named("srv2")])
         path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
-        module = _import(blade, path, prefix="srv1,srv2::kt", check_mode=check_mode)
-        assert _failure(module) == (
-            "Server srv1,srv2 named in prefix srv1,srv2::kt does not exist."
+        module = _import(blade, path, prefix=SERVER_PREFIX, check_mode=check_mode)
+        assert (
+            _failure(module) == "Server srv1 named in prefix srv1::kt does not exist."
         )
         blade.get_keytabs.assert_not_called()
         blade.post_keytabs_upload.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("quirk", [False, True])
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "srv1,srv2::kt",
+            "srv1,nosrv::kt",
+            "srv1,SRV1::kt",
+            "srv1,::kt",
+            "realm1::srv1,srv1::kt",
+        ],
+    )
+    def test_list_of_servers_is_refused_before_anything_is_read(
+        self, tmp_path, check_mode, quirk, prefix
+    ):
+        """A comma makes a list of names: no server has that name"""
+        blade = _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, "srv2"))
+        blade.quirks["missing_server_is_no_item"] = quirk
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        module = _import(blade, path, prefix=prefix, check_mode=check_mode)
+        assert _failure(module) == (
+            "Server {0} named in prefix {1} is not the name of one server: the "
+            "array reads a comma as a separator of names.".format(
+                prefix.rpartition("::")[0], prefix
+            )
+        )
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("quirk", [False, True])
     @pytest.mark.parametrize(
@@ -789,7 +819,9 @@ class TestImport:
         assert sorted(blade.slots) == [stored]
 
     @pytest.mark.parametrize("quirk", [False, True])
-    @pytest.mark.parametrize("prefix", ["SRV1::kt", "Realm1::SRV1::kt", " srv1::kt"])
+    @pytest.mark.parametrize(
+        "prefix", ["SRV1::kt", "Realm1::SRV1::kt", " srv1::kt", "_ARRAY_SERVER::kt"]
+    )
     def test_server_in_another_case_is_the_stored_server(self, tmp_path, quirk, prefix):
         """The array returns the stored spelling of the server"""
         blade = _blade(tmp_path)

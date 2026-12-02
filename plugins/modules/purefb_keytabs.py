@@ -378,11 +378,19 @@ def _check_server(module, blade):
     version the array answers a read of a server it does not have with
     "does not exist" or with a list that does not hold the server. Names
     match without regard to case and to white space around them.
+
+    The array reads a comma as a separator of names, so a server part that
+    holds one names no server and is refused before anything is read.
     """
     prefix = module.params["prefix"]
     server = prefix.rpartition("::")[0]
     if not server:
         return
+    if "," in server:
+        module.fail_json(
+            msg="Server {0} named in prefix {1} is not the name of one server: "
+            "the array reads a comma as a separator of names.".format(server, prefix)
+        )
     if LooseVersion(SERVERS_API_VERSION) > LooseVersion(get_rest_api_version(blade)):
         return
     res = blade.get_servers(names=[server])

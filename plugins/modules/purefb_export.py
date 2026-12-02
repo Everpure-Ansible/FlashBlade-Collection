@@ -71,8 +71,9 @@ options:
     - Required to create an NFS export.
     - For an export in a realm use a policy of the same realm,
       C(realm::policy).
-    - The module fails, in check mode as well, when the policy is named
-      with a realm that is not the realm of the export.
+    - With I(state=present) the module fails, in check mode as well, when
+      the policy is named with a realm, C(realm::policy), that is not the
+      realm of the export.
     type: str
   share_policy:
     description:
@@ -80,8 +81,9 @@ options:
     - A new SMB export gets C(_smb_share_allow_everyone) when this is not set.
     - For an export in a realm use a policy of the same realm,
       C(realm::policy), or a built-in policy.
-    - The module fails, in check mode as well, when the policy is named
-      with a realm that is not the realm of the export.
+    - With I(state=present) the module fails, in check mode as well, when
+      the policy is named with a realm, C(realm::policy), that is not the
+      realm of the export.
     type: str
   client_policy:
     description:
@@ -89,8 +91,9 @@ options:
     - A new SMB export gets C(_smb_client_allow_everyone) when this is not set.
     - For an export in a realm use a policy of the same realm,
       C(realm::policy), or a built-in policy.
-    - The module fails, in check mode as well, when the policy is named
-      with a realm that is not the realm of the export.
+    - With I(state=present) the module fails, in check mode as well, when
+      the policy is named with a realm, C(realm::policy), that is not the
+      realm of the export.
     type: str
   rename:
     description:
@@ -225,6 +228,11 @@ POLICY_READS = {
     "client_policy": ("SMB client", "get_smb_client_policies"),
     "share_policy": ("SMB share", "get_smb_share_policies"),
 }
+# what the array reads in a name that makes it more than the name of one object
+NOT_ONE_NAME = (
+    (",", "a comma separates the names of a list"),
+    ("*", "an asterisk makes the name a pattern that several names can match"),
+)
 
 
 def _context_kwargs(module):
@@ -253,6 +261,22 @@ def _does_not_exist(error):
     return "does not exist" in str(error).lower()
 
 
+def _check_one_name(module, option):
+    """Fail on a name that the array reads as more than one name."""
+    kinds = {"filesystem": "file system", "server": "server"}
+    value = module.params[option] or ""
+    for character, meaning in NOT_ONE_NAME:
+        if character in value:
+            module.fail_json(
+                msg="{0} {1} is not valid: {2}, and an export has one {3}.".format(
+                    option,
+                    value,
+                    meaning,
+                    kinds.get(option) or POLICY_READS[option][0] + " policy",
+                )
+            )
+
+
 def _check_names(module):
     """Fail on names that cannot address an export, before any request.
 
@@ -264,33 +288,17 @@ def _check_names(module):
     change the array refuses, or no change while the export that was meant
     stays as it is. The export name itself carries no realm.
 
-    The file system, the server and each policy of an export are one object
-    each. The array reads a comma as the separator of a list of names, so a
-    name that holds one passes a lookup when every name in it exists,
-    although it is not the name of one object, and the lookup of the
-    export never finds it again. An empty name addresses nothing.
+    The file system and the server of an export are one object each. The
+    array reads a comma as the separator of a list of names and an asterisk
+    as a pattern, so a name that holds one passes a lookup when the names in
+    it, or a name that fits it, exist, although it is not the name of one
+    object. An empty name addresses nothing.
     """
     for option in ("name", "filesystem", "server"):
         if not (module.params[option] or "").strip():
             module.fail_json(msg="{0} cannot be empty.".format(option))
-    kinds = {"filesystem": "file system", "server": "server"}
-    if module.params["type"] == "NFS":
-        policies = ["export_policy"]
-    else:
-        policies = ["client_policy", "share_policy"]
-    for option in ["filesystem", "server"] + policies:
-        value = module.params[option]
-        if value and "," in value:
-            module.fail_json(
-                msg=(
-                    "{0} {1} is not valid: a comma separates the names of a "
-                    "list, and an export has one {2}."
-                ).format(
-                    option,
-                    value,
-                    kinds.get(option) or POLICY_READS[option][0] + " policy",
-                )
-            )
+    for option in ("filesystem", "server"):
+        _check_one_name(module, option)
     for option in ("name", "rename"):
         value = module.params[option]
         if value and "::" in value:
@@ -339,25 +347,35 @@ def _usable_policies(module):
     ).format(realm, built_in)
 
 
-def _check_policy_realms(module):
-    """Fail on a policy that is named in another realm than the export.
+def _check_policies(module):
+    """Fail on a policy name that the export of the task cannot use.
+
+    Called for state=present only, before any request: state=absent does
+    not use the policies of the task, so a policy it still carries does not
+    stop the removal of the export.
+
+    Each policy of an export is one object: a name that holds a comma or
+    an asterisk, which the array reads as a list of names or as a pattern,
+    passes a lookup although it is not the name of one policy.
 
     A policy named realm::policy is a policy of that realm, and the array
     lets it serve only the exports of that realm. Where the realm is not
     the realm of the file system and the server, the task is refused from
-    the names alone: before any request, for every state and in check mode
-    as well, instead of reporting a change the array refuses. A policy
-    named without a realm is left to the array, because the built-in
-    policies are named that way and serve the exports of every realm.
+    the names alone, in check mode as well, instead of reporting a change
+    the array refuses. A policy named without a realm is left to the array,
+    because the built-in policies are named that way and serve the exports
+    of every realm. The array ignores blanks around a name.
     """
-    realm = _realm_of(module.params["filesystem"])
+    realm = _realm_of(module.params["filesystem"]).strip()
     if module.params["type"] == "NFS":
         options = ["export_policy"]
     else:
         options = ["client_policy", "share_policy"]
     for option in options:
+        _check_one_name(module, option)
+    for option in options:
         policy = module.params[option]
-        policy_realm = _realm_of(policy)
+        policy_realm = _realm_of(policy).strip()
         if not policy_realm or _same_name(policy_realm, realm):
             continue
         module.fail_json(
@@ -542,7 +560,13 @@ def _warn_fs_policy_collision(module, blade):
 
 def get_export(module, blade, name=None):
     """Return the export called I(name), the export of the task by default,
-    of the file system, server and protocol of the task, or None"""
+    of the file system, server and protocol of the task, or None
+
+    The filter of the lookup matches an asterisk as a pattern, and a quote
+    in a name ends the quoted text of the filter, so the answer can hold
+    another export. Only the export that has the name, the file system and
+    the server asked for is returned.
+    """
     name = name or module.params["name"]
     filter_string = (
         "export_name='"
@@ -565,8 +589,16 @@ def get_export(module, blade, name=None):
                 get_error_message(res),
             )
         )
-    items = list(res.items)
-    return items[0] if items else None
+    asked = [name, module.params["filesystem"], module.params["server"]]
+    for item in list(res.items):
+        found = [
+            getattr(item, "export_name", None),
+            getattr(getattr(item, "member", None), "name", None),
+            getattr(getattr(item, "server", None), "name", None),
+        ]
+        if all(_same_name(*pair) for pair in zip(found, asked)):
+            return item
+    return None
 
 
 def _settle_missing_rename(module, blade):
@@ -803,7 +835,8 @@ def main():
 
     state = module.params["state"]
     _check_names(module)
-    _check_policy_realms(module)
+    if state == "present":
+        _check_policies(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

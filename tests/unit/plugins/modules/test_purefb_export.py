@@ -324,44 +324,69 @@ def _export(
     return export
 
 
-def _by_name(existing, missing):
+def _matches(value, wanted):
+    """Match a name as the array does: without regard to case, * is a pattern."""
+    pattern = ".*".join(re.escape(part) for part in wanted.split("*"))
+    return re.match("(?:" + pattern + r")\Z", value, re.IGNORECASE) is not None
+
+
+def _by_name(existing, missing, patterns=True):
     """Side effect for a GET by names, matched without regard to case.
 
     C(missing) is the array's message for a name it does not find; None
     stands for the empty list a realm-scoped administrator gets instead.
     The client joins the names with commas and the array splits them
-    there, so one name that holds a comma is read as several names.
+    there, so one name that holds a comma is read as several names. The
+    array ignores blanks around a name, and reads an asterisk as a pattern
+    for file systems and policies, but not for servers.
     """
 
     def _get(names=None, **kwargs):
         if not names:
             return _response(items=list(existing))
-        wanted = set(",".join(names).lower().split(","))
+        wanted = ",".join(names).lower().split(",")
         if [name for name in wanted if not name.strip()]:
             return _error("Missing or invalid parameter.")
-        items = [item for item in existing if item.name.lower() in wanted]
-        if missing and len(items) < len(wanted):
-            return _error(missing)
+        items = []
+        for name in sorted(set(name.strip() for name in wanted)):
+            found = [
+                item
+                for item in existing
+                if (
+                    _matches(item.name, name) if patterns else item.name.lower() == name
+                )
+            ]
+            if missing and not found:
+                return _error(missing)
+            items.extend(found)
         return _response(items=items)
 
     return _get
 
 
 def _exports_by_filter(exports):
-    """Side effect for the export lookup: applies the filter main() sends."""
+    """Side effect for the export lookup: applies the filter main() sends.
+
+    As the array does: without regard to case, and with * as a pattern.
+    """
 
     def _get(**kwargs):
         wanted = _FILTER.match(kwargs["filter"]).groups()
         items = [
             export
             for export in exports
-            if (
-                export.export_name,
-                export.policy_type,
-                export.member.name,
-                export.server.name,
+            if all(
+                _matches(value, want)
+                for value, want in zip(
+                    (
+                        export.export_name,
+                        export.policy_type,
+                        export.member.name,
+                        export.server.name,
+                    ),
+                    wanted,
+                )
             )
-            == wanted
         ]
         return _response(items=items)
 
@@ -380,7 +405,7 @@ def _blade(exports=None, fs_missing="File system does not exist."):
     blade = Mock()
     blade.get_fleets.return_value = _response()
     blade.get_servers.side_effect = _by_name(
-        [_named(name) for name in SERVERS], "Server does not exist."
+        [_named(name) for name in SERVERS], "Server does not exist.", patterns=False
     )
     blade.get_file_systems.side_effect = _by_name(
         [_named(name) for name in FILE_SYSTEMS], fs_missing
@@ -985,15 +1010,6 @@ class TestNamesAddressOneObject:
                 {"server": "srv1,_array_server"},
                 "server srv1,_array_server is not valid",
             ),
-            ({"export_policy": "nfs1,nfs2"}, "export_policy nfs1,nfs2 is not valid"),
-            (
-                {"type": "SMB", "client_policy": "tenant1::client1,tenant1::client1"},
-                "client_policy tenant1::client1,tenant1::client1 is not valid",
-            ),
-            (
-                {"type": "SMB", "share_policy": "share1,_smb_share_allow_everyone"},
-                "share_policy share1,_smb_share_allow_everyone is not valid",
-            ),
         ],
     )
     def test_a_list_of_names_fails(self, task, said, state):
@@ -1005,9 +1021,134 @@ class TestNamesAddressOneObject:
         module, body, login = _run(blade, check_mode=True, **params)
         msg = _failed(module)
         assert said in msg
+        assert "a comma separates the names of a list" in msg
         assert "an export has one" in msg
         login.assert_not_called()
         assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, said",
+        [
+            ({"export_policy": "nfs1,nfs2"}, "export_policy nfs1,nfs2 is not valid"),
+            (
+                {"type": "SMB", "client_policy": "tenant1::client1,tenant1::client1"},
+                "client_policy tenant1::client1,tenant1::client1 is not valid",
+            ),
+            (
+                {"type": "SMB", "share_policy": "share1,_smb_share_allow_everyone"},
+                "share_policy share1,_smb_share_allow_everyone is not valid",
+            ),
+        ],
+    )
+    def test_a_list_of_policies_fails(self, task, said, check_mode):
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=check_mode, **task)
+        msg = _failed(module)
+        assert said in msg
+        assert "a comma separates the names of a list" in msg
+        assert "an export has one" in msg
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, said",
+        [
+            (
+                {"filesystem": "fs*"},
+                "filesystem fs* is not valid: an asterisk makes the name a "
+                "pattern that several names can match, and an export has one "
+                "file system.",
+            ),
+            (
+                dict(REALM, filesystem="tenant1::*"),
+                "filesystem tenant1::* is not valid: an asterisk makes the name "
+                "a pattern that several names can match, and an export has one "
+                "file system.",
+            ),
+            (
+                {"server": "srv*"},
+                "server srv* is not valid: an asterisk makes the name a pattern "
+                "that several names can match, and an export has one server.",
+            ),
+        ],
+    )
+    def test_a_pattern_as_file_system_or_server_fails(
+        self, task, said, check_mode, state
+    ):
+        """The array reads an asterisk as a pattern: the lookup of the file
+        system passed for any name that fits it, check mode reported a
+        create, and the export of another file system was changed or
+        removed."""
+        blade = _blade([_export(), _export(export_name="exp1", server="srv1")])
+        params = dict({"export_policy": "nfs2", "state": state}, **task)
+        module, body, login = _run(blade, check_mode=check_mode, **params)
+        assert _failed(module) == said
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, said",
+        [
+            (
+                {"export_policy": "nfs*"},
+                "export_policy nfs* is not valid: an asterisk makes the name a "
+                "pattern that several names can match, and an export has one "
+                "NFS export policy.",
+            ),
+            (
+                {"type": "SMB", "client_policy": "_smb*"},
+                "client_policy _smb* is not valid: an asterisk makes the name a "
+                "pattern that several names can match, and an export has one "
+                "SMB client policy.",
+            ),
+            (
+                {"type": "SMB", "share_policy": "*"},
+                "share_policy * is not valid: an asterisk makes the name a "
+                "pattern that several names can match, and an export has one "
+                "SMB share policy.",
+            ),
+        ],
+    )
+    def test_a_pattern_as_policy_fails(self, task, said, check_mode):
+        """The lookup of the policy passed for any name that fits the
+        pattern, so check mode reported a create."""
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=check_mode, **task)
+        assert _failed(module) == said
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, existing",
+        [
+            ({"export_policy": "nfs1,nfs2"}, _export()),
+            ({"export_policy": "nfs*"}, _export()),
+            (
+                {"type": "SMB", "client_policy": "*", "share_policy": "a,b"},
+                _export(
+                    protocol="SMB",
+                    policy="_smb_client_allow_everyone",
+                    share_policy="_smb_share_allow_everyone",
+                ),
+            ),
+        ],
+    )
+    def test_absent_does_not_judge_the_policy_names(self, task, existing, check_mode):
+        """state=absent does not use the policies of the task."""
+        blade = _blade([existing])
+        module, body, login = _run(blade, check_mode=check_mode, state="absent", **task)
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(
+                names=[existing.name]
+            )
 
     def test_a_policy_of_the_other_protocol_is_not_judged(self):
         """An NFS task does not use share_policy, as before."""
@@ -1044,7 +1185,6 @@ class TestPolicyOfAnotherRealm:
     """A policy named with a realm serves only the exports of that realm."""
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize(
         "task, said",
         [
@@ -1087,14 +1227,67 @@ class TestPolicyOfAnotherRealm:
             ),
         ],
     )
-    def test_policy_of_another_realm_fails(self, task, said, state, check_mode):
+    def test_policy_of_another_realm_fails(self, task, said, check_mode):
         """Check mode reported a create that the array refuses, and for a
         realm that the caller cannot see the policy was reported missing."""
         blade = _blade()
-        module, body, login = _run(blade, check_mode=check_mode, state=state, **task)
+        module, body, login = _run(blade, check_mode=check_mode, **task)
         assert _failed(module) == said
         login.assert_not_called()
         assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task, existing",
+        [
+            ({"export_policy": "tenant1::nfs1"}, _export()),
+            (
+                dict(REALM, export_policy="tenant2::nfs1"),
+                _export(
+                    filesystem="tenant1::fs1",
+                    server="tenant1::srv1",
+                    policy="tenant1::nfs1",
+                ),
+            ),
+            (
+                {"type": "SMB", "share_policy": "tenant1::share1"},
+                _export(
+                    protocol="SMB",
+                    policy="_smb_client_allow_everyone",
+                    share_policy="_smb_share_allow_everyone",
+                ),
+            ),
+        ],
+    )
+    def test_absent_does_not_judge_the_policy(self, task, existing, check_mode):
+        """state=absent does not use the policies of the task: a policy it
+        still carries does not stop the removal of the export."""
+        blade = _blade([existing])
+        module, body, login = _run(blade, check_mode=check_mode, state="absent", **task)
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(
+                names=[existing.name]
+            )
+        blade.get_nfs_export_policies.assert_not_called()
+        blade.get_smb_share_policies.assert_not_called()
+
+    def test_absent_of_a_missing_export_does_not_judge_the_policy(self):
+        blade = _blade()
+        module, body, login = _run(blade, state="absent", export_policy="tenant1::nfs1")
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("policy", [" tenant1::nfs1", "tenant1::nfs1 "])
+    def test_blanks_around_the_name_of_a_policy_of_the_realm(self, policy):
+        """The array ignores blanks around a name, so the realm is the same."""
+        blade = _blade()
+        module, body, login = _run(blade, export_policy=policy, **REALM)
+        assert _changed(module) is True
+        sent = blade.post_file_system_exports.call_args[1]
+        assert sent["policy_names"] == [policy]
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_policy_change_to_another_realm_fails(self, check_mode):
@@ -1226,6 +1419,35 @@ class TestRenameOfAMissingExport:
         assert _failed(module) == NO_EXPORT.format("fs1", "NFS", "_array_server")
         assert _writes(blade) == []
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_export_that_a_pattern_matches_is_not_the_renamed_one(self, check_mode):
+        """The array reads * in a filter as a pattern, so it returns an
+        export that has another name."""
+        blade = _blade([_export(export_name="exp2")])
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp*")
+        assert _failed(module) == (
+            "Cannot rename export exp1 to exp*: file system fs1 has no NFS "
+            "export exp1 on server _array_server."
+        )
+        assert blade.get_file_system_exports.call_count == 2
+        assert _writes(blade) == []
+
+    def test_new_name_in_another_case_is_the_renamed_export(self):
+        """The array matches names without regard to case."""
+        blade = _blade(
+            [
+                _export(
+                    export_name="EXP2",
+                    filesystem="Tenant1::fs1",
+                    server="Tenant1::srv1",
+                    policy="tenant1::nfs1",
+                )
+            ]
+        )
+        module, body, login = _run(blade, rename="exp2", **REALM)
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
     def test_same_name_as_rename_for_a_missing_export_fails(self):
         blade = _blade()
         module, body, login = _run(blade, rename="exp1", export_policy="nfs1")
@@ -1308,3 +1530,70 @@ class TestRenameOfAMissingExport:
         module, body, login = _run(blade, state="absent", rename="exp2")
         assert _changed(module) is False
         assert blade.get_file_system_exports.call_count == 1
+
+
+class TestOnlyTheExportOfTheTask:
+    """The filter of the export lookup reads an asterisk as a pattern, and a
+    quote in a name ends its quoted text, so the answer can hold another
+    export. Only the export the task names is changed or removed."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["exp*", "*"])
+    def test_absent_with_a_pattern_as_name_removes_nothing(self, name, check_mode):
+        """The export that fits the pattern was removed."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    def test_a_pattern_as_name_does_not_change_another_export(self):
+        """The export that fits the pattern got the policy of the task. A
+        new export of that name is left to the array."""
+        blade = _blade([_export()])
+        module, body, login = _run(blade, name="exp*", export_policy="nfs2")
+        assert _writes(blade) == ["post_file_system_exports"]
+        sent = blade.post_file_system_exports.call_args[1]
+        assert sent["file_system_export"]["export_name"] == "exp*"
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_a_pattern_as_name_does_not_rename_another_export(self, check_mode):
+        """The export that fits the pattern was renamed."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="exp*", rename="exp2"
+        )
+        assert _failed(module) == (
+            "Cannot rename export exp* to exp2: file system fs1 has no NFS "
+            "export exp* on server _array_server."
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_a_quote_in_the_name_does_not_reach_another_export(self, check_mode):
+        """A quote ends the quoted text of the filter, and the array answers
+        with the export that the rest of the name selects."""
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _response([_export()])
+        module, body, login = _run(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            name="none' or export_name='exp1",
+        )
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    def test_the_export_of_the_task_is_picked_from_the_answer(self):
+        """Names are matched without regard to case, as the array does."""
+        blade = _blade()
+        mine = _export(export_name="EXP1", filesystem="FS1")
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _response(
+            [_export(filesystem="tenant1::fs1"), _export(server="srv1"), mine]
+        )
+        module, body, login = _run(blade, state="absent")
+        assert _changed(module) is True
+        blade.delete_file_system_exports.assert_called_once_with(names=[mine.name])

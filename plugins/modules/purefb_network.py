@@ -100,6 +100,13 @@ options:
           The array keeps the default C(_array_server) on C(data) and C(sts)
           interfaces, so an empty string on those is the same as
           C(_array_server).
+        - An array-level interface that the array reports without a server,
+          such as an C(egress-only) interface, is attached to the default
+          C(_array_server) in the same request when it is switched to the
+          C(data) or C(sts) service, unless the task names a server. A
+          C(data) or C(sts) interface that is reported without a server is
+          attached to C(_array_server) as well when the task states
+          I(services) or an empty I(attached_server).
         - The default C(_array_server) is an array-level server and cannot
           be attached to an interface in a realm, so an interface in a
           realm has no default server. A C(data) interface in a realm
@@ -505,10 +512,33 @@ def create_iface(module, blade):
     module.exit_json(changed=changed)
 
 
-def modify_iface(module, blade):
+def _has_servers(api_version):
+    """Tell whether an array of this REST version attaches interfaces to servers.
+
+    A version that is not known is taken as one without servers, so that no
+    server is named to an array that may not know the field.
+    """
+    return api_version is not None and LooseVersion(
+        SERVERS_API_VERSION
+    ) <= LooseVersion(api_version)
+
+
+def _without_server(iface):
+    """Tell whether the array reports the interface as attached to no server.
+
+    Only an empty list of attached servers counts. An array that does not
+    report the servers of its interfaces says nothing about them, so no
+    server is named to it.
+    """
+    attached = getattr(iface, "attached_servers", None)
+    return isinstance(attached, list) and not attached
+
+
+def modify_iface(module, blade, api_version=None):
     """Modify Network Interface
 
-    Everything that differs is sent in one PATCH.
+    Everything that differs is sent in one PATCH. ``api_version`` is the
+    REST version of the array, which main() passes in.
     """
     changed = False
     iface = get_iface(module, blade)
@@ -581,6 +611,26 @@ def modify_iface(module, blade):
     if patch.get("attached_servers"):
         _require_server(module, blade, wanted_server)
         note = _server_note(module, wanted_server)
+
+    # The array gives a new data or sts interface the default server, but a
+    # change of services alone does not attach one. An array-level interface
+    # without a server that this task moves to data or sts is therefore
+    # handed to the default server in the same request, unless the task
+    # names a server. So is a data or sts interface that is already without
+    # a server, when the task states the service or an empty server, which
+    # on those services means the default server. A task that states
+    # neither leaves the server alone. The default server is an array-level
+    # server, so this is not done for an interface in a realm, and it is
+    # done only when the array reports that the interface has no server.
+    if (
+        (module.params["services"] or wanted_server == "")
+        and not _realm_of(iface.name)
+        and ("data" in wanted_services or "sts" in wanted_services)
+        and not wanted_server
+        and _without_server(iface)
+        and _has_servers(api_version)
+    ):
+        patch["attached_servers"] = [{"name": DEFAULT_SERVER}]
 
     if patch:
         changed = True
@@ -699,7 +749,7 @@ def main():
         _require_realm(module, blade, api_version)
         create_iface(module, blade)
     elif state == "present" and iface:
-        modify_iface(module, blade)
+        modify_iface(module, blade, api_version)
     elif state == "absent" and iface:
         delete_iface(module, blade, iface.name)
     elif state == "absent" and not iface:

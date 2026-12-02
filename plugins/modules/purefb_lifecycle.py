@@ -27,6 +27,17 @@ options:
   state:
     description:
     - Create or delete lifecycle rule
+    - C(absent) reports no change, with a message, when the array says that
+      the bucket does not exist, which is also its answer when the account
+      or the realm of the bucket does not exist. Any other failure to read
+      the bucket fails the task.
+    - The array gives the same answer to a realm-scoped administrator for
+      every bucket outside its realm, so the module cannot tell such a
+      bucket from one that does not exist.
+    - When I(bucket) names a realm, C(absent) reads that realm before it
+      reports no change. The task fails when the realm is not shown to the
+      identity of the task, because the bucket may then exist and keep its
+      rule. A realm that does not exist has no bucket, which is no change.
     default: present
     type: str
     choices: [ absent, present ]
@@ -166,6 +177,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 from datetime import datetime
 
 CONTEXT_API_VERSION = "2.17"
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
 # What the array answers when the object asked for is not there. Any other
 # failed read is reported with the message of the array.
 NOT_FOUND = "does not exist"
@@ -204,11 +218,13 @@ def _duration(module, option):
 
 
 def _get_bucket(module, blade, api_version):
-    """Return the bucket named by the task, or None when it does not exist.
+    """Return the bucket named by the task, or None when the array says that
+    it does not exist.
 
     The array reads a name as a pattern and answers with every bucket that
     matches, whatever the letter case of the name. Only the bucket that has
-    the name asked for is taken, never one that matches it some other way.
+    the name asked for is taken, never one that matches it some other way:
+    an answer without that bucket fails the task.
     """
     name = module.params["bucket"]
     res = blade.get_buckets(names=[name], **_context_kwargs(module, api_version))
@@ -222,7 +238,41 @@ def _get_bucket(module, blade, api_version):
     for bucket in list(res.items):
         if str(bucket.name).strip().lower() == name.strip().lower():
             return bucket
-    return None
+    module.fail_json(
+        msg="Specified bucket {0} does not exist: the array read the name as a "
+        "pattern. Give the name of one bucket.".format(name)
+    )
+
+
+def _check_realm_is_shown(module, blade, api_version):
+    """Fail when the realm of the bucket is not shown to the identity of the task.
+
+    The array answers "does not exist" for every bucket of a realm outside
+    the scope of the identity, and lists such a realm as nothing. The bucket
+    may then exist and keep its rule, so the rule cannot be taken as absent.
+    A realm that does not exist has no bucket. A bucket name without a realm
+    has no realm to read.
+    """
+    bucket = module.params["bucket"]
+    realm = bucket.split("::", 1)[0].strip() if "::" in bucket else ""
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return
+    ctx = _context_kwargs(module, api_version)
+    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return
+    res = blade.get_realms(names=[realm], **ctx)
+    if res.status_code == 200:
+        if not list(res.items):
+            module.fail_json(
+                msg="Bucket {0} cannot be looked up: realm {1} is not shown to "
+                "the identity of this task.".format(bucket, realm)
+            )
+        return
+    error = get_error_message(res)
+    if NOT_FOUND not in str(error).lower():
+        module.fail_json(
+            msg="Failed to read realm {0}. Error: {1}".format(realm, error)
+        )
 
 
 def _get_rule(module, blade, api_version):
@@ -535,6 +585,20 @@ def main():
 
     bucket = _get_bucket(module, blade, api_version)
     if not bucket:
+        if state == "absent":
+            # Nothing is deleted from a bucket the array reports as not
+            # existing. The array gives the same answer for a bucket the
+            # identity is not shown, so a realm that is not shown is ruled
+            # out first. Where there is no realm to read the two cannot be
+            # told apart, and the message passes on what the array said
+            _check_realm_is_shown(module, blade, api_version)
+            module.exit_json(
+                changed=False,
+                msg="The array reports that bucket {0} does not exist, so "
+                "lifecycle rule {1} is taken as absent.".format(
+                    module.params["bucket"], module.params["name"]
+                ),
+            )
         module.fail_json(
             msg="Specified bucket {0} does not exist".format(module.params["bucket"])
         )

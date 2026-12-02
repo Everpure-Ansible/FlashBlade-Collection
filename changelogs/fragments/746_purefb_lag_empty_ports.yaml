@@ -1,5 +1,3 @@
 bugfixes:
-  - purefb_lag - ``state=present`` with an empty ``ports`` list is refused instead of sending a LAG
-    without ports to the array.
-  - purefb_lag - ``ports`` given without a value or with an empty entry is refused before the array
-    is contacted instead of ending in a traceback.
+  - purefb_lag - ``state=present`` with an empty ``ports`` list, no value or an empty entry is
+    refused before the array is contacted.

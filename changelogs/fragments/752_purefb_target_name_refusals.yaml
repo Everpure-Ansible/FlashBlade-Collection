@@ -1,5 +1,3 @@
 bugfixes:
-  - purefb_target - a ``name`` with a comma or ``*``, which the array reads as a list of names and
-    as a pattern, is refused instead of being sent as the name of a new target.
-  - purefb_target - a realm-qualified ``name`` is refused with ``state=absent`` as well, instead of
-    reporting no change.
+  - purefb_target - a ``name`` with a comma or ``*``, which the array reads as a list of names or a
+    pattern, is refused.

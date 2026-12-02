@@ -1,0 +1,9 @@
+bugfixes:
+  - purefb_snap - ``state=present`` on a missing or destroyed filesystem and ``state=restore`` on a
+    missing one fail instead of reporting success.
+  - purefb_snap - a read the array refuses fails the task instead of being taken to mean that the
+    filesystem or snapshot does not exist.
+  - purefb_snap - ``state=restore`` without ``suffix`` works when ``name`` is written in another
+    letter case than the filesystem has.
+  - purefb_snap - a ``name`` or ``suffix`` with a comma or ``*`` is refused, and blanks around
+    ``name`` are ignored.

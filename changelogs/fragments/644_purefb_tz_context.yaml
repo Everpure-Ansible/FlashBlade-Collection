@@ -1,3 +1,2 @@
 minor_changes:
-  - purefb_tz - add ``context`` parameter to set the timezone of a fleet member (requires REST 2.30 /
-    Purity//FB 4.8.8).
+  - purefb_tz - add ``context`` to set the timezone of another fleet member (REST 2.30).

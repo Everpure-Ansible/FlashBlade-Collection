@@ -3,5 +3,3 @@ bugfixes:
     ``test_response`` there.
   - purefb_snmp_mgr - a name that differs only in letter case from a stored SNMP manager now fails
     with the stored spelling, for every state and in check mode too.
-  - purefb_snmp_mgr - ``state=absent`` with a name in another letter case than the stored SNMP
-    manager now fails instead of reporting no change.

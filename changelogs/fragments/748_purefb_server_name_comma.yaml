@@ -1,3 +1,2 @@
 bugfixes:
-  - purefb_server - a ``name`` that holds a comma, which the array reads as a list of names, is
-    refused.
+  - purefb_server - a ``name`` with a comma, which the array reads as a list of names, is refused.

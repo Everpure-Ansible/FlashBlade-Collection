@@ -1,0 +1,10 @@
+bugfixes:
+  - purefb_userpolicy - every policy is checked before the first write, so a policy the array cannot
+    resolve fails the task with a message instead of a traceback.
+  - purefb_userpolicy - a read the array refuses fails the task with the message of the array.
+  - purefb_userpolicy - check mode reports what a run changes instead of always unchanged, and a
+    policy of another account is refused before any write.
+  - purefb_userpolicy - ``policy_list`` holds the policies of the user once each, also when nothing
+    changed.
+  - purefb_userpolicy - an ``account``, a ``name`` or an entry of ``policy`` with a comma or ``*``
+    is refused before anything is read.

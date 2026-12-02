@@ -1,0 +1,8 @@
+bugfixes:
+  - purefb_dns - ``name`` and ``source`` are compared without regard to case, as the array does.
+  - purefb_dns - a configuration in a realm without a ``source`` of that realm, or with the
+    ``management`` service, is refused before any request.
+  - purefb_dns - a ``source`` the array does not return is reported as not existing or not visible,
+    and any other read error with the message of the array.
+minor_changes:
+  - purefb_dns - documentation describes a configuration in a realm, named ``realm::name``.

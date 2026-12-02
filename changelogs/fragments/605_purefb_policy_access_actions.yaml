@@ -1,2 +1,3 @@
 bugfixes:
-  - purefb_policy - validate the ``actions`` of an object store access policy rule against the list the array publishes instead of a fixed list, so actions added by newer Purity//FB releases (object tagging, bucket policy, CORS, public access) can be used.
+  - purefb_policy - ``actions`` of an access policy rule are checked against the list the array
+    publishes, so actions of newer Purity//FB releases are accepted.

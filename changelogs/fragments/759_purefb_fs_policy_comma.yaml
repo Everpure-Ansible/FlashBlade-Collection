@@ -1,5 +1,3 @@
 bugfixes:
-  - purefb_fs - a ``policy`` that holds a comma is refused before the array is contacted, in check
-    mode too.
-  - purefb_fs - a ``policy`` that holds ``*`` is refused before the array is contacted, in check
-    mode too.
+  - purefb_fs - a ``policy`` with a comma or ``*`` is refused before the array is contacted, in
+    check mode too.

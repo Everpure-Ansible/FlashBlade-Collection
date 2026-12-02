@@ -1,10 +1,7 @@
 bugfixes:
   - purefb_export - a rename of an export that does not exist now fails unless the file system
     already has an export with the new name, instead of reporting ok.
-  - purefb_export - with ``state=present`` a policy named with a realm that is not the realm of
-    the export is refused before any request, in check mode as well, instead of check mode
-    reporting a change that the array refuses.
+  - purefb_export - with ``state=present`` a policy of another realm than the export is refused
+    before any request, in check mode as well.
   - purefb_export - only the export of the named file system on the named server is changed or
-    removed, where a name that holds an asterisk or a quote selected another export.
-  - purefb_export - a ``filesystem``, ``server`` or policy name that holds an asterisk, which the
-    array reads as a pattern, is refused before any request.
+    removed, also when a name holds an asterisk or a quote.

@@ -10,6 +10,7 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
+from fnmatch import fnmatchcase
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -85,6 +86,10 @@ TASK = "everpure.flashblade.purefb_groupquota"
 GIB = 1024**3
 GID = 1234
 GROUP = "staff"
+# A group name that a filter of the array cannot express.
+QUOTED_GROUP = "o'brien"
+# The group id the stand-in reports for a quota that was set by group name.
+NAMED_GID = 2000
 # The same leaf name in a realm, at the array level and in a second realm:
 # three different file systems, each with its own quotas.
 REALM_FS = "tenant1::projects"
@@ -94,6 +99,9 @@ FILE_SYSTEMS = (REALM_FS, ARRAY_FS, OTHER_REALM_FS)
 SCOPES = [REALM_FS, ARRAY_FS]
 LOCAL_ARRAY = "array1"
 NO_FILE_SYSTEM = "File system does not exist."
+NO_MATCH = "File system was not found."
+ONE_AT_A_TIME = "Cannot process more than one File system at a time."
+SYNTAX_ERROR = "Syntax error in query."
 REFUSED = "Operation not permitted."
 NO_NAME_SERVICE = (
     "Cannot manage quotas using group names without either the NFS directory "
@@ -146,12 +154,12 @@ def _quota(fsys, group, size):
     """A group quota as the array returns it, named <file system>/<group>.
 
     The file system part carries the realm, for example
-    tenant1::projects/1234. The module reads only the quota.
+    tenant1::projects/1234. A quota set by group id has no group name.
     """
     item = Mock()
     item.name = "{0}/{1}".format(fsys, group)
     item.file_system.name = fsys
-    item.group.id = group if isinstance(group, int) else None
+    item.group.id = group if isinstance(group, int) else NAMED_GID
     item.group.name = None if isinstance(group, int) else group
     item.quota = size
     item.usage = 0
@@ -170,13 +178,20 @@ def _blade(quotas=None, file_systems=FILE_SYSTEMS, fleet=False):
     answered with an error, the bare leaf of a file system in a realm
     included. quotas maps (file system, gid or group name) to the quota in
     bytes. POST, PATCH and DELETE change that state so that a later GET reads
-    it back. blade.fail maps post, patch or delete to the message the array
-    refuses that request with.
+    it back. blade.fail maps get, post, patch or delete to the message the
+    array refuses that request with (get is the quota read).
+
+    A name is read the way the array reads it. In the file system read a
+    comma separates names and * makes a pattern. The quota read takes one
+    file system and no pattern. Its filter compares a group name without
+    regard to letter case, has no way to write a single quote inside the
+    name and takes no negative number.
     """
     state = dict(quotas or {})
     blade = Mock()
     blade.quotas = state
     blade.fail = {}
+    blade.logins = 0
     blade.get_fleets.return_value = _response(items=[Mock()] if fleet else [])
     local = Mock()
     local.name = LOCAL_ARRAY
@@ -187,23 +202,56 @@ def _blade(quotas=None, file_systems=FILE_SYSTEMS, fleet=False):
             return kwargs["gids"][0]
         return kwargs["group_names"][0]
 
+    def _names(value):
+        return [name.strip() for name in value.split(",") if name.strip()]
+
     def _get_file_systems(**kwargs):
-        name = kwargs["names"][0]
-        if name not in file_systems:
-            return _error(NO_FILE_SYSTEM)
-        fsys = Mock()
-        fsys.name = name
-        return _response(items=[fsys])
+        found = []
+        for name in _names(kwargs["names"][0]):
+            if "*" in name:
+                matches = [fsys for fsys in file_systems if fnmatchcase(fsys, name)]
+                if not matches:
+                    return _error(NO_MATCH)
+            elif name in file_systems:
+                matches = [name]
+            else:
+                return _error(NO_FILE_SYSTEM)
+            found.extend(matches)
+        items = []
+        for name in found:
+            fsys = Mock()
+            fsys.name = name
+            items.append(fsys)
+        return _response(items=items)
 
     def _get(**kwargs):
-        fsys = kwargs["file_system_names"][0]
-        if fsys not in file_systems:
+        if "get" in blade.fail:
+            return _error(blade.fail["get"])
+        names = _names(kwargs["file_system_names"][0])
+        if len(names) > 1:
+            return _error(ONE_AT_A_TIME)
+        if not names or names[0] not in file_systems:
             return _error(NO_FILE_SYSTEM)
-        field, value = kwargs["filter"].split("=", 1)
-        group = int(value) if field == "group.id" else value.strip("'")
-        if (fsys, group) not in state:
-            return _response()
-        return _response(items=[_quota(fsys, group, state[(fsys, group)])])
+        fsys = names[0]
+        groups = [key[1] for key in state if key[0] == fsys]
+        if "filter" in kwargs:
+            field, value = kwargs["filter"].split("=", 1)
+            if field == "group.id":
+                if not value.isdigit():
+                    return _error(SYNTAX_ERROR)
+                groups = [group for group in groups if group == int(value)]
+            else:
+                wanted = value[1:-1]
+                if "'" in wanted:
+                    return _error(SYNTAX_ERROR)
+                groups = [
+                    group
+                    for group in groups
+                    if isinstance(group, str) and group.lower() == wanted.lower()
+                ]
+        return _response(
+            items=[_quota(fsys, group, state[(fsys, group)]) for group in groups]
+        )
 
     def _post(**kwargs):
         if "post" in blade.fail:
@@ -249,13 +297,20 @@ def _get_error_message(response):
     return response.errors[0].message
 
 
+def _login(blade):
+    """What get_system returns; the stand-in counts the logins."""
+    blade.logins += 1
+    return blade
+
+
 def _run(module, blade, api_version="2.30", has_sdk=True):
     """Run main() with the module/blade stand-ins and the given REST version.
 
     Returns the AnsibleModule mock so the argument rules can be inspected.
+    blade.logins counts the logins of the run.
     """
     with patch(MOD + ".AnsibleModule", return_value=module) as ansible_module, patch(
-        MOD + ".get_system", return_value=blade
+        MOD + ".get_system", side_effect=lambda _module: _login(blade)
     ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
@@ -292,6 +347,16 @@ def _no_write(blade):
     blade.post_quotas_groups.assert_not_called()
     blade.patch_quotas_groups.assert_not_called()
     blade.delete_quotas_groups.assert_not_called()
+
+
+def _not_contacted(blade):
+    """The run ended before a login and before any request."""
+    assert blade.logins == 0
+    blade.get_fleets.assert_not_called()
+    blade.get_arrays.assert_not_called()
+    blade.get_file_systems.assert_not_called()
+    blade.get_quotas_groups.assert_not_called()
+    _no_write(blade)
 
 
 class TestArguments:
@@ -374,9 +439,8 @@ class TestCreate:
         module = _module(name=fsys, gname=GROUP, quota="2G")
         _run(module, blade)
         assert _changed(module) is True
-        blade.get_quotas_groups.assert_called_once_with(
-            file_system_names=[fsys], filter="group.name='staff'"
-        )
+        # The group is looked for in the quotas of the file system.
+        blade.get_quotas_groups.assert_called_once_with(file_system_names=[fsys])
         blade.post_quotas_groups.assert_called_once_with(
             file_system_names=[fsys], group_names=[GROUP], quota={"quota": 2 * GIB}
         )
@@ -771,10 +835,312 @@ class TestContext:
             + blade.patch_quotas_groups.call_args_list
             + blade.delete_quotas_groups.call_args_list
         )
-        # one read per run, a second one in the update, and the three writes
-        assert len(requests) == 7
+        # one read per run and the three writes
+        assert len(requests) == 6
         for call in requests:
             assert "context_names" not in call[1]
+
+    @pytest.mark.parametrize("context", ["member2", ""])
+    def test_group_name_read_takes_the_context(self, context):
+        """The read of a group name has no filter, with or without context."""
+        blade = _blade(quotas={(REALM_FS, GROUP): GIB})
+        module = _module(context=context, gname=GROUP, quota="1G")
+        _run(module, blade)
+        assert _changed(module) is False
+        expected = {"file_system_names": [REALM_FS]}
+        if context:
+            expected["context_names"] = [context]
+        blade.get_quotas_groups.assert_called_once_with(**expected)
+        _no_write(blade)
+
+
+class TestNameIsOneFileSystem:
+    """A name the array reads as a list or as a pattern is refused."""
+
+    NAMES = [
+        REALM_FS + "," + ARRAY_FS,
+        ARRAY_FS + "," + OTHER_REALM_FS,
+        ARRAY_FS + ",",
+        "," + REALM_FS,
+        "proj*",
+        "tenant1::proj*",
+        "*",
+    ]
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_before_the_array_is_contacted(self, name, state, check_mode):
+        quotas = {(fsys, GID): GIB for fsys in FILE_SYSTEMS}
+        blade = _blade(quotas=quotas)
+        module = _module(
+            check_mode=check_mode, name=name, gid=GID, quota="2G", state=state
+        )
+        _run(module, blade)
+        msg = _failure(module)
+        assert msg.startswith("name {0} is not the name of one filesystem".format(name))
+        assert "comma" in msg
+        assert "pattern" in msg
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("name", [REALM_FS + "," + ARRAY_FS, "proj*"])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_refused_for_a_group_name(self, name, state):
+        quotas = {(fsys, GROUP): GIB for fsys in FILE_SYSTEMS}
+        blade = _blade(quotas=quotas)
+        module = _module(name=name, gname=GROUP, quota="2G", state=state)
+        _run(module, blade)
+        assert "is not the name of one filesystem" in _failure(module)
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("fsys", FILE_SYSTEMS)
+    def test_one_name_is_taken(self, fsys):
+        """The realm separator is no list: a single name passes."""
+        blade = _blade(quotas={(fsys, GID): GIB})
+        module = _module(name=fsys, gid=GID, quota="1G")
+        _run(module, blade)
+        assert _changed(module) is False
+        assert blade.logins == 1
+        blade.get_file_systems.assert_called_once_with(names=[fsys])
+
+
+class TestRefusedQuotaRead:
+    """Only an answered read can say that the group has no quota."""
+
+    GROUPS = [({"gid": GID}, "GID 1234"), ({"gname": GROUP}, "groupname staff")]
+
+    @pytest.mark.parametrize("group,label", GROUPS)
+    @pytest.mark.parametrize("fsys", SCOPES)
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("message", [REFUSED, NO_FILE_SYSTEM])
+    def test_refused_read_fails(self, group, label, fsys, state, check_mode, message):
+        key = list(group.values())[0]
+        quotas = {(fsys, key): GIB}
+        blade = _blade(quotas=quotas)
+        blade.fail["get"] = message
+        module = _module(
+            check_mode=check_mode, name=fsys, quota="2G", state=state, **group
+        )
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read quota for {0} on filesystem {1}. Error: {2}".format(
+                label, fsys, message
+            )
+        )
+        blade.get_quotas_groups.assert_called_once()
+        _no_write(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_group_id_the_filter_cannot_express(self, state, check_mode):
+        """The array answers a negative group id with a syntax error."""
+        blade = _blade()
+        module = _module(check_mode=check_mode, gid=-1, quota="1G", state=state)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read quota for GID -1 on filesystem tenant1::projects. "
+            "Error: Syntax error in query."
+        )
+        blade.get_quotas_groups.assert_called_once_with(
+            file_system_names=[REALM_FS], filter="group.id=-1"
+        )
+        _no_write(blade)
+
+    def test_refused_read_with_context(self):
+        blade = _blade(quotas={(REALM_FS, GID): GIB})
+        blade.fail["get"] = "Cannot find array in fleet"
+        module = _module(context="member2", gid=GID, state="absent")
+        _run(module, blade)
+        assert _failure(module).endswith("Error: Cannot find array in fleet")
+        blade.get_quotas_groups.assert_called_once_with(
+            file_system_names=[REALM_FS],
+            filter="group.id=1234",
+            context_names=["member2"],
+        )
+        _no_write(blade)
+
+    @pytest.mark.parametrize("group", [{"gid": GID}, {"gname": GROUP}])
+    def test_answered_read_without_a_quota_is_no_failure(self, group):
+        blade = _blade(quotas=_twins(REALM_FS))
+        module = _module(state="absent", **group)
+        _run(module, blade)
+        assert _changed(module) is False
+        _no_write(blade)
+
+
+class TestGroupName:
+    """A group given by name is matched in the quotas the array returns."""
+
+    @pytest.mark.parametrize("fsys", SCOPES)
+    def test_create_twice_with_a_single_quote(self, fsys):
+        blade = _blade(quotas=_twins(fsys))
+        first = _module(name=fsys, gname=QUOTED_GROUP, quota="1G")
+        _run(first, blade)
+        second = _module(name=fsys, gname=QUOTED_GROUP, quota="1G")
+        _run(second, blade)
+        assert _changed(first) is True
+        assert _changed(second) is False
+        blade.post_quotas_groups.assert_called_once_with(
+            file_system_names=[fsys],
+            group_names=[QUOTED_GROUP],
+            quota={"quota": GIB},
+        )
+        for call in blade.get_quotas_groups.call_args_list:
+            assert call[1] == {"file_system_names": [fsys]}
+        expected = _twins(fsys)
+        expected[(fsys, QUOTED_GROUP)] = GIB
+        assert blade.quotas == expected
+        blade.patch_quotas_groups.assert_not_called()
+
+    @pytest.mark.parametrize("fsys", SCOPES)
+    def test_update_twice_with_a_single_quote(self, fsys):
+        blade = _blade(quotas={(fsys, QUOTED_GROUP): GIB, (fsys, GROUP): GIB})
+        first = _module(name=fsys, gname=QUOTED_GROUP, quota="2G")
+        _run(first, blade)
+        second = _module(name=fsys, gname=QUOTED_GROUP, quota="2G")
+        _run(second, blade)
+        assert _changed(first) is True
+        assert _changed(second) is False
+        blade.patch_quotas_groups.assert_called_once_with(
+            file_system_names=[fsys],
+            group_names=[QUOTED_GROUP],
+            quota={"quota": 2 * GIB},
+        )
+        assert blade.quotas == {(fsys, QUOTED_GROUP): 2 * GIB, (fsys, GROUP): GIB}
+        blade.post_quotas_groups.assert_not_called()
+
+    @pytest.mark.parametrize("fsys", SCOPES)
+    def test_delete_twice_with_a_single_quote(self, fsys):
+        blade = _blade(quotas={(fsys, QUOTED_GROUP): GIB, (fsys, GROUP): GIB})
+        first = _module(name=fsys, gname=QUOTED_GROUP, state="absent")
+        _run(first, blade)
+        second = _module(name=fsys, gname=QUOTED_GROUP, state="absent")
+        _run(second, blade)
+        assert _changed(first) is True
+        assert _changed(second) is False
+        blade.delete_quotas_groups.assert_called_once_with(
+            file_system_names=[fsys], group_names=[QUOTED_GROUP]
+        )
+        assert blade.quotas == {(fsys, GROUP): GIB}
+
+    @pytest.mark.parametrize(
+        "args,changed",
+        [
+            ({"quota": "1G"}, False),
+            ({"quota": "2G"}, True),
+            ({"state": "absent"}, True),
+        ],
+    )
+    def test_check_mode_with_a_single_quote(self, args, changed):
+        quotas = {(REALM_FS, QUOTED_GROUP): GIB}
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=True, gname=QUOTED_GROUP, **args)
+        _run(module, blade)
+        assert _changed(module) is changed
+        _no_write(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("state,changed", [("present", True), ("absent", False)])
+    def test_other_groups_are_not_this_group(self, state, changed):
+        """Quotas by group id, of other groups and of a namesake do not count."""
+        quotas = {
+            (REALM_FS, GID): GIB,
+            (REALM_FS, 0): GIB,
+            (REALM_FS, "staff2"): GIB,
+            (REALM_FS, "students"): GIB,
+            (ARRAY_FS, GROUP): GIB,
+        }
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=True, gname=GROUP, quota="1G", state=state)
+        _run(module, blade)
+        assert _changed(module) is changed
+        _no_write(blade)
+
+    @pytest.mark.parametrize("state,changed", [("present", True), ("absent", False)])
+    def test_group_name_is_no_pattern(self, state, changed):
+        blade = _blade(quotas={(REALM_FS, GROUP): GIB})
+        module = _module(check_mode=True, gname="st*", quota="1G", state=state)
+        _run(module, blade)
+        assert _changed(module) is changed
+        _no_write(blade)
+
+    def test_letter_case_of_the_group_name(self):
+        """A group stored in another letter case is the same group."""
+        blade = _blade(quotas={(REALM_FS, "Staff"): GIB, (REALM_FS, "o'Brien"): GIB})
+        same = _module(gname="staff", quota="1G")
+        _run(same, blade)
+        assert _changed(same) is False
+        _no_write(blade)
+        quoted = _module(gname="O'BRIEN", quota="1G")
+        _run(quoted, blade)
+        assert _changed(quoted) is False
+        _no_write(blade)
+        update = _module(gname="STAFF", quota="2G")
+        _run(update, blade)
+        assert _changed(update) is True
+        # The request carries the name as the task gives it.
+        blade.patch_quotas_groups.assert_called_once_with(
+            file_system_names=[REALM_FS],
+            group_names=["STAFF"],
+            quota={"quota": 2 * GIB},
+        )
+
+    @pytest.mark.parametrize("order", [("Staff", "staff"), ("staff", "Staff")])
+    def test_the_given_spelling_is_preferred(self, order):
+        """Two groups that differ in letter case only: each has its quota."""
+        sizes = {"Staff": GIB, "staff": 2 * GIB}
+        blade = _blade(quotas={(REALM_FS, group): sizes[group] for group in order})
+        lower = _module(gname="staff", quota="2G")
+        _run(lower, blade)
+        upper = _module(gname="Staff", quota="1G")
+        _run(upper, blade)
+        assert _changed(lower) is False
+        assert _changed(upper) is False
+        _no_write(blade)
+
+    def test_group_is_found_among_many_quotas(self):
+        quotas = {(REALM_FS, gid): GIB for gid in range(1500)}
+        quotas.update({(REALM_FS, "group{0}".format(num)): GIB for num in range(1500)})
+        quotas[(REALM_FS, QUOTED_GROUP)] = 2 * GIB
+        blade = _blade(quotas=quotas)
+        module = _module(gname=QUOTED_GROUP, quota="2G")
+        _run(module, blade)
+        assert _changed(module) is False
+        blade.get_quotas_groups.assert_called_once_with(file_system_names=[REALM_FS])
+        _no_write(blade)
+
+    @pytest.mark.parametrize("named,changed", [(True, False), (False, True)])
+    def test_quota_without_a_group_name_is_skipped(self, named, changed):
+        """An entry with no group, or no group name, is not a match."""
+        items = [Mock(spec=["name", "quota"]), _quota(REALM_FS, GID, 5 * GIB)]
+        if named:
+            items.append(_quota(REALM_FS, GROUP, GIB))
+        blade = _blade()
+        blade.get_quotas_groups.side_effect = None
+        blade.get_quotas_groups.return_value = _response(items=items)
+        module = _module(check_mode=True, gname=GROUP, quota="1G")
+        _run(module, blade)
+        assert _changed(module) is changed
+        _no_write(blade)
+
+    def test_answer_is_read_as_an_iterator(self):
+        """The items of an answer can be read once, they are no list."""
+        res = _response()
+        res.items = iter(
+            [_quota(REALM_FS, "students", 5 * GIB), _quota(REALM_FS, GROUP, GIB)]
+        )
+        res.total_item_count = 2
+        blade = _blade()
+        blade.get_quotas_groups.side_effect = None
+        blade.get_quotas_groups.return_value = res
+        module = _module(gname=GROUP, quota="1G")
+        _run(module, blade)
+        assert _changed(module) is False
+        _no_write(blade)
 
 
 class TestDocumentation:
@@ -783,6 +1149,13 @@ class TestDocumentation:
         text = " ".join(name["description"])
         assert "C(realm::name)" in text
         assert "realm-scoped administrator" in text
+
+    def test_name_documents_the_refused_forms(self):
+        name = yaml.safe_load(DOCUMENTATION)["options"]["name"]
+        text = " ".join(name["description"])
+        assert "comma" in text
+        assert "C(*)" in text
+        assert "refused" in text
 
     def test_examples_include_a_file_system_in_a_realm(self):
         tasks = [task[TASK] for task in yaml.safe_load(EXAMPLES)]

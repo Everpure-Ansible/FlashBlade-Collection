@@ -70,8 +70,11 @@ options:
       created as I(name).
     - Idempotent when no group is called I(name) and a group called
       I(new_name) exists in the same LDS. The task then carries on with that
-      group. The module fails without changing anything when I(name) and
-      I(new_name) are two different groups.
+      group and applies its other options to it. The module cannot tell that
+      group from one that never had the old name, so it warns when this
+      changes the group.
+    - The module fails without changing anything when I(name) and I(new_name)
+      are two different groups.
     - The array matches names without regard to case and does not rename a
       group to its own name in another spelling, so that is refused.
     - Rejected for built-in groups.
@@ -336,25 +339,29 @@ def _same_group(first, second):
 
 
 def _resolve_rename(module, blade, local_ds_name, group):
-    """Return the group the task works on and the name it is renamed to.
+    """Return the group the task works on, the name it is renamed to and the
+    name the task asked for when the group was found under new_name instead.
 
     The second value is None when there is nothing to rename. When no group
     is called name and one called new_name exists in the LDS, an earlier run
     of the task has renamed it: the task carries on with that group instead
-    of creating the old name again. Refusals are decided here, before any
-    other option is applied and in check mode as well.
+    of creating the old name again. The module cannot tell that group from
+    one that never had the old name, so the third value lets the task warn
+    when it changes that group; it is None in every other case. Refusals are
+    decided here, before any other option is applied and in check mode as
+    well.
     """
     name = module.params["name"]
     new_name = module.params["new_name"]
     if not new_name or new_name == name:
-        return group, None
+        return group, None, None
     if group is not None and getattr(group, "built_in", False):
         module.fail_json(msg="Refusing to rename built-in local group {0}".format(name))
     target = _get_group(module, blade, local_ds_name, new_name)
     if group is None:
         if target is None:
             # nothing to rename: the group is created as name
-            return None, None
+            return None, None, None
         if getattr(target, "built_in", False):
             module.fail_json(
                 msg=(
@@ -363,9 +370,9 @@ def _resolve_rename(module, blade, local_ds_name, group):
                 ).format(name, new_name)
             )
         module.params["name"] = target.name
-        return target, None
+        return target, None, name
     if target is None:
-        return group, new_name
+        return group, new_name, None
     if not _same_group(group, target):
         module.fail_json(
             msg=(
@@ -375,7 +382,7 @@ def _resolve_rename(module, blade, local_ds_name, group):
     if target.name == new_name:
         # the array matches names without regard to case: both names are this
         # one group, which already carries the new one
-        return group, None
+        return group, None, None
     module.fail_json(
         msg=(
             "Cannot rename local group {0} to {1}: the new name differs from "
@@ -588,7 +595,12 @@ def create_group(module, blade, local_ds_name):
     module.exit_json(changed=changed)
 
 
-def update_group(module, blade, local_ds_name, group, rename_to=None):
+def update_group(module, blade, local_ds_name, group, rename_to=None, taken_for=None):
+    """Rename and update the group.
+
+    taken_for is the name the task asked for when the group was found under
+    new_name instead: a change to that group is reported with a warning.
+    """
     ctx = _context_kwargs(module)
     built_in = bool(getattr(group, "built_in", False))
     patch_kwargs = {}
@@ -644,7 +656,16 @@ def update_group(module, blade, local_ds_name, group, rename_to=None):
             module, blade, local_ds_name, effective_name
         )
 
-    module.exit_json(changed=patch_changed or membership_changed)
+    changed = patch_changed or membership_changed
+    if taken_for and changed:
+        module.warn(
+            "Local group {0} does not exist in local directory service {1}. "
+            "Local group {2} was taken for the group that an earlier run "
+            "renamed, and the other options of the task apply to it.".format(
+                taken_for, local_ds_name, module.params["name"]
+            )
+        )
+    module.exit_json(changed=changed)
 
 
 def main():
@@ -707,8 +728,11 @@ def main():
 
     group = _get_group(module, blade, local_ds_name)
     rename_to = None
+    taken_for = None
     if state == "present":
-        group, rename_to = _resolve_rename(module, blade, local_ds_name, group)
+        group, rename_to, taken_for = _resolve_rename(
+            module, blade, local_ds_name, group
+        )
 
     if state == "absent" and group:
         delete_group(module, blade, local_ds_name, group)
@@ -717,7 +741,7 @@ def main():
     elif state == "present" and not group:
         create_group(module, blade, local_ds_name)
     else:
-        update_group(module, blade, local_ds_name, group, rename_to)
+        update_group(module, blade, local_ds_name, group, rename_to, taken_for)
 
 
 if __name__ == "__main__":

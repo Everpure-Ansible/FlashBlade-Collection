@@ -83,17 +83,20 @@ LIST_FAILED = "Failed to list SNMP managers. Error: {0}"
 TEST_FAILED = "Failed to test SNMP manager {0}. Error: {1}"
 GET_FAILED = "Failed to get configuration for SNMP manager {0}. Error: {1}"
 NOT_CONFIGURED = "SNMP Manager {0} not configured"
+NOT_TESTED = "SNMP manager {0} was not tested: check mode sends no test trap."
 CREATE_FAILED = "Failed to create {0} SNMP manager manager1. Error: {1}"
 UPDATE_FAILED = "Failed to update {0} SNMP manager manager1. Error: {1}"
 DELETE_FAILED = "Delete SNMP manager manager1 failed. Error: {0}"
 AUTH_LENGTH = "auth_password must be between 8 and 32 characters"
 PRIVACY_LENGTH = "privacy_password must be between 8 and 63 characters"
 STATES = ["present", "absent", "test"]
-# Names under which the array does not return the manager "manager1":
-# another name, another spelling (a read by name is exact) and a
-# realm-style name (SNMP managers have no realm form).
-OTHER_NAMES = ["manager2", "MANAGER1", "realm1::manager1"]
+# Names that are not the manager "manager1": another name and a realm-style
+# name (SNMP managers have no realm form).
+OTHER_NAMES = ["manager2", "realm1::manager1"]
 EXISTS = "Manager {0} already exists."
+STORED_AS = "SNMP manager {0} is stored as {1}. Use the stored spelling of the name."
+# (name the array holds, name of the task): they differ only in letter case.
+OTHER_SPELLINGS = [("manager1", "MANAGER1"), ("Manager1", "manager1")]
 
 
 class ExitJson(Exception):
@@ -380,11 +383,30 @@ class TestPurefbSnmpMgrRefusedList:
 class TestPurefbSnmpMgrTest:
     """state=test runs the manager test and returns its results."""
 
-    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("test", [None, _error()])
     @pytest.mark.parametrize("manager", [_v2c_manager, _v3_manager])
-    def test_refused_test_reports_the_answer_of_the_array(self, manager, check_mode):
+    def test_check_mode_sends_no_test_trap(self, manager, test):
+        """The test sends a trap, so check mode returns no result.
+
+        Nothing is asked of the array for the test, whatever its answer
+        would have been. The key test_response stays, as an empty list, and
+        a message says that nothing was sent.
+        """
+        module = _module(check_mode=True, state="test")
+        blade = _blade([_v2c_manager("manager0"), manager()], test=test)
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format("manager1"),
+        }
+        blade.get_snmp_managers.assert_called_once_with()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("manager", [_v2c_manager, _v3_manager])
+    def test_refused_test_reports_the_answer_of_the_array(self, manager):
         """The managers were listed, the test itself is refused."""
-        module = _module(check_mode=check_mode, state="test")
+        module = _module(state="test")
         blade = _blade([manager()], test=_error())
         assert _run(module, blade) == "fail"
         assert _failure(module) == TEST_FAILED.format("manager1", REFUSED)
@@ -399,9 +421,8 @@ class TestPurefbSnmpMgrTest:
         assert _failure(module) == TEST_FAILED.format("manager1", "Unknown error")
         _no_write(blade)
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_results_are_returned(self, check_mode):
-        module = _module(check_mode=check_mode, state="test")
+    def test_results_are_returned(self):
+        module = _module(state="test")
         blade = _blade([_v2c_manager("manager0"), _v2c_manager()])
         assert _run(module, blade) == "exit"
         assert _result(module) == {"changed": False, "test_response": [_reported()]}
@@ -497,28 +518,6 @@ class TestPurefbSnmpMgrCreate:
         assert _result(module) == {"changed": True}
         blade.post_snmp_managers.assert_called_once_with(
             names=[name], snmp_manager=self.V2C_BODY
-        )
-        blade.patch_snmp_managers.assert_not_called()
-        blade.delete_snmp_managers.assert_not_called()
-
-    def test_create_of_another_spelling_reports_the_answer_of_the_array(self):
-        """The array holds manager1 and takes no MANAGER1 beside it.
-
-        The module compares the names exactly, as a read by name does, so
-        it sends the create; the refusal of the array is reported and the
-        manager the array holds is not touched.
-        """
-        module = _module(
-            name="MANAGER1", version="v2c", community="public", host="192.0.2.10"
-        )
-        blade = _blade([_v2c_manager()])
-        assert _run(module, blade) == "fail"
-        assert _failure(module) == (
-            "Failed to create v2c SNMP manager MANAGER1. Error: "
-            + EXISTS.format("manager1")
-        )
-        blade.post_snmp_managers.assert_called_once_with(
-            names=["MANAGER1"], snmp_manager=self.V2C_BODY
         )
         blade.patch_snmp_managers.assert_not_called()
         blade.delete_snmp_managers.assert_not_called()
@@ -717,7 +716,7 @@ class TestPurefbSnmpMgrDelete:
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("name", OTHER_NAMES)
     def test_manager_that_is_not_configured(self, name, check_mode):
-        """Another name, spelling or a realm-style name deletes nothing."""
+        """Another name or a realm-style name deletes nothing."""
         module = _module(check_mode=check_mode, state="absent", name=name)
         blade = _blade([_v2c_manager()])
         assert _run(module, blade) == "exit"
@@ -730,6 +729,70 @@ class TestPurefbSnmpMgrDelete:
         assert _run(module, blade) == "exit"
         assert _result(module) == {"changed": False}
         _nothing_sent(blade)
+
+
+class TestPurefbSnmpMgrOtherSpelling:
+    """A name that differs only in letter case from a stored manager.
+
+    The array reads a manager by the exact spelling of its name and takes
+    no second spelling of a name it holds, so the module refuses the name
+    once the managers are listed: check mode and the real run agree.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("stored, name", OTHER_SPELLINGS)
+    def test_other_spelling_is_refused(self, stored, name, state, check_mode):
+        module = _module(check_mode=check_mode, state=state, name=name)
+        blade = _blade([_v2c_manager("manager0"), _v2c_manager(stored)])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == STORED_AS.format(name, stored)
+        blade.get_snmp_managers.assert_called_once_with()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"version": "v2c", "community": "public", "host": "192.0.2.10"},
+            V3_PARAMS,
+            {"host": "192.0.2.99"},
+        ],
+    )
+    @pytest.mark.parametrize("stored, name", OTHER_SPELLINGS)
+    def test_other_spelling_is_not_created_or_changed(
+        self, stored, name, params, check_mode
+    ):
+        """No create is sent for the array to refuse, and no change either."""
+        module = _module(check_mode=check_mode, name=name, **params)
+        blade = _blade([_v3_manager(stored)])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == STORED_AS.format(name, stored)
+        blade.get_snmp_managers.assert_called_once_with()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", STATES)
+    def test_refused_list_comes_first(self, state, check_mode):
+        """The spelling cannot be judged behind a list the array refused."""
+        module = _module(check_mode=check_mode, state=state, name="MANAGER1")
+        blade = _blade([_v2c_manager()], listing=_error())
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == LIST_FAILED.format(REFUSED)
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("stored", ["manager1", "Manager1", "MANAGER1"])
+    def test_stored_spelling_is_accepted(self, stored, check_mode):
+        """The manager is found under the spelling the array holds."""
+        module = _module(check_mode=check_mode, state="absent", name=stored)
+        blade = _blade([_v2c_manager("manager0"), _v2c_manager(stored)])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        if check_mode:
+            _nothing_sent(blade)
+        else:
+            blade.delete_snmp_managers.assert_called_once_with(names=[stored])
 
 
 class TestPurefbSnmpMgrChecks:

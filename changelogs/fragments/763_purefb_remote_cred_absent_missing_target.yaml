@@ -1,0 +1,3 @@
+minor_changes:
+  - purefb_remote_cred - ``state=absent`` now reports no change, with a message, instead of failing
+    when the target does not exist.

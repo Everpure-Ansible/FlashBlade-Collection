@@ -47,8 +47,7 @@ options:
         are not in the same realm or when the bucket exists and belongs to
         another account.
       - An account that does not exist fails the task, except with
-        I(state=absent). An account that does not exist has no bucket, so
-        the task then reports no change and says so in its message.
+        I(state=absent), which then reports no change. See I(state).
     required: true
     type: str
   versioning:
@@ -64,6 +63,15 @@ options:
   state:
     description:
       - Create, delete or modifies a bucket.
+      - C(absent) reports no change, with a message, when the array says
+        that the object store account does not exist, which is also its
+        answer when the realm of the account does not exist.
+      - With names in a realm that the identity of the task is not shown,
+        C(absent) fails the task.
+      - The array gives a realm-scoped administrator the same answer for an
+        account outside of any realm, so for such an administrator the
+        module cannot tell an account it is not shown from one that does
+        not exist.
     required: false
     default: present
     type: str
@@ -155,6 +163,16 @@ options:
   block_new_public_policies:
     description:
     - If set to true, adding bucket policies that grant public access to a bucket is not allowed.
+    - A bucket that is created with this option and I(block_public_access)
+      both set to C(false) is made public. It is given a bucket access
+      policy with a rule that allows C(s3:GetObject) to everyone.
+    - The array refuses that rule while the object store account has its own
+      I(block_new_public_policies) set to C(true). Such a task fails before
+      the bucket is created. Lift the setting of the account first, for
+      example with M(everpure.flashblade.purefb_s3acc).
+    - The rule is added only when the bucket is created. On a bucket that
+      exists only the two settings are changed. Its rules are managed with
+      M(everpure.flashblade.purefb_bucket_access).
     type: bool
     version_added: '1.15.0'
   block_public_access:
@@ -315,6 +333,9 @@ WORM_VERSION = "2.13"
 CONTEXT_API_VERSION = "2.17"
 MAX_QUOTA = 9223372036854775807
 QUOTA_UNITS = ("B", "K", "M", "G", "T", "P")
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
 
 
 def _context_kwargs(module, api_version):
@@ -582,6 +603,65 @@ def _get_one(module, res, what, name):
             msg="Failed to get {0} {1}. Error: {2}".format(what, name, error)
         )
     return None
+
+
+def _check_realm_is_shown(module, blade, api_version):
+    """Fail when the realm of the task is not shown to the identity of the task.
+
+    The array answers "does not exist" for every account and bucket of a
+    realm outside the scope of the identity, and lists such a realm as
+    nothing. The account and its bucket may then exist, so the task cannot
+    report that there is nothing to remove. A realm that does not exist has
+    no account, and for that name the array says "does not exist" as well.
+    """
+    realm = _realm_of(module.params["account"])
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return
+    ctx = _context_kwargs(module, api_version)
+    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return
+    res = blade.get_realms(names=[realm], **ctx)
+    if res.status_code == 200:
+        if not list(res.items):
+            module.fail_json(
+                msg="Bucket {0} cannot be looked up: realm {1} is not shown to "
+                "the identity of this task.".format(module.params["name"], realm)
+            )
+        return
+    error = get_error_message(res)
+    if "does not exist" not in str(error).lower():
+        module.fail_json(msg="Failed to get realm {0}. Error: {1}".format(realm, error))
+
+
+def _check_public_bucket(module, account, api_version):
+    """Fail when a new public bucket is asked for in an account that blocks it.
+
+    A bucket created with both of its blocks lifted is made public with a
+    bucket access policy rule for all principals. The array refuses that
+    rule while the account blocks new public policies, but only after it
+    has created the bucket, which would then be left behind without the
+    rule. The account has been read, so the task is refused before anything
+    is created, and check mode and a real run agree.
+    """
+    if LooseVersion(MODE_VERSION) > LooseVersion(api_version):
+        return
+    if (
+        module.params["block_new_public_policies"] is not False
+        or module.params["block_public_access"] is not False
+    ):
+        return
+    config = getattr(account, "public_access_config", None)
+    if getattr(config, "block_new_public_policies", None) is True:
+        module.fail_json(
+            msg="Bucket {0} is asked for as a public bucket, with "
+            "block_new_public_policies and block_public_access both false, "
+            "but Object Store Account {1} has block_new_public_policies set "
+            "to true, so the array refuses the bucket access policy rule that "
+            "makes the bucket public. Set block_new_public_policies to false "
+            "on the account first. Nothing was created.".format(
+                module.params["name"], module.params["account"]
+            )
+        )
 
 
 def get_s3acc(module, blade):
@@ -1241,14 +1321,21 @@ def main():
                 module.params["account"]
             )
         )
+    if not account:
+        # state is absent. The array says "does not exist" for an account of
+        # a realm the identity of the task is not shown as well, so that is
+        # ruled out before the account is taken as absent.
+        _check_realm_is_shown(module, blade, api_version)
     bucket = get_bucket(module, blade)
     if bucket:
         _check_account(module, bucket, account)
     if not account:
-        # state is absent. An account that does not exist has no bucket, so
-        # there is nothing to remove. A bucket of that name in another
-        # account has just been refused; one that the array still returns
-        # for the missing account is not touched either.
+        # An account that does not exist has no bucket, so there is nothing
+        # to remove. A bucket of that name in another account has just been
+        # refused; one that the array still returns for the missing account
+        # is not touched either. The message passes on what the array said:
+        # it gives the same answer for an account outside of any realm that
+        # a realm-scoped identity is not shown.
         if bucket:
             module.fail_json(
                 msg="Bucket {0} exists, but the array reports that Object "
@@ -1258,13 +1345,16 @@ def main():
             )
         module.exit_json(
             changed=False,
-            msg="Object Store Account {0} does not exist, so it has no "
-            "bucket {1}.".format(module.params["account"], module.params["name"]),
+            msg="The array reports that Object Store Account {0} does not "
+            "exist, so bucket {1} is taken as absent.".format(
+                module.params["account"], module.params["name"]
+            ),
         )
     if module.params["eradicate"] and state == "present":
         module.warn("Eradicate flag ignored without state=absent")
 
     if state == "present" and not bucket:
+        _check_public_bucket(module, account, api_version)
         create_bucket(module, blade)
     elif state == "present" and bucket and bucket.destroyed:
         recover_bucket(module, blade)

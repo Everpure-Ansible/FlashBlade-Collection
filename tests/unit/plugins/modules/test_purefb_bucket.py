@@ -11,7 +11,7 @@ import sys
 import multiprocessing
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -96,12 +96,14 @@ NO_REALM = "Realm does not exist."
 QUOTA_RANGE = "The quota_limit for a bucket must be between 1 byte and 9.22 exabytes."
 NOT_PERMITTED = "Operation not permitted."
 ONE_NAME = "Cannot process more than one name at a time."
+NO_PUBLIC_RULE = "You don't have permissions to edit bucket policy."
 
 # The only client methods the module may use. Anything else, such as an
 # attribute the client does not have, raises AttributeError as the client does.
 CLIENT_METHODS = [
     "get_fleets",
     "get_arrays",
+    "get_realms",
     "get_object_store_accounts",
     "get_buckets",
     "post_buckets",
@@ -183,7 +185,15 @@ def _human_to_bytes(size):
     return 0
 
 
-def _account(name, quota=None, hard=False, default_quota=None, default_hard=False):
+def _account(
+    name,
+    quota=None,
+    hard=False,
+    default_quota=None,
+    default_hard=False,
+    block_policies=False,
+    block_access=False,
+):
     """An object store account as the array returns it."""
     return SimpleNamespace(
         id="id-of-account-" + name.lower(),
@@ -192,6 +202,9 @@ def _account(name, quota=None, hard=False, default_quota=None, default_hard=Fals
         hard_limit_enabled=hard,
         bucket_defaults=SimpleNamespace(
             quota_limit=default_quota, hard_limit_enabled=default_hard
+        ),
+        public_access_config=SimpleNamespace(
+            block_new_public_policies=block_policies, block_public_access=block_access
         ),
     )
 
@@ -243,16 +256,33 @@ class _Array:
     refuse maps a client method to the message it answers with instead of
     acting; hidden names are missed by a read although they exist; fleet is
     the name of the local array when it is a member of a fleet.
+
+    realms are the realms that exist: those of the accounts and any more that
+    are given. scope is the realm of a realm-scoped administrator and is None
+    for the array administrator. To a realm-scoped administrator the array
+    answers "does not exist" for every account and bucket outside of its
+    realm, lists a realm outside of its scope as nothing, and still says
+    "Realm does not exist." for a name that is no realm.
+
+    An account that blocks new public policies refuses a bucket access policy
+    rule for all principals on its buckets. The bucket, its own public-access
+    settings and the empty policy are accepted before that.
     """
 
-    def __init__(self, accounts=(), buckets=(), fleet=None):
+    def __init__(self, accounts=(), buckets=(), fleet=None, realms=(), scope=None):
         self.accounts = dict((item.name.lower(), item) for item in accounts)
         self.buckets = dict((item.name.lower(), item) for item in buckets)
+        self.realms = set(realm.lower() for realm in realms)
+        self.realms.update(
+            key.rpartition("::")[0] for key in self.accounts if "::" in key
+        )
+        self.scope = scope
         self.fleet = fleet
         self.refuse = {}
         self.hidden = set()
         self.writes = []
         self.contexts = []
+        self.rules = {}
         self.client = Mock(spec=CLIENT_METHODS)
         for method in CLIENT_METHODS:
             getattr(self.client, method).side_effect = getattr(self, "_" + method)
@@ -263,18 +293,33 @@ class _Array:
             return _error(self.refuse[method])
         return None
 
+    def _shown(self, key):
+        """Whether the identity of the task is shown the object of this name"""
+        return self.scope is None or key.rpartition("::")[0] == self.scope
+
     def _get_fleets(self, **kwargs):
         return _ok([SimpleNamespace(name="fleet1")] if self.fleet else [])
 
     def _get_arrays(self, **kwargs):
         return _ok([SimpleNamespace(name=self.fleet)])
 
+    def _get_realms(self, **kwargs):
+        refused = self._seen("get_realms", kwargs)
+        if refused:
+            return refused
+        key = kwargs["names"][0].strip().lower()
+        if key not in self.realms:
+            return _error(NO_REALM)
+        if self.scope is not None and key != self.scope:
+            return _ok()
+        return _ok([SimpleNamespace(name=key, destroyed=False)])
+
     def _get_object_store_accounts(self, **kwargs):
         refused = self._seen("get_object_store_accounts", kwargs)
         if refused:
             return refused
         keys = self._keys(kwargs["names"][0])
-        if not all(key in self.accounts for key in keys):
+        if not all(key in self.accounts and self._shown(key) for key in keys):
             return _error(NO_ACCOUNT)
         return _ok(sorted((self.accounts[key] for key in keys), key=self._by_name))
 
@@ -283,7 +328,10 @@ class _Array:
         if refused:
             return refused
         keys = self._keys(kwargs["names"][0])
-        if not all(key in self.buckets and key not in self.hidden for key in keys):
+        if not all(
+            key in self.buckets and key not in self.hidden and self._shown(key)
+            for key in keys
+        ):
             return _error(NO_BUCKET)
         return _ok(sorted((self.buckets[key] for key in keys), key=self._by_name))
 
@@ -379,8 +427,21 @@ class _Array:
         return self._seen("post_buckets_bucket_access_policies", kwargs) or _ok()
 
     def _post_buckets_bucket_access_policies_rules(self, **kwargs):
-        self.writes.append(("POST rule", kwargs["bucket_names"][0], kwargs["rule"]))
-        return self._seen("post_buckets_bucket_access_policies_rules", kwargs) or _ok()
+        name = kwargs["bucket_names"][0]
+        rule = kwargs["rule"]
+        self.writes.append(("POST rule", name, rule))
+        refused = self._seen("post_buckets_bucket_access_policies_rules", kwargs)
+        if refused:
+            return refused
+        key = name.strip().lower()
+        account = self.accounts[self.buckets[key].account.name.lower()]
+        config = getattr(account, "public_access_config", None)
+        if rule["principals"].get("all") and getattr(
+            config, "block_new_public_policies", False
+        ):
+            return _error(NO_PUBLIC_RULE)
+        self.rules.setdefault(key, []).append(rule)
+        return _ok()
 
     def bucket(self, name):
         return self.buckets[name.strip().lower()]
@@ -2069,8 +2130,9 @@ class TestQuotaText:
 
 
 def _no_account(account, name):
-    return "Object Store Account {0} does not exist, so it has no bucket {1}.".format(
-        account, name
+    return (
+        "The array reports that Object Store Account {0} does not exist, so "
+        "bucket {1} is taken as absent.".format(account, name)
     )
 
 
@@ -2207,3 +2269,385 @@ class TestAbsentWithoutAccount:
         assert _changed(module) is False
         assert "msg" not in module.exit_json.call_args[1]
         assert array.writes == []
+
+
+def _not_shown(name, realm):
+    return (
+        "Bucket {0} cannot be looked up: realm {1} is not shown to the identity "
+        "of this task.".format(name, realm)
+    )
+
+
+def _tenants(scope=None, fleet=None):
+    """The same pair at array level, in tenant1 and in tenant2; tenant3 is empty."""
+    accounts = [_account("bar"), _account("tenant1::bar"), _account("tenant2::bar")]
+    return _Array(
+        accounts=accounts,
+        buckets=[
+            _bucket("foo", accounts[0]),
+            _bucket("tenant1::foo", accounts[1]),
+            _bucket("tenant2::foo", accounts[2]),
+        ],
+        realms=["tenant3"],
+        scope=scope,
+        fleet=fleet,
+    )
+
+
+class TestAbsentRealmNotShown:
+    """state absent tells a realm that is not shown from one that does not exist"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    @pytest.mark.parametrize(
+        "name,account,realm",
+        [
+            # the account is missing in a realm that exists
+            ("tenant1::new", "tenant1::nope", "tenant1"),
+            ("TENANT1::new", "Tenant1::nope", "Tenant1"),
+            # a realm without any account
+            ("tenant3::new", "tenant3::bar", "tenant3"),
+            # a name that is no realm
+            ("tenant9::foo", "tenant9::bar", "tenant9"),
+        ],
+    )
+    def test_realm_of_a_missing_account_is_read(
+        self, name, account, realm, eradicate, check_mode
+    ):
+        array = _tenants()
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state="absent",
+            eradicate=eradicate,
+        )
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account(account, name)
+        assert array.client.get_realms.call_args_list == [call(names=[realm])]
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    @pytest.mark.parametrize(
+        "name,account,realm",
+        [
+            # the bucket and its account exist in the realm that is not shown
+            ("tenant2::foo", "tenant2::bar", "tenant2"),
+            ("TENANT2::foo", "Tenant2::bar", "Tenant2"),
+            # they do not, which the identity of the task cannot know
+            ("tenant2::new", "tenant2::nope", "tenant2"),
+            ("tenant3::new", "tenant3::bar", "tenant3"),
+        ],
+    )
+    def test_realm_that_is_not_shown_fails(
+        self, name, account, realm, eradicate, check_mode
+    ):
+        array = _tenants(scope="tenant1")
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state="absent",
+            eradicate=eradicate,
+        )
+        _run(module, array)
+        assert _failure(module) == _not_shown(name, realm)
+        assert array.writes == []
+        assert array.bucket("tenant2::foo").destroyed is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name,account,realm",
+        [
+            ("tenant1::new", "tenant1::nope", "tenant1"),
+            ("tenant9::new", "tenant9::bar", "tenant9"),
+        ],
+    )
+    def test_realm_administrator_gets_no_change_in_its_realm_and_in_no_realm(
+        self, name, account, realm, check_mode
+    ):
+        array = _tenants(scope="tenant1")
+        module = _module(
+            check_mode=check_mode, name=name, account=account, state="absent"
+        )
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account(account, name)
+        assert array.client.get_realms.call_args_list == [call(names=[realm])]
+        assert array.writes == []
+
+    def test_realm_administrator_removes_the_bucket_of_its_realm(self):
+        array = _tenants(scope="tenant1")
+        module = _module(name="tenant1::foo", account="tenant1::bar", state="absent")
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.bucket("tenant1::foo").destroyed is True
+        assert array.client.get_realms.call_count == 0
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("eradicate", [False, True])
+    def test_array_level_pair_that_is_not_shown_is_taken_as_absent(
+        self, eradicate, check_mode
+    ):
+        # no realm can be read for a name outside of any realm, so the answer
+        # of the array is all the module has: the message passes it on
+        array = _tenants(scope="tenant1")
+        module = _module(check_mode=check_mode, state="absent", eradicate=eradicate)
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account("bar", "foo")
+        assert array.client.get_realms.call_count == 0
+        assert array.writes == []
+        assert array.bucket("foo").destroyed is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_array_level_name_reads_no_realm(self, check_mode):
+        array = _tenants()
+        module = _module(
+            check_mode=check_mode, name="new", account="nope", state="absent"
+        )
+        _run(module, array)
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account("nope", "new")
+        assert array.client.get_realms.call_count == 0
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_realm_read_fails_with_the_array_message(self, check_mode):
+        array = _tenants()
+        array.refuse["get_realms"] = NOT_PERMITTED
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::new",
+            account="tenant1::nope",
+            state="absent",
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to get realm tenant1. Error: Operation not permitted."
+        )
+        assert array.writes == []
+
+    @pytest.mark.parametrize("scope", [None, "tenant1"])
+    def test_no_realm_is_read_below_the_rest_version_of_realms(self, scope):
+        array = _tenants(scope=scope)
+        module = _module(name="tenant2::new", account="tenant2::nope", state="absent")
+        _run(module, array, api_version="2.18")
+        assert _changed(module) is False
+        assert module.exit_json.call_args[1]["msg"] == _no_account(
+            "tenant2::nope", "tenant2::new"
+        )
+        assert array.client.get_realms.call_count == 0
+
+    def test_fleet_context_is_sent_with_the_realm_read(self):
+        array = _tenants(scope="tenant1", fleet="array1")
+        module = _module(name="tenant2::foo", account="tenant2::bar", state="absent")
+        _run(module, array, api_version="2.24")
+        assert _failure(module) == _not_shown("tenant2::foo", "tenant2")
+        assert array.client.get_realms.call_args_list == [
+            call(names=["tenant2"], context_names=["array1"])
+        ]
+
+    def test_no_realm_is_read_where_the_read_takes_no_fleet_context(self):
+        array = _tenants(scope="tenant1", fleet="array1")
+        module = _module(name="tenant2::new", account="tenant2::nope", state="absent")
+        _run(module, array, api_version="2.23")
+        assert _changed(module) is False
+        assert array.client.get_realms.call_count == 0
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("scope", [None, "tenant1"])
+    def test_state_present_fails_without_reading_the_realm(self, scope, check_mode):
+        array = _tenants(scope=scope)
+        module = _module(
+            check_mode=check_mode, name="tenant2::new", account="tenant2::nope"
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Account tenant2::nope does not exist."
+        )
+        assert array.client.get_realms.call_count == 0
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_bucket_of_another_account_in_a_shown_realm_is_still_refused(
+        self, check_mode
+    ):
+        array = _tenants(scope="tenant1")
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::foo",
+            account="tenant1::nope",
+            state="absent",
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            "Bucket tenant1::foo belongs to Object Store Account tenant1::bar, "
+            "not tenant1::nope."
+        )
+        assert array.bucket("tenant1::foo").destroyed is False
+
+
+def _blocked(name, account):
+    return (
+        "Bucket {0} is asked for as a public bucket, with "
+        "block_new_public_policies and block_public_access both false, but "
+        "Object Store Account {1} has block_new_public_policies set to true, "
+        "so the array refuses the bucket access policy rule that makes the "
+        "bucket public. Set block_new_public_policies to false on the account "
+        "first. Nothing was created.".format(name, account)
+    )
+
+
+PUBLIC = dict(block_new_public_policies=False, block_public_access=False)
+
+PAIRS = pytest.mark.parametrize(
+    "name,account", [("foo", "bar"), ("tenant1::foo", "tenant1::bar")]
+)
+
+
+class TestPublicBucket:
+    """A new bucket is made public only where its account allows the rule"""
+
+    @PAIRS
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("block_access", [False, True])
+    def test_account_that_blocks_public_policies_refuses_before_the_create(
+        self, block_access, check_mode, name, account
+    ):
+        array = _Array(
+            accounts=[_account(account, block_policies=True, block_access=block_access)]
+        )
+        module = _module(check_mode=check_mode, name=name, account=account, **PUBLIC)
+        _run(module, array)
+        assert _failure(module) == _blocked(name, account)
+        assert array.writes == []
+        assert array.buckets == {}
+
+    @PAIRS
+    def test_rerun_after_the_account_was_opened_makes_the_public_bucket(
+        self, name, account
+    ):
+        array = _Array(
+            accounts=[_account(account, block_policies=True, block_access=True)]
+        )
+        params = dict(name=name, account=account, **PUBLIC)
+        refused = _module(**params)
+        _run(refused, array)
+        assert _failure(refused) == _blocked(name, account)
+        assert array.buckets == {}
+        config = array.accounts[account].public_access_config
+        config.block_new_public_policies = False
+        config.block_public_access = False
+        check = _module(check_mode=True, **params)
+        _run(check, array)
+        assert _changed(check) is True
+        assert array.writes == []
+        run = _module(**params)
+        _run(run, array)
+        assert _changed(run) is True
+        bucket = array.bucket(name)
+        assert bucket.public_access_config.block_new_public_policies is False
+        assert bucket.public_access_config.block_public_access is False
+        assert [
+            (rule["actions"], rule["effect"], rule["principals"])
+            for rule in array.rules[name]
+        ] == [(["s3:GetObject"], "allow", {"all": True})]
+        writes = len(array.writes)
+        for check_mode in (True, False):
+            again = _module(check_mode=check_mode, **params)
+            _run(again, array)
+            assert _changed(again) is False
+        assert len(array.writes) == writes
+
+    @PAIRS
+    def test_account_that_blocks_only_public_access_takes_the_rule(self, name, account):
+        array = _Array(accounts=[_account(account, block_access=True)])
+        module = _module(name=name, account=account, **PUBLIC)
+        _run(module, array)
+        assert _changed(module) is True
+        assert len(array.rules[name]) == 1
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "block_policies,block_access",
+        [(None, None), (False, None), (None, False), (False, True), (True, False)],
+    )
+    def test_bucket_that_is_not_asked_for_as_public_is_created(
+        self, block_policies, block_access, check_mode
+    ):
+        array = _Array(
+            accounts=[_account("bar", block_policies=True, block_access=True)]
+        )
+        module = _module(
+            check_mode=check_mode,
+            block_new_public_policies=block_policies,
+            block_public_access=block_access,
+        )
+        _run(module, array)
+        assert _changed(module) is True
+        assert ("foo" in array.buckets) is not check_mode
+        assert array.sent("POST policy") == []
+        assert array.sent("POST rule") == []
+
+    @PAIRS
+    def test_existing_bucket_in_a_blocking_account_is_not_refused(self, name, account):
+        owner = _account(account, block_policies=True, block_access=True)
+        array = _Array(accounts=[owner], buckets=[_bucket(name, owner)])
+        params = dict(name=name, account=account, **PUBLIC)
+        check = _module(check_mode=True, **params)
+        _run(check, array)
+        assert _changed(check) is True
+        assert array.writes == []
+        run = _module(**params)
+        _run(run, array)
+        assert _changed(run) is True
+        assert array.bucket(name).public_access_config.block_public_access is False
+        again = _module(**params)
+        _run(again, array)
+        assert _changed(again) is False
+        # an existing bucket is given no rule: only its own settings are set
+        assert [write[0] for write in array.writes] == ["PATCH"]
+
+    @pytest.mark.parametrize("eradicate", [False, True])
+    def test_state_absent_in_a_blocking_account(self, eradicate):
+        owner = _account("bar", block_policies=True, block_access=True)
+        array = _Array(accounts=[owner], buckets=[_bucket("foo", owner)])
+        module = _module(state="absent", eradicate=eradicate, **PUBLIC)
+        _run(module, array)
+        assert _changed(module) is True
+        assert ("foo" in array.buckets) is not eradicate
+
+    @pytest.mark.parametrize("config", ["missing", "empty"])
+    def test_account_without_public_access_settings_is_not_judged(self, config):
+        owner = _account("bar")
+        if config == "missing":
+            del owner.public_access_config
+        else:
+            owner.public_access_config = None
+        array = _Array(accounts=[owner])
+        module = _module(**PUBLIC)
+        _run(module, array)
+        assert _changed(module) is True
+        assert len(array.rules["foo"]) == 1
+
+    def test_blocking_account_is_not_judged_below_the_rest_version_of_the_blocks(
+        self,
+    ):
+        array = _Array(accounts=[_account("bar", block_policies=True)])
+        module = _module(**PUBLIC)
+        _run(module, array, api_version="2.11")
+        assert _changed(module) is True
+        assert "foo" in array.buckets
+        assert array.sent("POST policy") == []
+
+    def test_refusal_of_the_array_is_reported_with_its_message(self):
+        array = _Array(accounts=[_account("bar")])
+        array.refuse["post_buckets_bucket_access_policies_rules"] = NO_PUBLIC_RULE
+        module = _module(**PUBLIC)
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to set bucket access policy rule for bucket foo. Error: "
+            + NO_PUBLIC_RULE
+        )

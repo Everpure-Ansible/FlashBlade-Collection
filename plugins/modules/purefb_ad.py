@@ -39,6 +39,8 @@ options:
     - A realm-scoped administrator must name a server of its realm, in the
       full name or in I(server); a plain name on its own is not placed in,
       or resolved to, the administrator's realm.
+    - A task manages one account. A name that holds a comma, which the array
+      reads as a list of names, is refused in every I(state).
     type: str
     required: true
   existing:
@@ -147,6 +149,7 @@ options:
     - A server in a realm is named C(realm::server).
     - The module addresses the account as C(server::name). When I(name)
       already is a full name, its server must be the one given here.
+    - This is the name of one server. A value that holds a comma is refused.
     version_added: "1.23.0"
     type: str
   local_only:
@@ -429,6 +432,28 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _check_single_name(module):
+    """Fail when name or server holds a comma, before the array is contacted.
+
+    In a request the array reads a comma as a separator of names, so such a
+    name addresses several accounts in one request while the module reads
+    and compares only one. The server option becomes part of the account
+    name, so it is held to the same rule.
+    """
+    for option, kind in (
+        ("name", "Active Directory account"),
+        ("server", "server"),
+    ):
+        value = module.params[option]
+        if value and "," in value:
+            module.fail_json(
+                msg=(
+                    "{0} '{1}' holds a comma, which the array reads as a "
+                    "separator of names. Give the name of one {2}."
+                ).format(option, value, kind)
+            )
+
+
 def _account_name(module, api_version):
     """Full name of the account the task addresses.
 
@@ -466,19 +491,50 @@ def _account_name(module, api_version):
     return "{0}::{1}".format(server, name)
 
 
+def _says_missing(error):
+    """Tell whether the array's message says the named object is missing.
+
+    The wording depends on the Purity//FB version: "... does not exist." or,
+    with the names listed, "... with the following names do not exist: ...".
+    Only these two wordings count: a refusal that merely holds similar words
+    is not an answer about the name.
+    """
+    message = str(error).lower()
+    return "does not exist" in message or "do not exist" in message
+
+
+def _same_server(listed, asked):
+    """Tell whether a server the array lists is the server that was asked for.
+
+    The array matches a name without regard to case or to blanks around it
+    and answers with the stored spelling. A server in a realm may be listed
+    with or without its realm, whichever way it was asked for.
+    """
+    listed = str(listed or "").strip().lower()
+    asked = asked.strip().lower()
+    if not listed:
+        return False
+    return (
+        listed == asked
+        or listed.endswith("::" + asked)
+        or asked.endswith("::" + listed)
+    )
+
+
 def _get_account(module, blade, name):
     """Return the account called name, or None when it does not exist.
 
-    Only the array's "does not exist" answer reads as absent. Any other
-    failed read fails the task, so that a refused or failed lookup is never
-    followed by an attempt to join the domain again.
+    Only the array's answer that the name does not exist, in either wording,
+    reads as absent. Any other failed read fails the task, so that a refused
+    or failed lookup is never followed by an attempt to join the domain
+    again.
     """
     res = blade.get_active_directory(names=[name])
     if res.status_code == 200:
         items = list(res.items)
         return items[0] if items else None
     error = get_error_message(res)
-    if "does not exist" in str(error).lower():
+    if _says_missing(error):
         return None
     module.fail_json(
         msg="Failed to read Active Directory Account {0}. Error: {1}".format(
@@ -493,19 +549,26 @@ def _check_server(module, blade):
     The server is the one the full name carries, or the default server when
     the task names it in the server option. A plain name on its own is not
     checked.
+
+    A missing server is answered with an error or, depending on the
+    Purity//FB version, with an empty list. An answer that lists only other
+    servers does not hold the server either.
     """
     server = _server_of(module.params["name"]) or module.params["server"]
     if not server:
         return
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        return
-    error = get_error_message(res)
-    if "does not exist" in str(error).lower():
-        module.fail_json(
-            msg="Server {0} does not exist on this FlashBlade.".format(server)
-        )
-    module.fail_json(msg="Failed to read server {0}. Error: {1}".format(server, error))
+        for item in res.items:
+            if _same_server(getattr(item, "name", None), server):
+                return
+    else:
+        error = get_error_message(res)
+        if not _says_missing(error):
+            module.fail_json(
+                msg="Failed to read server {0}. Error: {1}".format(server, error)
+            )
+    module.fail_json(msg="Server {0} does not exist on this FlashBlade.".format(server))
 
 
 def _check_join_params(module):
@@ -851,6 +914,9 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+    # A task addresses one account: settled from the names alone, in every
+    # state and in check mode, before the array is contacted.
+    _check_single_name(module)
     # The CA options need the REST 2.27 models; an older SDK would drop the
     # references silently, so refuse them before the array is contacted.
     ca_params = [param for param in REFERENCE_PARAMS if module.params[param]]

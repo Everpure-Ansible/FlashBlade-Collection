@@ -43,6 +43,16 @@ options:
     description:
     - Define whether the Access Policy should be added or deleted
     - Option to list all available policies
+    - With I(state=absent) a user that the array reports as not existing has
+      no policies to remove. The task reports no change and says so in
+      C(msg), and the entries of I(policy) are not looked up. The array gives
+      that answer for a user, an account and a realm that does not exist.
+    - The array gives the same answer for a user that the identity of the
+      task is not shown. A realm-scoped administrator is not shown the users
+      of accounts outside of its realm, so for such an administrator
+      I(state=absent) with an I(account) that names no realm reports no
+      change although the user may exist and keeps its policies. With an
+      I(account) in a realm that the identity is not shown the task fails.
     default: present
     choices: [ absent, present, show ]
     type: str
@@ -129,6 +139,7 @@ policy_list:
   - If no user specified returns all available access policies
   - For I(state=present) and I(state=absent) this is the list the task leaves
     the user with, in check mode the list it would leave.
+  - Empty when I(state=absent) names a user that does not exist.
   returned: always
   type: list
   elements: str
@@ -149,6 +160,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
 ONE_NAME = {
     "account": "account must be the name of one Object Store Account",
     "name": "name must be the name of one Object Store User",
@@ -195,21 +209,56 @@ def _account_id(obj):
 
 
 def _get_user(module, blade, username, ctx):
-    """Return the object store user, or fail with the reason it cannot be read."""
+    """Return the object store user, or None when the array says it does not exist.
+
+    The array gives that one answer for a user that does not exist, for the
+    user of an account or of a realm that does not exist and for a user the
+    identity of the task is not shown. Any other answer without the user
+    fails the task.
+    """
     res = blade.get_object_store_users(names=[username], **ctx)
     if res.status_code == 200:
         users = list(res.items)
         if users:
             return users[0]
+        reason = "the array answered without the user."
     else:
         reason = get_error_message(res)
-        if "does not exist" not in reason:
+        if "does not exist" in reason:
+            return None
+    module.fail_json(
+        msg="Failed to get account user {0}. Error: {1}".format(username, reason)
+    )
+
+
+def _check_realm_is_shown(module, blade, username, api_version):
+    """Fail when the realm of the account is not shown to the identity of the task.
+
+    The array answers "does not exist" for every user of a realm outside the
+    scope of the identity, and lists such a realm as nothing. The user may
+    then exist and hold its policies, so the task cannot report that there is
+    nothing to remove. A realm that does not exist has no user.
+    """
+    account = module.params["account"]
+    realm = account.split("::")[0] if "::" in account else ""
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return
+    ctx = _context_kwargs(module, api_version)
+    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return
+    res = blade.get_realms(names=[realm], **ctx)
+    if res.status_code == 200:
+        if not list(res.items):
             module.fail_json(
-                msg="Failed to get account user {0}. Error: {1}".format(
-                    username, reason
-                )
+                msg="Account User {0} cannot be looked up: realm {1} is not shown "
+                "to the identity of this task.".format(username, realm)
             )
-    module.fail_json(msg="Account User {0} does not exist".format(username))
+        return
+    reason = get_error_message(res)
+    if "does not exist" not in reason:
+        module.fail_json(
+            msg="Failed to get realm {0}. Error: {1}".format(realm, reason)
+        )
 
 
 def _get_policy(module, blade, policy, ctx):
@@ -404,6 +453,18 @@ def main():
     if module.params["account"] and module.params["name"]:
         username = module.params["account"] + "/" + module.params["name"]
         user = _get_user(module, blade, username, _context_kwargs(module, api_version))
+        if user is None and state == "absent":
+            # Nothing can be attached to a user that does not exist, so there
+            # is nothing to remove: the same answer in check mode and in a run.
+            _check_realm_is_shown(module, blade, username, api_version)
+            module.exit_json(
+                changed=False,
+                policy_list=[],
+                msg="Account User {0} does not exist, so it has no access "
+                "policies to remove.".format(username),
+            )
+        if user is None:
+            module.fail_json(msg="Account User {0} does not exist".format(username))
     if state == "show":
         list_policy(module, blade)
     elif state == "present":

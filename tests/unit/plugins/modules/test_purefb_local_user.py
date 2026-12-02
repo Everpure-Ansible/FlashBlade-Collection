@@ -283,6 +283,11 @@ def _writes(blade):
     ]
 
 
+def _warnings(module):
+    """The warnings the module raised, in order"""
+    return [call[0][0] for call in module.warn.call_args_list]
+
+
 class TestPurefbLocalUser:
     """Test cases for purefb_local_user module"""
 
@@ -2314,3 +2319,333 @@ class TestOneNamePerTask:
             assert "nolds does not exist or cannot be managed" in result["msg"]
             assert "realm::name" in result["msg"]
             assert _writes(blade) == []
+
+
+class TestRenameRerunWarning:
+    """A warning when the user taken for the renamed one is changed by the task"""
+
+    TAKEN = (
+        "Local user alice does not exist in local directory service {0}. "
+        "Local user alice2 was taken for the user that an earlier run renamed, "
+        "and the other options of the task apply to it."
+    )
+    IN_REALM = TAKEN.format(REALM_LDS)
+    AT_ARRAY_LEVEL = TAKEN.format("myserver_local")
+
+    def _params(self, lds=REALM_LDS, **overrides):
+        params = _base_params(
+            new_name="alice2",
+            local_directory_service=lds,
+            primary_group="staff",
+            enabled=None,
+            password=None,
+        )
+        params.update(overrides)
+        return params
+
+    def _renamed(self, lds=REALM_LDS, **fields):
+        """Only alice2 exists, with a namesake in the other LDS"""
+        other = "myserver_local" if lds == REALM_LDS else REALM_LDS
+        return _array(
+            visible_lds=[lds, other],
+            users=[
+                _user("alice2", lds, "staff", **fields),
+                _user("alice2", other, "staff"),
+            ],
+            groups={lds: ["staff", "developers"], other: ["staff"]},
+            memberships={
+                (lds, "alice2"): [_edge("staff", primary=True)],
+                (other, "alice2"): [_edge("staff", primary=True)],
+            },
+        )
+
+    def test_second_run_that_changes_nothing_gives_no_warning(self):
+        """A rename task that stays in the playbook does not warn on every run"""
+        for check_mode in (True, False):
+            blade = self._renamed(email="a2@example.com", uid=2000)
+            module = _run(
+                self._params(email="a2@example.com", uid=2000, groups=[]),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is False
+            assert _writes(blade) == []
+
+    def test_second_run_that_changes_the_user_warns(self):
+        """An option applied to the user under new_name comes with the warning"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(email="a2@example.com"), blade, check_mode=check_mode
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == [self.IN_REALM]
+            assert module.exit_json.call_args[1]["changed"] is True
+            assert _writes(blade) == ([] if check_mode else [USERS_PATCH])
+
+    def test_array_level_lds(self):
+        """The same holds for an LDS that is not in a realm"""
+        for check_mode in (True, False):
+            blade = self._renamed(lds="myserver_local")
+            module = _run(
+                self._params(lds="myserver_local", uid=2000),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert _warnings(module) == [self.AT_ARRAY_LEVEL]
+            assert module.exit_json.call_args[1]["changed"] is True
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["names"] == ["alice2"]
+                assert patched["local_directory_service_names"] == ["myserver_local"]
+                assert patched["local_user"] == {"uid": 2000}
+
+    def test_second_run_that_changes_the_memberships_warns(self):
+        """Memberships and the primary group of the user under new_name follow the task"""
+        cases = [
+            (dict(groups=["developers"]), [MEMBERS_POST]),
+            (dict(primary_group="developers"), [MEMBERS_POST, USERS_PATCH]),
+        ]
+        for overrides, writes in cases:
+            for check_mode in (True, False):
+                blade = self._renamed()
+                module = _run(self._params(**overrides), blade, check_mode=check_mode)
+
+                assert _warnings(module) == [self.IN_REALM]
+                assert module.exit_json.call_args[1]["changed"] is True
+                assert _writes(blade) == ([] if check_mode else writes)
+
+    def test_warning_names_the_stored_spelling(self):
+        """The user is named as the array stores it, not as the task spells it"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(name="ALICE", new_name="ALICE2", uid=2000),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert _warnings(module) == [
+                "Local user ALICE does not exist in local directory service "
+                + REALM_LDS
+                + ". Local user alice2 was taken for the user that an earlier run "
+                "renamed, and the other options of the task apply to it."
+            ]
+            assert module.exit_json.call_args[1]["changed"] is True
+            assert _writes(blade) == ([] if check_mode else [USERS_PATCH])
+
+    def test_write_the_array_refuses_gives_no_warning(self):
+        """The warning follows the writes, so a refused one fails without it"""
+        blade = self._renamed()
+        # The membership was added by someone else after it was read
+        blade.post_directory_services_local_users_members.return_value = _error(
+            "Local membership already exists."
+        )
+        module = _run(self._params(groups=["developers"]), blade)
+
+        assert _warnings(module) == []
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "Failed to add group memberships" in msg
+        assert "for user alice2" in msg
+        assert "Local membership already exists." in msg
+        module.exit_json.assert_not_called()
+
+    def test_forced_password_alone_gives_no_warning(self):
+        """A password is set on every run, which is no change the task can see"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!", force_password_reset=True),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is True
+            assert _writes(blade) == ([] if check_mode else [USERS_PATCH])
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["names"] == ["alice2"]
+                assert patched["local_user"] == {"password": "s3cret!"}
+
+    def test_forced_password_with_another_change_warns_once(self):
+        """The warning comes from the option that changes the user, once"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!", force_password_reset=True, uid=2000),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == [self.IN_REALM]
+            assert "s3cret!" not in _warnings(module)[0]
+            assert module.exit_json.call_args[1]["changed"] is True
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["local_user"] == {"password": "s3cret!", "uid": 2000}
+
+    def test_enabling_the_user_warns(self):
+        """Enabling a disabled user is a change, with the password it needs"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(enabled=True, password="s3cret!"),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == [self.IN_REALM]
+            assert module.exit_json.call_args[1]["changed"] is True
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["local_user"] == {"enabled": True, "password": "s3cret!"}
+
+    def test_password_without_force_changes_nothing(self):
+        """A password alone is not applied to an existing user and does not warn"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!"), blade, check_mode=check_mode
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is False
+            assert _writes(blade) == []
+
+    def test_enabling_without_a_password_is_refused_without_warning(self):
+        """The refusal comes before any write and carries no warning"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(enabled=True, email="a2@example.com"),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert "'password' is required to enable local user alice2" in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            assert _warnings(module) == []
+            assert _writes(blade) == []
+
+    def test_task_that_stops_before_a_change_gives_no_warning(self):
+        """A group the LDS does not have fails the task; nothing was changed"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(groups=["nogroup"], email="a2@example.com"),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert "Local group nogroup does not exist" in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            assert _warnings(module) == []
+            assert _writes(blade) == []
+
+    def test_refusals_give_no_warning(self):
+        """A built-in user, or two different users, are not taken for a renamed one"""
+        builtin = _array(
+            visible_lds=[REALM_LDS],
+            users=[_user("alice2", REALM_LDS, "staff", built_in=True)],
+        )
+        both = _array(
+            visible_lds=[REALM_LDS],
+            users=[
+                _user("alice", REALM_LDS, "staff"),
+                _user("alice2", REALM_LDS, "staff"),
+            ],
+        )
+        for blade, expected in (
+            (builtin, "alice2 is a built-in user"),
+            (both, "target name already exists"),
+        ):
+            for check_mode in (True, False):
+                module = _run(self._params(), blade, check_mode=check_mode)
+
+                assert expected in module.fail_json.call_args[1]["msg"]
+                assert _warnings(module) == []
+                assert _writes(blade) == []
+
+    def test_another_spelling_of_the_name_gives_no_warning(self):
+        """new_name in another letter case of an existing name is no rename"""
+        blade = _array(
+            visible_lds=[REALM_LDS],
+            users=[_user("alice", REALM_LDS, "staff")],
+            memberships={(REALM_LDS, "alice"): [_edge("staff", primary=True)]},
+        )
+        module = _run(self._params(new_name="ALICE"), blade)
+
+        module.fail_json.assert_not_called()
+        assert _warnings(module) == []
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_rename_itself_gives_no_warning(self):
+        """A rename with other options in the same task is the user of the task"""
+        for check_mode in (True, False):
+            blade = _array(
+                visible_lds=[REALM_LDS],
+                users=[_user("alice", REALM_LDS, "staff")],
+                groups={REALM_LDS: ["staff", "developers"]},
+                memberships={(REALM_LDS, "alice"): [_edge("staff", primary=True)]},
+            )
+            module = _run(
+                self._params(email="a2@example.com", groups=["developers"]),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is True
+            assert _writes(blade) == ([] if check_mode else [USERS_PATCH, MEMBERS_POST])
+
+    def test_task_without_new_name_gives_no_warning(self):
+        """An update, a create and a delete without new_name never warn"""
+        cases = [
+            (dict(name="alice2", email="a2@example.com"), [USERS_PATCH]),
+            (dict(name="alice", enabled=False), [USERS_POST]),
+            (dict(name="alice2", state="absent"), [USERS_DELETE]),
+        ]
+        for overrides, writes in cases:
+            blade = self._renamed()
+            module = _run(self._params(new_name=None, **overrides), blade)
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert _writes(blade) == writes
+
+    def test_absent_gives_no_warning(self):
+        """state=absent does not follow new_name, so no user is taken for another"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(self._params(state="absent"), blade, check_mode=check_mode)
+
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is False
+            assert _writes(blade) == []
+
+    def test_create_under_name_gives_no_warning(self):
+        """With neither name in the LDS the user is created as name"""
+        blade = _array(
+            visible_lds=[REALM_LDS, "myserver_local"],
+            users=[_user("alice2", "myserver_local", "staff")],
+            groups={REALM_LDS: ["staff"]},
+        )
+        module = _run(self._params(enabled=False), blade)
+
+        assert _warnings(module) == []
+        assert _writes(blade) == [USERS_POST]
+        created = blade.post_directory_services_local_users.call_args[1]
+        assert created["names"] == ["alice"]

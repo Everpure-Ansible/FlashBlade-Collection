@@ -1515,6 +1515,191 @@ class TestRenameIdempotency:
         assert _same_group(first, _group("developers")) is False
 
 
+def _warnings(module):
+    """Return the warnings of a run."""
+    return [call[0][0] for call in module.warn.call_args_list]
+
+
+class TestRenameRerunWarning:
+    """A change to the group found under the new name is reported with a warning"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_second_run_that_changes_the_group_warns(self, check_mode):
+        blade = _array(groups=[_group("devs", gid=6001)])
+        module = _run(blade, check_mode=check_mode, new_name="devs", gid=7001)
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            "Local group developers does not exist in local directory service "
+            "myserver_local. Local group devs was taken for the group that an "
+            "earlier run renamed, and the other options of the task apply to it."
+        ]
+        blade.post_directory_services_local_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_directory_services_local_groups.assert_called_once_with(
+                names=["devs"],
+                local_directory_service_names=["myserver_local"],
+                local_group={"gid": 7001},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_second_run_that_changes_the_email_warns(self, check_mode):
+        blade = _array(groups=[_group("devs", email="old@example.com")])
+        module = _run(
+            blade, check_mode=check_mode, new_name="devs", email="new@example.com"
+        )
+        assert _changed(module) is True
+        assert len(_warnings(module)) == 1
+        assert "Local group devs was taken for the group" in _warnings(module)[0]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("local_users", [["alice"], ["alice", "bob"], []])
+    def test_second_run_that_changes_the_members_warns(self, local_users, check_mode):
+        blade = _array(groups=[_group("devs")], members=["bob"])
+        module = _run(
+            blade, check_mode=check_mode, new_name="devs", local_users=local_users
+        )
+        assert _changed(module) is True
+        blade.patch_directory_services_local_groups.assert_not_called()
+        assert len(_warnings(module)) == 1
+        assert "Local group developers does not exist" in _warnings(module)[0]
+        assert "Local group devs was taken for the group" in _warnings(module)[0]
+
+    def test_second_run_that_changes_group_and_members_warns_once(self):
+        blade = _array(groups=[_group("devs", gid=6001)], members=["bob"])
+        module = _run(blade, new_name="devs", gid=7001, local_users=["alice"])
+        assert _changed(module) is True
+        blade.patch_directory_services_local_groups.assert_called_once()
+        blade.post_directory_services_local_groups_members.assert_called_once()
+        assert module.warn.call_count == 1
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_warning_names_the_realm_lds_and_the_stored_spelling(self, check_mode):
+        blade = _array(
+            lds="realm1::tenant_local",
+            groups=[
+                _group("Devs", lds="realm1::tenant_local", gid=6001),
+                _group("developers", lds="tenant_local", gid=6002),
+            ],
+        )
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name="Developers",
+            new_name="devs",
+            local_directory_service="realm1::tenant_local",
+            gid=7001,
+        )
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            "Local group Developers does not exist in local directory service "
+            "realm1::tenant_local. Local group Devs was taken for the group that "
+            "an earlier run renamed, and the other options of the task apply to it."
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_second_run_that_changes_nothing_does_not_warn(self, check_mode):
+        blade = _array(groups=[_group("devs")])
+        module = _run(blade, check_mode=check_mode, new_name="devs")
+        assert _changed(module) is False
+        _no_write(blade)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_second_run_whose_options_match_already_does_not_warn(self, check_mode):
+        """The task keeps its other options: they match after the first run"""
+        blade = _array(
+            groups=[_group("Devs", gid=7001, email="devs@example.com")],
+            members=["alice", "bob"],
+        )
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            new_name="devs",
+            gid=7001,
+            email="devs@example.com",
+            local_users=["Bob", "ALICE"],
+        )
+        assert _changed(module) is False
+        _no_write(blade)
+        module.warn.assert_not_called()
+
+    def test_second_run_whose_change_the_array_refuses_does_not_warn(self):
+        blade = _array(groups=[_group("devs", gid=6001)])
+        blade.patch_directory_services_local_groups.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(blade, new_name="devs", gid=7001)
+        assert "Operation not permitted." in _failed(module)
+        module.warn.assert_not_called()
+
+        blade = _array(groups=[_group("devs")])
+        blade.post_directory_services_local_groups_members.return_value = _error(
+            "Local user does not exist."
+        )
+        module = _run(blade, new_name="devs", local_users=["alice"])
+        assert "Local user does not exist." in _failed(module)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rename_does_not_warn(self, check_mode):
+        blade = _array(groups=[_group("developers")])
+        module = _run(blade, check_mode=check_mode, new_name="devs", gid=7001)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("new_name", [None, "", "developers"])
+    def test_task_without_a_new_name_does_not_warn(self, new_name, check_mode):
+        """No new name, or one equal to name, renames nothing"""
+        for groups in ([], [_group("developers")], [_group("devs")]):
+            blade = _array(groups=groups)
+            module = _run(blade, check_mode=check_mode, new_name=new_name, gid=7001)
+            assert _changed(module) is True
+            module.warn.assert_not_called()
+
+    def test_group_that_does_not_exist_yet_does_not_warn(self):
+        blade = _array()
+        module = _run(blade, new_name="devs")
+        assert _changed(module) is True
+        blade.post_directory_services_local_groups.assert_called_once()
+        module.warn.assert_not_called()
+
+    def test_group_named_in_another_case_does_not_warn(self):
+        """Both names are the one group: name is not missing"""
+        blade = _array(groups=[_group("Devs")])
+        module = _run(blade, name="devs", new_name="Devs")
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_does_not_warn(self, check_mode):
+        blade = _array(groups=[_group("devs")])
+        module = _run(blade, check_mode=check_mode, state="absent", new_name="devs")
+        assert _changed(module) is False
+        _no_write(blade)
+        module.warn.assert_not_called()
+
+    def test_refusals_do_not_warn(self):
+        blade = _array(
+            groups=[_group("developers", gid=6001), _group("devs", gid=6002)]
+        )
+        module = _run(blade, new_name="devs")
+        assert "target name already exists" in _failed(module)
+        module.warn.assert_not_called()
+
+        blade = _array(groups=[_group("Guests", gid=546, built_in=True)])
+        module = _run(blade, new_name="Guests")
+        assert "Guests is a built-in group" in _failed(module)
+        module.warn.assert_not_called()
+
+        blade = _array(lds=None, groups=[_group("devs")])
+        module = _run(blade, new_name="devs")
+        assert "does not exist" in _failed(module)
+        module.warn.assert_not_called()
+
+
 class TestNamesWithAComma:
     """The array reads a comma as the separator of a list of names"""
 

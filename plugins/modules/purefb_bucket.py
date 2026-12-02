@@ -46,6 +46,8 @@ options:
       - The task fails, and nothing is changed, when I(name) and I(account)
         are not in the same realm or when the bucket exists and belongs to
         another account.
+      - An account that does not exist fails the task, except with
+        I(state=absent), which then reports no change. See I(state).
     required: true
     type: str
   versioning:
@@ -61,6 +63,15 @@ options:
   state:
     description:
       - Create, delete or modifies a bucket.
+      - C(absent) reports no change, with a message, when the array says
+        that the object store account does not exist, which is also its
+        answer when the realm of the account does not exist.
+      - With names in a realm that the identity of the task is not shown,
+        C(absent) fails the task.
+      - The array gives a realm-scoped administrator the same answer for an
+        account outside of any realm, so for such an administrator the
+        module cannot tell an account it is not shown from one that does
+        not exist.
     required: false
     default: present
     type: str
@@ -85,6 +96,15 @@ options:
       - User byte quota in B, K, M, G, T or P units.
       - Range must be between 1 byte and 9.22 exabytes.
       - Setting to 0 will allow the bucket size to be unlimited.
+      - A size is a whole number followed directly by one unit letter, in
+        either letter case, for example C(500B), C(10G) or C(10g). The units
+        are multiples of 1024, so C(1K) is 1024 bytes.
+      - An unlimited bucket is asked for with C(0) alone, without a unit.
+      - Any other text fails the task before the array is contacted. That
+        includes a number without a unit (C(10)), a unit of two letters
+        (C(10GB)), a decimal number (C(1.5G)) and a blank anywhere in the
+        value (C(10 G)).
+      - With I(state=absent) the quota is not used and is not checked.
       - If not provided when the bucket is created, the default bucket quota
         of the object store account is used.
     type: str
@@ -143,6 +163,23 @@ options:
   block_new_public_policies:
     description:
     - If set to true, adding bucket policies that grant public access to a bucket is not allowed.
+    - A bucket that is created with this option and I(block_public_access)
+      both set to C(false) is made public. It is given a bucket access
+      policy with a rule that allows C(s3:GetObject) to everyone.
+    - The array refuses that rule while the object store account has its own
+      I(block_new_public_policies) set to C(true). Such a task fails before
+      the bucket is created. Lift the setting of the account first, for
+      example with M(everpure.flashblade.purefb_s3acc).
+    - While the object store account has its own I(block_public_access) set
+      to C(true), such a bucket can be read by the authorized users of the
+      account only.
+    - The rule is added only when the bucket is created. On a bucket that
+      exists only the two settings are changed. Its rules are managed with
+      M(everpure.flashblade.purefb_bucket_access).
+    - A bucket that exists without a public rule therefore stays not public.
+      A task that sets both options to C(false) on such a bucket changes the
+      two settings where they differ and says in C(msg) that the bucket is
+      not public.
     type: bool
     version_added: '1.15.0'
   block_public_access:
@@ -301,6 +338,17 @@ QUOTA_VERSION = "2.8"
 MODE_VERSION = "2.12"
 WORM_VERSION = "2.13"
 CONTEXT_API_VERSION = "2.17"
+MAX_QUOTA = 9223372036854775807
+QUOTA_UNITS = ("B", "K", "M", "G", "T", "P")
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
+# The public_status the array reports for a bucket without a public rule,
+# whatever its own blocks and those of its account are set to.
+NOT_PUBLIC = "bucket-and-objects-not-public"
+# Added to the failure of the two requests that make a new bucket public,
+# which the array answers after it has created the bucket.
+LEFT_BEHIND = "The bucket was created without its public rule and is not public."
 
 
 def _context_kwargs(module, api_version):
@@ -454,6 +502,34 @@ def _check_same_realm(module):
     )
 
 
+def _check_quota(module):
+    """Fail when quota is not a size the module can read.
+
+    A quota is 0, for an unlimited bucket, or a whole number followed by one
+    of the units B, K, M, G, T and P, in either letter case. That is every
+    text human_to_bytes converts to a number of bytes. Any other text, such
+    as a number without a unit, a unit of two letters or a decimal number,
+    is converted to 0. It is not taken for 0, which would remove the quota
+    of an existing bucket, but refused before the array is asked, so check
+    mode and a real run agree. The text is shown in quotes, so that a blank
+    in it can be seen.
+
+    Only state present uses the quota. With state absent it plays no part,
+    so it is not read and cannot fail the removal of a bucket.
+    """
+    quota = module.params["quota"]
+    if module.params["state"] != "present" or not quota or quota == "0":
+        return
+    if not (quota[:-1].isdecimal() and quota[-1].upper() in QUOTA_UNITS):
+        module.fail_json(
+            msg='Quota "{0}" is not a size. Use a whole number followed '
+            "directly by one unit letter (B, K, M, G, T or P), for example "
+            "500B, 10G or 2T, or 0 for an unlimited bucket.".format(quota)
+        )
+    if human_to_bytes(quota) > MAX_QUOTA:
+        module.fail_json(msg="Quota must not exceed 9.22 exabytes")
+
+
 def _same_account(stored, asked, realm):
     """Return True when two names are one account of the realm of the task.
 
@@ -540,6 +616,99 @@ def _get_one(module, res, what, name):
             msg="Failed to get {0} {1}. Error: {2}".format(what, name, error)
         )
     return None
+
+
+def _check_realm_is_shown(module, blade, api_version):
+    """Fail when the realm of the task is not shown to the identity of the task.
+
+    The array answers "does not exist" for every account and bucket of a
+    realm outside the scope of the identity, and lists such a realm as
+    nothing. The account and its bucket may then exist, so the task cannot
+    report that there is nothing to remove. A realm that does not exist has
+    no account, and for that name the array says "does not exist" as well.
+    """
+    realm = _realm_of(module.params["account"])
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return
+    ctx = _context_kwargs(module, api_version)
+    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return
+    res = blade.get_realms(names=[realm], **ctx)
+    if res.status_code == 200:
+        if not list(res.items):
+            module.fail_json(
+                msg="Bucket {0} cannot be looked up: realm {1} is not shown to "
+                "the identity of this task.".format(module.params["name"], realm)
+            )
+        return
+    error = get_error_message(res)
+    if "does not exist" not in str(error).lower():
+        module.fail_json(msg="Failed to get realm {0}. Error: {1}".format(realm, error))
+
+
+def _asks_for_public_bucket(module, api_version):
+    """Return True when the task asks for a public bucket.
+
+    That is a task with both blocks of the bucket given as false, from the
+    REST version that has them. Only such a task makes create_bucket add the
+    rule for all principals.
+    """
+    return (
+        LooseVersion(MODE_VERSION) <= LooseVersion(api_version)
+        and module.params["block_new_public_policies"] is False
+        and module.params["block_public_access"] is False
+    )
+
+
+def _not_public_result(module, bucket, api_version):
+    """Return what an update adds to its result for a bucket that is not public.
+
+    The rule that makes a bucket public is added only when the bucket is
+    created. A bucket that exists is given no rule, so one that was created
+    without it, or whose rule the array refused after the bucket had been
+    created, stays not public although the task asks for both blocks to be
+    false. The array reports such a bucket with a public_status that no
+    setting of the blocks changes, so the result says what the bucket is
+    instead of leaving an unchanged task to be read as a public bucket.
+    Nothing is read for it, and check mode and a real run say the same.
+    """
+    if (
+        not _asks_for_public_bucket(module, api_version)
+        or getattr(bucket, "public_status", None) != NOT_PUBLIC
+    ):
+        return {}
+    return {
+        "msg": "Bucket {0} is not public: the array reports its public_status "
+        "as {1}. The bucket access policy rule that makes a bucket public is "
+        "added only when the bucket is created. Add it with "
+        "purefb_bucket_access.".format(module.params["name"], NOT_PUBLIC)
+    }
+
+
+def _check_public_bucket(module, account, api_version):
+    """Fail when a new public bucket is asked for in an account that blocks it.
+
+    A bucket created with both of its blocks lifted is made public with a
+    bucket access policy rule for all principals. The array refuses that
+    rule while the account blocks new public policies, but only after it
+    has created the bucket, which would then be left behind without the
+    rule. The account has been read, so the task is refused before anything
+    is created, and check mode and a real run agree.
+    """
+    if not _asks_for_public_bucket(module, api_version):
+        return
+    config = getattr(account, "public_access_config", None)
+    if getattr(config, "block_new_public_policies", None) is True:
+        module.fail_json(
+            msg="Bucket {0} is asked for as a public bucket, with "
+            "block_new_public_policies and block_public_access both false, "
+            "but Object Store Account {1} has block_new_public_policies set "
+            "to true, so the array refuses the bucket access policy rule that "
+            "makes the bucket public. Set block_new_public_policies to false "
+            "on the account first. Nothing was created.".format(
+                module.params["name"], module.params["account"]
+            )
+        )
 
 
 def get_s3acc(module, blade):
@@ -752,8 +921,8 @@ def create_bucket(module, blade):
                 if res.status_code != 200:
                     module.fail_json(
                         msg="Failed to set bucket access policy for bucket {0}. "
-                        "Error: {1}".format(
-                            module.params["name"], get_error_message(res)
+                        "Error: {1} {2}".format(
+                            module.params["name"], get_error_message(res), LEFT_BEHIND
                         )
                     )
                 rule = BucketAccessPolicyRulePost(
@@ -771,8 +940,8 @@ def create_bucket(module, blade):
                 if res.status_code != 200:
                     module.fail_json(
                         msg="Failed to set bucket access policy rule for bucket {0}. "
-                        "Error: {1}".format(
-                            module.params["name"], get_error_message(res)
+                        "Error: {1} {2}".format(
+                            module.params["name"], get_error_message(res), LEFT_BEHIND
                         )
                     )
         if (
@@ -1085,7 +1254,8 @@ def update_bucket(module, blade, bucket):
                         )
                     )
     module.exit_json(
-        changed=(changed or change_pac or change_worm or change_quota or change_lock)
+        changed=(changed or change_pac or change_worm or change_quota or change_lock),
+        **_not_public_result(module, bucket_detail, api_version)
     )
 
 
@@ -1168,9 +1338,11 @@ def main():
             "per bucket."
         )
 
-    # Decided from the names alone, before the array is asked or changed
+    # Decided from the names and, for state present, the quota text alone,
+    # before the array is asked or changed
     _check_one_name(module)
     _check_same_realm(module)
+    _check_quota(module)
 
     state = module.params["state"]
     blade = get_system(module)
@@ -1191,24 +1363,46 @@ def main():
     elif not module.params["mode"]:
         module.params["mode"] = "classic"
     account = get_s3acc(module, blade)
-    if not account:
+    if not account and state == "present":
         module.fail_json(
             msg="Object Store Account {0} does not exist.".format(
                 module.params["account"]
             )
         )
+    if not account:
+        # state is absent. The array says "does not exist" for an account of
+        # a realm the identity of the task is not shown as well, so that is
+        # ruled out before the account is taken as absent.
+        _check_realm_is_shown(module, blade, api_version)
     bucket = get_bucket(module, blade)
     if bucket:
         _check_account(module, bucket, account)
-    if (
-        module.params["quota"]
-        and human_to_bytes(module.params["quota"]) > 9223372036854775807
-    ):
-        module.fail_json(msg="Quota must not exceed 9.22 exabytes")
+    if not account:
+        # An account that does not exist has no bucket, so there is nothing
+        # to remove. A bucket of that name in another account has just been
+        # refused; one that the array still returns for the missing account
+        # is not touched either. The message passes on what the array said:
+        # it gives the same answer for an account outside of any realm that
+        # a realm-scoped identity is not shown.
+        if bucket:
+            module.fail_json(
+                msg="Bucket {0} exists, but the array reports that Object "
+                "Store Account {1} does not exist.".format(
+                    module.params["name"], module.params["account"]
+                )
+            )
+        module.exit_json(
+            changed=False,
+            msg="The array reports that Object Store Account {0} does not "
+            "exist, so bucket {1} is taken as absent.".format(
+                module.params["account"], module.params["name"]
+            ),
+        )
     if module.params["eradicate"] and state == "present":
         module.warn("Eradicate flag ignored without state=absent")
 
     if state == "present" and not bucket:
+        _check_public_bucket(module, account, api_version)
         create_bucket(module, blade)
     elif state == "present" and bucket and bucket.destroyed:
         recover_bucket(module, blade)

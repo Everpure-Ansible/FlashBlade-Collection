@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_bucket_replica - a ``name`` or ``credential`` with a comma or ``*``, which the array reads
+    as a list of names or as a pattern, is refused before anything is read or written, in check mode too.
+  - purefb_bucket_replica - ``cascading`` is set only when the link is created and has no default; a
+    different value on an existing link is a warning and no longer a change reported on every run.

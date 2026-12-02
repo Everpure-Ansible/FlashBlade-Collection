@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_fleet - ``member_api`` is now ``no_log``, so the API token of the remote array no longer
+    appears in task output or logs.
+  - purefb_fleet - a failed login or connection to the array at ``member_url`` is now reported as a
+    task failure instead of a traceback.

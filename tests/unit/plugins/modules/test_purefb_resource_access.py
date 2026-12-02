@@ -412,11 +412,17 @@ def _blade(accesses=None, post=None, delete=None, held=None):
     return blade
 
 
-def _run(params, blade, check_mode=False, api_version="2.30"):
-    """Run main() with the SDK model and the module_utils helpers stood in"""
+def _run(params, blade, check_mode=False, api_version="2.30", connect=None):
+    """Run main() with the SDK model and the module_utils helpers stood in
+
+    connect stands in for the login to the array.
+    """
     module = _module(params, check_mode)
+    if connect is None:
+        connect = Mock()
+    connect.return_value = blade
     with patch(MODULE + ".AnsibleModule", return_value=module), patch(
-        MODULE + ".get_system", return_value=blade
+        MODULE + ".get_system", connect
     ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
         MODULE + ".LooseVersion", side_effect=_version
     ), patch(
@@ -837,7 +843,7 @@ SHAREABLE = [
     ("dns", "dns1"),
     ("targets", "target1"),
     (OIDC, "okta"),
-    (SAML, "PureSSO"),
+    (SAML, "Saml1"),
 ]
 
 
@@ -923,7 +929,12 @@ class TestResourceAccessCheckModeRefusals:
 
     @pytest.mark.parametrize(
         "resource_type, held_name",
-        [("dns", "dns1"), ("targets", "target1"), (OIDC, "okta")],
+        [
+            ("subnets", "Data-Net"),
+            ("dns", "dns1"),
+            ("targets", "target1"),
+            (OIDC, "okta"),
+        ],
     )
     def test_resource_named_in_another_case(self, resource_type, held_name):
         given = held_name.upper()
@@ -944,13 +955,31 @@ class TestResourceAccessCheckModeRefusals:
         module.exit_json.assert_not_called()
         _nothing_sent(blade)
 
+    def test_subnet_named_in_lower_case(self):
+        # the array reads data-net and answers with the subnet Data-Net, but
+        # refuses to share data-net: "Subnet does not exist."
+        params = _params(resource_type="subnets", resource_name="data-net")
+        blade, module = _check(params, {"realms": ["realm1"], "subnets": ["Data-Net"]})
+
+        blade.get_subnets.assert_called_once_with(names=["data-net"])
+        module.fail_json.assert_called_once_with(
+            msg=WOULD_FAIL.format(
+                "realms realm1 and subnets data-net",
+                "The array holds subnets data-net as Data-Net and creates a"
+                " resource access only under the name as it holds it.",
+            )
+        )
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        _nothing_sent(blade)
+
     def test_saml_provider_is_read_in_its_own_case(self):
-        params = _params(resource_type=SAML, resource_name="puresso")
-        blade, module = _check(params, {"realms": ["realm1"], SAML: ["PureSSO"]})
+        params = _params(resource_type=SAML, resource_name="saml1")
+        blade, module = _check(params, {"realms": ["realm1"], SAML: ["Saml1"]})
 
         module.fail_json.assert_called_once_with(
             msg=WOULD_FAIL.format(
-                "realms realm1 and sso/saml2/idps puresso",
+                "realms realm1 and sso/saml2/idps saml1",
                 "Error: SsoSaml2 configuration does not exist.",
             )
         )
@@ -994,21 +1023,29 @@ class TestResourceAccessCheckModePredictions:
         module.warn.assert_not_called()
         _nothing_sent(blade)
 
-    def test_subnet_named_in_another_case_is_a_warning(self):
-        # not measured on an array: no failure is predicted for it
-        params = _params(resource_type="subnets", resource_name="data-net")
-        blade, module = _check(params, {"realms": ["realm1"], "subnets": ["Data-Net"]})
+    def test_another_case_of_a_type_not_known_as_exact_is_a_warning(self):
+        # a read that finds a SAML2 identity provider under another case
+        # does not say what a create does with that name: nothing is refused
+        module = _module(_params(resource_type=SAML, resource_name="saml1"))
+        resource_access._check_name_as_held(module, SAML, "saml1", _named("SAML1"))
 
         module.warn.assert_called_once_with(
             NOT_VERIFIED.format(
-                "realms realm1 and subnets data-net",
-                "the array holds subnets data-net as Data-Net and may"
+                "realms realm1 and sso/saml2/idps saml1",
+                "the array holds sso/saml2/idps saml1 as SAML1 and may"
                 " not find it under another case.",
             )
         )
-        module.exit_json.assert_called_once_with(changed=True)
         module.fail_json.assert_not_called()
-        _nothing_sent(blade)
+
+    def test_name_as_the_array_holds_it_is_not_reported(self):
+        module = _module(_params(resource_type="subnets", resource_name="Data-Net"))
+        resource_access._check_name_as_held(
+            module, "subnets", "Data-Net", _named("Data-Net")
+        )
+
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
 
     def test_resource_type_the_module_does_not_know(self):
         params = _params(resource_type="telemetry-targets", resource_name="tt1")
@@ -1121,44 +1158,20 @@ class TestResourceAccessCheckModePredictions:
         module.exit_json.assert_called_once_with(changed=True)
         module.fail_json.assert_not_called()
 
-    def test_realm_name_that_is_read_as_several_names(self):
-        # a name with a comma in it is read as a list of names, and the array
-        # answers with the realms of that list: none is the realm asked for
-        params = _params(
-            resource_type="dns", resource_name="dns1", scope_name="realm1,realm2"
-        )
+    def test_realm_name_that_is_read_as_a_pattern(self):
+        # the array reads a * in the name of a realm as a pattern and answers
+        # with the realms it matches: none of them is the realm asked for
+        params = _params(resource_type="dns", resource_name="dns1", scope_name="realm*")
         blade, module = _check(
             params,
             {"dns": ["dns1"]},
-            get_realms=_listing(
-                [_named("realm1", destroyed=False), _named("realm2", destroyed=False)]
-            ),
+            get_realms=_listing([_named("realm1", destroyed=False)]),
         )
 
-        blade.get_realms.assert_called_once_with(names=["realm1,realm2"])
+        blade.get_realms.assert_called_once_with(names=["realm*"])
         module.warn.assert_called_once_with(
             NOT_VERIFIED.format(
-                "realms realm1,realm2 and dns dns1",
-                "the array returned no realms realm1,realm2.",
-            )
-        )
-        module.exit_json.assert_called_once_with(changed=True)
-        module.fail_json.assert_not_called()
-        _nothing_sent(blade)
-
-    @pytest.mark.parametrize("resource_type", ["dns", "subnets", "targets"])
-    def test_resource_name_that_is_read_as_several_names(self, resource_type):
-        params = _params(resource_type=resource_type, resource_name="other,name1")
-        answer = _listing([_named("other"), _named("name1")])
-        blade, module = _check(
-            params, {"realms": ["realm1"]}, **{NAME_READS[resource_type][0]: answer}
-        )
-
-        # the first object of the answer is not reported as the one asked for
-        module.warn.assert_called_once_with(
-            NOT_VERIFIED.format(
-                "realms realm1 and {0} other,name1".format(resource_type),
-                "the array returned no {0} other,name1.".format(resource_type),
+                "realms realm* and dns dns1", "the array returned no realms realm*."
             )
         )
         module.exit_json.assert_called_once_with(changed=True)
@@ -1229,6 +1242,229 @@ class TestResourceAccessCheckModeReads:
         assert hint(_module(_params()), "It failed") == "It failed"
 
 
+ONE_NAME = (
+    "{0} must be the name of one {1}: in {2} the array reads a comma as a"
+    " separator of names."
+)
+EVERY_MODE = [
+    ("present", False),
+    ("present", True),
+    ("absent", False),
+    ("absent", True),
+]
+
+
+def _not_contacted(blade, connect):
+    connect.assert_not_called()
+    blade.get_resource_accesses.assert_not_called()
+    for method, _missing in NAME_READS.values():
+        getattr(blade, method).assert_not_called()
+    _nothing_sent(blade)
+
+
+class TestResourceAccessOneName:
+    """A name with a comma is refused before the array is contacted
+
+    The array reads a comma as a separator of names: a read of name1,name2
+    answers with the objects name1 and name2, so such a name is not the
+    name of one realm or of one resource that is shared with a realm.
+    """
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("resource_type", [row[0] for row in SHAREABLE])
+    def test_resource_name_with_a_comma(self, resource_type, state, check_mode):
+        params = _params(
+            resource_type=resource_type, resource_name="name1,name2", state=state
+        )
+        # the array holds both names and a resource access of the first one
+        blade = _blade(
+            accesses=[_access(ACCESS_ID, "name1", resource_type=resource_type)],
+            held={"realms": ["realm1"], resource_type: ["name1", "name2"]},
+        )
+        connect = Mock()
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        module.fail_json.assert_called_once_with(
+            msg=ONE_NAME.format(
+                "resource_name",
+                "resource of type " + resource_type,
+                "name1,name2",
+            )
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _not_contacted(blade, connect)
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("resource_type", ["dns", "telemetry-targets"])
+    def test_realm_name_with_a_comma(self, resource_type, state, check_mode):
+        params = _params(
+            resource_type=resource_type,
+            resource_name="name1",
+            scope_name="realm1,realm2",
+            state=state,
+        )
+        blade = _blade(
+            accesses=[_access(ACCESS_ID, "name1", resource_type=resource_type)],
+            held={"realms": ["realm1", "realm2"], "dns": ["name1"]},
+        )
+        connect = Mock()
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        module.fail_json.assert_called_once_with(
+            msg=ONE_NAME.format("scope_name", "realm", "realm1,realm2")
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _not_contacted(blade, connect)
+
+    def test_the_realm_name_is_reported_first(self):
+        params = _params(
+            resource_type="subnets",
+            resource_name="name1,name2",
+            scope_name="realm1,realm2",
+        )
+        blade = _blade()
+        connect = Mock()
+        module = _run(params, blade, connect=connect)
+
+        module.fail_json.assert_called_once_with(
+            msg=ONE_NAME.format("scope_name", "realm", "realm1,realm2")
+        )
+        _not_contacted(blade, connect)
+
+    def test_realm_qualified_name_with_a_comma(self):
+        params = _params(resource_type="dns", resource_name="realm1::dns1,dns2")
+        blade = _blade()
+        connect = Mock()
+        module = _run(params, blade, check_mode=True, connect=connect)
+
+        module.fail_json.assert_called_once_with(
+            msg=ONE_NAME.format(
+                "resource_name", "resource of type dns", "realm1::dns1,dns2"
+            )
+        )
+        _not_contacted(blade, connect)
+
+    def test_resource_type_the_module_does_not_read_is_left_to_the_array(self):
+        params = _params(resource_type="telemetry-targets", resource_name="tt1,tt2")
+        blade = _blade(post=_error(ERR_BAD_TYPE))
+        connect = Mock()
+        module = _run(params, blade, connect=connect)
+
+        connect.assert_called_once()
+        blade.post_resource_accesses_batch.assert_called_once_with(
+            items=[
+                {
+                    "resource": {
+                        "name": "tt1,tt2",
+                        "resource_type": "telemetry-targets",
+                    },
+                    "scope": {"name": "realm1", "resource_type": "realms"},
+                }
+            ]
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Create resource access between realms realm1 and"
+            " telemetry-targets tt1,tt2 failed. Error: " + ERR_BAD_TYPE
+        )
+
+    def test_scope_type_the_module_does_not_read_is_left_to_the_array(self):
+        params = _params(scope_type="other-scope", scope_name="scope1,scope2")
+        blade = _blade()
+        connect = Mock()
+        module = _run(params, blade, connect=connect)
+
+        connect.assert_called_once()
+        blade.post_resource_accesses_batch.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    def test_names_without_a_comma_reach_the_array(self, state, check_mode):
+        params = _params(resource_type="subnets", resource_name="Data-Net", state=state)
+        blade = _blade(
+            accesses=[_access(ACCESS_ID, "Data-Net", resource_type="subnets")],
+            held={"realms": ["realm1"], "subnets": ["Data-Net"]},
+        )
+        connect = Mock()
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        connect.assert_called_once()
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_filter("subnets", "realm1")
+        )
+        module.exit_json.assert_called_once_with(changed=state == "absent")
+        module.fail_json.assert_not_called()
+
+
+class TestResourceAccessSubnetShare:
+    """A subnet is shared under the name as the array holds it
+
+    Purity//FB 4.8 holds a subnet under the spelling it was created with,
+    reads it whatever the case, lists its resource access under the stored
+    spelling and answers a share under another case "Subnet does not exist."
+    """
+
+    def test_share_under_the_stored_spelling(self):
+        blade = _blade(held={"realms": ["realm1"], "subnets": ["Data-Net"]})
+        params = _params(resource_type="subnets", resource_name="Data-Net")
+        module = _run(params, blade)
+
+        blade.post_resource_accesses_batch.assert_called_once_with(
+            items=[
+                {
+                    "resource": {"name": "Data-Net", "resource_type": "subnets"},
+                    "scope": {"name": "realm1", "resource_type": "realms"},
+                }
+            ]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+        module.fail_json.assert_not_called()
+
+    def test_share_under_the_stored_spelling_check_mode(self):
+        params = _params(resource_type="subnets", resource_name="Data-Net")
+        blade, module = _check(params, {"realms": ["realm1"], "subnets": ["Data-Net"]})
+
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+        _nothing_sent(blade)
+
+    def test_share_under_another_case_fails_in_both_modes(self):
+        held = {"realms": ["realm1"], "subnets": ["Data-Net"]}
+        params = _params(resource_type="subnets", resource_name="data-net")
+        blade = _blade(held=held, post=_error("Subnet does not exist."))
+        real = _run(params, blade)
+
+        blade.post_resource_accesses_batch.assert_called_once()
+        real.fail_json.assert_called_once_with(
+            msg="Create resource access between realms realm1 and subnets"
+            " data-net failed. Error: Subnet does not exist."
+        )
+        real.exit_json.assert_not_called()
+
+        blade, check = _check(params, held)
+        check.fail_json.assert_called_once()
+        check.exit_json.assert_not_called()
+        check.warn.assert_not_called()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_existing_share_is_found_under_another_case(self, check_mode):
+        blade = _blade(
+            accesses=[_access(ACCESS_ID, "Data-Net", resource_type="subnets")],
+            held={"realms": ["realm1"], "subnets": ["Data-Net"]},
+        )
+        params = _params(resource_type="subnets", resource_name="data-net")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_subnets.assert_not_called()
+        blade.post_resource_accesses_batch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+
 class TestResourceAccessDocumentation:
     """What the module says about the resources that are shared with a realm"""
 
@@ -1245,3 +1481,15 @@ class TestResourceAccessDocumentation:
         text = " ".join(resource_access.DOCUMENTATION.split())
         assert "A shared DNS configuration can also be changed from the realm" in text
         assert "shared with several realms can be changed" in text
+
+    def test_a_subnet_is_named_as_the_array_holds_it(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert "does not find a realm, a subnet, a DNS configuration" in text
+        assert "a subnet named in another case" not in text
+        assert "subnets" in resource_access.EXACT_NAME_ON_CREATE
+
+    def test_a_name_with_a_comma_is_documented_as_refused(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert "a name with a comma, which the array reads as a separator" in text
+        assert "A realm name with a comma, which the array reads" in text
+        assert "as for a name with a comma in it" not in text

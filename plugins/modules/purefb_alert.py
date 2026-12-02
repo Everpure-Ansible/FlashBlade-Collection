@@ -30,12 +30,14 @@ options:
     type: str
     description:
     - Create, delete or test alert email
-    - C(test) asks the array to send a test email to I(address) and returns
-      the result in C(test_response) without changing anything. The test
-      also runs in check mode.
-    - The array sends the test email whether or not the address is an alert
-      watcher and whether or not the watcher is enabled. The module warns
-      when the address is not an alert watcher.
+    - C(test) asks the array to send a test email to the alert watcher
+      I(address) and returns the result in C(test_response) without changing
+      anything. The array sends the test email whether or not the alert
+      watcher is enabled.
+    - C(test) fails if I(address) is not a configured alert watcher, and no
+      test email is sent.
+    - In check mode C(test) sends no test email, C(test_response) is empty
+      and a message says that the alert watcher was not tested.
     default: present
     choices: [ absent, present, test ]
   address:
@@ -88,7 +90,7 @@ EXAMPLES = r"""
 RETURN = r"""
 test_response:
     description: Result of the alert email test, one entry per component
-        that ran it.
+        that ran it. Empty in check mode, where no test email is sent.
     type: list
     elements: dict
     returned: when I(state) is C(test)
@@ -106,8 +108,8 @@ test_response:
             description: Email address the test email was sent to.
             type: str
         enabled:
-            description: Whether the address is an enabled alert watcher,
-                as the string C(true) or C(false).
+            description: Whether the alert watcher is enabled, as the
+                string C(true) or C(false).
             type: str
         result_details:
             description: Additional details about the test result.
@@ -120,8 +122,7 @@ test_response:
             description: Type of test that was run.
             type: str
         resource_name:
-            description: Name of the alert watcher that was tested. Empty
-                when the address is not an alert watcher.
+            description: Name of the alert watcher that was tested.
             type: str
 """
 
@@ -167,7 +168,7 @@ def _resource_name(component):
     """Return the name of the alert watcher a test result refers to.
 
     The array names no resource in the result of a test of an address that
-    is not an alert watcher.
+    is not an alert watcher, such as one deleted after the list was read.
     """
     resource = getattr(component, "resource", None)
     return getattr(resource, "name", None) or ""
@@ -266,20 +267,25 @@ def delete_alert(module, blade, name):
 
 
 def test_alert(module, blade, name):
-    """Test alert watchers"""
+    """Test the alert watcher I(name)
+
+    The test sends an email to the alert watcher, so it is not run in check
+    mode.
+    """
     test_response = []
-    address = name or module.params["address"]
-    res = blade.get_alert_watchers_test(names=[address])
+    if module.check_mode:
+        module.exit_json(
+            changed=False,
+            test_response=test_response,
+            msg="Alert watcher {0} was not tested: check mode sends no test "
+            "email.".format(name),
+        )
+    res = blade.get_alert_watchers_test(names=[name])
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to test alert email {0}. Error: {1}".format(
-                address, get_error_message(res)
+                name, get_error_message(res)
             )
-        )
-    if name is None:
-        module.warn(
-            "{0} is not an alert watcher of the array: the array tested the "
-            "address, but sends no alerts to it.".format(address)
         )
     for component in list(res.items):
         if component.enabled:
@@ -347,8 +353,13 @@ def main():
         update_alert(module, blade, watcher)
     elif module.params["state"] == "absent" and exists:
         delete_alert(module, blade, watcher)
-    elif module.params["state"] == "test":
+    elif module.params["state"] == "test" and exists:
         test_alert(module, blade, watcher)
+    elif module.params["state"] == "test":
+        # The array would send the test email to any address it is given.
+        module.fail_json(
+            msg="Alert watcher {0} is not configured".format(module.params["address"])
+        )
 
     module.exit_json(changed=False)
 

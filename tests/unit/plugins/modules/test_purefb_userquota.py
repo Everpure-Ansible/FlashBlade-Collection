@@ -189,16 +189,18 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
     The SDK sends a name as it is given. GET /file-systems reads a comma as
     a list of names and a * as a pattern and answers with every match; the
     quota endpoints take one file system, so they refuse a list and know no
-    file system by the name of a pattern.
+    file system by the name of a pattern. The empty name a leading or a
+    trailing comma leaves is ignored by both reads.
 
     fleet "member" puts the array in a fleet, REFUSED makes the fleet read
     fail the way it does for a realm-scoped administrator. blade.fail maps
     "get", "post", "patch" or "delete" to the message of a refused quota
-    request.
+    request. blade.logins counts the logins.
     """
     blade = Mock()
     blade.quotas = dict(quotas or {})
     blade.fail = {}
+    blade.logins = 0
 
     def _visible(name):
         return name in file_systems and name not in hidden
@@ -224,10 +226,12 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         name = kwargs["file_system_names"][0]
         if "get" in blade.fail:
             return _error(blade.fail["get"])
-        if "," in name:
+        names = [part for part in name.split(",") if part]
+        if len(names) > 1:
             return _error(MANY_FS)
-        if not _visible(name):
+        if not names or not _visible(names[0]):
             return _error(NO_FS)
+        name = names[0]
         user = _filter_user(kwargs["filter"])
         if (name, user) not in blade.quotas:
             return _response([])
@@ -283,11 +287,17 @@ def _get_error_message(res):
     return res.errors[0].message
 
 
+def _login(blade):
+    """What get_system returns; the stand-in counts the logins."""
+    blade.logins += 1
+    return blade
+
+
 def _run(module, blade, api_version="2.30", has_sdk=True):
     """Run main() against the stand-in; returns the patched AnsibleModule."""
     patchers = [
         patch(MOD + ".AnsibleModule", return_value=module),
-        patch(MOD + ".get_system", return_value=blade),
+        patch(MOD + ".get_system", side_effect=lambda _module: _login(blade)),
         patch(MOD + ".get_rest_api_version", return_value=api_version),
         patch(MOD + ".get_filesystem", side_effect=_get_filesystem),
         patch(MOD + ".get_error_message", side_effect=_get_error_message),
@@ -339,6 +349,16 @@ def _no_writes(blade):
     blade.post_quotas_users.assert_not_called()
     blade.patch_quotas_users.assert_not_called()
     blade.delete_quotas_users.assert_not_called()
+
+
+def _not_contacted(blade):
+    """The run ended before a login and before any request."""
+    assert blade.logins == 0
+    blade.get_fleets.assert_not_called()
+    blade.get_arrays.assert_not_called()
+    blade.get_file_systems.assert_not_called()
+    blade.get_quotas_users.assert_not_called()
+    _no_writes(blade)
 
 
 class TestGetQuota:
@@ -704,39 +724,71 @@ class TestRefusedQuotaRead:
             _lookup(module, blade)
         assert _failure(module).endswith("Error: " + NOT_PERMITTED)
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_list_of_names_is_refused_with_the_array_message(self, state, check_mode):
+    @pytest.mark.parametrize(
+        "name, message", [(FS + "," + REALM_FS, MANY_FS), ("fo*", NO_FS)]
+    )
+    def test_quota_read_takes_one_file_system(self, name, message):
+        """The answer of the array to a list or a pattern, were one sent."""
         quotas = {(FS, 1234): 3 * GIB, (REALM_FS, 1234): GIB}
         blade = _blade(file_systems=(FS, REALM_FS), quotas=quotas)
-        name = FS + "," + REALM_FS
+        module = _module(name=name, uid=1234)
+        with pytest.raises(SystemExit):
+            _lookup(module, blade)
+        assert _failure(module).endswith("Error: " + message)
+
+    def test_quota_read_ignores_a_trailing_comma(self):
+        blade = _blade(quotas={(FS, 1234): GIB})
+        assert _lookup(_module(name=FS + ",", uid=1234), blade).quota == GIB
+
+
+class TestNameIsOneFileSystem:
+    """A name the array reads as a list or as a pattern is refused"""
+
+    FILE_SYSTEMS = (FS, REALM_FS, OTHER_REALM_FS)
+    NAMES = [
+        FS + "," + REALM_FS,
+        REALM_FS + "," + OTHER_REALM_FS,
+        FS + ",",
+        "," + REALM_FS,
+        "fo*",
+        "zz*",
+        "tenant1::fo*",
+        "tenant*::foo",
+        "*",
+    ]
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_before_the_array_is_contacted(self, name, state, check_mode):
+        quotas = {(fsys, 1234): GIB for fsys in self.FILE_SYSTEMS}
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
         module = _module(
             check_mode=check_mode, name=name, uid=1234, quota="9G", state=state
         )
         _run(module, blade)
-        msg = _failure(module)
-        assert "UID 1234 on filesystem foo,tenant1::foo" in msg
-        assert msg.endswith("Error: " + MANY_FS)
-        _no_writes(blade)
-        assert blade.quotas == quotas
-
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_pattern_is_refused_with_the_array_message(self, state, check_mode):
-        quotas = {(FS, 1234): 3 * GIB, (REALM_FS, 1234): GIB}
-        blade = _blade(file_systems=(FS, REALM_FS), quotas=quotas)
-        module = _module(
-            check_mode=check_mode, name="fo*", uid=1234, quota="9G", state=state
+        assert _failure(module) == (
+            "name {0} is not the name of one filesystem: the array reads a "
+            "comma as a separator of names and * as a pattern.".format(name)
         )
-        _run(module, blade)
-        blade.get_file_systems.assert_called_once_with(names=["fo*"])
-        assert _failure(module).endswith("Error: " + NO_FS)
-        _no_writes(blade)
+        _not_contacted(blade)
         assert blade.quotas == quotas
 
+    @pytest.mark.parametrize("name", [FS + "," + REALM_FS, FS + ",", "fo*"])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_refused_for_a_user_name(self, name, state):
+        quotas = {(fsys, "bar"): GIB for fsys in self.FILE_SYSTEMS}
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
+        module = _module(name=name, uname="bar", quota="9G", state=state)
+        _run(module, blade)
+        assert "is not the name of one filesystem" in _failure(module)
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("name", [FS + "," + REALM_FS, "tenant1::fo*"])
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_realm_administrator_list_of_names_is_refused(self, state, check_mode):
+    def test_refused_for_a_realm_administrator(self, name, state, check_mode):
         quotas = {(FS, 1234): 3 * GIB, (REALM_FS, 1234): GIB}
         blade = _blade(
             file_systems=(FS, REALM_FS),
@@ -744,21 +796,23 @@ class TestRefusedQuotaRead:
             fleet=REFUSED,
             hidden=(FS,),
         )
-        name = FS + "," + REALM_FS
         module = _module(
             check_mode=check_mode, name=name, uid=1234, quota="9G", state=state
         )
         _run(module, blade)
-        assert _failure(module).endswith("Error: " + MANY_FS)
-        _no_writes(blade)
+        assert "is not the name of one filesystem" in _failure(module)
+        _not_contacted(blade)
         assert blade.quotas == quotas
 
-    def test_pattern_without_a_match_is_a_missing_file_system(self):
-        blade = _blade(quotas={(FS, 1234): GIB})
-        module = _module(name="zz*", uid=1234, state="absent")
+    @pytest.mark.parametrize("fsys", FILE_SYSTEMS)
+    def test_one_name_is_taken(self, fsys):
+        """The realm separator is no list: a single name passes."""
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas={(fsys, 1234): GIB})
+        module = _module(name=fsys, uid=1234, quota="1G")
         _run(module, blade)
-        assert _failure(module) == "Filesystem zz* does not exist."
-        blade.get_quotas_users.assert_not_called()
+        assert _changed(module) is False
+        assert blade.logins == 1
+        blade.get_file_systems.assert_called_once_with(names=[fsys])
         _no_writes(blade)
 
 
@@ -1002,6 +1056,14 @@ class TestMain:
         assert _failure(module) == "py-pure-client sdk is required for this module"
         blade.get_file_systems.assert_not_called()
 
+    @pytest.mark.parametrize("name", [FS + "," + REALM_FS, "fo*"])
+    def test_missing_sdk_is_reported_before_the_name(self, name):
+        blade = _blade()
+        module = _module(name=name, uid=1234, quota="1G")
+        _run(module, blade, has_sdk=False)
+        assert _failure(module) == "py-pure-client sdk is required for this module"
+        _not_contacted(blade)
+
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_missing_file_system_fails_before_any_quota_request(
@@ -1043,6 +1105,13 @@ class TestDocumentation:
         text = " ".join(option["description"])
         assert "C(realm::name)" in text
         assert "realm-scoped administrator" in text
+
+    def test_name_documents_the_refused_forms(self):
+        option = yaml.safe_load(DOCUMENTATION)["options"]["name"]
+        text = " ".join(option["description"])
+        assert "comma" in text
+        assert "C(*)" in text
+        assert "refused" in text
 
     def test_examples_have_a_file_system_in_a_realm(self):
         tasks = [task[FQCN] for task in yaml.safe_load(EXAMPLES)]

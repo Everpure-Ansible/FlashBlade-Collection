@@ -1058,10 +1058,9 @@ class TestPurefbS3accRealms:
         blade.get_object_store_accounts.assert_called_once_with(names=["realm1::acme"])
         blade.post_object_store_accounts.assert_called_once_with(names=["realm1::acme"])
         models["post"].assert_not_called()
-        # only the public access settings are sent after the create
-        blade.patch_object_store_accounts.assert_called_once_with(
-            object_store_account=models["patch"].return_value, names=["realm1::acme"]
-        )
+        # nothing is sent after the create: the task gives no setting
+        blade.patch_object_store_accounts.assert_not_called()
+        models["public"].assert_not_called()
         blade.get_realms.assert_not_called()
         blade.get_servers.assert_not_called()
         blade.delete_object_store_accounts.assert_not_called()
@@ -1113,14 +1112,16 @@ class TestPurefbS3accRealms:
             quota_limit="2147483648",
             bucket_defaults=models["defaults"].return_value,
         )
-        assert blade.patch_object_store_accounts.call_count == 2
-        for sent in blade.patch_object_store_accounts.call_args_list:
-            assert sent[1]["names"] == ["realm1::acme"]
+        # the quotas are the only settings the task gives
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=["realm1::acme"]
+        )
+        models["public"].assert_not_called()
         blade.delete_object_store_accounts.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is True
 
-    def test_create_array_level_account_with_quota_is_unchanged(self):
-        """The requests for an account outside of a realm stay as they were"""
+    def test_create_array_level_account_with_quota(self):
+        """An account outside of a realm gets the same requests as one in a realm"""
         blade = _blade()
         module, models = _main(_base_params(quota="1G"), blade)
 
@@ -1128,18 +1129,15 @@ class TestPurefbS3accRealms:
         models["defaults"].assert_called_once_with(
             hard_limit_enabled=False, quota_limit=""
         )
-        assert models["patch"].call_args_list[0] == call(
+        models["patch"].assert_called_once_with(
             hard_limit_enabled=False,
             quota_limit="1073741824",
             bucket_defaults=models["defaults"].return_value,
         )
-        models["public"].assert_called_once_with(
-            block_new_public_policies=False, block_public_access=False
+        models["public"].assert_not_called()
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=["acme"]
         )
-        assert blade.patch_object_store_accounts.call_args_list == [
-            call(object_store_account=models["patch"].return_value, names=["acme"]),
-            call(object_store_account=models["patch"].return_value, names=["acme"]),
-        ]
         blade.get_buckets.assert_not_called()
         blade.get_realms.assert_not_called()
         blade.delete_object_store_accounts.assert_not_called()
@@ -1698,3 +1696,440 @@ class TestPurefbS3accOneName:
         assert _helper("_check_hard_limits", module, "", False, "", True)
         msg = _fail_msg(module)
         assert "or set default_hard_limit to false." in msg
+
+
+NAMES = ["acme", "realm1::acme"]
+
+
+def _stored_account(
+    name="acme", new_policies=True, access=True, quota=None, hard=False
+):
+    """An account as the array returns it; a new account blocks public access."""
+    account = _account()
+    account.name = name
+    account.quota_limit = quota
+    account.hard_limit_enabled = hard
+    account.public_access_config.block_new_public_policies = new_policies
+    account.public_access_config.block_public_access = access
+    return account
+
+
+class TestPurefbS3accPublicAccess:
+    """The public access settings are sent only when the task gives them"""
+
+    # ---------------- create ----------------
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_without_the_options_sends_no_public_access_setting(self, name):
+        blade = _blade()
+        module, models = _main(_base_params(name=name), blade)
+
+        blade.post_object_store_accounts.assert_called_once_with(names=[name])
+        models["public"].assert_not_called()
+        models["patch"].assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_with_quotas_only_sends_the_quotas(self, name):
+        blade = _blade()
+        module, models = _main(
+            _base_params(name=name, quota="2G", hard_limit=True, default_quota="1G"),
+            blade,
+        )
+
+        models["public"].assert_not_called()
+        models["patch"].assert_called_once_with(
+            hard_limit_enabled=True,
+            quota_limit="2147483648",
+            bucket_defaults=models["defaults"].return_value,
+        )
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=[name]
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "given",
+        [
+            {"block_new_public_policies": True},
+            {"block_new_public_policies": False},
+            {"block_public_access": True},
+            {"block_public_access": False},
+        ],
+    )
+    def test_create_with_one_option_sends_only_that_option(self, given, name):
+        blade = _blade()
+        module, models = _main(_base_params(name=name, **given), blade)
+
+        blade.post_object_store_accounts.assert_called_once_with(names=[name])
+        models["public"].assert_called_once_with(**given)
+        models["patch"].assert_called_once_with(
+            public_access_config=models["public"].return_value
+        )
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=[name]
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "new_policies,access",
+        [(True, True), (False, False), (True, False), (False, True)],
+    )
+    def test_create_with_both_options_sends_both(self, new_policies, access, name):
+        blade = _blade()
+        module, models = _main(
+            _base_params(
+                name=name,
+                block_new_public_policies=new_policies,
+                block_public_access=access,
+            ),
+            blade,
+        )
+
+        models["public"].assert_called_once_with(
+            block_new_public_policies=new_policies, block_public_access=access
+        )
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=[name]
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_with_quotas_and_one_option_sends_two_requests(self):
+        blade = _blade()
+        module, models = _main(
+            _realm_params(quota="1G", block_public_access=False), blade
+        )
+
+        models["public"].assert_called_once_with(block_public_access=False)
+        assert models["patch"].call_args_list == [
+            call(
+                hard_limit_enabled=False,
+                quota_limit="1073741824",
+                bucket_defaults=models["defaults"].return_value,
+            ),
+            call(public_access_config=models["public"].return_value),
+        ]
+        assert blade.patch_object_store_accounts.call_count == 2
+        for sent in blade.patch_object_store_accounts.call_args_list:
+            assert sent[1]["names"] == ["realm1::acme"]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_with_one_option_in_a_context(self):
+        blade = _blade()
+        module, models = _main(
+            _base_params(block_new_public_policies=False, context="peer1"), blade
+        )
+
+        models["public"].assert_called_once_with(block_new_public_policies=False)
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value,
+            names=["acme"],
+            context_names=["peer1"],
+        )
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "given",
+        [
+            {},
+            {"block_public_access": False},
+            {"block_new_public_policies": True, "block_public_access": True},
+        ],
+    )
+    def test_create_check_mode_sends_nothing(self, given, name):
+        blade = _blade()
+        module, models = _main(_base_params(name=name, **given), blade, check_mode=True)
+
+        blade.post_object_store_accounts.assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        models["public"].assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_before_rest_2_12_sends_no_public_access_setting(self):
+        blade = _blade()
+        module, models = _main(
+            _base_params(block_new_public_policies=True, block_public_access=True),
+            blade,
+            api="2.11",
+        )
+
+        blade.post_object_store_accounts.assert_called_once_with(names=["acme"])
+        models["public"].assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_from_rest_2_12_sends_the_given_option(self):
+        blade = _blade()
+        module, models = _main(
+            _base_params(block_public_access=True), blade, api="2.12"
+        )
+
+        models["public"].assert_called_once_with(block_public_access=True)
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=["acme"]
+        )
+
+    def test_create_refused_public_access_setting_reports_the_array_message(self):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(_realm_params(block_public_access=False), blade)
+
+        msg = _fail_msg(module)
+        assert "realm1::acme" in msg
+        assert NOT_PERMITTED in msg
+
+    # ---------------- existing account ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "new_policies,access",
+        [(True, True), (False, False), (True, False), (False, True)],
+    )
+    def test_existing_account_without_the_options_is_left_alone(
+        self, new_policies, access, name, check_mode
+    ):
+        blade = _blade(account=_stored_account(name, new_policies, access))
+        module, models = _main(_base_params(name=name), blade, check_mode=check_mode)
+
+        blade.patch_object_store_accounts.assert_not_called()
+        models["public"].assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "given,sent",
+        [
+            (
+                {"block_public_access": False},
+                {"block_new_public_policies": True, "block_public_access": False},
+            ),
+            (
+                {"block_new_public_policies": False},
+                {"block_new_public_policies": False, "block_public_access": True},
+            ),
+            (
+                {"block_new_public_policies": False, "block_public_access": False},
+                {"block_new_public_policies": False, "block_public_access": False},
+            ),
+        ],
+    )
+    def test_existing_account_given_option_is_applied_and_the_other_kept(
+        self, given, sent, name
+    ):
+        blade = _blade(account=_stored_account(name))
+        module, models = _main(_base_params(name=name, **given), blade)
+
+        models["public"].assert_called_once_with(**sent)
+        blade.patch_object_store_accounts.assert_called_once_with(
+            object_store_account=models["patch"].return_value, names=[name]
+        )
+        assert (
+            models["patch"].call_args[1]["public_access_config"]
+            is models["public"].return_value
+        )
+        # the quota settings of the account are sent as they are
+        assert models["patch"].call_args[1]["quota_limit"] == ""
+        assert models["patch"].call_args[1]["hard_limit_enabled"] is False
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "given",
+        [{"block_public_access": False}, {"block_new_public_policies": False}],
+    )
+    def test_existing_account_given_option_check_mode_sends_nothing(self, given, name):
+        blade = _blade(account=_stored_account(name))
+        module, models = _main(_base_params(name=name, **given), blade, check_mode=True)
+
+        blade.patch_object_store_accounts.assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "stored,given",
+        [
+            ((True, True), {"block_public_access": True}),
+            ((True, True), {"block_new_public_policies": True}),
+            ((False, True), {"block_new_public_policies": False}),
+            ((True, False), {"block_public_access": False}),
+            (
+                (False, False),
+                {"block_new_public_policies": False, "block_public_access": False},
+            ),
+        ],
+    )
+    def test_existing_account_option_already_set_is_unchanged(
+        self, stored, given, name, check_mode
+    ):
+        blade = _blade(account=_stored_account(name, *stored))
+        module, models = _main(
+            _base_params(name=name, **given), blade, check_mode=check_mode
+        )
+
+        blade.patch_object_store_accounts.assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+
+class TestPurefbS3accNewAccountHardLimit:
+    """A hard limit on a new account needs its quota in the same task"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("quota", [None, ""])
+    def test_create_hard_limit_without_quota_fails_before_anything_is_written(
+        self, quota, name, check_mode
+    ):
+        blade = _blade()
+        module, models = _main(
+            _base_params(name=name, quota=quota, hard_limit=True),
+            blade,
+            check_mode=check_mode,
+        )
+
+        msg = _fail_msg(module)
+        assert (
+            "Object Store Account {0} cannot have hard_limit set to true".format(name)
+            in msg
+        )
+        assert "Set quota as well, or set hard_limit to false." in msg
+        blade.post_object_store_accounts.assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        blade.delete_object_store_accounts.assert_not_called()
+        # refused before check mode reads what the create depends on
+        blade.get_realms.assert_not_called()
+        blade.get_servers.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("default_quota", [None, ""])
+    def test_create_default_hard_limit_without_default_quota_fails_before_anything_is_written(
+        self, default_quota, name, check_mode
+    ):
+        blade = _blade()
+        module, models = _main(
+            _base_params(
+                name=name, default_quota=default_quota, default_hard_limit=True
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        msg = _fail_msg(module)
+        assert (
+            "Object Store Account {0} cannot have default_hard_limit set to "
+            "true".format(name) in msg
+        )
+        assert "or set default_hard_limit to false." in msg
+        blade.post_object_store_accounts.assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        blade.get_realms.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_create_hard_limit_without_quota_fails_with_other_settings_given(
+        self, check_mode
+    ):
+        blade = _blade()
+        module, models = _main(
+            _realm_params(
+                hard_limit=True,
+                block_public_access=False,
+                account_exports=[{"server": "fb-01"}],
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert "hard_limit" in _fail_msg(module)
+        blade.post_object_store_accounts.assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "limits,option",
+        [
+            ({"quota": "1G", "default_hard_limit": True}, "default_hard_limit"),
+            ({"default_quota": "1G", "hard_limit": True}, "hard_limit"),
+        ],
+    )
+    def test_create_hard_limit_needs_its_own_quota(self, limits, option, check_mode):
+        blade = _blade()
+        module, models = _main(_realm_params(**limits), blade, check_mode=check_mode)
+
+        assert "cannot have {0} set to true".format(option) in _fail_msg(module)
+        blade.post_object_store_accounts.assert_not_called()
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_hard_limits_with_their_quotas(self, name):
+        blade = _blade()
+        module, models = _main(
+            _base_params(
+                name=name,
+                quota="2G",
+                hard_limit=True,
+                default_quota="1G",
+                default_hard_limit=True,
+            ),
+            blade,
+        )
+
+        blade.post_object_store_accounts.assert_called_once_with(names=[name])
+        models["defaults"].assert_called_once_with(
+            hard_limit_enabled=True, quota_limit="1073741824"
+        )
+        assert models["patch"].call_args_list[0] == call(
+            hard_limit_enabled=True,
+            quota_limit="2147483648",
+            bucket_defaults=models["defaults"].return_value,
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_hard_limits_false_without_quota(self, name, check_mode):
+        blade = _blade()
+        module, models = _main(
+            _base_params(name=name, hard_limit=False, default_hard_limit=False),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        assert blade.post_object_store_accounts.call_count == (0 if check_mode else 1)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_existing_account_with_a_quota_takes_a_hard_limit_alone(self, name):
+        blade = _blade(account=_stored_account(name, quota=1073741824))
+        module, models = _main(_base_params(name=name, hard_limit=True), blade)
+
+        blade.patch_object_store_accounts.assert_called_once()
+        assert models["patch"].call_args[1]["hard_limit_enabled"] is True
+        assert models["patch"].call_args[1]["quota_limit"] == "1073741824"
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_missing_account_does_not_judge_the_hard_limit(self, check_mode):
+        blade = _blade()
+        module, models = _main(
+            _realm_params(state="absent", hard_limit=True),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False

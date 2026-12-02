@@ -60,6 +60,8 @@ options:
       The array refuses a hard limit while the account is unlimited in size.
     - If set to false, a hard limit quota will not be applied to the account, but soft quota alerts
       will still be sent if the account has a value set for I(quota_limit).
+    - A new account has no quota, so C(true) needs I(quota) in the same task.
+      Without it the task fails before the account is created, in check mode too.
     version_added: 1.11.0
     type: bool
   default_quota:
@@ -76,17 +78,26 @@ options:
     - The value of this field will be used to configure the I(hard_limit) field of newly created buckets
       associated with this object store account, if the bucket creation does not specify its own value.
       The array refuses a default hard limit while the bucket default is unlimited in size.
+    - On a new account C(true) needs I(default_quota) in the same task. Without
+      it the task fails before the account is created, in check mode too.
     version_added: 1.11.0
     type: bool
   block_new_public_policies:
     description:
     - If set to true, adding bucket policies that grant public access to a bucket is not allowed.
+    - If omitted, the setting is not sent. A new account then takes the default
+      of the array (Purity//FB 4.8 sets C(true)) and an existing account keeps
+      its setting. Set C(false) for an account that must allow such policies.
     type: bool
     version_added: 1.15.0
   block_public_access:
     description:
     - If set to true, access to a bucket with a public policy is restricted to only authenticated
       users within the account that bucket belongs to.
+    - If omitted, the setting is not sent. A new account then takes the default
+      of the array (Purity//FB 4.8 sets C(true)) and an existing account keeps
+      its setting. Set C(false) for an account whose public buckets must be
+      open to everyone.
     type: bool
     version_added: 1.15.0
   account_exports:
@@ -149,6 +160,14 @@ EXAMPLES = r"""
     hard_limit: true
     default_quota: 1024000
     default_hard_limit: false
+    fb_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+
+- name: Create object store account foo that allows public access to its buckets
+  everpure.flashblade.purefb_s3acc:
+    name: foo
+    block_new_public_policies: false
+    block_public_access: false
     fb_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
 
@@ -657,8 +676,15 @@ def create_s3acc(module, blade):
     )
     hard_limit = bool(module.params["hard_limit"])
     default_hard_limit = bool(module.params["default_hard_limit"])
-    if quota or default_quota:
-        _check_hard_limits(module, quota, hard_limit, default_quota, default_hard_limit)
+    # a new account has no quota, so a hard limit needs one in the same task
+    _check_hard_limits(module, quota, hard_limit, default_quota, default_hard_limit)
+    # only the public access settings the task gives are sent; the array
+    # sets the others on the new account
+    public_access = dict(
+        (option, module.params[option])
+        for option in ("block_new_public_policies", "block_public_access")
+        if module.params[option] is not None
+    )
     if module.check_mode:
         _check_realm(module, blade, api_version)
         _check_export_servers(module, blade, api_version, export_servers)
@@ -695,18 +721,11 @@ def create_s3acc(module, blade):
             )
             if res.status_code != 200:
                 _remove_new_account(module, blade, ctx, get_error_message(res))
-        if LooseVersion(PUBLIC_API_VERSION) <= LooseVersion(api_version):
-            if not module.params["block_new_public_policies"]:
-                module.params["block_new_public_policies"] = False
-            if not module.params["block_public_access"]:
-                module.params["block_public_access"] = False
+        if public_access and LooseVersion(PUBLIC_API_VERSION) <= LooseVersion(
+            api_version
+        ):
             osa = ObjectStoreAccountPatch(
-                public_access_config=PublicAccessConfig(
-                    block_new_public_policies=module.params[
-                        "block_new_public_policies"
-                    ],
-                    block_public_access=module.params["block_public_access"],
-                )
+                public_access_config=PublicAccessConfig(**public_access)
             )
             res = blade.patch_object_store_accounts(
                 object_store_account=osa, names=[module.params["name"]], **ctx

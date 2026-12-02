@@ -1,0 +1,7 @@
+bugfixes:
+  - purefb_s3acc - ``hard_limit`` or ``default_hard_limit`` set to ``true`` without its quota on a
+    new account now fails before the account is created, in check mode too.
+minor_changes:
+  - purefb_s3acc - an omitted ``block_new_public_policies`` or ``block_public_access`` is no longer
+    sent as ``false`` for a new account, which now takes the array's default for it (``true`` on
+    Purity//FB 4.8).

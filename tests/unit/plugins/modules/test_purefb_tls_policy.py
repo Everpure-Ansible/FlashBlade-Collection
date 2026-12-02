@@ -1883,7 +1883,14 @@ def _wire_names(names):
     return [part for name in names for part in name.split(",")]
 
 
-def _array(policies=(), attached=(), interfaces=(), realms=("realm1",), destroyed=()):
+def _array(
+    policies=(),
+    attached=(),
+    interfaces=(),
+    realms=("realm1",),
+    destroyed=(),
+    hidden=(),
+):
     """A small stateful stand-in for the array.
 
     It answers as Purity//FB 4.8.8 does: names match without regard to letter
@@ -1898,12 +1905,17 @@ def _array(policies=(), attached=(), interfaces=(), realms=("realm1",), destroye
     realm is compared with the realm prefix as it is written in the policy
     name of the request: another spelling answers 400 "Realms for Certificate
     (...) and TLS Policy (...) don't match".
+
+    A realm in hidden is one the caller is not shown. It is listed as nothing
+    (200 without items), and so are its certificates: a create there answers
+    400 "Certificate does not exist." and creates nothing.
     """
     blade = Mock()
     blade.policies = {_key(policy.name): policy for policy in policies}
     blade.attached = [tuple(pair) for pair in attached]
     stored_interfaces = {_key(name): name for name in interfaces}
     stored_realms = {_key(realm): realm for realm in tuple(realms) + tuple(destroyed)}
+    hidden_realms = [_key(realm) for realm in hidden]
 
     def realm_mismatch(policy_name, body):
         written = policy_name.rpartition("::")[0].strip()
@@ -1960,6 +1972,8 @@ def _array(policies=(), attached=(), interfaces=(), realms=("realm1",), destroye
     def get_realms(names=None):
         found = []
         for name in names:
+            if _key(name) in hidden_realms:
+                continue
             if _key(name) not in stored_realms:
                 return _answer(error="Realm does not exist.")
             item = _named(stored_realms[_key(name)])
@@ -1968,6 +1982,8 @@ def _array(policies=(), attached=(), interfaces=(), realms=("realm1",), destroye
         return _answer(found)
 
     def post_tls_policies(names=None, policy=None):
+        if _key(names[0].rpartition("::")[0]) in hidden_realms:
+            return _answer(error="Certificate does not exist.")
         refusal = realm_mismatch(names[0], policy)
         if refusal:
             return refusal
@@ -2340,8 +2356,11 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
                 appliance_certificate="nosuch::tls-cert",
             )
             assert outcome == "fail"
-            assert "cannot be created in realm nosuch" in result["msg"]
-            assert "Realm does not exist." in result["msg"]
+            # the answer of the array is quoted as the array gave it
+            assert result["msg"] == (
+                "TLS policy nosuch::data-tls was not found and cannot be created "
+                "in realm nosuch. Error: Realm does not exist."
+            )
             blade.get_realms.assert_called_once_with(names=["nosuch"])
             assert _writes(blade) == []
 
@@ -2365,31 +2384,122 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
         assert "Realm does not exist." in result["msg"]
         assert "appliance_certificate" not in result["msg"]
 
-    def test_realm_lookup_that_is_not_answered_is_left_to_the_create(self):
-        blade = _array()
-        blade.get_realms = Mock(return_value=_answer(error="Operation not permitted."))
-        outcome, result = _run(
-            blade, name="realm1::data-tls", appliance_certificate="realm1::tls-cert"
-        )
-        assert (outcome, result["changed"]) == ("exit", True)
-        blade.post_tls_policies.assert_called_once()
+    def test_refused_realm_read_fails_with_the_error_of_the_array(self):
+        """It is neither a realm that does not exist nor one that is not visible"""
+        for check_mode in (True, False):
+            blade = _array()
+            blade.get_realms = Mock(
+                return_value=_answer(error="Operation not permitted.")
+            )
+            outcome, result = _run(
+                blade,
+                check_mode=check_mode,
+                name="realm1::data-tls",
+                appliance_certificate="realm1::tls-cert",
+            )
+            assert outcome == "fail"
+            assert result["msg"] == (
+                "Failed to read realm realm1, in which TLS policy realm1::data-tls "
+                "is to be created. Error: Operation not permitted."
+            )
+            assert "not visible" not in result["msg"]
+            assert _writes(blade) == []
 
-    def test_realm_the_identity_does_not_see_is_left_to_the_create(self):
-        """A realm-scoped administrator reads another realm as 200 without items"""
-        blade = _array(realms=("realm1", "realm2"))
-        blade.get_realms = Mock(return_value=_answer([]))
+    def test_realm_the_caller_is_not_shown_fails_before_the_create(self):
+        """A realm-scoped administrator reads another realm as 200 without items
+
+        The array said nothing about the realm, so the message is a statement
+        of the module and quotes no error of the array.
+        """
+        for check_mode in (True, False):
+            blade = _array(realms=("realm1",), hidden=("realm2",))
+            outcome, result = _run(
+                blade,
+                check_mode=check_mode,
+                name="realm2::data-tls",
+                appliance_certificate="realm2::tls-cert",
+            )
+            assert outcome == "fail"
+            assert result["msg"] == (
+                "TLS policy realm2::data-tls was not found and cannot be created: "
+                "realm realm2 was not found or is not visible to the credentials "
+                "in use (the realm read returned no items)."
+            )
+            assert "Error:" not in result["msg"]
+            assert "does not exist" not in result["msg"]
+            blade.get_realms.assert_called_once_with(names=["realm2"])
+            assert _writes(blade) == []
+
+    def test_realm_not_shown_fails_alike_in_another_letter_case(self):
+        for check_mode in (True, False):
+            blade = _array(realms=("realm1",), hidden=("realm2",))
+            outcome, result = _run(
+                blade,
+                check_mode=check_mode,
+                name="REALM2::data-tls",
+                appliance_certificate="realm2::tls-cert",
+                network_interfaces=[],
+            )
+            assert outcome == "fail"
+            assert "TLS policy REALM2::data-tls was not found" in result["msg"]
+            assert "realm REALM2 was not found or is not visible" in result["msg"]
+            assert _writes(blade) == []
+
+    def test_realm_not_shown_outranks_the_missing_certificate(self):
+        for check_mode in (True, False):
+            blade = _array(realms=("realm1",), hidden=("realm2",))
+            outcome, result = _run(
+                blade,
+                check_mode=check_mode,
+                name="realm2::data-tls",
+                min_tls_version="1.3",
+            )
+            assert outcome == "fail"
+            assert "realm realm2 was not found or is not visible" in result["msg"]
+            assert "appliance_certificate" not in result["msg"]
+            assert _writes(blade) == []
+
+    def test_realm_not_shown_is_refused_before_an_interface_is_read(self):
+        blade = _array(
+            realms=("realm1",), hidden=("realm2",), interfaces=("realm2::vip1",)
+        )
         outcome, result = _run(
             blade,
-            check_mode=True,
             name="realm2::data-tls",
             appliance_certificate="realm2::tls-cert",
+            network_interfaces=["realm2::vip1"],
         )
-        assert (outcome, result["changed"]) == ("exit", True)
-        outcome, result = _run(blade, name="realm2::data-tls", min_tls_version="1.3")
         assert outcome == "fail"
-        assert "realm2::<certificate>" in result["msg"]
-        assert "can use 'global'" not in result["msg"]
+        assert "realm realm2 was not found or is not visible" in result["msg"]
+        blade.get_network_interfaces.assert_not_called()
         assert _writes(blade) == []
+
+    def test_absent_in_a_realm_not_shown_reads_no_realm(self):
+        """Its policies are not shown either, so there is nothing to delete"""
+        for check_mode in (True, False):
+            blade = _array(realms=("realm1",), hidden=("realm2",))
+            outcome, result = _run(
+                blade, check_mode=check_mode, name="realm2::data-tls", state="absent"
+            )
+            assert (outcome, result["changed"]) == ("exit", False)
+            blade.get_realms.assert_not_called()
+            assert _writes(blade) == []
+
+    def test_realm_shown_next_to_one_that_is_not_takes_the_policy(self):
+        blade = _array(realms=("realm1",), hidden=("realm2",))
+        task = dict(name="realm1::data-tls", appliance_certificate="realm1::tls-cert")
+        outcome, result = _run(blade, check_mode=True, **task)
+        assert (outcome, result["changed"]) == ("exit", True)
+        assert _writes(blade) == []
+        outcome, result = _run(blade, **task)
+        assert (outcome, result["changed"]) == ("exit", True)
+        blade.post_tls_policies.assert_called_once_with(
+            names=["realm1::data-tls"],
+            policy={"appliance_certificate": {"name": "realm1::tls-cert"}},
+        )
+        outcome, result = _run(blade, **task)
+        assert (outcome, result["changed"]) == ("exit", False)
+        blade.post_tls_policies.assert_called_once()
 
     def test_realm_is_not_read_below_rest_2_19(self):
         blade = _array(realms=())
@@ -2430,17 +2540,6 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
             api_version="2.18",
             name="Realm1::data-tls",
             appliance_certificate="Realm1::tls-cert",
-        )
-        assert (outcome, result["changed"]) == ("exit", True)
-        blade.post_tls_policies.assert_called_once_with(
-            names=["Realm1::data-tls"],
-            policy={"appliance_certificate": {"name": "Realm1::tls-cert"}},
-        )
-
-        blade = _array(realms=())
-        blade.get_realms = Mock(return_value=_answer(error="Operation not permitted."))
-        outcome, result = _run(
-            blade, name="Realm1::data-tls", appliance_certificate="Realm1::tls-cert"
         )
         assert (outcome, result["changed"]) == ("exit", True)
         blade.post_tls_policies.assert_called_once_with(

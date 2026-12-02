@@ -220,9 +220,13 @@ options:
         performance, support, software and so on), and a custom role is
         refused every read it does not grant. The entries built from a
         refused read are returned empty or null instead of failing the
-        module. Keytabs, which the array fails to list for an
-        administrator limited to a realm, are reported empty with a
-        warning.
+        module, and one warning names the sections of C(purefb_info)
+        that hold such entries. The same warning names, with the message
+        of the array, the keytabs, which the array fails to list for an
+        administrator limited to a realm, and a performance read that
+        the array fails; their data is empty or, for the samples of file
+        systems and buckets, incomplete. A run in which the array serves
+        every read gives no warning.
     required: false
     type: list
     elements: str
@@ -625,20 +629,91 @@ def _read_refused(response):
     )
 
 
-def _guard_reads(module, blade):
+class _Unserved(object):
+    """The reads of a run whose data is left out, for its one warning
+
+    ``sections`` holds the sections of the result built from a read the
+    array refused the credentials in use. ``failed`` maps a read the array
+    failed for another reason, and that is reported empty all the same, to
+    the message of the array.
+    """
+
+    def __init__(self):
+        self.refused = False
+        self.sections = set()
+        self.failed = {}
+
+    def settle(self, *sections):
+        """The reads refused since the last call are those of ``sections``"""
+        if self.refused:
+            self.sections.update(sections)
+            self.refused = False
+
+    def warning(self):
+        """The warning of the run; None when the array served every read"""
+        parts = []
+        if self.sections:
+            parts.append(
+                "The array refused reads of these sections to the credentials "
+                "in use, so the data of those reads is empty: {0}.".format(
+                    ", ".join(sorted(self.sections))
+                )
+            )
+        if self.failed:
+            parts.append(
+                "The array failed these reads, so their data is empty or "
+                "incomplete: {0}.".format(
+                    ", ".join(
+                        "{0} ({1})".format(name[4:].replace("_", " "), message)
+                        for name, message in sorted(self.failed.items())
+                    )
+                )
+            )
+        return " ".join(parts) or None
+
+
+class _Sections(dict):
+    """The sections of the result, in the order they are gathered
+
+    A section is built from the reads made since the one before it was
+    stored, so the reads the array refused among them are its own.
+    """
+
+    def __init__(self, unserved):
+        super(_Sections, self).__init__()
+        self.unserved = unserved
+
+    def __setitem__(self, section, value):
+        self.unserved.settle(section)
+        super(_Sections, self).__setitem__(section, value)
+
+    def update(self, sections):
+        self.unserved.settle(*sections)
+        super(_Sections, self).update(sections)
+
+
+def _guard_reads(blade):
     """Make the reads the array refuses this identity come back empty
 
     An administrator whose access is limited to a realm is refused the
     array-wide reads. A refused response carries no items, so the subset
     that reads it would end in a traceback. Every GET of the client is
-    wrapped: a refused read answers as an empty listing, and so does, with
-    a warning, a read the array is known to fail for such an identity. Any
-    other response is passed on untouched, so an administrator of the whole
+    wrapped: a refused read answers as an empty listing, and so does a
+    read the array is known to fail for such an identity. Any other
+    response is passed on untouched, so an administrator of the whole
     array gets the results, and the failures, of the unguarded client.
+
+    Returns the record of what was not served: the refused reads, the
+    read failed for such an identity and the performance reads the array
+    failed, which the performance entries leave out without a failure. A
+    query the array finds too wide, or that names what was removed or
+    destroyed since it was listed, is not one of them: it is read again
+    or left out on purpose. Every guarded read carries ``note_failed``,
+    which records it as failed with the answer it is given.
     """
     probe = getattr(blade, "get_hardware", None)
     restricted = []
-    warned = set()
+    unserved = _Unserved()
 
     def is_restricted():
         # asked once, and only after a read that fails for a restricted
@@ -647,35 +722,41 @@ def _guard_reads(module, blade):
             restricted.append(callable(probe) and _read_refused(probe()))
         return restricted[0]
 
+    def failed(name, response):
+        unserved.failed.setdefault(
+            name, "; ".join(_error_messages(response)) or response.status_code
+        )
+
     def guarded(name, method):
         def read(*args, **kwargs):
             response = method(*args, **kwargs)
             if _read_refused(response):
+                unserved.refused = True
                 return _RefusedRead(response)
-            if (
-                name in READS_FAILING_WHEN_RESTRICTED
-                and _read_failed(response)
-                and is_restricted()
+            if not _read_failed(response):
+                return response
+            if name in READS_FAILING_WHEN_RESTRICTED and is_restricted():
+                failed(name, response)
+                return _RefusedRead(response)
+            if "performance" in name and not (
+                _query_too_wide(response) or _named_object_gone(response, "destroyed")
             ):
-                if name not in warned:
-                    warned.add(name)
-                    module.warn(
-                        "Failed to read {0}; the result is reported empty. "
-                        "Error: {1}".format(
-                            name[4:].replace("_", " "),
-                            "; ".join(_error_messages(response))
-                            or response.status_code,
-                        )
-                    )
-                return _RefusedRead(response)
+                failed(name, response)
             return response
 
+        def note_failed(response):
+            # for the caller left without the data of this read by the
+            # failure of another one it needs first
+            failed(name, response)
+
+        read.note_failed = note_failed
         return read
 
     for name in dir(blade.__class__):
         method = getattr(blade, name, None) if name.startswith("get_") else None
         if callable(method):
             setattr(blade, name, guarded(name, method))
+    return unserved
 
 
 # What the array answers to a listing of object store users, roles or
@@ -696,11 +777,16 @@ def _query_too_wide(response):
     )
 
 
-def _named_object_gone(response):
-    """True when a read failed because what it names no longer exists"""
+def _named_object_gone(response, *also):
+    """True when a read failed because what it names no longer exists
+
+    ``also`` widens what the array may say, for the reads that leave a
+    destroyed object out as well.
+    """
     messages = _error_messages(response)
     return bool(messages) and all(
-        "does not exist" in message.lower() for message in messages
+        any(text in message.lower() for text in ("does not exist",) + also)
+        for message in messages
     )
 
 
@@ -1138,14 +1224,19 @@ def _performance_rows(read, listing):
     and the rows are read for ten of them at a time. The query that names
     none leaves out what is destroyed, so do the names. A file system or
     bucket removed since it was listed is skipped, and a failed read gives
-    no rows.
+    no rows. Without the names there are no rows either: when the array
+    fails their listing, ``read`` is noted as failed with that answer.
     """
     res = read()
     if not _query_too_wide(res):
         return _perf_items(res)
+    listed = listing()
+    note_failed = getattr(read, "note_failed", None)
+    if _read_failed(listed) and not _read_refused(listed) and callable(note_failed):
+        note_failed(listed)
     names = [
         item.name
-        for item in _perf_items(listing())
+        for item in _perf_items(listed)
         if not getattr(item, "destroyed", False)
     ]
     return _listing_in_tens(read, "names", names, strict=False)
@@ -4607,7 +4698,7 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     blade = get_system(module)
-    _guard_reads(module, blade)
+    unserved = _guard_reads(blade)
     api_version = get_rest_api_version(blade)
 
     if not module.params["gather_subset"]:
@@ -4652,16 +4743,24 @@ def main():
         )
 
     try:
-        info = _gather(blade, api_version, subset)
+        info = _gather(blade, api_version, subset, unserved)
     except _ReadFailure as failure:
         module.fail_json(msg=str(failure))
     else:
+        warning = unserved.warning()
+        if warning:
+            module.warn(warning)
         module.exit_json(changed=False, purefb_info=info)
 
 
-def _gather(blade, api_version, subset):
-    """The information of the subsets asked for"""
-    info = {}
+def _gather(blade, api_version, subset, unserved):
+    """The information of the subsets asked for
+
+    ``unserved`` is told which section each read the array refused belongs
+    to: the section stored next, or the one named where a section is added
+    to after it was stored.
+    """
+    info = _Sections(unserved)
 
     if "minimum" in subset or "all" in subset:
         info["default"] = generate_default_dict(blade)
@@ -4762,8 +4861,13 @@ def _gather(blade, api_version, subset):
         if LooseVersion(SMB_CLIENT_API_VERSION) <= LooseVersion(api_version):
             # share_policies has always held the SMB *client* policies; it is
             # kept for backwards compatibility alongside the correct key.
-            info["smb_client_policies"] = generate_smb_client_policies_dict(blade)
-            info["share_policies"] = info["smb_client_policies"]
+            client_policies = generate_smb_client_policies_dict(blade)
+            info.update(
+                {
+                    "smb_client_policies": client_policies,
+                    "share_policies": client_policies,
+                }
+            )
             info["smb_share_policies"] = generate_smb_share_policies_dict(blade)
         if LooseVersion(NAP_API_VERSION) <= LooseVersion(api_version):
             info["network_access_policies"] = generate_network_access_policies_dict(
@@ -4838,6 +4942,7 @@ def _gather(blade, api_version, subset):
             info["config"]["rapid_data_locking"] = generate_rapid_data_locking_dict(
                 blade
             )
+        unserved.settle("config")
     if "policies" in subset or "all" in subset:
         if LooseVersion(MAP_API_VERSION) <= LooseVersion(api_version):
             info["management_access_policies"] = (
@@ -4856,6 +4961,7 @@ def _gather(blade, api_version, subset):
     # not asked about remote arrays at all.
     if info.get("fleet"):
         remote_arrays = generate_remote_arrays_dict(blade)
+        unserved.settle("fleet")
         for fleet in info["fleet"].values():
             for member_name, member in fleet.get("members", {}).items():
                 member.update(remote_arrays.get(member_name, {}))
@@ -4877,7 +4983,7 @@ def _gather(blade, api_version, subset):
         info["realm_connection_keys"] = generate_realm_connection_keys_dict(
             blade, info.get("realms", {})
         )
-    return info
+    return dict(info)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,8 @@ options:
       realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
     - The array matches names without regard to case, and so does the module.
+    - A task manages one configuration. A name with a comma, which the array
+      reads as a list of names, is refused.
     default: management
     type: str
   state:
@@ -76,6 +78,9 @@ options:
       named C(realm::name).
     - The array takes this reference only in the spelling it stored, so the
       module sends the name as the array returns it, whatever the case given.
+    - The value is the name of one certificate. A value with a comma or a
+      C(*), which the array reads as a list of names or as a pattern, is
+      refused.
     - Requires REST API 2.25 (Purity//FB 4.8.0) or higher.
     type: str
     version_added: '1.30.0'
@@ -89,6 +94,9 @@ options:
       realm, named C(realm::name).
     - The array takes this reference only in the spelling it stored, so the
       module sends the name as the array returns it, whatever the case given.
+    - The value is the name of one certificate group. A value with a comma or
+      a C(*), which the array reads as a list of names or as a pattern, is
+      refused.
     - Requires REST API 2.25 (Purity//FB 4.8.0) or higher.
     type: str
     version_added: '1.30.0'
@@ -103,6 +111,9 @@ options:
       of the realm.
     - A configuration in a realm needs a source when it is created, and the
       module does not clear it, so an empty string is refused for it.
+    - The value is the name of one network interface. A value with a comma
+      or a C(*), which the array reads as a list of names or as a pattern, is
+      refused.
     type: str
   service:
     description:
@@ -305,6 +316,44 @@ def _realm_of(name):
 def _same_name(left, right):
     """True when the array takes both names as one: it ignores their case."""
     return (left or "").lower() == (right or "").lower()
+
+
+# Options that name one object the configuration refers to. The array reads
+# each of them with a names query, which takes a comma as the separator of
+# names and * as a pattern.
+ONE_NAME_PARAMS = (
+    ("source", "network interface"),
+    ("ca_certificate", "certificate"),
+    ("ca_certificate_group", "certificate group"),
+)
+
+
+def _check_one_name(module):
+    """Fail on a value the array reads as several names.
+
+    The array takes a comma for the separator of a list of names, in the
+    name of a configuration as in the name of the network interface,
+    certificate or certificate group it refers to. A read of those three
+    also takes * as a pattern. Such a value passes the read when every
+    object of the list, or any object the pattern matches, exists, while a
+    configuration refers to one object by its name. The values decide this,
+    so it is settled before the array is contacted and check mode agrees
+    with a real run.
+    """
+    name = module.params["name"]
+    if "," in name:
+        module.fail_json(
+            msg="Invalid name '{0}': the array reads a comma as a separator "
+            "of names, and a task manages one DNS configuration.".format(name)
+        )
+    for param, label in ONE_NAME_PARAMS:
+        value = module.params[param]
+        if value and ("," in value or "*" in value):
+            module.fail_json(
+                msg="Invalid {0} '{1}': the array reads a comma as a "
+                "separator of names and * as a pattern, so this is not the "
+                "name of one {2}.".format(param, value, label)
+            )
 
 
 def _find_config(configs, name):
@@ -643,6 +692,7 @@ def main():
     )
 
     state = module.params["state"]
+    _check_one_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if module.params["context"] and LooseVersion(CONTEXT_API_VERSION) > LooseVersion(

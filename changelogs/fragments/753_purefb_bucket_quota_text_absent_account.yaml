@@ -1,0 +1,12 @@
+bugfixes:
+  - purefb_bucket - a ``quota`` that is not ``0`` or a whole number followed by one unit letter,
+    such as ``10`` or ``10GB``, now fails instead of removing the quota of an existing bucket.
+  - purefb_bucket - a public bucket asked for in an account that blocks new public policies now
+    fails before the bucket is created, instead of leaving a bucket that is not public.
+minor_changes:
+  - purefb_bucket - ``state=absent`` now reports no change, with a message, instead of failing
+    when the object store account does not exist.
+  - purefb_bucket - ``state=absent`` no longer checks ``quota``, which it does not use, so a value
+    above 9.22 exabytes no longer fails the task.
+  - purefb_bucket - a task that sets both public-access blocks to ``false`` on an existing bucket
+    without a public rule now says in its message that the bucket is not public.

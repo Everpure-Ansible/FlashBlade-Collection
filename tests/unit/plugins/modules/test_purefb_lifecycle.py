@@ -161,17 +161,23 @@ class _Array:
     It answers the bucket and lifecycle rule requests the way Purity//FB 4.8.8
     does: a bucket name is a pattern and is matched whatever its letter case,
     a name without a bucket is answered with "does not exist" and a pattern
-    without one with "was not found", a comma separates names, a blank around a bucket name is dropped and a
-    blank name is refused, a rule name is matched exactly, a rule is changed
-    only under the stored spelling of its bucket name, the rules of a
-    destroyed bucket are hidden, a zero for the previous versions is refused
-    on create, a duration and a date for current versions exclude each other
-    and a zero removes a setting on update. POST, PATCH and DELETE change the
-    state so that a later GET reads it back. refuse maps a method name to the
-    message of a refused request.
+    without one with "was not found", a comma separates names, a blank
+    around a bucket name is dropped and a blank name is refused, a rule name
+    is matched exactly, a rule is changed only under the stored spelling of
+    its bucket name, the rules of a destroyed bucket are hidden, a zero for
+    the previous versions is refused on create, a duration and a date for
+    current versions exclude each other and a zero removes a setting on
+    update. POST, PATCH and DELETE change the state so that a later GET reads
+    it back. refuse maps a method name to the message of a refused request.
+    realm is the realm of a realm-scoped administrator: the array shows it
+    only the buckets of that realm and answers every other bucket the way it
+    answers a name without a bucket.
     """
 
-    def __init__(self, buckets=("bkt",), destroyed=(), rules=None, fleet=False):
+    def __init__(
+        self, buckets=("bkt",), destroyed=(), rules=None, fleet=False, realm=None
+    ):
+        self.realm = realm
         self.buckets = {
             name: SimpleNamespace(name=name, destroyed=name in destroyed)
             for name in buckets
@@ -215,9 +221,15 @@ class _Array:
             + self.blade.delete_lifecycle_rules.call_count
         )
 
+    def _shown(self, stored):
+        """Whether the identity of the task is shown the bucket"""
+        if self.realm is None:
+            return True
+        return stored.lower().startswith(self.realm.lower() + "::")
+
     def _bucket(self, name):
         for stored, bucket in self.buckets.items():
-            if stored.lower() == name.lower():
+            if stored.lower() == name.lower() and self._shown(stored):
                 return bucket
         return None
 
@@ -255,6 +267,7 @@ class _Array:
                 bucket
                 for stored, bucket in self.buckets.items()
                 if fnmatch(stored.lower(), wanted.strip().lower())
+                and self._shown(stored)
             ]
             if not matches:
                 return _response(400, error=NO_MATCH if "*" in wanted else NO_BUCKET)
@@ -1233,8 +1246,9 @@ class TestAbsentWithoutBucket:
 
     @staticmethod
     def _message(bucket, name="rule1"):
-        return "Bucket {0} does not exist, so it has no lifecycle rule {1}.".format(
-            bucket, name
+        return (
+            "The array reports that bucket {0} does not exist, so lifecycle rule "
+            "{1} is taken as absent.".format(bucket, name)
         )
 
     @pytest.mark.parametrize("check_mode", [True, False])
@@ -1252,6 +1266,60 @@ class TestAbsentWithoutBucket:
         array.blade.get_buckets.assert_called_once_with(names=[bucket])
         array.blade.get_lifecycle_rules.assert_not_called()
         assert array.writes() == 0
+        assert len(array.rules) == 3
+
+    @staticmethod
+    def _array_of_a_realm_administrator():
+        """Three buckets with a rule each; the identity is shown one of them"""
+        return _Array(
+            buckets=("bkt", "realm1::bkt", "realm2::bkt"),
+            rules={
+                "bkt/rule1": {"keep_previous_version_for": 9 * DAY},
+                "realm1::bkt/rule1": {"keep_previous_version_for": 2 * DAY},
+                "realm2::bkt/rule1": {"keep_previous_version_for": 4 * DAY},
+            },
+            realm="realm1",
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("bucket", ["bkt", "BKT", "realm2::bkt", "REALM2::BKT"])
+    def test_bucket_outside_the_realm_of_the_administrator(self, bucket, check_mode):
+        """The array answers "does not exist" for a bucket it does not show
+        the identity, so the message passes that answer on and claims no more
+        """
+        array = self._array_of_a_realm_administrator()
+        module = _run(array, check_mode=check_mode, state="absent", bucket=bucket)
+        message = _unchanged_message(module)
+        assert message == self._message(bucket)
+        assert message.startswith("The array reports that bucket ")
+        assert "has no" not in message
+        array.blade.get_lifecycle_rules.assert_not_called()
+        assert array.writes() == 0
+        assert len(array.rules) == 3
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_bucket_outside_the_realm_fails_with_present(self, check_mode):
+        array = self._array_of_a_realm_administrator()
+        module = _run(
+            array, check_mode=check_mode, bucket="realm2::bkt", keep_current_for="7d"
+        )
+        assert _failure(module) == "Specified bucket realm2::bkt does not exist"
+        assert array.writes() == 0
+        assert len(array.rules) == 3
+
+    def test_bucket_of_the_realm_of_the_administrator(self):
+        """Its own bucket is found, the rule goes and no message is given"""
+        array = self._array_of_a_realm_administrator()
+        module = _run(array, state="absent", bucket="REALM1::BKT")
+        assert _changed(module) is True
+        assert "msg" not in module.exit_json.call_args[1]
+        assert sorted(array.rules) == ["bkt/rule1", "realm2::bkt/rule1"]
+
+    def test_pattern_of_a_realm_administrator_still_fails(self):
+        """The pattern matches the one bucket the identity is shown"""
+        array = self._array_of_a_realm_administrator()
+        module = _run(array, check_mode=True, state="absent", bucket="*::bkt")
+        assert _failure(module) == _pattern_failure("*::bkt")
         assert len(array.rules) == 3
 
     def test_message_names_the_rule(self):

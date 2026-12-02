@@ -31,6 +31,9 @@ options:
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read
       the bucket fails the task.
+    - The array gives the same answer to a realm-scoped administrator for
+      every bucket outside its realm, so the module cannot tell such a
+      bucket from one that does not exist.
     default: present
     type: str
     choices: [ absent, present ]
@@ -545,11 +548,15 @@ def main():
     bucket = _get_bucket(module, blade, api_version)
     if not bucket:
         if state == "absent":
-            # A bucket that does not exist has no rule left to delete
+            # Nothing is deleted from a bucket the array reports as not
+            # existing. The message passes on what the array said: it gives
+            # the same answer for a bucket the identity is not shown
             module.exit_json(
                 changed=False,
-                msg="Bucket {0} does not exist, so it has no lifecycle rule "
-                "{1}.".format(module.params["bucket"], module.params["name"]),
+                msg="The array reports that bucket {0} does not exist, so "
+                "lifecycle rule {1} is taken as absent.".format(
+                    module.params["bucket"], module.params["name"]
+                ),
             )
         module.fail_json(
             msg="Specified bucket {0} does not exist".format(module.params["bucket"])

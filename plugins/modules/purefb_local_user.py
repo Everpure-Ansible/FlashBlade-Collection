@@ -31,7 +31,7 @@ description:
   M(everpure.flashblade.purefb_local_group)), only manage a given
   (user,group) edge from one side in a single playbook run.
 author:
-- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

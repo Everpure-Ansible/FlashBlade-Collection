@@ -33,7 +33,7 @@ description:
   may not read or change them; run this module as an administrator with
   array-wide access.
 author:
-- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 notes:
 - Changing an attached policy affects subsequent SSH logins for its members
   (existing sessions are unaffected). Misconfiguration can lock

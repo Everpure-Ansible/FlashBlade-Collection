@@ -32,7 +32,7 @@ description:
   access policies. Run this module as an administrator with array-wide
   access; otherwise the task fails with the message of the array.
 author:
-- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:

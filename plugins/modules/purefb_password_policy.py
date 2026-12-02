@@ -28,7 +28,7 @@ description:
 - Passwords of AD/LDAP users are governed by the external directory
   service and are not affected by this policy.
 author:
-- Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+- Everpure Ansible Team (@avk) <pure-ansible-team@everpuredata.com>
 notes:
 - Options that are omitted leave the corresponding policy setting unchanged.
 - Durations are given in seconds; the array stores them in milliseconds.

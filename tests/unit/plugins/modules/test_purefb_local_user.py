@@ -2439,8 +2439,8 @@ class TestRenameRerunWarning:
             assert module.exit_json.call_args[1]["changed"] is True
             assert _writes(blade) == ([] if check_mode else [USERS_PATCH])
 
-    def test_warning_precedes_the_writes(self):
-        """A run that fails at a write the array refuses has warned before it"""
+    def test_write_the_array_refuses_gives_no_warning(self):
+        """The warning follows the writes, so a refused one fails without it"""
         blade = self._renamed()
         # The membership was added by someone else after it was read
         blade.post_directory_services_local_users_members.return_value = _error(
@@ -2448,11 +2448,95 @@ class TestRenameRerunWarning:
         )
         module = _run(self._params(groups=["developers"]), blade)
 
-        assert _warnings(module) == [self.IN_REALM]
+        assert _warnings(module) == []
         msg = module.fail_json.call_args[1]["msg"]
         assert "Failed to add group memberships" in msg
+        assert "for user alice2" in msg
         assert "Local membership already exists." in msg
         module.exit_json.assert_not_called()
+
+    def test_forced_password_alone_gives_no_warning(self):
+        """A password is set on every run, which is no change the task can see"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!", force_password_reset=True),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is True
+            assert _writes(blade) == ([] if check_mode else [USERS_PATCH])
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["names"] == ["alice2"]
+                assert patched["local_user"] == {"password": "s3cret!"}
+
+    def test_forced_password_with_another_change_warns_once(self):
+        """The warning comes from the option that changes the user, once"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!", force_password_reset=True, uid=2000),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == [self.IN_REALM]
+            assert "s3cret!" not in _warnings(module)[0]
+            assert module.exit_json.call_args[1]["changed"] is True
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["local_user"] == {"password": "s3cret!", "uid": 2000}
+
+    def test_enabling_the_user_warns(self):
+        """Enabling a disabled user is a change, with the password it needs"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(enabled=True, password="s3cret!"),
+                blade,
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == [self.IN_REALM]
+            assert module.exit_json.call_args[1]["changed"] is True
+            if not check_mode:
+                patched = blade.patch_directory_services_local_users.call_args[1]
+                assert patched["local_user"] == {"enabled": True, "password": "s3cret!"}
+
+    def test_password_without_force_changes_nothing(self):
+        """A password alone is not applied to an existing user and does not warn"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(password="s3cret!"), blade, check_mode=check_mode
+            )
+
+            module.fail_json.assert_not_called()
+            assert _warnings(module) == []
+            assert module.exit_json.call_args[1]["changed"] is False
+            assert _writes(blade) == []
+
+    def test_enabling_without_a_password_is_refused_without_warning(self):
+        """The refusal comes before any write and carries no warning"""
+        for check_mode in (True, False):
+            blade = self._renamed()
+            module = _run(
+                self._params(enabled=True, email="a2@example.com"),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert "'password' is required to enable local user alice2" in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            assert _warnings(module) == []
+            assert _writes(blade) == []
 
     def test_task_that_stops_before_a_change_gives_no_warning(self):
         """A group the LDS does not have fails the task; nothing was changed"""

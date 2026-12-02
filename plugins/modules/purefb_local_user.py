@@ -70,10 +70,10 @@ options:
       exists in the same LDS; the module then continues with that user. It
       fails without changing anything when both names exist, or when I(name)
       does not exist and I(new_name) is a built-in user.
-    - The module cannot tell a user that an earlier run renamed from one that
-      never had the old name. When the other options of the task change the
-      user called I(new_name), it warns that this user was taken for the
-      renamed one. A task that changes nothing gives no warning.
+    - The module cannot tell that user from one that never had the old name,
+      so it warns when the other options of the task change the user. A
+      password that I(force_password_reset) sets again on every run does not
+      count as such a change.
     - The array matches user names without regard to case and does not
       rename a user to another spelling of its own name; such a request
       changes nothing.
@@ -693,18 +693,6 @@ def update_user(module, blade, local_ds_name, user, renamed_from=None):
 
     patch_changed = bool(patch_kwargs)
     changed = patch_changed or membership_changed
-    if renamed_from and changed:
-        # The user may as well be one that never had the old name. Say which
-        # user the task changes, before the first write and in check mode too.
-        module.warn(
-            "Local user {0} does not exist in local directory service {1}. "
-            "Local user {2} was taken for the user that an earlier run "
-            "renamed, and the other options of the task apply to it.".format(
-                renamed_from,
-                local_ds_name,
-                getattr(user, "name", None) or module.params["name"],
-            )
-        )
     if not module.check_mode:
         # Order-of-ops guard: reconcile memberships BEFORE PATCHing
         # primary_group. The new primary group must already be a membership,
@@ -741,6 +729,19 @@ def update_user(module, blade, local_ds_name, user, renamed_from=None):
             if remove:
                 _remove_memberships(module, blade, local_ds_name, remove)
 
+    # A password cannot be read back, so force_password_reset sets it on every
+    # run: alone it does not tell a changed user from an unchanged one.
+    compared = membership_changed or any(key != "password" for key in patch_kwargs)
+    if renamed_from and compared:
+        module.warn(
+            "Local user {0} does not exist in local directory service {1}. "
+            "Local user {2} was taken for the user that an earlier run "
+            "renamed, and the other options of the task apply to it.".format(
+                renamed_from,
+                local_ds_name,
+                getattr(user, "name", None) or module.params["name"],
+            )
+        )
     module.exit_json(changed=changed)
 
 

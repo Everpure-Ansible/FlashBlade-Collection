@@ -81,6 +81,7 @@ CERT_NOT_FOUND = "Certificate does not exist."
 REALM_NOT_FOUND = "Realm does not exist."
 REALM_DESTROYED = "Realm has been destroyed."
 REALM_MISMATCH = "Realms for Certificate ({0}) and Certificate group ({1}) don't match"
+NO_NAME = "Missing or invalid parameter."
 
 GROUP = "ca-group"
 REALM_GROUP = "realm1::ca-group"
@@ -173,6 +174,8 @@ def _blade(groups=None, realms=("realm1", "realm2"), destroyed=(), hidden=()):
         return None
 
     def _get_groups(names):
+        if not _read(names):
+            return _error(NO_NAME)
         stored = _find(_read(names)[0], state)
         if stored is None:
             return _error(GROUP_NOT_FOUND)
@@ -705,24 +708,161 @@ class TestPurefbCertgrpNameForms:
         blade.post_certificate_groups_certificates.assert_not_called()
         assert blade.groups == {GROUP: []}
 
-    def test_every_group_the_name_addresses_is_held_to_the_rule(self):
-        module = Mock()
-        module.params = {
-            "name": "realm1::ca-group, realm1::other",
-            "certificates": ["realm1::ca1"],
-        }
-        purefb_certgrp._check_certificate_realms(module)
-        module.fail_json.assert_not_called()
+    def test_group_name_with_white_space_is_held_to_the_realm_rule(self):
         blade = _twins()
-        module = _run(
-            blade, name="realm1::ca-group,ca-group", certificates=["realm1::ca1"]
-        )
-        assert _failure(module) == (
-            "Certificate realm1::ca1 is in a realm. Certificate group ca-group is "
-            "not in a realm and can only hold certificates that are not in one "
-            "either."
-        )
+        for check_mode in (True, False):
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                name=" realm1::ca-group ",
+                certificates=["ca1"],
+            )
+            assert _failure(module) == (
+                "Certificate ca1 is not in realm realm1. Certificate group "
+                "realm1::ca-group can only hold certificates of its own realm, "
+                "named realm1::<certificate>."
+            )
         assert blade.method_calls == []
+
+    def test_empty_group_name_is_answered_by_the_array(self):
+        # no group is named, so there is no realm to hold the certificates
+        # to: the array's answer to the read is reported
+        blade = _twins()
+        for name in ("", "  "):
+            for state in ("present", "absent"):
+                for check_mode in (True, False):
+                    module = _run(
+                        blade,
+                        check_mode=check_mode,
+                        name=name,
+                        state=state,
+                        certificates=["realm1::ca1"],
+                    )
+                    assert _failure(module) == (
+                        "Failed to read certificate group "
+                        + name
+                        + ". Error: "
+                        + NO_NAME
+                    )
+        assert _writes(blade) == []
+        assert sorted(blade.groups) == sorted([GROUP, REALM_GROUP, OTHER_GROUP])
+
+
+LIST_NAMES = (
+    "ca-group,other",
+    "ca-group, other",
+    "ca-group,",
+    ",ca-group",
+    ",",
+    "realm1::ca-group,realm1::other",
+    "realm1::ca-group,ca-group",
+    "realm1::ca-group,realm2::ca-group",
+)
+PATTERN_NAMES = (
+    "*",
+    "ca-*",
+    "*-group",
+    "c*p",
+    "realm1::*",
+    "realm1::ca-*",
+    "*::ca-group",
+    "nothing-like-it*",
+)
+LIST_MESSAGE = (
+    "Certificate group {0} is a list of names: a comma separates names, and a "
+    "task manages one certificate group."
+)
+PATTERN_MESSAGE = (
+    "Certificate group {0} is a pattern: the array reads * as any characters, "
+    "and a task manages one certificate group."
+)
+
+
+class TestPurefbCertgrpOneName:
+    """A task manages one group: a list of names or a pattern is refused"""
+
+    def _refused(self, name, message, **params):
+        """Run every state in check mode and for real; nothing is sent."""
+        blade = _twins()
+        before = dict((group, list(members)) for group, members in blade.groups.items())
+        for state in ("present", "absent"):
+            for check_mode in (True, False):
+                module = _run(
+                    blade, check_mode=check_mode, name=name, state=state, **params
+                )
+                assert _failure(module) == message.format(name)
+                # refused before the login
+                assert module.logins == 0
+        assert blade.method_calls == []
+        assert blade.groups == before
+
+    def test_list_of_names_is_refused(self):
+        for name in LIST_NAMES:
+            self._refused(name, LIST_MESSAGE)
+
+    def test_pattern_is_refused(self):
+        for name in PATTERN_NAMES:
+            self._refused(name, PATTERN_MESSAGE)
+
+    def test_list_of_names_is_refused_with_certificates(self):
+        self._refused("ca-group,other", LIST_MESSAGE, certificates=["ca1", "ca2"])
+        self._refused(
+            "realm1::ca-group,realm1::other",
+            LIST_MESSAGE,
+            certificates=["realm1::ca1"],
+        )
+
+    def test_pattern_is_refused_with_certificates(self):
+        self._refused("ca-*", PATTERN_MESSAGE, certificates=["ca1"])
+        self._refused("realm1::*", PATTERN_MESSAGE, certificates=["realm1::ca1"])
+
+    def test_list_of_names_that_is_also_a_pattern_is_a_list(self):
+        self._refused("ca-group,ca-*", LIST_MESSAGE)
+
+    def test_name_is_judged_before_the_certificates(self):
+        # each of these lists holds a certificate that one of the groups
+        # could not take; the name is what the task has to correct first
+        self._refused(
+            "realm1::ca-group,ca-group", LIST_MESSAGE, certificates=["realm1::ca1"]
+        )
+        self._refused("realm1::*", PATTERN_MESSAGE, certificates=["ca1"])
+
+    def test_pattern_that_matches_one_group_does_not_delete_it(self):
+        blade = _blade({GROUP: ["ca1"]})
+        module = _run(blade, name="ca-gr*", state="absent")
+        assert _failure(module) == PATTERN_MESSAGE.format("ca-gr*")
+        assert blade.groups == {GROUP: ["ca1"]}
+        assert blade.method_calls == []
+
+    def test_list_of_new_names_creates_no_group(self):
+        blade = _blade()
+        for check_mode in (True, False):
+            module = _run(blade, check_mode=check_mode, name="ca-group,other")
+            assert _failure(module) == LIST_MESSAGE.format("ca-group,other")
+        assert blade.groups == {}
+        assert blade.method_calls == []
+
+    def test_check_name_accepts_the_name_of_one_group(self):
+        for name in (
+            GROUP,
+            REALM_GROUP,
+            "CA-GROUP",
+            " realm1::ca-group",
+            "ca_group.1",
+            "_default_replication_certs",
+        ):
+            module = Mock()
+            module.params = {"name": name}
+            purefb_certgrp._check_name(module)
+            module.fail_json.assert_not_called()
+
+    def test_one_name_still_reaches_the_array(self):
+        blade = _twins()
+        module = _run(blade, name=REALM_GROUP, state="absent")
+        assert _changed(module) is True
+        assert module.logins == 1
+        blade.delete_certificate_groups.assert_called_once_with(names=[REALM_GROUP])
+        assert sorted(blade.groups) == [GROUP, OTHER_GROUP]
 
 
 class TestPurefbCertgrpRealms:
@@ -915,17 +1055,14 @@ class TestPurefbCertgrpCheckModeRealm:
         assert messages[1] == messages[0]
         assert blade.groups == {}
 
-    def test_every_realm_the_name_addresses_is_read(self):
+    def test_realm_of_a_name_with_white_space_is_read(self):
         blade = _blade()
-        name = "realm1::ca-group,nowhere::ca-group"
-        module = _run(blade, check_mode=True, name=name)
+        module = _run(blade, check_mode=True, name=" nowhere::ca-group")
         assert _failure(module) == (
-            "Failed to create certificate group " + name + ". Error: " + REALM_NOT_FOUND
+            "Failed to create certificate group  nowhere::ca-group. Error: "
+            + REALM_NOT_FOUND
         )
-        assert [call[1]["names"] for call in blade.get_realms.call_args_list] == [
-            ["realm1"],
-            ["nowhere"],
-        ]
+        blade.get_realms.assert_called_once_with(names=["nowhere"])
         assert _writes(blade) == []
 
     def test_refused_realm_read_is_no_answer(self):

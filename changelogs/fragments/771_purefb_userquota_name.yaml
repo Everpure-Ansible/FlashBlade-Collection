@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_userquota - a ``name`` that holds a comma or ``*``, which the array reads as a list of
+    names or as a pattern, is refused before any request.

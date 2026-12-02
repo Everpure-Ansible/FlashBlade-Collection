@@ -89,7 +89,7 @@ notes:
     on the array via M(everpure.flashblade.purefb_apiclient)
 requirements:
   - python >= 3.9
-  - py-pure-client
+  - py-pure-client >= 1.97.0
   - netaddr
   - datetime
   - pytz

@@ -14,7 +14,7 @@ The Everpure FlashBlade collection consists of the latest versions of the FlashB
 ## Requirements
 
 - Everpure FlashBlade system running Purity//FB 3.3.3 or later
-- py-pure-client >=1.88.0
+- py-pure-client >=1.97.0
 - python >=3.9
 - netaddr
 - pytz

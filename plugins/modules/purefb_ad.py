@@ -380,11 +380,11 @@ except ImportError:
 
 # ActiveDirectoryTestPatch entered py-pure-client with the FlashBlade REST
 # 2.27 models, so when it is present ActiveDirectoryPost and
-# ActiveDirectoryPatch also carry the CA reference fields. Older releases
-# (py-pure-client 1.88.0, the collection's floor, stops at REST 2.26) lack
-# it and their models would silently drop the references, so the CA options
-# are refused when this import fails while the rest of the module keeps
-# working.
+# ActiveDirectoryPatch also carry the CA reference fields. Releases older
+# than the collection's minimum, py-pure-client 1.97.0, may lack it (1.88.0
+# stops at REST 2.26) and their models would silently drop the references,
+# so the CA options are refused when this import fails while the rest of
+# the module keeps working.
 HAS_AD_TEST_PATCH = True
 try:
     from pypureclient.flashblade import ActiveDirectoryTestPatch

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_admin - a read of the Global Admin settings that the array refuses fails with the message
-    of the array instead of a traceback.

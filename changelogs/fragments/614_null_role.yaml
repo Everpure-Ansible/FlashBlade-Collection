@@ -1,8 +1,0 @@
-bugfixes:
-  - purefb_user - a ``role`` is accepted on a user that holds several or custom management access
-    policies when it is one of them, instead of failing.
-  - purefb_info - the ``admins`` and ``config`` subsets no longer fail on an admin or directory
-    service role mapping without a legacy role.
-minor_changes:
-  - purefb_info - the ``admins`` and ``config`` subsets report ``management_access_policies`` (REST
-    2.19).

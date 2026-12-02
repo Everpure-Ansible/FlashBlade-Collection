@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_export - a ``server`` that does not exist fails the task, also on an array that answers
-    the lookup with an empty list.

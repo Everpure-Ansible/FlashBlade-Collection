@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_bucket_access - a ``name`` with a comma or ``*``, which the array reads as a list of
-    names or a pattern, is refused before the array is contacted.
-  - purefb_bucket_access - ``state=absent`` now reports no change, with a message, instead of
-    failing when the bucket does not exist.

@@ -1,2 +1,0 @@
-minor_changes:
-  - purefb_ntp - add ``context`` to manage the NTP servers of another fleet member (REST 2.30).

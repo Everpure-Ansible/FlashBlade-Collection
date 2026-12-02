@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_policy - ``actions`` of an access policy rule are checked against the list the array
-    publishes, so actions of newer Purity//FB releases are accepted.

@@ -1,2 +1,0 @@
-minor_changes:
-  - purefb_dns - add ``context`` to manage a DNS configuration on another fleet member (REST 2.25).

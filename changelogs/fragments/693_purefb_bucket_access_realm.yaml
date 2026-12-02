@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_bucket_access - a rule on a bucket in a realm (``realm::bucket``) is recognised once it
-    exists instead of failing on every run.
-  - purefb_bucket_access - a bucket name in another letter case than the array stores no longer
-    prevents a rule from being created or recognised.

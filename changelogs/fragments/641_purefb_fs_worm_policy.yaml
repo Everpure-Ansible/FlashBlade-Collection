@@ -1,5 +1,0 @@
-minor_changes:
-  - purefb_fs - add ``worm_policy`` and ``eradication_mode`` to create WORM-protected filesystems
-    (REST 2.15); both are set at creation only.
-  - purefb_info - the ``filesystems`` subset reports ``eradication_mode`` and ``worm_policy`` of
-    each filesystem (REST 2.15).

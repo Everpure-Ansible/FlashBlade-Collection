@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_snmp_mgr - a read of the SNMP managers or a manager test that the array refuses fails
-    with the message of the array instead of a traceback.

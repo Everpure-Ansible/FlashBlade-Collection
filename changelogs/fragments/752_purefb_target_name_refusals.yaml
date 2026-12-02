@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_target - a ``name`` with a comma or ``*``, which the array reads as a list of names or a
-    pattern, is refused.

@@ -1,7 +1,0 @@
-bugfixes:
-  - purefb_mgmt_policy - a read the array refuses fails the task instead of being taken for a policy
-    that does not exist or has no members.
-  - purefb_mgmt_policy - a rule for a realm that does not exist fails before any write, in check
-    mode too, and a scope that is a list or holds ``*`` is refused.
-  - purefb_mgmt_policy - a ``name`` with a comma or ``*``, which the array reads as a list of names
-    or a pattern, is refused.

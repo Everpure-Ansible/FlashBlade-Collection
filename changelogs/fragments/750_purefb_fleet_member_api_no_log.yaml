@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_fleet - ``member_api`` is now ``no_log``, so the API token of the remote array no longer
-    appears in task output or logs.

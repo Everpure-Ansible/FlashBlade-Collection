@@ -1,6 +1,0 @@
-bugfixes:
-  - purefb_s3acc - ``hard_limit`` or ``default_hard_limit`` without its quota on a new account fails
-    before the account is created, in check mode too.
-minor_changes:
-  - purefb_s3acc - a new account takes the array's default for ``block_new_public_policies`` and
-    ``block_public_access`` when the task omits them, instead of ``false``.

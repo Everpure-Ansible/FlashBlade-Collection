@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_server - a server with an object store virtual host attached is not deleted; the message
-    names the virtual hosts to detach or delete first.

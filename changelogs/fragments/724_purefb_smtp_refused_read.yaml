@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_smtp - a read of the SMTP configuration that the array refuses fails with the message of
-    the array instead of a traceback.

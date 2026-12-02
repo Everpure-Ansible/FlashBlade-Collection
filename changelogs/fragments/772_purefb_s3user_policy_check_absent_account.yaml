@@ -1,7 +1,0 @@
-bugfixes:
-  - purefb_s3user - a ``policy`` that does not exist or belongs to another account fails the task
-    before the user is created, in check mode too.
-  - purefb_s3user - a policy that the array refuses after the user was created now fails the task
-    and removes the new user again instead of giving a warning.
-  - purefb_s3user - ``state=absent`` and ``state=remove_key`` now report no change, with a message,
-    instead of failing when the object store account does not exist.

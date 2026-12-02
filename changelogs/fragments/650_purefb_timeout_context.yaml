@@ -1,4 +1,0 @@
----
-minor_changes:
-  - purefb_timeout - add ``context`` to manage the GUI idle timeout of another fleet member (REST
-    2.30).

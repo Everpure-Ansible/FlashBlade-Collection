@@ -1,8 +1,0 @@
-bugfixes:
-  - purefb_target - a replication network interface is required only to create a target, so an
-    administrator limited to a realm can re-assert or delete one.
-  - purefb_target - a read of the targets or the network interfaces that the array refuses fails
-    with the message of the array instead of a traceback.
-  - purefb_target - an existing target is found whatever the letter case of ``name``.
-  - purefb_target - check mode fails like the real run for an address another target already has,
-    and a realm-qualified ``name`` is refused in every state.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_virtualhost - a new virtual host is attached to the default object store server (REST
-    2.20), and the create is refused when there is none.

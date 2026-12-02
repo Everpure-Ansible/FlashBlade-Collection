@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_s3acc_export - an export lookup the array refuses fails the task instead of being taken
-    for a missing export.
-  - purefb_s3acc_export - the failure for a ``py-pure-client`` that cannot be imported carries the
-    import traceback.

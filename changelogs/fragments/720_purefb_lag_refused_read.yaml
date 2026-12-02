@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_lag - a read of the LAGs that the array refuses fails the task instead of a traceback
-    (``state=present``) or an unchanged result (``state=absent``).
-  - purefb_lag - ``state=absent`` of the preconfigured LAG ``uplink`` is refused also with white
-    space around ``name``, and a comma in ``name`` is refused.

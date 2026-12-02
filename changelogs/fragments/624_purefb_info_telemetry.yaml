@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_info - add the ``telemetry`` subset with telemetry targets, metrics policies and metrics
-    collections (REST 2.29).

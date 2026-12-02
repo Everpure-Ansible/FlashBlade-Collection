@@ -1,5 +1,0 @@
-minor_changes:
-  - purefb_phonehome - add ``edge_management`` and ``edge_agent_update`` to opt in to or out of
-    Pure1 Edge Services (REST 2.18).
-  - purefb_info - ``remote_assist`` reports ``edge_management_enabled`` and
-    ``edge_agent_update_enabled`` (REST 2.18).

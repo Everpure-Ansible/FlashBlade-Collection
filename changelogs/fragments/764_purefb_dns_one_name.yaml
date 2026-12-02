@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_dns - a ``name`` with a comma and a ``source`` with a comma or ``*`` are refused before
-    any request, in check mode too.

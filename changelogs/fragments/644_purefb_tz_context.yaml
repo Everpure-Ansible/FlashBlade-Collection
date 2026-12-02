@@ -1,2 +1,0 @@
-minor_changes:
-  - purefb_tz - add ``context`` to set the timezone of another fleet member (REST 2.30).

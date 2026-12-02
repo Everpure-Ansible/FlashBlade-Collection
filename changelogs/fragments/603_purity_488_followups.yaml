@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_policy - a rename of a snapshot policy, which no Purity//FB release allows, fails with a
-    message that says so.
-  - purefb_user - an API token create that the array still answered with "already created" right
-    after the previous token was deleted is retried once.

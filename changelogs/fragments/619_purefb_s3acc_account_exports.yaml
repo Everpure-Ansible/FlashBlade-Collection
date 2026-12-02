@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_s3acc - add ``account_exports`` to create an account without an export or exported on
-    specific servers (REST 2.20); it applies on create only.

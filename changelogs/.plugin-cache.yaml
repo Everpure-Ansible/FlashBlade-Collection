@@ -31,6 +31,11 @@ plugins:
       name: purefb_apiclient
       namespace: ''
       version_added: 1.6.0
+    purefb_audits:
+      description: List FlashBlade audit trail records
+      name: purefb_audits
+      namespace: ''
+      version_added: 1.30.0
     purefb_banner:
       description: Configure Everpure FlashBlade GUI and SSH MOTD message
       name: purefb_banner
@@ -51,6 +56,11 @@ plugins:
       name: purefb_bucket_access
       namespace: ''
       version_added: 1.20.0
+    purefb_bucket_lifecycle:
+      description: Manage FlashBlade bucket lifecycle policy rules
+      name: purefb_bucket_lifecycle
+      namespace: ''
+      version_added: 1.30.0
     purefb_bucket_replica:
       description: Manage bucket replica links between Everpure FlashBlades
       name: purefb_bucket_replica
@@ -82,7 +92,7 @@ plugins:
       namespace: ''
       version_added: 1.0.0
     purefb_dsrole:
-      description: Configure FlashBlade  Management Directory Service Roles
+      description: Configure FlashBlade Management Directory Service Roles
       name: purefb_dsrole
       namespace: ''
       version_added: 1.0.0
@@ -91,8 +101,13 @@ plugins:
       name: purefb_eula
       namespace: ''
       version_added: 1.6.0
+    purefb_eviction_policy:
+      description: Manage FlashBlade data eviction policies
+      name: purefb_eviction_policy
+      namespace: ''
+      version_added: 1.30.0
     purefb_export:
-      description: Manage filesystem exports on Everpure FlashBlade`
+      description: Manage filesystem exports on Everpure FlashBlade
       name: purefb_export
       namespace: ''
       version_added: 1.25.0
@@ -106,6 +121,16 @@ plugins:
       name: purefb_fs
       namespace: ''
       version_added: 1.0.0
+    purefb_fs_junction:
+      description: Manage FlashBlade file system junctions
+      name: purefb_fs_junction
+      namespace: ''
+      version_added: 1.30.0
+    purefb_fs_lock:
+      description: List and clear FlashBlade file locks, file sessions and open files
+      name: purefb_fs_lock
+      namespace: ''
+      version_added: 1.30.0
     purefb_fs_replica:
       description: Manage filesystem replica links between Everpure FlashBlades
       name: purefb_fs_replica
@@ -146,6 +171,11 @@ plugins:
       name: purefb_lag
       namespace: ''
       version_added: 1.7.0
+    purefb_legal_hold:
+      description: Manage FlashBlade file legal holds
+      name: purefb_legal_hold
+      namespace: ''
+      version_added: 1.30.0
     purefb_lifecycle:
       description: Manage FlashBlade object lifecycles
       name: purefb_lifecycle
@@ -166,8 +196,13 @@ plugins:
       name: purefb_local_user
       namespace: ''
       version_added: 1.28.0
+    purefb_maintenance:
+      description: Manage the FlashBlade maintenance window
+      name: purefb_maintenance
+      namespace: ''
+      version_added: 1.30.0
     purefb_messages:
-      description: List FlashBlade Alert Messages
+      description: List, flag or unflag FlashBlade Alert Messages
       name: purefb_messages
       namespace: ''
       version_added: 1.10.0
@@ -198,6 +233,16 @@ plugins:
       name: purefb_ntp
       namespace: ''
       version_added: 1.0.0
+    purefb_object_role:
+      description: Manage FlashBlade Object Store Roles
+      name: purefb_object_role
+      namespace: ''
+      version_added: 1.30.0
+    purefb_oidc:
+      description: Manage FlashBlade OIDC identity providers
+      name: purefb_oidc
+      namespace: ''
+      version_added: 1.30.0
     purefb_password_policy:
       description: Manage the FlashBlade management password policy
       name: purefb_password_policy
@@ -223,6 +268,21 @@ plugins:
       name: purefb_proxy
       namespace: ''
       version_added: 1.0.0
+    purefb_public_key:
+      description: Manage FlashBlade public keys
+      name: purefb_public_key
+      namespace: ''
+      version_added: 1.30.0
+    purefb_quota_policy:
+      description: Manage FlashBlade user and group quota policies
+      name: purefb_quota_policy
+      namespace: ''
+      version_added: 1.30.0
+    purefb_quota_settings:
+      description: Manage FlashBlade user and group quota notification settings
+      name: purefb_quota_settings
+      namespace: ''
+      version_added: 1.30.0
     purefb_ra:
       description: Enable or Disable Everpure FlashBlade Remote Assist
       name: purefb_ra
@@ -233,6 +293,11 @@ plugins:
       name: purefb_realm
       namespace: ''
       version_added: 1.25.0
+    purefb_realm_connection:
+      description: Manage realm connections between Everpure FlashBlades
+      name: purefb_realm_connection
+      namespace: ''
+      version_added: 1.30.0
     purefb_remote_cred:
       description: Create, modify and delete FlashBlade object store remote credentials
       name: purefb_remote_cred
@@ -273,6 +338,11 @@ plugins:
       name: purefb_server
       namespace: ''
       version_added: 1.20.0
+    purefb_sessions:
+      description: List FlashBlade management sessions
+      name: purefb_sessions
+      namespace: ''
+      version_added: 1.30.0
     purefb_smtp:
       description: Configure SMTP for Everpure FlashBlade
       name: purefb_smtp
@@ -293,21 +363,62 @@ plugins:
       name: purefb_snmp_mgr
       namespace: ''
       version_added: 1.0.0
+    purefb_software:
+      description: Manage Purity//FB software packages and upgrade checks
+      name: purefb_software
+      namespace: ''
+      version_added: 1.30.0
+    purefb_software_patch:
+      description: Install Purity//FB software patches
+      name: purefb_software_patch
+      namespace: ''
+      version_added: 1.30.0
+    purefb_ssh_ca_policy:
+      description: Manage FlashBlade SSH Certificate Authority policies and their
+        members
+      name: purefb_ssh_ca_policy
+      namespace: ''
+      version_added: 1.30.0
     purefb_subnet:
       description: Manage network subnets in a Everpure FlashBlade
       name: purefb_subnet
       namespace: ''
       version_added: 1.0.0
+    purefb_support_diagnostics:
+      description: Run FlashBlade self-diagnostics and report the results
+      name: purefb_support_diagnostics
+      namespace: ''
+      version_added: 1.30.0
     purefb_syslog:
       description: Configure Everpure FlashBlade syslog settings
       name: purefb_syslog
       namespace: ''
       version_added: 1.4.0
+    purefb_syslog_settings:
+      description: Manage FlashBlade syslog server settings
+      name: purefb_syslog_settings
+      namespace: ''
+      version_added: 1.30.0
     purefb_target:
       description: Manage remote S3-capable targets for a FlashBlade
       name: purefb_target
       namespace: ''
       version_added: 1.0.0
+    purefb_telemetry_policy:
+      description: Manage FlashBlade telemetry metrics policies
+      name: purefb_telemetry_policy
+      namespace: ''
+      version_added: 1.30.0
+    purefb_telemetry_target:
+      description: Manage FlashBlade telemetry metrics targets
+      name: purefb_telemetry_target
+      namespace: ''
+      version_added: 1.30.0
+    purefb_tgroup:
+      description: Manage Fusion topology groups on Everpure FlashBlades
+      name: purefb_tgroup
+      namespace: ''
+      version_added: 1.30.0
     purefb_timeout:
       description: Configure Everpure FlashBlade GUI idle timeout
       name: purefb_timeout
@@ -348,4 +459,4 @@ plugins:
   strategy: {}
   test: {}
   vars: {}
-version: 1.29.0
+version: 1.30.0

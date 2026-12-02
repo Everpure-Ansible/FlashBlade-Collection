@@ -1,9 +1,0 @@
-minor_changes:
-  - purefb_network - add ``rdma_enabled`` to control RDMA on data interfaces (REST 2.28).
-  - purefb_network - add ``egress-only`` (REST 2.19) and ``sts`` (REST 2.17) to the ``services``
-    choices.
-  - 'purefb_network - detach an interface from its server with ``attached_server: ""``.'
-  - purefb_info - the ``network`` subset reports ``rdma_enabled``.
-bugfixes:
-  - purefb_network - ``services`` is applied to an existing interface when the task sets it, and an
-    omitted value leaves the service unchanged.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_snmp_agent - a read of the SNMP agent that the array refuses fails with the message of
-    the array instead of a fixed text.

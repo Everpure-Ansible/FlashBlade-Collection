@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_proxy - a read of the support settings that the array refuses fails with the message of
-    the array instead of a traceback.
-  - purefb_proxy - ``state=present`` without ``host`` and ``port`` is refused before the array is
-    contacted instead of ending in a traceback.

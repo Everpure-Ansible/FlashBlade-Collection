@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_userpolicy - ``state=absent`` now reports no change, with a message, instead of failing
-    when the user or its account does not exist.

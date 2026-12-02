@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_bladename - add ``context`` to rename a fleet member through another array in the fleet
-    (REST 2.30).

@@ -1,2 +1,0 @@
-minor_changes:
-  - purefb_messages - add ``flag`` and ``unflag`` to flag or dismiss alerts by name or ID.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_network - an array-level ``data`` or ``sts`` interface without a server is attached to
-    ``_array_server`` when ``services`` or an empty ``attached_server`` is given.

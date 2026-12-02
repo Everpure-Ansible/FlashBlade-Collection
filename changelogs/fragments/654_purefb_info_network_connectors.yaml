@@ -1,6 +1,0 @@
-minor_changes:
-  - purefb_info - the ``network`` subset adds ``network_connectors``,
-    ``network_connector_performance``, ``network_connector_settings`` and ``lldp_neighbors`` (REST
-    2.17, LLDP 2.20).
-  - purefb_info - add the opt-in ``connections`` subset (not part of ``all``) with the current TCP
-    connections of the array (REST 2.18).

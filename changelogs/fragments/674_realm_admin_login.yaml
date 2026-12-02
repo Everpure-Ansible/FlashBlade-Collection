@@ -1,3 +1,0 @@
-bugfixes:
-  - all modules - an administrator limited to a realm, who may not read the hardware list, can now
-    log in, and a refused login fails with a clear message.

@@ -1,4 +1,0 @@
----
-minor_changes:
-  - purefb_fs - add ``quiesce`` and ``abort_quiesce`` for the planned failover of a replicated
-    filesystem (REST 2.28).

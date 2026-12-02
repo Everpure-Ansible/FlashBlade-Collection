@@ -1,4 +1,0 @@
-minor_changes:
-  - purefb_realm - add ``default_object_server`` to set or clear the default object store server of
-    a realm (REST 2.20).
-  - purefb_info - report ``default_object_server`` for each realm in the ``realms`` subset.

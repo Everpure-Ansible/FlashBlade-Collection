@@ -1,8 +1,0 @@
-bugfixes:
-  - purefb_local_ds - a ``name`` with a comma, which the array reads as a list of names, is refused
-    before any request.
-  - purefb_local_ds - the warning for a domain change on an attached local directory service no
-    longer says that the change needs a detach.
-minor_changes:
-  - purefb_local_ds - documentation states the ``realm::name`` form and the array's rule for
-    ``domain``.

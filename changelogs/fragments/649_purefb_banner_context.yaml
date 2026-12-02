@@ -1,2 +1,0 @@
-minor_changes:
-  - purefb_banner - add ``context`` to manage the login banner of another fleet member (REST 2.30).

@@ -1,9 +1,0 @@
-bugfixes:
-  - purefb_mgmt_role - a read of a role, an admin or a role mapping that the array refuses fails the
-    task instead of being taken for a missing object.
-  - purefb_mgmt_role - a role that a policy rule still grants is no longer deleted when it is named
-    in another letter case or the policy rules cannot be listed.
-  - purefb_mgmt_role - a role name with a comma or ``*`` and a comma-separated list in ``admin`` or
-    ``ds_role`` are refused.
-  - purefb_mgmt_role - ``object=ds_attach`` with ``context`` fails with a message instead of an
-    exception, as role mappings have no fleet context.

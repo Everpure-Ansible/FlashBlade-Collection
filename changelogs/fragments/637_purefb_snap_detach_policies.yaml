@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_snap - add ``detach_policies`` and ``detach_all_policies`` to turn a policy snapshot into
-    a manual snapshot that retention no longer destroys.

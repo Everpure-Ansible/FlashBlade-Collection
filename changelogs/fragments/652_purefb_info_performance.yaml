@@ -1,5 +1,0 @@
-minor_changes:
-  - purefb_info - the ``performance`` subset adds SMB, per-operation NFS, S3 and HTTP, replication,
-    per-file-system and per-bucket figures.
-  - purefb_info - add the opt-in ``clients`` subset (not part of ``all``) with per-client NFS and S3
-    performance.

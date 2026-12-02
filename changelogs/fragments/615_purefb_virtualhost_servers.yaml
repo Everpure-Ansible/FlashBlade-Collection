@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_virtualhost - add ``hostname``, ``servers`` (the exact set of attached object store
-    servers) and ``rename`` (REST 2.20).

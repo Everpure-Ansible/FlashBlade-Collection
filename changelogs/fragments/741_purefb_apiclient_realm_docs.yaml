@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_apiclient - documentation says that API clients are array-level objects that take no
-    realm-qualified ``name``.

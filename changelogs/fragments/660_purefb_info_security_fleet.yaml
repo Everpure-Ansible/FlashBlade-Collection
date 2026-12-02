@@ -1,7 +1,0 @@
-minor_changes:
-  - purefb_info - add ``admin_cache``, ``certificate_uses``, ``rapid_data_locking``,
-    ``management_access_policies``, ``management_access_roles`` and
-    ``management_authentication_policies``.
-  - purefb_info - the ``fleet`` subset adds ``presets``, ``workloads``, ``tgroups`` and
-    ``storage_class_members`` and more detail for each fleet member.
-  - purefb_info - add ``realm_connections`` and ``remote_realms`` to the realms subset.

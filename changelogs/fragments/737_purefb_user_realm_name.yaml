@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_user - a realm-qualified ``name`` is refused before the array is contacted, as user
-    accounts are array-level objects.

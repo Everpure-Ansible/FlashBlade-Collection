@@ -1,9 +1,0 @@
-bugfixes:
-  - purefb_certgrp - a certificate from another scope than the group is refused before any request,
-    in check mode too.
-  - purefb_certgrp - certificate names are compared without regard to case or surrounding white
-    space, so such a member is no longer a change on every run.
-  - purefb_certgrp - a read of the certificate group that the array refuses fails the task instead
-    of being taken for a group that does not exist.
-  - purefb_certgrp - check mode fails for a new group named into a realm that does not exist, has
-    been destroyed or is not open to the caller, as the real run does.

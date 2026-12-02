@@ -1,9 +1,0 @@
-bugfixes:
-  - purefb_s3acc - quotas and hard limits are checked before an account is created, and a new
-    account whose quotas the array still refuses is deleted again.
-  - purefb_s3acc - check mode fails like the real run for a missing realm, a refused quota or hard
-    limit and the delete of an account that still has users or buckets.
-  - purefb_s3acc - a read of the account, its users or its buckets that the array refuses fails the
-    task instead of being taken for a missing account.
-  - purefb_s3acc - blanks around ``name`` are dropped, and an empty name or a comma-separated list
-    of names is refused.

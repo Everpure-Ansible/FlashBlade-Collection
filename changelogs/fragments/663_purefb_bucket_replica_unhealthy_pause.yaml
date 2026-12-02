@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_bucket_replica - an unhealthy replica link accepts a pause and a rerun of its settings;
-    only a resume or a credential change waits for a healthy link.
-  - purefb_bucket_replica - the failure of an update to an unhealthy link carries the link's status
-    details.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_mgmt_auth_policy - members are compared without regard to letter case, so a member is no
-    longer attached again on every run and a duplicate is refused.

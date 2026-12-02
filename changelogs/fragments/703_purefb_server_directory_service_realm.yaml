@@ -1,9 +1,0 @@
-bugfixes:
-  - purefb_server - ``directory_service`` is read-only on an existing server; a difference now fails
-    the task instead of reporting a change on every run.
-  - purefb_server - a DNS configuration or local directory service named in another case than the
-    array stores is no longer sent again on every run.
-  - purefb_server - a read of the server that the array refuses fails the task instead of being
-    taken for a missing server.
-  - purefb_server - when the array refuses a DNS configuration or local directory service for a
-    server in a realm, the message says what such a server can use.

@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_mgmt_auth_policy - documentation says that management authentication policies and their
-    members are array-level objects.

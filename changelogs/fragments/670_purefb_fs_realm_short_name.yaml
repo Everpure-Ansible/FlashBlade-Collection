@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_fs - with ``realm`` set a short ``name`` is resolved inside the realm for every state,
-    and a ``name`` qualified with another realm is refused.

@@ -1,9 +1,0 @@
-minor_changes:
-  - purefb_info - ``arrays`` entries report ``connection_paths``, the network paths of each array
-    connection.
-  - purefb_info - ``policies`` and ``snapshot_policies`` entries report ``members`` with ``name``
-    and ``resource_type`` (REST 2.2).
-  - purefb_info - ``tls_policies`` entries report ``array_wide``, true when the policy applies to
-    the array as a whole rather than to individual network interfaces.
-  - purefb_info - the ``minimum`` subset reports ``network_access_policy``; the misspelt
-    ``network_access_protocol`` key stays until 2.0.0.

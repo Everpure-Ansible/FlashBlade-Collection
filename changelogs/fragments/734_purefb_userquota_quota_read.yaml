@@ -1,6 +1,0 @@
-bugfixes:
-  - purefb_userquota - a quota read that the array refuses fails the task instead of being taken for
-    a user without a quota.
-minor_changes:
-  - purefb_userquota - documentation describes the ``realm::name`` form of ``name`` for a file
-    system in a realm, with an example.

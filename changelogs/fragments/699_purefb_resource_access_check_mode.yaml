@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_resource_access - check mode reads the realm and the resource of a new share and fails,
-    as the real run does, when the array does not hold one of them.

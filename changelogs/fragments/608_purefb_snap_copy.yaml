@@ -1,7 +1,0 @@
-minor_changes:
-  - purefb_snap - add ``state=copy`` with ``target_fs`` to create a writable filesystem from a
-    snapshot (REST 2.25); an existing filesystem is never overwritten.
-  - purefb_info - the ``filesystems`` subset reports the ``display_name`` and ``resource_type`` of a
-    filesystem copy's source.
-bugfixes:
-  - purefb_info - ``source.location`` in the ``filesystems`` subset is no longer always null.

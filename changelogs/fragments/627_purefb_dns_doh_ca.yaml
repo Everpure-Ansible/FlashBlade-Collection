@@ -1,5 +1,0 @@
-minor_changes:
-  - purefb_dns - add ``ca_certificate`` and ``ca_certificate_group`` to validate DNS over HTTPS
-    nameservers (REST 2.25).
-  - purefb_info - the ``config`` subset reports ``ca_certificate`` and ``ca_certificate_group`` for
-    each DNS configuration.

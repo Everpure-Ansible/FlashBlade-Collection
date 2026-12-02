@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_eula - a read of the EULA or a signature that the array refuses fails with the message of
-    the array instead of a traceback.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_kmip - a read the array refuses fails the task instead of being taken for a KMIP object
-    that does not exist.

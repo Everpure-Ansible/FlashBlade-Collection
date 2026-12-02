@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_ad - a ``name`` or ``server`` with a comma, which the array reads as a list of names, is
-    refused in every state before the array is contacted.

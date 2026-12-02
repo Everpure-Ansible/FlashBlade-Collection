@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_pingtrace - documentation of ``source`` names what the array accepts, and the trace
-    example uses options that exist.

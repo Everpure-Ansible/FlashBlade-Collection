@@ -1,7 +1,0 @@
-minor_changes:
-  - purefb_server - add ``create_local_directory_service`` to create a local directory service
-    together with the server (REST 2.24).
-  - purefb_info - the ``servers`` subset reports ``local_directory_service`` for each server.
-bugfixes:
-  - purefb_local_ds - the examples use ``local_directory_service`` to attach to a server and a
-    ``domain`` the array accepts.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_lag - ``state=present`` with an empty ``ports`` list, no value or an empty entry is
-    refused before the array is contacted.

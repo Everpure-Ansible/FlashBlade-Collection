@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_resource_access - a realm name or the name of a shareable resource with a comma is
-    refused before the array is contacted.

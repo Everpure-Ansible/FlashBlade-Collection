@@ -1,6 +1,0 @@
-bugfixes:
-  - purefb_fleet - a refused or failed read of the fleets, the fleet members or the remote array and
-    a failed login to the array at ``member_url`` are reported with the message of the array instead
-    of a traceback.
-  - purefb_fleet - adding a member with ``member_url`` no longer creates a fleet key when the array
-    is already a member of the fleet.

@@ -85,7 +85,7 @@ options:
       export outside of any realm uses a policy that is not in a realm.
     - With I(state=present) the module fails, in check mode as well, when
       the policy is named with a realm, C(realm::policy), that is not the
-      realm of I(account).
+      realm of the export.
     - Whether a policy named without a realm can be used by the export is
       decided by the array when the export is written. Check mode does not
       predict that refusal.
@@ -179,6 +179,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 
 MIN_REQUIRED_API_VERSION = "2.20"
+# the policy of the default export of a new account; it is not in a realm
+BUILT_IN_POLICY = "_s3_export_allow_everything"
 # option: (what the array calls the object, the SDK method that reads it)
 REFERENCE_READS = {
     "account": ("object store account", "get_object_store_accounts"),
@@ -288,39 +290,36 @@ def _check_scope(module):
 
 
 def _check_policy_scope(module):
-    """Fail on a policy that is named with another realm than the account.
+    """Fail on a policy that is named in another realm than the export.
 
-    The array refuses a policy from another scope than the account of the
-    export. Only the name of a realm-qualified policy tells its scope: a
-    policy named without a realm is left to the array, as the built-in
-    policy is not in a realm and serves the exports of every realm.
-
-    Such a task is refused before the array is contacted, in check mode as
-    well, instead of reporting a change the array refuses.
+    A policy named realm::policy is a policy of that realm, and the array
+    lets it serve only the exports of that realm. Where the realm is not
+    the realm of the account, which is the realm of the export, the task is
+    refused from the names alone: before the array is contacted, in check
+    mode as well, instead of reporting a change the array refuses. A policy
+    named without a realm is left to the array, because the built-in policy
+    is named that way and serves the exports of every realm.
     """
     policy = module.params["policy"]
     policy_realm = _realm_of(policy)
-    if not policy_realm:
+    realm = _realm_of(module.params["account"])
+    if not policy_realm or _same_name(policy_realm, realm):
         return
-    account = module.params["account"]
-    account_realm = _realm_of(account)
-    if _same_name(policy_realm, account_realm):
-        return
-    msg = (
-        "S3 export policy {0} is in realm {1} and object store account {2} "
-        "is {3}. A policy that is named with a realm must be in the realm of "
-        "the account of the export."
-    ).format(
-        policy,
-        policy_realm,
-        account,
-        "in realm {0}".format(account_realm) if account_realm else "not in a realm",
-    )
-    if account_realm:
-        msg += " A policy of realm {0} is named {0}::<policy>.".format(account_realm)
+    if realm:
+        usable = (
+            "The export is in realm {0}: use a policy of that realm, named "
+            "{0}::<policy>, or the built-in policy {1}."
+        ).format(realm, BUILT_IN_POLICY)
     else:
-        msg += " Use a policy that is not in a realm."
-    module.fail_json(msg=msg)
+        usable = (
+            "The export is not in a realm: use a policy that is not in a "
+            "realm either."
+        )
+    module.fail_json(
+        msg="policy {0} is a policy of realm {1}. {2}".format(
+            policy, policy_realm, usable
+        )
+    )
 
 
 def _check_references(module, blade, action, options):

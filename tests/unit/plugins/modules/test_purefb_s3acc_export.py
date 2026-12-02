@@ -2252,21 +2252,20 @@ class TestPurefbS3accExportScopes:
             policy="tenant2::acme-export",
         )
 
-        assert msg.startswith(
-            "S3 export policy tenant2::acme-export is in realm tenant2 and "
-            "object store account tenant1::acme is in realm tenant1."
+        assert msg == (
+            "policy tenant2::acme-export is a policy of realm tenant2. "
+            "The export is in realm tenant1: use a policy of that realm, named "
+            "tenant1::<policy>, or the built-in policy _s3_export_allow_everything."
         )
-        assert "tenant1::<policy>" in msg
 
     def test_present_realm_policy_for_an_array_level_account_is_refused(self):
         """An export outside of any realm does not use a realm policy"""
         msg = _refusal(account="acme", server="fb-01", policy="tenant1::acme-export")
 
-        assert msg.startswith(
-            "S3 export policy tenant1::acme-export is in realm tenant1 and "
-            "object store account acme is not in a realm."
+        assert msg == (
+            "policy tenant1::acme-export is a policy of realm tenant1. "
+            "The export is not in a realm: use a policy that is not in a realm either."
         )
-        assert msg.endswith("Use a policy that is not in a realm.")
 
     def test_present_realm_policy_on_the_default_server_is_refused(self):
         """The default export of an account is not re-pointed at a realm
@@ -2275,7 +2274,21 @@ class TestPurefbS3accExportScopes:
             account="acme", server="_array_server", policy="tenant1::acme-export"
         )
 
-        assert "object store account acme is not in a realm" in msg
+        assert msg.endswith(
+            "The export is not in a realm: use a policy that is not in a realm either."
+        )
+
+    def test_refusal_names_the_realm_of_the_export_as_the_task_gives_it(self):
+        """The realm of the export is the realm of the account, in the
+        spelling of the task"""
+        msg = _refusal(
+            account="Tenant1::acme",
+            server="tenant1::fb-01",
+            policy="tenant2::acme-export",
+        )
+
+        assert "The export is in realm Tenant1: " in msg
+        assert "named Tenant1::<policy>" in msg
 
     def test_policy_of_another_realm_gets_one_message_in_both_modes(self):
         """Check mode does not report a change the array refuses"""
@@ -2294,7 +2307,7 @@ class TestPurefbS3accExportScopes:
             }
 
             assert len(messages) == 1
-            assert messages.pop().startswith("S3 export policy ")
+            assert " is a policy of realm " in messages.pop()
 
     def test_repoint_at_the_policy_of_another_realm_is_refused(self):
         """An existing export is not re-pointed either: nothing is read or
@@ -2313,7 +2326,7 @@ class TestPurefbS3accExportScopes:
             get_system = _run(module, blade)
 
             module.fail_json.assert_called_once()
-            assert "tenant2::acme-export is in realm tenant2" in (
+            assert "tenant2::acme-export is a policy of realm tenant2" in (
                 module.fail_json.call_args[1]["msg"]
             )
             get_system.assert_not_called()
@@ -2325,7 +2338,9 @@ class TestPurefbS3accExportScopes:
         """Blanks around the policy name are not part of it"""
         msg = _refusal(policy=" tenant1::acme-export ")
 
-        assert msg.startswith("S3 export policy tenant1::acme-export is in realm")
+        assert msg.startswith(
+            "policy tenant1::acme-export is a policy of realm tenant1."
+        )
 
     def test_account_and_server_are_judged_before_the_policy(self):
         """A task that mixes the scopes of account and server is told so"""
@@ -2339,7 +2354,9 @@ class TestPurefbS3accExportScopes:
         """A list of policies is refused as a list, whatever its realms"""
         msg = _refusal(policy="tenant1::acme-export,tenant2::acme-export")
 
-        assert msg.startswith("policy tenant1::acme-export,tenant2::acme-export is")
+        assert msg.startswith(
+            "policy tenant1::acme-export,tenant2::acme-export is not valid: a comma"
+        )
 
     def test_policy_of_the_realm_in_another_letter_case_is_sent(self):
         """The array matches the realm of a name without regard to case"""

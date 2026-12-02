@@ -1501,6 +1501,264 @@ class TestServerAndRealmAccounts:
         blade.post_active_directory.assert_not_called()
 
 
+COMMA_MESSAGE = (
+    "{0} '{1}' holds a comma, which the array reads as a separator of names. "
+    "Give the name of one {2}."
+)
+
+
+@patch(MODULE_PATH + ".get_rest_api_version")
+@patch(MODULE_PATH + ".get_system")
+@patch(MODULE_PATH + ".AnsibleModule")
+@patch(MODULE_PATH + ".HAS_PYPURECLIENT", True)
+class TestSingleName:
+    """A task addresses one account: a comma in name or server is refused."""
+
+    def _setup(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        params,
+        accounts=(),
+        servers=("_array_server", "srv1", "srv2", "realm1::srv1"),
+        api_version="2.30",
+        check_mode=False,
+    ):
+        module = _module(**params)
+        module.check_mode = check_mode
+        mock_ansible_module.return_value = module
+        blade = _array(accounts=accounts, servers=servers)
+        mock_get_system.return_value = blade
+        mock_version.return_value = api_version
+        return module, blade
+
+    def _run(self):
+        try:
+            main()
+        except SystemExit:
+            pass
+
+    def _assert_nothing_sent(self, mock_get_system, blade):
+        mock_get_system.assert_not_called()
+        for call in (
+            "get_active_directory",
+            "get_servers",
+            "get_certificates",
+            "get_certificate_groups",
+            "post_active_directory",
+            "patch_active_directory",
+            "delete_active_directory",
+            "get_active_directory_test",
+            "patch_active_directory_test",
+            "post_keytabs",
+        ):
+            getattr(blade, call).assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct1,acct2", None),
+            ("acct1, acct2", None),
+            ("acct1,", None),
+            (",acct1", None),
+            (",", None),
+            ("srv1::acct1,acct2", None),
+            ("srv1::acct1,srv2::acct2", None),
+            ("realm1::srv1::acct1,realm1::srv1::acct2", None),
+            ("acct1,acct2", "srv1"),
+            ("acct1,acct2", "realm1::srv1"),
+            ("acct1,acct2", "_array_server"),
+            ("realm1::srv1::acct1,acct2", "realm1::srv1"),
+        ],
+    )
+    def test_comma_in_name_fails_before_the_array_is_contacted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        check_mode,
+        state,
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server, state=state),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("name", name, "Active Directory account")
+        )
+        module.exit_json.assert_not_called()
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct", "srv1,srv2"),
+            ("acct", "srv1,"),
+            ("acct", "realm1::srv1,realm1::srv2"),
+            ("acct", "_array_server,srv1"),
+        ],
+    )
+    def test_comma_in_server_fails_before_the_array_is_contacted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        check_mode,
+        state,
+    ):
+        """The server becomes part of the account name."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server, state=state),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("server", server, "server")
+        )
+        module.exit_json.assert_not_called()
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    def test_comma_in_name_is_reported_before_one_in_server(
+        self, mock_ansible_module, mock_get_system, mock_version
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="srv1,srv2::acct", server="srv1,srv2"),
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format(
+                "name", "srv1,srv2::acct", "Active Directory account"
+            )
+        )
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize(
+        "name, server",
+        [("acct1,acct2", None), ("acct1,acct2", "srv1"), ("acct", "srv1,srv2")],
+    )
+    def test_comma_is_refused_before_rest_2_16(
+        self, mock_ansible_module, mock_get_system, mock_version, name, server
+    ):
+        """The refusal reads the options only, whatever the array supports."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server),
+            api_version="2.15",
+        )
+        self._run()
+        module.fail_json.assert_called_once()
+        assert "holds a comma" in module.fail_json.call_args[1]["msg"]
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @patch(MODULE_PATH + ".HAS_AD_TEST_PATCH", False)
+    def test_comma_is_reported_before_the_sdk_check_of_the_ca_options(
+        self, mock_ansible_module, mock_get_system, mock_version
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="acct1,acct2", ca_certificate="ca1"),
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("name", "acct1,acct2", "Active Directory account")
+        )
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server, full_name",
+        [
+            ("acct", None, "acct"),
+            ("acct", "srv1", "srv1::acct"),
+            ("srv1::acct", None, "srv1::acct"),
+            ("realm1::srv1::acct", None, "realm1::srv1::acct"),
+            ("acct", "realm1::srv1", "realm1::srv1::acct"),
+        ],
+    )
+    @patch(MODULE_PATH + ".ActiveDirectoryPost")
+    def test_commas_in_other_options_do_not_stop_a_join(
+        self,
+        mock_post,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        full_name,
+        check_mode,
+    ):
+        """Only name and server are names in a request; join_ou is a DN."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(
+                name=name,
+                server=server,
+                join_ou="OU=Arrays,OU=Storage",
+                service_principals=["nfs/vip1.acme.com", "HOST/vip2.acme.com"],
+            ),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[full_name])
+        assert mock_post.call_args[1]["join_ou"] == "OU=Arrays,OU=Storage"
+        if check_mode:
+            blade.post_active_directory.assert_not_called()
+        else:
+            assert blade.post_active_directory.call_args[1]["names"] == [full_name]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("state", ["absent", "test", "rotate"])
+    @pytest.mark.parametrize("name", ["acct", "srv1::acct", "realm1::srv1::acct"])
+    def test_one_name_still_reaches_the_account(
+        self, mock_ansible_module, mock_get_system, mock_version, name, state
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _params(name=name, state=state),
+            accounts=[name],
+        )
+        blade.get_active_directory_test.return_value = _response(items=[_component()])
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[name])
+        if state == "absent":
+            blade.delete_active_directory.assert_called_once_with(
+                names=[name], local_only=False
+            )
+        elif state == "test":
+            blade.get_active_directory_test.assert_called_once_with(names=[name])
+        else:
+            blade.post_keytabs.assert_called_once()
+
+
 class TestOptionalImport:
     """An SDK without ActiveDirectoryTestPatch must still load the module."""
 

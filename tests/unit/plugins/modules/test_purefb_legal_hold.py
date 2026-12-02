@@ -1401,7 +1401,7 @@ class TestPurefbLegalHoldRealmMain:
 
     def test_name_length_counts_the_leaf_only(self):
         names = [
-            "rzaudit::" + "h" * 56,  # 65 characters in all
+            "realm01::" + "h" * 56,  # 65 characters in all
             "realm1::" + LONG_LEAF,  # 71 characters in all
             "r" * 63 + "::" + LONG_LEAF,  # 128 characters in all
         ]

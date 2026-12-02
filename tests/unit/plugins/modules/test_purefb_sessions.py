@@ -359,7 +359,7 @@ class TestListSessions:
                     method="API token",
                     event="user session",
                     event_count=1,
-                    location="10.21.22.11",
+                    location="192.0.2.11",
                     start_time=DAY_START_MS,
                     end_time=DAY_START_MS + 1000,
                     identifying_details=None,
@@ -374,7 +374,7 @@ class TestListSessions:
                 "method": "API token",
                 "event": "user session",
                 "event_count": 1,
-                "location": "10.21.22.11",
+                "location": "192.0.2.11",
                 "start_time": "2024-01-01 00:00:00",
                 "end_time": "2024-01-01 00:00:01",
                 "identifying_details": None,
@@ -393,7 +393,7 @@ class TestListSessions:
                     user_interface="REST",
                     event="login",
                     event_count=1,
-                    location="10.21.200.169",
+                    location="192.0.2.169",
                     start_time=0,
                 ),
                 _session(
@@ -403,7 +403,7 @@ class TestListSessions:
                     method="",
                     event="user session",
                     event_count=1,
-                    location="10.21.93.235",
+                    location="192.0.2.235",
                     start_time=0,
                     end_time=DAY_END_MS,
                 ),
@@ -603,7 +603,7 @@ class TestMain:
                         user_interface="REST",
                         event="user session",
                         event_count=1,
-                        location="10.21.22.11",
+                        location="192.0.2.11",
                         start_time=0,
                         end_time=DAY_START_MS,
                     )
@@ -626,7 +626,7 @@ class TestMain:
                 method="API token",
                 event="login",
                 event_count=1,
-                location="10.21.22.11",
+                location="192.0.2.11",
                 start_time=DAY_START_MS,
             )
         ]

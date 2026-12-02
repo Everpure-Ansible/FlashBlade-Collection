@@ -113,10 +113,10 @@ class _Version:
         return self.parts <= other.parts
 
 
-RSA_KEY = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7fbqa0" + "A" * 40 + "= qa@lab"
+RSA_KEY = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7abcd0" + "A" * 40 + "= user@host"
 RSA_KEY_NO_COMMENT = " ".join(RSA_KEY.split()[:2])
-OTHER_RSA_KEY = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDothr" + "B" * 40 + "= qa@lab"
-ED25519_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG" + "C" * 40 + " qa@lab"
+OTHER_RSA_KEY = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDothr" + "B" * 40 + "= user@host"
+ED25519_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG" + "C" * 40 + " user@host"
 PEM_KEY = (
     "-----BEGIN PUBLIC KEY-----\n"
     "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWy\n"

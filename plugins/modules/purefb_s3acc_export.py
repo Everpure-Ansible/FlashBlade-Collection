@@ -69,7 +69,7 @@ options:
     - Name of the server the account will be exported on.
     - For an account in a realm use a server of the same realm,
       C(realm::server).
-    - With I(state=present) the module fails, in check mode as well, when
+    - The module fails for every I(state), in check mode as well, when
       I(account) and I(server) are not in the same realm or not both outside
       of any realm. The array never creates such an export.
     type: str
@@ -83,9 +83,12 @@ options:
     - An export in a realm uses a policy of the same realm,
       C(realm::policy), or the built-in C(_s3_export_allow_everything). An
       export outside of any realm uses a policy that is not in a realm.
-    - Whether an existing policy can be used by the export is decided by
-      the array when the export is written. Check mode does not predict
-      that refusal.
+    - With I(state=present) the module fails, in check mode as well, when
+      the policy is named with a realm, C(realm::policy), that is not the
+      realm of the export.
+    - Whether a policy named without a realm can be used by the export is
+      decided by the array when the export is written. Check mode does not
+      predict that refusal.
     type: str
   enabled:
     description:
@@ -176,6 +179,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 
 MIN_REQUIRED_API_VERSION = "2.20"
+# the policy of the default export of a new account; it is not in a realm
+BUILT_IN_POLICY = "_s3_export_allow_everything"
 # option: (what the array calls the object, the SDK method that reads it)
 REFERENCE_READS = {
     "account": ("object store account", "get_object_store_accounts"),
@@ -230,13 +235,9 @@ def _check_names(module):
     when the names in it, or a name that fits it, exist, although the array
     does not export more than one object at a time.
 
-    An export is in the realm of its account and of its server. The array
-    creates one only where both are in the same realm or both outside of any
-    realm, so a task that mixes the scopes asks for an export that cannot
-    exist.
-
-    Such a task is refused before the export is looked up, in check mode as
-    well, instead of reporting a change the array refuses.
+    A task with state=present that holds such a name is refused before the
+    array is contacted, in check mode as well, instead of reporting a change
+    the array refuses.
     """
     for option in ("account", "server", "policy"):
         value = module.params[option]
@@ -252,6 +253,20 @@ def _check_names(module):
                         option, value, meaning, REFERENCE_READS[option][0]
                     )
                 )
+
+
+def _check_scope(module):
+    """Fail on an account and a server that are not in the same scope.
+
+    An export is in the realm of its account and of its server. The array
+    creates one only where both are in the same realm or both outside of any
+    realm, so a task that mixes the scopes names an export that cannot
+    exist.
+
+    Such a task is refused for every state before the array is contacted, in
+    check mode as well, instead of reporting a create the array refuses, or
+    no change while the export that was meant stays as it is.
+    """
     account = module.params["account"]
     server = module.params["server"]
     account_realm = _realm_of(account)
@@ -272,6 +287,39 @@ def _check_names(module):
     elif server_realm and not account_realm:
         msg += " An account of realm {0} is named {0}::<account>.".format(server_realm)
     module.fail_json(msg=msg)
+
+
+def _check_policy_scope(module):
+    """Fail on a policy that is named in another realm than the export.
+
+    A policy named realm::policy is a policy of that realm, and the array
+    lets it serve only the exports of that realm. Where the realm is not
+    the realm of the account, which is the realm of the export, the task is
+    refused from the names alone: before the array is contacted, in check
+    mode as well, instead of reporting a change the array refuses. A policy
+    named without a realm is left to the array, because the built-in policy
+    is named that way and serves the exports of every realm.
+    """
+    policy = module.params["policy"]
+    policy_realm = _realm_of(policy)
+    realm = _realm_of(module.params["account"])
+    if not policy_realm or _same_name(policy_realm, realm):
+        return
+    if realm:
+        usable = (
+            "The export is in realm {0}: use a policy of that realm, named "
+            "{0}::<policy>, or the built-in policy {1}."
+        ).format(realm, BUILT_IN_POLICY)
+    else:
+        usable = (
+            "The export is not in a realm: use a policy that is not in a "
+            "realm either."
+        )
+    module.fail_json(
+        msg="policy {0} is a policy of realm {1}. {2}".format(
+            policy, policy_realm, usable
+        )
+    )
 
 
 def _check_references(module, blade, action, options):
@@ -451,6 +499,16 @@ def main():
             exception=PYPURECLIENT_IMPORT_ERROR,
         )
 
+    # Decided from the names alone, before the array is contacted, so that
+    # check mode and a real run give the same answer.
+    present = module.params["state"] == "present"
+    _strip_names(module)
+    if present:
+        _check_names(module)
+    _check_scope(module)
+    if present:
+        _check_policy_scope(module)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
@@ -458,10 +516,6 @@ def main():
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
         )
-
-    _strip_names(module)
-    if module.params["state"] == "present":
-        _check_names(module)
 
     if not module.params["context"]:
         # Only default the context to the local array name when this array is a

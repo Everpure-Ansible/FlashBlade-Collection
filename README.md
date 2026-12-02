@@ -24,7 +24,9 @@ The Everpure FlashBlade collection consists of the latest versions of the FlashB
 
 ## Installation
 
-Before using this collection, you need to install it with the Ansible Galaxy command-line tool:
+As Red Hat Ansible Certified Content, this collection is available from
+[Red Hat Ansible Automation Hub](https://console.redhat.com/ansible/automation-hub/repo/published/everpure/flashblade).
+Once your Automation Hub credentials are configured in `ansible.cfg`, install it with:
 
 ```
 ansible-galaxy collection install everpure.flashblade
@@ -37,7 +39,7 @@ collections:
   - name: everpure.flashblade
 ```
 
-Note that if you install the collection from Ansible Galaxy, it will not be upgraded automatically when you upgrade the Ansible package. 
+Note that the collection is not upgraded automatically when you upgrade the Ansible Automation Platform.
 
 To upgrade the collection to the latest available version, run the following command:
 
@@ -51,7 +53,14 @@ You can also install a specific version of the collection, for example, if you n
 ansible-galaxy collection install everpure.flashblade:==1.0.0
 ```
 
-See [using Ansible collections](https://docs.ansible.com/ansible/devel/user_guide/collections_using.html) for more details.
+For configuring Automation Hub as a collection source, see
+[Configuring Red Hat automation hub as your primary source](https://docs.redhat.com/en/documentation/red_hat_ansible_automation_platform/2.5/html/getting_started_with_automation_hub/proc-configure-automation-hub-server).
+
+The collection is also published on
+[Ansible Galaxy](https://galaxy.ansible.com/ui/repo/published/everpure/flashblade/)
+for community users. See
+[using Ansible collections](https://docs.ansible.com/ansible/devel/user_guide/collections_using.html)
+for more details.
 
 ## Use Cases
 

@@ -398,14 +398,26 @@ SERVERS = ["_array_server", "srv1", "tenant1::srv1"]
 NFS_POLICIES = ["nfs1", "nfs2", "tenant1::nfs1", "tenant1::nfs2"]
 CLIENT_POLICIES = ["_smb_client_allow_everyone", "tenant1::client1"]
 SHARE_POLICIES = ["_smb_share_allow_everyone", "share1", "tenant1::share1"]
+# What the array answers for a server it does not find: its message, or None
+# for the empty list of Purity//FB 4.5.17.
+SERVER_MISSING = ["Server does not exist.", None]
 
 
-def _blade(exports=None, fs_missing="File system does not exist."):
-    """A blade holding the same leaf names at array level and in realm tenant1."""
+def _blade(
+    exports=None,
+    fs_missing="File system does not exist.",
+    server_missing="Server does not exist.",
+):
+    """A blade holding the same leaf names at array level and in realm tenant1.
+
+    C(server_missing) is what the array answers for a server it does not
+    find: its message, or None for the empty list that Purity//FB 4.5.17
+    returns instead.
+    """
     blade = Mock()
     blade.get_fleets.return_value = _response()
     blade.get_servers.side_effect = _by_name(
-        [_named(name) for name in SERVERS], "Server does not exist.", patterns=False
+        [_named(name) for name in SERVERS], server_missing, patterns=False
     )
     blade.get_file_systems.side_effect = _by_name(
         [_named(name) for name in FILE_SYSTEMS], fs_missing
@@ -941,10 +953,23 @@ class TestReadsAreChecked:
         module, body, login = _run(blade, state="absent")
         assert _changed(module) is False
 
-    def test_missing_server_keeps_its_message(self):
-        blade = _blade()
+    @pytest.mark.parametrize("server_missing", SERVER_MISSING)
+    def test_missing_server_keeps_its_message(self, server_missing):
+        blade = _blade(server_missing=server_missing)
         module, body, login = _run(blade, server="srv9", export_policy="nfs1")
         assert _failed(module) == "Server srv9 does not exist."
+        assert _writes(blade) == []
+
+    def test_missing_server_of_a_realm_keeps_its_message(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade,
+            check_mode=True,
+            filesystem="tenant1::fs1",
+            server="tenant1::srv9",
+            export_policy="tenant1::nfs1",
+        )
+        assert _failed(module) == "Server tenant1::srv9 does not exist."
 
     def test_server_read_refused_is_reported(self):
         """Any failed read used to be reported as a server that does not exist."""
@@ -955,6 +980,78 @@ class TestReadsAreChecked:
         assert _failed(module) == (
             "Failed to read server _array_server. Error: Internal error."
         )
+
+
+class TestServerAnsweredWithAnEmptyList:
+    """Purity//FB 4.5.17 answers a server it does not find with an empty list.
+
+    The read succeeds and names no server. It was taken for a server that
+    exists, so check mode reported a create that the real run cannot make,
+    and state=absent reported no change where an array that answers with
+    an error fails.
+    """
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"export_policy": "nfs1"},
+            {"type": "SMB"},
+            {"state": "absent"},
+            {"rename": "exp2"},
+        ],
+    )
+    def test_server_that_is_not_in_the_answer_is_missing(self, task, check_mode):
+        blade = _blade(server_missing=None)
+        module, body, login = _run(blade, check_mode=check_mode, server="srv9", **task)
+        assert _failed(module) == "Server srv9 does not exist."
+        blade.get_servers.assert_called_once_with(names=["srv9"])
+        blade.get_file_system_exports.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_the_answer_is_read_not_only_its_status(self, check_mode):
+        """The client hands the items over as an iterator, not as a list."""
+        blade = _blade()
+        res = _response()
+        res.items = iter([])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = res
+        module, body, login = _run(
+            blade, check_mode=check_mode, server="srv9", export_policy="nfs1"
+        )
+        assert _failed(module) == "Server srv9 does not exist."
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("server_missing", SERVER_MISSING)
+    @pytest.mark.parametrize("server", ["_array_server", "srv1", "SRV1"])
+    def test_server_that_exists_is_found_as_before(self, server, server_missing):
+        """Both versions answer a server that exists with that server."""
+        blade = _blade(server_missing=server_missing)
+        module, body, login = _run(
+            blade, check_mode=True, server=server, export_policy="nfs1"
+        )
+        assert _changed(module) is True
+        assert _writes(blade) == []
+
+    def test_server_handed_over_as_an_iterator_is_found(self):
+        blade = _blade()
+        res = _response()
+        res.items = iter([_named("srv1")])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = res
+        module, body, login = _run(blade, server="srv1", export_policy="nfs1")
+        assert _changed(module) is True
+        assert _writes(blade) == ["post_file_system_exports"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_export_on_a_server_that_exists_is_removed_as_before(self, check_mode):
+        blade = _blade([_export(server="srv1")], server_missing=None)
+        module, body, login = _run(
+            blade, check_mode=check_mode, server="srv1", state="absent"
+        )
+        assert _changed(module) is True
+        assert _writes(blade) == ([] if check_mode else ["delete_file_system_exports"])
 
 
 class TestFleetContext:

@@ -30,7 +30,8 @@ options:
     description:
     - Create or delete policy or rule.
     - With C(absent), a bucket that does not exist has no policy, so the task
-      reports no change and says so in its message.
+      reports no change and says so in its message. A destroyed bucket
+      still fails the task.
     default: present
     type: str
     choices: [ absent, present ]
@@ -342,20 +343,21 @@ def _check_one_name(module):
     an empty entry, and * as a pattern, and a read answers with every
     bucket that matches. A task manages the policy of one bucket, and no
     bucket name holds either character, so such a name is refused before
-    the array is asked.
+    the array is asked, with the words used for a name the array matches
+    to another bucket.
     """
     name = module.params["name"]
     if "," in name:
-        module.fail_json(
-            msg="Bucket name {0} holds a comma, which the array reads as the "
-            "separator of a list of names. A task manages the policy of one "
-            "bucket.".format(name)
-        )
-    if "*" in name:
-        module.fail_json(
-            msg="Bucket name {0} holds a *, which the array reads as a pattern. "
-            "A task manages the policy of one bucket.".format(name)
-        )
+        reads = "a comma as the separator of a list of names"
+    elif "*" in name:
+        reads = "* as a pattern"
+    else:
+        return
+    module.fail_json(
+        msg="{0} is not the name of one bucket: the array reads {1}. "
+        "A pattern or a list of names is not accepted, a task manages the "
+        "policy of one bucket.".format(name, reads)
+    )
 
 
 def _named_bucket(name, items):
@@ -424,9 +426,8 @@ def _stored_bucket_name(module, blade, api_version):
             matched = "{0} buckets".format(len(items))
         module.fail_json(
             msg="{0} is not the name of one bucket: the array matches it to {1}. "
-            "A task manages the policy of the one bucket it names.".format(
-                bucket, matched
-            )
+            "A pattern or a list of names is not accepted, a task manages the "
+            "policy of one bucket.".format(bucket, matched)
         )
     return found.name
 
@@ -875,7 +876,6 @@ def main():
     state = module.params["state"]
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
-    _check_one_name(module)
     if (
         state == "present"
         and module.params["policy_type"] == "access"
@@ -890,6 +890,8 @@ def main():
                 module.params["effect"]
             )
         )
+    # Decided from the name alone, before the array is asked
+    _check_one_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

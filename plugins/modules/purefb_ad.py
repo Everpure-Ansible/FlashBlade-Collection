@@ -496,8 +496,29 @@ def _says_missing(error):
 
     The wording depends on the Purity//FB version: "... does not exist." or,
     with the names listed, "... with the following names do not exist: ...".
+    Only these two wordings count: a refusal that merely holds similar words
+    is not an answer about the name.
     """
-    return "not exist" in str(error).lower()
+    message = str(error).lower()
+    return "does not exist" in message or "do not exist" in message
+
+
+def _same_server(listed, asked):
+    """Tell whether a server the array lists is the server that was asked for.
+
+    The array matches a name without regard to case or to blanks around it
+    and answers with the stored spelling. A server in a realm may be listed
+    with or without its realm, whichever way it was asked for.
+    """
+    listed = str(listed or "").strip().lower()
+    asked = asked.strip().lower()
+    if not listed:
+        return False
+    return (
+        listed == asked
+        or listed.endswith("::" + asked)
+        or asked.endswith("::" + listed)
+    )
 
 
 def _get_account(module, blade, name):
@@ -530,15 +551,17 @@ def _check_server(module, blade):
     checked.
 
     A missing server is answered with an error or, depending on the
-    Purity//FB version, with an empty list.
+    Purity//FB version, with an empty list. An answer that lists only other
+    servers does not hold the server either.
     """
     server = _server_of(module.params["name"]) or module.params["server"]
     if not server:
         return
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        if list(res.items):
-            return
+        for item in res.items:
+            if _same_server(getattr(item, "name", None), server):
+                return
     else:
         error = get_error_message(res)
         if not _says_missing(error):

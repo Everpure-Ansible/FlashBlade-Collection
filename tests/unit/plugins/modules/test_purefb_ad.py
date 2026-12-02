@@ -1821,6 +1821,66 @@ class TestMissingAnswers:
         )
 
     @pytest.mark.parametrize(
+        "message",
+        [
+            "An account of this name cannot exist on this server.",
+            "The request names a domain that may not exist.",
+        ],
+    )
+    def test_account_read_reports_a_refusal_that_only_sounds_alike(self, message):
+        """Stand-ins for a refusal whose words come close to a missing name."""
+        module = _module()
+        blade = _blade()
+        blade.get_active_directory.return_value = _response(
+            status_code=400, message=message
+        )
+        with pytest.raises(SystemExit):
+            _get_account(module, blade, "acct")
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read Active Directory Account acct. Error: " + message
+        )
+
+    def test_server_read_reports_a_refusal_that_only_sounds_alike(self):
+        module = _module(name="acct", server="srv1")
+        blade = _blade()
+        blade.get_servers.return_value = _response(
+            status_code=400, message="A server of this name cannot exist."
+        )
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Failed to read server srv1. "
+                "Error: A server of this name cannot exist."
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "server, listed",
+        [
+            ("srv*", ["srv1"]),
+            ("srv*", ["srv1", "srv2"]),
+            ("srv1", ["srv10"]),
+            ("srv1", ["realm1::srv10"]),
+            ("realm1::srv1", ["realm2::srv1"]),
+        ],
+    )
+    def test_server_read_does_not_take_another_server_for_the_one_asked(
+        self, server, listed
+    ):
+        """An answer that lists only other servers does not hold the server."""
+        module = _module(name="acct", server=server)
+        blade = _blade()
+        blade.get_servers.return_value = _response(
+            items=[_server(name) for name in listed]
+        )
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Server {0} does not exist on this FlashBlade.".format(server)
+        )
+
+    @pytest.mark.parametrize(
         "name, server, read",
         [
             ("acct", "nosrv", "nosrv"),
@@ -1854,10 +1914,14 @@ class TestMissingAnswers:
             ("SRV1", "srv1"),
             ("realm1::srv1", "Realm1::srv1"),
             ("_array_server", "_array_server"),
+            ("_ARRAY_SERVER", "_array_server"),
+            (" srv1 ", "srv1"),
+            ("srv1", "realm1::srv1"),
+            ("realm1::srv1", "srv1"),
         ],
     )
     def test_server_read_finds_the_server_in_its_stored_spelling(self, server, stored):
-        """The array answers with the stored spelling; any server it lists counts."""
+        """The stored spelling counts in any letter case, with or without its realm."""
         module = _module(name="acct", server=server)
         blade = _blade()
         blade.get_servers.return_value = _response(items=[_server(stored)])
@@ -2025,6 +2089,28 @@ class TestMissingAccountOnBothRestVersions:
         blade.get_servers.assert_called_once_with(names=["nosrv"])
         module.fail_json.assert_called_once_with(
             msg="Server nosrv does not exist on this FlashBlade."
+        )
+        blade.post_active_directory.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_join_onto_a_server_the_answer_does_not_hold_fails_before_the_post(
+        self, mock_ansible_module, mock_get_system, mock_version, rest, check_mode
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="acct", server="srv*"),
+            rest,
+            check_mode=check_mode,
+        )
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _response(items=[_server("srv1")])
+        self._run()
+        blade.get_servers.assert_called_once_with(names=["srv*"])
+        module.fail_json.assert_called_once_with(
+            msg="Server srv* does not exist on this FlashBlade."
         )
         blade.post_active_directory.assert_not_called()
         module.exit_json.assert_not_called()

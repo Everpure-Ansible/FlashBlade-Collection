@@ -32,6 +32,8 @@ options:
         without the realm is a different file system at the array level.
       - A realm-scoped administrator must use the realm-qualified name; a
         bare name is not placed in, or resolved to, the administrator's realm.
+      - A name that holds a comma or a C(*), which the array reads as a list
+        of names or as a pattern, is refused.
     required: true
     type: str
   state:
@@ -157,43 +159,76 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 
+def _check_name(module):
+    """Take name as the name of one file system.
+
+    In a look-up of file systems the array reads a comma in a name as a
+    separator of names and * as a pattern, and answers with every file system
+    that matches. A quota belongs to one file system, so such a name is
+    refused before anything is read, in check mode as well.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg="name {0} is not the name of one filesystem: the array reads "
+            "a comma as a separator of names and * as a pattern.".format(name)
+        )
+
+
+def _quota_of_group(quotas, gname):
+    """Return the quota of the group called gname, None when it has none.
+
+    A quota whose group is spelled as given is preferred. Otherwise the name
+    is compared without regard to letter case, the way a filter of the array
+    compares strings. A quota set by group id may have no group name.
+    """
+    wanted = gname.lower()
+    other_case = None
+    for quota in quotas:
+        name = getattr(getattr(quota, "group", None), "name", None)
+        if not isinstance(name, str):
+            continue
+        if name == gname:
+            return quota
+        if other_case is None and name.lower() == wanted:
+            other_case = quota
+    return other_case
+
+
 def get_quota(module, blade):
-    """Return Filesystem Group Quota or None"""
+    """Return Filesystem Group Quota or None, fail on a read the array refuses
+
+    A group id is selected with a filter. A group name is looked for in the
+    group quotas of the file system instead: the filter syntax of the array
+    cannot express a name that holds a single quote.
+    """
     api_version = get_rest_api_version(blade)
+    kwargs = {"file_system_names": [module.params["name"]]}
     # gid 0 (root) is a valid value, so test for presence rather than truth.
-    if module.params["gid"] is not None:
-        if (
-            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-            and module.params["context"]
-        ):
-            res = blade.get_quotas_groups(
-                file_system_names=[module.params["name"]],
-                filter="group.id=" + str(module.params["gid"]),
-                context_names=[module.params["context"]],
-            )
+    by_gid = module.params["gid"] is not None
+    if by_gid:
+        kwargs["filter"] = "group.id=" + str(module.params["gid"])
+    if (
+        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
+        and module.params["context"]
+    ):
+        kwargs["context_names"] = [module.params["context"]]
+    res = blade.get_quotas_groups(**kwargs)
+    if res.status_code != 200:
+        # Only an answered read can say that the group has no quota.
+        if by_gid:
+            group = "GID {0}".format(module.params["gid"])
         else:
-            res = blade.get_quotas_groups(
-                file_system_names=[module.params["name"]],
-                filter="group.id=" + str(module.params["gid"]),
+            group = "groupname {0}".format(module.params["gname"])
+        module.fail_json(
+            msg="Failed to read quota for {0} on filesystem {1}. Error: {2}".format(
+                group, module.params["name"], get_error_message(res)
             )
-    else:
-        if (
-            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-            and module.params["context"]
-        ):
-            res = blade.get_quotas_groups(
-                file_system_names=[module.params["name"]],
-                filter="group.name='" + module.params["gname"] + "'",
-                context_names=[module.params["context"]],
-            )
-        else:
-            res = blade.get_quotas_groups(
-                file_system_names=[module.params["name"]],
-                filter="group.name='" + module.params["gname"] + "'",
-            )
-    if res.status_code == 200 and res.total_item_count != 0:
-        return list(res.items)[0]
-    return None
+        )
+    if by_gid:
+        quotas = list(res.items)
+        return quotas[0] if quotas else None
+    return _quota_of_group(res.items, module.params["gname"])
 
 
 def create_quota(module, blade):
@@ -262,11 +297,10 @@ def create_quota(module, blade):
     module.exit_json(changed=changed)
 
 
-def update_quota(module, blade):
+def update_quota(module, blade, current_quota):
     """Upodate Filesystem User Quota"""
     changed = False
     api_version = get_rest_api_version(blade)
-    current_quota = get_quota(module, blade)
     if current_quota.quota != human_to_bytes(module.params["quota"]):
         changed = True
         if not module.check_mode:
@@ -410,6 +444,7 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    _check_name(module)
     state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -431,7 +466,7 @@ def main():
     if state == "present" and not quota:
         create_quota(module, blade)
     elif state == "present" and quota:
-        update_quota(module, blade)
+        update_quota(module, blade, quota)
     elif state == "absent" and quota:
         delete_quota(module, blade)
 

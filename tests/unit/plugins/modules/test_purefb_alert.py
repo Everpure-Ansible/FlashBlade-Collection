@@ -91,10 +91,8 @@ CREATE_FAILED = "Failed to create alert email {0}. Error: {1}"
 DISABLE_FAILED = "Failed to disable during create alert email {0}. Error: {1}"
 UPDATE_FAILED = "Failed to update alert email {0}: Error: {1}"
 DELETE_FAILED = "Failed to delete alert email {0}. Error: {1}"
-NOT_A_WATCHER = (
-    "{0} is not an alert watcher of the array: the array tested the "
-    "address, but sends no alerts to it."
-)
+NOT_CONFIGURED = "Alert watcher {0} is not configured"
+NOT_TESTED = "Alert watcher {0} was not tested: check mode sends no test email."
 INVALID_ADDRESS = "Valid email address not provided."
 
 
@@ -374,14 +372,12 @@ class TestPurefbAlertRefusedList:
 
 
 class TestPurefbAlertTest:
-    """state=test asks the array for the test and returns its results."""
+    """state=test asks the array to test an alert watcher it holds."""
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("watchers", [[], [_watcher()]])
-    def test_refused_test_reports_the_answer_of_the_array(self, watchers, check_mode):
+    def test_refused_test_reports_the_answer_of_the_array(self):
         """The watchers were listed, the test itself is refused."""
-        module = _module(check_mode=check_mode, state="test")
-        blade = _blade(watchers, test=_error())
+        module = _module(state="test")
+        blade = _blade([_watcher()], test=_error())
         assert _run(module, blade) == "fail"
         assert _failure(module) == TEST_FAILED.format(ADDRESS, REFUSED)
         blade.get_alert_watchers_test.assert_called_once_with(names=[ADDRESS])
@@ -396,9 +392,8 @@ class TestPurefbAlertTest:
         assert _failure(module) == TEST_FAILED.format(ADDRESS, "Unknown error")
         _no_write(blade)
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_results_of_a_watcher_are_returned(self, check_mode):
-        module = _module(check_mode=check_mode, state="test")
+    def test_results_of_a_watcher_are_returned(self):
+        module = _module(state="test")
         blade = _blade([_watcher("other@example.com"), _watcher()])
         assert _run(module, blade) == "exit"
         assert _result(module) == {"changed": False, "test_response": [_reported()]}
@@ -418,25 +413,9 @@ class TestPurefbAlertTest:
         module.warn.assert_not_called()
         _no_write(blade)
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("watchers", [[], [_watcher("other@example.com")]])
-    def test_address_that_is_not_a_watcher(self, watchers, check_mode):
-        """The array tests the address and names no resource in the result."""
-        module = _module(check_mode=check_mode, state="test")
-        blade = _blade(watchers)
-        assert _run(module, blade) == "exit"
-        assert _result(module) == {
-            "changed": False,
-            "test_response": [_reported(enabled="false", resource_name="")],
-        }
-        blade.get_alert_watchers_test.assert_called_once_with(names=[ADDRESS])
-        module.warn.assert_called_once_with(NOT_A_WATCHER.format(ADDRESS))
-        _no_write(blade)
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_watcher_in_another_letter_case(self, check_mode):
+    def test_watcher_in_another_letter_case(self):
         """The watcher is tested under its stored address, with no warning."""
-        module = _module(check_mode=check_mode, state="test", address=OTHER_CASE)
+        module = _module(state="test", address=OTHER_CASE)
         blade = _blade([_watcher()])
         assert _run(module, blade) == "exit"
         assert _result(module) == {"changed": False, "test_response": [_reported()]}
@@ -481,6 +460,112 @@ class TestPurefbAlertTest:
         blade = _blade([_watcher()], test=_valid([]))
         assert _run(module, blade) == "exit"
         assert _result(module) == {"changed": False, "test_response": []}
+
+    def test_result_that_names_no_watcher(self):
+        """A watcher deleted since the list: the result names no resource."""
+        module = _module(state="test")
+        blade = _blade([_watcher()], test=_valid([_component()]))
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [_reported(enabled="false", resource_name="")],
+        }
+        module.warn.assert_not_called()
+
+
+class TestPurefbAlertTestNotConfigured:
+    """state=test of an address that is not an alert watcher fails.
+
+    The array would send the test email to any address it is given, so the
+    test is not asked for: the run fails the same way in check mode.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "watchers",
+        [
+            [],
+            [_watcher("other@example.com")],
+            [_watcher("user@example.org"), _watcher("user2@example.com")],
+        ],
+    )
+    def test_address_that_is_not_a_watcher(self, watchers, check_mode):
+        module = _module(check_mode=check_mode, state="test")
+        blade = _blade(watchers)
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == NOT_CONFIGURED.format(ADDRESS)
+        blade.get_alert_watchers.assert_called_once_with()
+        _nothing_sent(blade)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_failure_names_the_address_as_the_task_spelled_it(self, check_mode):
+        module = _module(check_mode=check_mode, state="test", address=OTHER_CASE)
+        blade = _blade([_watcher("other@example.com")])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == NOT_CONFIGURED.format(OTHER_CASE)
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_array_is_not_asked_for_a_test_it_would_refuse(self, check_mode):
+        module = _module(check_mode=check_mode, state="test")
+        blade = _blade([_watcher("other@example.com")], test=_error())
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == NOT_CONFIGURED.format(ADDRESS)
+        _nothing_sent(blade)
+
+
+class TestPurefbAlertTestCheckMode:
+    """state=test in check mode sends no test email and says so."""
+
+    def test_watcher_is_not_tested(self):
+        module = _module(check_mode=True, state="test")
+        blade = _blade([_watcher("other@example.com"), _watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format(ADDRESS),
+        }
+        blade.get_alert_watchers.assert_called_once_with()
+        _nothing_sent(blade)
+        module.warn.assert_not_called()
+
+    def test_disabled_watcher_is_not_tested(self):
+        module = _module(check_mode=True, state="test")
+        blade = _blade([_watcher(enabled=False)])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format(ADDRESS),
+        }
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize(
+        "stored,address", [(ADDRESS, OTHER_CASE), (OTHER_CASE, ADDRESS)]
+    )
+    def test_message_names_the_stored_address(self, stored, address):
+        module = _module(check_mode=True, state="test", address=address)
+        blade = _blade([_watcher(stored)])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format(stored),
+        }
+        _nothing_sent(blade)
+
+    def test_array_is_not_asked_for_a_test_it_would_refuse(self):
+        module = _module(check_mode=True, state="test")
+        blade = _blade([_watcher()], test=_error())
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format(ADDRESS),
+        }
+        _nothing_sent(blade)
 
 
 class TestPurefbAlertLetterCase:

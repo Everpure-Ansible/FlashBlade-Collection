@@ -960,16 +960,23 @@ class TestReadsAreChecked:
         assert _failed(module) == "Server srv9 does not exist."
         assert _writes(blade) == []
 
-    def test_missing_server_of_a_realm_keeps_its_message(self):
-        blade = _blade()
+    @pytest.mark.parametrize("server_missing", SERVER_MISSING)
+    @pytest.mark.parametrize(
+        "task", [{"export_policy": "tenant1::nfs1"}, {"state": "absent"}]
+    )
+    def test_missing_server_of_a_realm_keeps_its_message(self, task, server_missing):
+        """A name in the realm form is answered as any other name is."""
+        blade = _blade(server_missing=server_missing)
         module, body, login = _run(
             blade,
             check_mode=True,
             filesystem="tenant1::fs1",
             server="tenant1::srv9",
-            export_policy="tenant1::nfs1",
+            **task
         )
         assert _failed(module) == "Server tenant1::srv9 does not exist."
+        blade.get_file_system_exports.assert_not_called()
+        assert _writes(blade) == []
 
     def test_server_read_refused_is_reported(self):
         """Any failed read used to be reported as a server that does not exist."""
@@ -1030,6 +1037,22 @@ class TestServerAnsweredWithAnEmptyList:
         blade = _blade(server_missing=server_missing)
         module, body, login = _run(
             blade, check_mode=True, server=server, export_policy="nfs1"
+        )
+        assert _changed(module) is True
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("server_missing", SERVER_MISSING)
+    @pytest.mark.parametrize("server", ["tenant1::srv1", "TENANT1::SRV1"])
+    def test_server_of_a_realm_that_exists_is_found_as_before(
+        self, server, server_missing
+    ):
+        blade = _blade(server_missing=server_missing)
+        module, body, login = _run(
+            blade,
+            check_mode=True,
+            filesystem="tenant1::fs1",
+            server=server,
+            export_policy="tenant1::nfs1",
         )
         assert _changed(module) is True
         assert _writes(blade) == []

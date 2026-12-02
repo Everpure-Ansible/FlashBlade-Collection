@@ -70,8 +70,11 @@ options:
       created as I(name).
     - Idempotent when no group is called I(name) and a group called
       I(new_name) exists in the same LDS. The task then carries on with that
-      group. The module fails without changing anything when I(name) and
-      I(new_name) are two different groups.
+      group and applies its other options to it. The module cannot tell that
+      group from one that never had the old name, so it warns that the group
+      called I(new_name) was taken for the renamed one.
+    - The module fails without changing anything when I(name) and I(new_name)
+      are two different groups.
     - The array matches names without regard to case and does not rename a
       group to its own name in another spelling, so that is refused.
     - Rejected for built-in groups.
@@ -341,8 +344,10 @@ def _resolve_rename(module, blade, local_ds_name, group):
     The second value is None when there is nothing to rename. When no group
     is called name and one called new_name exists in the LDS, an earlier run
     of the task has renamed it: the task carries on with that group instead
-    of creating the old name again. Refusals are decided here, before any
-    other option is applied and in check mode as well.
+    of creating the old name again. The module cannot tell that group from
+    one that never had the old name, so it warns that it took it for the
+    renamed one. Refusals are decided here, before any other option is
+    applied and in check mode as well.
     """
     name = module.params["name"]
     new_name = module.params["new_name"]
@@ -362,6 +367,13 @@ def _resolve_rename(module, blade, local_ds_name, group):
                     "and {1} is a built-in group"
                 ).format(name, new_name)
             )
+        module.warn(
+            "Local group {0} does not exist in local directory service {1}. "
+            "Local group {2} was taken for the group that an earlier run "
+            "renamed, and the other options of the task apply to it.".format(
+                name, local_ds_name, target.name
+            )
+        )
         module.params["name"] = target.name
         return target, None
     if target is None:

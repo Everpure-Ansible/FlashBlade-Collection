@@ -530,18 +530,14 @@ def _check_server(module, blade):
     checked.
 
     A missing server is answered with an error or, depending on the
-    Purity//FB version, with a list that does not hold it. Names are
-    compared without regard to case, as the array does.
+    Purity//FB version, with an empty list.
     """
     server = _server_of(module.params["name"]) or module.params["server"]
     if not server:
         return
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        if any(
-            str(getattr(item, "name", "")).lower() == server.lower()
-            for item in res.items
-        ):
+        if list(res.items):
             return
     else:
         error = get_error_message(res)

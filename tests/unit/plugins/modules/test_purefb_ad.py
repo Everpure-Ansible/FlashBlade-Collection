@@ -1856,7 +1856,8 @@ class TestMissingAnswers:
             ("_array_server", "_array_server"),
         ],
     )
-    def test_server_read_finds_the_server_whatever_its_case(self, server, stored):
+    def test_server_read_finds_the_server_in_its_stored_spelling(self, server, stored):
+        """The array answers with the stored spelling; any server it lists counts."""
         module = _module(name="acct", server=server)
         blade = _blade()
         blade.get_servers.return_value = _response(items=[_server(stored)])

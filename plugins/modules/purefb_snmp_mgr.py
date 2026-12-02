@@ -32,11 +32,19 @@ options:
   name:
     description:
     - Name of SNMP Manager
+    - The array reads a manager by the exact spelling of its name and keeps
+      the names unique without regard to letter case. A name that differs
+      only in letter case from a manager the array holds is refused, for
+      every state and in check mode too.
     required: true
     type: str
   state:
     description:
     - Create, delete or test SNMP manager
+    - C(test) sends a test trap to the manager and returns the results as
+      C(test_response). In check mode no test trap is sent,
+      C(test_response) is empty and a message says that the manager was
+      not tested.
     type: str
     default: present
     choices: [ absent, present, test ]
@@ -318,8 +326,18 @@ def create_manager(module, blade):
 
 
 def test_manager(module, blade):
-    """Test SNMP manager configuration"""
+    """Test SNMP manager configuration
+
+    The test sends a trap to the manager, so it is not run in check mode.
+    """
     test_response = []
+    if module.check_mode:
+        module.exit_json(
+            changed=False,
+            test_response=test_response,
+            msg="SNMP manager {0} was not tested: check mode sends no test "
+            "trap.".format(module.params["name"]),
+        )
     res = blade.get_snmp_managers_test(names=[module.params["name"]])
     if res.status_code != 200:
         module.fail_json(
@@ -395,11 +413,18 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client SDK is required for this module")
 
-    mgr_configured = False
-    for mgr in _list_managers(module, blade):
-        if mgr.name == module.params["name"]:
-            mgr_configured = True
-            break
+    name = module.params["name"]
+    stored_names = [mgr.name for mgr in _list_managers(module, blade)]
+    mgr_configured = name in stored_names
+    if not mgr_configured:
+        # The array reads a manager by the exact spelling of its name, and
+        # refuses to create another spelling of a name it holds.
+        for stored_name in stored_names:
+            if stored_name.lower() == name.lower():
+                module.fail_json(
+                    msg="SNMP manager {0} is stored as {1}. "
+                    "Use the stored spelling of the name.".format(name, stored_name)
+                )
     if module.params["version"] == "v3":
         if module.params["auth_passphrase"] and not (
             8 <= len(module.params["auth_passphrase"]) <= 32

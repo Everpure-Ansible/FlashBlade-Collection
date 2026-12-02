@@ -374,24 +374,16 @@ def add_fleet_members(module, blade):
     # FlashBlade API tokens start with "T-" so use that to differentiate
     # fleet member platform type
     if "T-" in module.params["member_api"]:
-        remote_system = flashblade.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
-        remote_version = get_rest_api_version(remote_system)
+        remote_system = _remote_client(module, flashblade.Client, user_agent)
+        remote_version = _remote_call(module, get_rest_api_version, remote_system)
         if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(remote_version):
             module.fail_json(
                 msg="Remote FlashBlade must be a minimum of REST API {0}"
                 " to join a fleet".format(MIN_REQUIRED_API_VERSION)
             )
     else:
-        remote_system = flasharray.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
-        remote_version = remote_system.get_rest_version()
+        remote_system = _remote_client(module, flasharray.Client, user_agent)
+        remote_version = _remote_call(module, remote_system.get_rest_version)
         if LooseVersion(MIN_FA_VERSION) > LooseVersion(remote_version):
             module.fail_json(
                 msg="FlashArray must be a minimum of Purity//FA 6.8.5"
@@ -411,18 +403,16 @@ def add_fleet_members(module, blade):
                     )
                 )
             fleet_key = list(res.items)[0].fleet_key
-            res = remote_system.post_fleets_members(
-                fleet_names=[module.params["name"]],
-                members=FleetMemberPost(
-                    members=[
-                        FleetMemberPostMembers(
-                            key=fleet_key,
-                            member=FleetMemberPostMembersMember(
-                                name=local_name, resource_type="remote-arrays"
-                            ),
-                        )
-                    ]
-                ),
+            # the fleet key lets an array join the fleet, so it is masked in
+            # everything the module reports from here on
+            _mask(module, fleet_key)
+            res = _remote_call(
+                module,
+                _join_fleet,
+                remote_system,
+                module.params["name"],
+                local_name,
+                fleet_key,
             )
             if res.status_code != 200:
                 module.fail_json(
@@ -455,17 +445,9 @@ def delete_fleet_members(module, blade):
     # FlashBlade API tokens start with "T-" so use that to differentiate
     # fleet member platform type
     if "T-" in module.params["member_api"]:
-        remote_system = flashblade.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flashblade.Client, user_agent)
     else:
-        remote_system = flasharray.Client(
-            target=module.params["member_url"],
-            api_token=module.params["member_api"],
-            user_agent=user_agent,
-        )
+        remote_system = _remote_client(module, flasharray.Client, user_agent)
     local_name = _remote_array_name(module, remote_system)
     for member in _get_fleet_members(module, blade).values():
         if member.member.name == local_name:
@@ -528,9 +510,67 @@ def _get_fleet_members(module, blade):
     return {member.member.name: member for member in list(res.items)}
 
 
+def _mask(module, secret):
+    """Have the module mask I(secret) in everything it reports.
+
+    The value is masked as it is and in each of its parts between
+    whitespace, because an error text can show it without the whitespace
+    around it (a trailing newline, for one).
+    """
+    if secret:
+        secret = str(secret)
+        module.no_log_values.add(secret)
+        module.no_log_values.update(secret.split())
+
+
+def _remote_call(module, call, *args, **kwargs):
+    """Run a request to the array at I(member_url).
+
+    A request that raises (the login is refused, the array cannot be
+    reached) is reported by the module instead of being raised, so that the
+    text of the error is masked like every other result.
+    """
+    try:
+        return call(*args, **kwargs)
+    except Exception as exc:
+        module.fail_json(
+            msg="Failed to connect to remote array {0}. Error: {1}".format(
+                module.params["member_url"], exc
+            )
+        )
+
+
+def _remote_client(module, client, user_agent):
+    """Log in to the array at I(member_url) with I(member_api)"""
+    return _remote_call(
+        module,
+        client,
+        target=module.params["member_url"],
+        api_token=module.params["member_api"],
+        user_agent=user_agent,
+    )
+
+
+def _join_fleet(remote_system, fleet_name, member_name, fleet_key):
+    """Have the array at I(member_url) join the fleet with the fleet key"""
+    return remote_system.post_fleets_members(
+        fleet_names=[fleet_name],
+        members=FleetMemberPost(
+            members=[
+                FleetMemberPostMembers(
+                    key=fleet_key,
+                    member=FleetMemberPostMembersMember(
+                        name=member_name, resource_type="remote-arrays"
+                    ),
+                )
+            ]
+        ),
+    )
+
+
 def _remote_array_name(module, remote_system):
     """Return the name of the array at I(member_url)"""
-    res = remote_system.get_arrays()
+    res = _remote_call(module, remote_system.get_arrays)
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to read the array name from {0}. Error: {1}".format(
@@ -768,7 +808,7 @@ def main():
                 type="str", default="present", choices=["absent", "present", "create"]
             ),
             member_url=dict(type="str"),
-            member_api=dict(type="str"),
+            member_api=dict(type="str", no_log=True),
             rename=dict(type="str"),
             members=dict(
                 type="list",
@@ -807,6 +847,10 @@ def main():
         mutually_exclusive=mutually_exclusive,
         supports_check_mode=True,
     )
+
+    # no_log masks member_api exactly as it was given; the parts of the value
+    # between whitespace are masked as well
+    _mask(module, module.params["member_api"])
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")

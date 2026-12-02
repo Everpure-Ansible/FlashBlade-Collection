@@ -386,15 +386,23 @@ def _check_policies(module):
 
 
 def _check_server(module, blade):
-    """Fail unless the server of the export can be read."""
+    """Fail unless the server of the export exists.
+
+    The array answers a name it does not find with an error or with an empty
+    list, depending on its version.
+    """
     server = module.params["server"]
     res = blade.get_servers(names=[server])
     if res.status_code == 200:
-        return
-    error = get_error_message(res)
-    if _does_not_exist(error):
-        module.fail_json(msg="Server {0} does not exist.".format(server))
-    module.fail_json(msg="Failed to read server {0}. Error: {1}".format(server, error))
+        if list(res.items):
+            return
+    else:
+        error = get_error_message(res)
+        if not _does_not_exist(error):
+            module.fail_json(
+                msg="Failed to read server {0}. Error: {1}".format(server, error)
+            )
+    module.fail_json(msg="Server {0} does not exist.".format(server))
 
 
 def _require_file_system(module, blade):

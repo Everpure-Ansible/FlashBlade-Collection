@@ -1,0 +1,7 @@
+bugfixes:
+  - purefb_groupquota - a ``name`` that holds a comma or ``*``, which the array reads as a list of
+    names or as a pattern, is refused before any request.
+  - purefb_groupquota - a quota read that the array refuses now fails with the error of the array
+    instead of being taken for a group without a quota.
+  - purefb_groupquota - a ``gname`` that holds a single quote is found, so ``state=present`` no
+    longer sends a create on every run and ``state=absent`` deletes the quota.

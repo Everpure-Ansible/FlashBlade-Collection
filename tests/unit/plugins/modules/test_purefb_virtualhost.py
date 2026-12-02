@@ -99,6 +99,9 @@ WRONG_CASE = "Object changed during processing. Please try again."
 # What it answers when a pattern matches no virtual host, and to a blank name
 NO_MATCH = "Virtual host was not found."
 BLANK_NAME = "Missing or invalid parameter."
+# What it answers to a new name whose realm is not the realm of the host as
+# stored, a bare new name for a host in a realm included
+OTHER_REALM = "Realm can't be changed with rename."
 
 
 def _base_params(**overrides):
@@ -181,8 +184,11 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
     and to white space around them, reads * as a pattern and a comma as a
     separator of names, and answers with every host that matches, while a
     PATCH or DELETE is refused unless the host is addressed by its name as
-    stored, all as on the array. A GET with no names lists every host. POST,
-    PATCH and DELETE change that state so that a later GET reads it back.
+    stored, all as on the array. A PATCH with a new name is refused as well
+    unless that name carries the realm of the host as stored: a bare new
+    name does not rename a host in a realm. A GET with no names lists every
+    host. POST, PATCH and DELETE change that state so that a later GET reads
+    it back.
     servers are the server names GET /servers knows: that look-up ignores
     case and white space and splits on commas as well, has no patterns, and
     answers with the stored names. realm_defaults maps a realm name to its
@@ -248,6 +254,10 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
             return _response(400)
         if name not in hosts and _key(name) in hosts:
             return _response(400, error=WRONG_CASE)
+        if "name" in body and (
+            body["name"].rpartition("::")[0] != name.rpartition("::")[0]
+        ):
+            return _response(400, error=OTHER_REALM)
         vhost = hosts[name]
         attached = [ref.name for ref in vhost.attached_servers]
         if not blade.quirks.get("ignore_attach"):
@@ -1692,12 +1702,12 @@ class TestRenameScope:
     """A rename never leaves the scope of the virtual host it names"""
 
     @BOTH_MODES
-    def test_rename_out_of_the_realm_refused(self, check_mode):
+    def test_rename_out_of_the_realm_with_an_empty_realm_refused(self, check_mode):
         """Refused before the first read, so nothing is applied on the way"""
         module = _module(
             check_mode=check_mode,
             name="tenant1::acme-s3",
-            rename="acme-object",
+            rename="::acme-object",
             hostname="new.acme.com",
             servers=["tenant1::s3srv", "tenant1::s3srv2"],
         )
@@ -1705,8 +1715,8 @@ class TestRenameScope:
         _run(module, blade)
         msg = _failure(module)
         assert "cannot move a virtual host into or out of a realm" in msg
-        assert "tenant1::acme-s3 to acme-object" in msg
-        assert "Give the new name as tenant1::<name>" in msg
+        assert "tenant1::acme-s3 to ::acme-object" in msg
+        assert "Give the new name as tenant1::<name> or without a realm" in msg
         blade.get_object_store_virtual_hosts.assert_not_called()
         _untouched(blade)
 
@@ -1742,18 +1752,45 @@ class TestRenameScope:
     def test_rename_already_done_does_not_adopt_the_array_level_namesake(
         self, check_mode
     ):
-        """name is absent in the realm; rename is another host at array level"""
+        """name is absent in the realm; the bare new name is a host at array level
+
+        The new name is looked up in the realm of name only. Nothing has that
+        name there, so the task is a create of name, and the array-level host
+        of the new name is neither read nor changed.
+        """
+        hosts = _namesakes()
+        del hosts["tenant1::acme-s3"]
         module = _module(
             check_mode=check_mode,
             name="tenant1::gone",
             rename="acme-s3",
             hostname="x.acme.com",
-            servers=["tenant_a"],
+            servers=["tenant1::s3srv"],
         )
-        blade = _blade(_namesakes())
+        blade = _blade(hosts)
         _run(module, blade)
-        assert "into or out of a realm" in _failure(module)
-        _untouched(blade)
+        looked_up = [
+            call[1]["names"]
+            for call in blade.get_object_store_virtual_hosts.call_args_list[:2]
+        ]
+        assert looked_up == [["tenant1::gone"], ["tenant1::acme-s3"]]
+        assert _changed(module) is True
+        blade.patch_object_store_virtual_hosts.assert_not_called()
+        blade.delete_object_store_virtual_hosts.assert_not_called()
+        assert blade.hosts["acme-s3"].hostname == "b.acme.com"
+        assert _attached(blade, "acme-s3") == ["tenant_a"]
+        if check_mode:
+            blade.post_object_store_virtual_hosts.assert_not_called()
+            assert sorted(blade.hosts) == ["acme-s3"]
+        else:
+            blade.post_object_store_virtual_hosts.assert_called_once_with(
+                names=["tenant1::gone"],
+                object_store_virtual_host={
+                    "hostname": "x.acme.com",
+                    "attached_servers": [_ref("tenant1::s3srv")],
+                },
+            )
+            assert sorted(blade.hosts) == ["acme-s3", "tenant1::gone"]
 
     @BOTH_MODES
     def test_rename_already_done_does_not_adopt_the_realm_namesake(self, check_mode):
@@ -1872,6 +1909,486 @@ class TestRenameScope:
         module.warn.assert_called_once()
         assert "reserved" in module.warn.call_args[0][0]
         assert _changed(module) is False
+
+
+def _lookups(blade):
+    """The names of the virtual host look-ups in the order they were sent."""
+    return [
+        call[1]["names"][0]
+        for call in blade.get_object_store_virtual_hosts.call_args_list
+    ]
+
+
+class TestBareNewName:
+    """A bare new name for a virtual host in a realm stays in that realm"""
+
+    def test_bare_new_name_renames_within_the_realm(self):
+        """The array refuses a bare new name, so the realm of name is sent"""
+        module = _module(name="tenant1::acme-s3", rename="acme-object")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=["tenant1::acme-s3"],
+            object_store_virtual_host={"name": "tenant1::acme-object"},
+        )
+        assert _changed(module) is True
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-object"]
+        assert blade.hosts["tenant1::acme-object"].hostname == "a.acme.com"
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv"]
+        # the new name was looked up in the realm, never at array level
+        assert _lookups(blade) == ["tenant1::acme-s3", "tenant1::acme-object"]
+
+    def test_bare_new_name_check_mode(self):
+        module = _module(check_mode=True, name="tenant1::acme-s3", rename="acme-object")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        _untouched(blade)
+        assert _changed(module) is True
+        assert _lookups(blade) == ["tenant1::acme-s3", "tenant1::acme-object"]
+
+    def test_bare_new_name_second_run_is_noop(self):
+        """name is gone and the new name exists in the realm: already done"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-object"] = hosts.pop("tenant1::acme-s3")
+        hosts["tenant1::acme-object"].name = "tenant1::acme-object"
+        module = _module(name="tenant1::acme-s3", rename="acme-object")
+        blade = _blade(hosts)
+        _run(module, blade)
+        _no_writes(blade)
+        assert _changed(module) is False
+        assert _lookups(blade) == ["tenant1::acme-s3", "tenant1::acme-object"]
+
+    @BOTH_MODES
+    def test_bare_new_name_already_done_manages_the_realm_host(self, check_mode):
+        """The host of the new name in the realm is managed, never its
+        namesake at array level"""
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-old",
+            rename="acme-s3",
+            hostname="new.acme.com",
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _lookups(blade) == ["tenant1::acme-old", "tenant1::acme-s3"]
+        assert blade.hosts["acme-s3"].hostname == "b.acme.com"
+        assert _attached(blade, "acme-s3") == ["tenant_a"]
+        if check_mode:
+            _untouched(blade)
+        else:
+            blade.patch_object_store_virtual_hosts.assert_called_once_with(
+                names=["tenant1::acme-s3"],
+                object_store_virtual_host={"hostname": "new.acme.com"},
+            )
+            assert blade.hosts["tenant1::acme-s3"].hostname == "new.acme.com"
+
+    def test_bare_new_name_is_free_although_an_array_level_host_has_it(self):
+        """The array-level host of the new name is another virtual host"""
+        hosts = _namesakes()
+        hosts["acme-object"] = _vhost("acme-object", servers=["tenant_b"])
+        module = _module(name="tenant1::acme-s3", rename="acme-object")
+        blade = _blade(hosts)
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=["tenant1::acme-s3"],
+            object_store_virtual_host={"name": "tenant1::acme-object"},
+        )
+        assert _changed(module) is True
+        assert sorted(blade.hosts) == [
+            "acme-object",
+            "acme-s3",
+            "tenant1::acme-object",
+        ]
+        assert _attached(blade, "acme-object") == ["tenant_b"]
+
+    @BOTH_MODES
+    def test_bare_new_name_onto_a_host_of_the_realm_refused(self, check_mode):
+        """Refused before the hostname and the servers are applied"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-object"] = _vhost(
+            "tenant1::acme-object", servers=["tenant1::s3srv2"]
+        )
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-s3",
+            rename="acme-object",
+            hostname="new.acme.com",
+            servers=["tenant1::s3srv", "tenant1::s3srv2"],
+        )
+        blade = _blade(hosts)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Cannot rename Object Store Virtual Host tenant1::acme-s3 to "
+            "tenant1::acme-object: a virtual host called tenant1::acme-object "
+            "already exists."
+        )
+        _untouched(blade)
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv2"]
+
+    def test_bare_new_name_with_servers_and_hostname(self):
+        """attach, detach, hostname, rename: all on the old name"""
+        module = _module(
+            name="tenant1::acme-s3",
+            rename="acme-object",
+            hostname="new.acme.com",
+            servers=["tenant1::s3srv2"],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        calls = blade.patch_object_store_virtual_hosts.call_args_list
+        assert all(call[1]["names"] == ["tenant1::acme-s3"] for call in calls)
+        assert _bodies(blade) == [
+            {"add_attached_servers": [_ref("tenant1::s3srv2")]},
+            {"remove_attached_servers": [_ref("tenant1::s3srv")]},
+            {"hostname": "new.acme.com"},
+            {"name": "tenant1::acme-object"},
+        ]
+        assert _changed(module) is True
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-object"]
+        assert blade.hosts["tenant1::acme-object"].hostname == "new.acme.com"
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv2"]
+        assert blade.hosts["acme-s3"].hostname == "b.acme.com"
+
+    def test_bare_new_name_takes_the_realm_as_the_array_spells_it(self):
+        module = _module(name="TENANT1::Acme-S3", rename="Acme-Object")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=["tenant1::acme-s3"],
+            object_store_virtual_host={"name": "tenant1::Acme-Object"},
+        )
+        assert _changed(module) is True
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::Acme-Object"]
+
+    def test_bare_new_name_with_white_space_around_the_names(self):
+        """The array takes no notice of white space around a name"""
+        module = _module(name=" tenant1::acme-s3 ", rename=" acme-object ")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=["tenant1::acme-s3"],
+            object_store_virtual_host={"name": "tenant1::acme-object"},
+        )
+        assert _changed(module) is True
+        assert _lookups(blade) == [" tenant1::acme-s3 ", "tenant1::acme-object"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("rename", ["acme-s3", "ACME-S3", " Acme-S3 "])
+    def test_bare_new_name_that_is_the_name_of_the_host_is_not_a_rename(
+        self, check_mode, rename
+    ):
+        """Names are not case sensitive: the array has no other name to give"""
+        module = _module(check_mode=check_mode, name="tenant1::acme-s3", rename=rename)
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        _untouched(blade)
+        # only the host itself is looked up
+        assert _lookups(blade) == ["tenant1::acme-s3"]
+        assert _changed(module) is False
+
+    @BOTH_MODES
+    def test_bare_new_name_with_neither_name_creates_the_host(self, check_mode):
+        """Neither name exists in the realm: name is created as usual"""
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::new",
+            rename="acme-object",
+            hostname="new.acme.com",
+            servers=["tenant1::s3srv"],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _lookups(blade)[:2] == ["tenant1::new", "tenant1::acme-object"]
+        blade.patch_object_store_virtual_hosts.assert_not_called()
+        if check_mode:
+            blade.post_object_store_virtual_hosts.assert_not_called()
+        else:
+            blade.post_object_store_virtual_hosts.assert_called_once_with(
+                names=["tenant1::new"],
+                object_store_virtual_host={
+                    "hostname": "new.acme.com",
+                    "attached_servers": [_ref("tenant1::s3srv")],
+                },
+            )
+            assert _attached(blade, "tenant1::new") == ["tenant1::s3srv"]
+
+    @BOTH_MODES
+    def test_blank_new_name_is_not_completed_with_the_realm(self, check_mode):
+        module = _module(check_mode=check_mode, name="tenant1::acme-s3", rename=" ")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert "cannot move a virtual host into or out of a realm" in _failure(module)
+        blade.get_object_store_virtual_hosts.assert_not_called()
+        _untouched(blade)
+
+    @BOTH_MODES
+    def test_pattern_as_bare_new_name_refused(self, check_mode):
+        module = _module(check_mode=check_mode, name="tenant1::acme-old", rename="*")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _failure(module).startswith(
+            "rename must be the name of one Object Store Virtual Host: in * "
+        )
+        blade.get_object_store_virtual_hosts.assert_not_called()
+        _untouched(blade)
+
+    @BOTH_MODES
+    def test_bare_new_name_and_a_server_outside_the_realm_refused(self, check_mode):
+        """The server rule holds whatever the form of the new name"""
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-s3",
+            rename="acme-object",
+            servers=["tenant1::s3srv", "tenant_a"],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        msg = _failure(module)
+        assert "Server tenant_a cannot be attached" in msg
+        assert "servers of that realm, named tenant1::<server>" in msg
+        blade.get_object_store_virtual_hosts.assert_not_called()
+        _untouched(blade)
+
+    def test_refused_lookup_of_the_bare_new_name_is_reported(self):
+        """Whether the new name is free in the realm must be known first"""
+        module = _module(
+            name="tenant1::acme-s3", rename="acme-object", hostname="new.acme.com"
+        )
+        blade = _blade(_namesakes())
+        inner = blade.get_object_store_virtual_hosts.side_effect
+
+        def _get(**kwargs):
+            if kwargs.get("names") == ["tenant1::acme-object"]:
+                return _response(403, error="Operation not permitted.")
+            return inner(**kwargs)
+
+        blade.get_object_store_virtual_hosts.side_effect = _get
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read Object Store Virtual Host tenant1::acme-object. "
+            "Error: Operation not permitted."
+        )
+        _untouched(blade)
+
+    def test_delete_takes_no_notice_of_a_bare_new_name(self):
+        """state=absent renames nothing: the new name is not looked up"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-object"] = _vhost(
+            "tenant1::acme-object", servers=["tenant1::s3srv2"]
+        )
+        module = _module(state="absent", name="tenant1::gone", rename="acme-object")
+        blade = _blade(hosts)
+        _run(module, blade)
+        _no_writes(blade)
+        assert _lookups(blade) == ["tenant1::gone"]
+        assert _changed(module) is False
+        assert "tenant1::acme-object" in blade.hosts
+
+    def test_array_level_new_name_is_never_completed(self):
+        """An array-scoped host keeps its bare new name"""
+        module = _module(name="acme-s3", rename="acme-object")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=["acme-s3"], object_store_virtual_host={"name": "acme-object"}
+        )
+        assert _changed(module) is True
+        assert _lookups(blade) == ["acme-s3", "acme-object"]
+        assert sorted(blade.hosts) == ["acme-object", "tenant1::acme-s3"]
+
+    # ---------------- the attached-server guard holds for a bare new name
+
+    @BOTH_MODES
+    def test_bare_new_name_with_empty_servers_refused(self, check_mode):
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-s3",
+            rename="acme-object",
+            servers=[],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        msg = _failure(module)
+        assert "servers cannot be an empty list" in msg
+        assert "must stay attached to at least one object store server" in msg
+        _untouched(blade)
+
+    @BOTH_MODES
+    def test_bare_new_name_already_done_with_empty_servers_refused(self, check_mode):
+        """name is gone, the new name exists: the renamed host is guarded"""
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-old",
+            rename="acme-s3",
+            servers=[],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert "servers cannot be an empty list" in _failure(module)
+        _untouched(blade)
+
+    @BOTH_MODES
+    def test_bare_new_name_for_a_host_without_a_server_refused(self, check_mode):
+        """A host with no attached server is not renamed until one is attached"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-s3"].attached_servers = []
+        module = _module(
+            check_mode=check_mode, name="tenant1::acme-s3", rename="acme-object"
+        )
+        blade = _blade(hosts)
+        _run(module, blade)
+        msg = _failure(module)
+        assert "has no attached server and is not modified" in msg
+        _no_writes(blade)
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-s3"]
+
+    def test_bare_new_name_attaches_a_server_before_the_rename(self):
+        """A host with no attached server gets its server first"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-s3"].attached_servers = []
+        module = _module(
+            name="tenant1::acme-s3", rename="acme-object", servers=["tenant1::s3srv"]
+        )
+        blade = _blade(hosts)
+        _run(module, blade)
+        assert _bodies(blade) == [
+            {"add_attached_servers": [_ref("tenant1::s3srv")]},
+            {"name": "tenant1::acme-object"},
+        ]
+        assert _changed(module) is True
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv"]
+
+    @BOTH_MODES
+    def test_bare_new_name_keeps_the_attached_server(self, check_mode):
+        """servers names the attached server: the rename is the only request"""
+        module = _module(
+            check_mode=check_mode,
+            name="tenant1::acme-s3",
+            rename="acme-object",
+            servers=["tenant1::s3srv"],
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _changed(module) is True
+        if check_mode:
+            _untouched(blade)
+        else:
+            assert _bodies(blade) == [{"name": "tenant1::acme-object"}]
+            assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv"]
+
+    def test_bare_new_name_create_without_a_default_server_refused(self):
+        """Neither name exists and the realm has no default server: no create"""
+        module = _module(
+            name="tenant1::new", rename="acme-object", hostname="new.acme.com"
+        )
+        blade = _blade(_namesakes(), realm_defaults={"tenant1": None})
+        _run(module, blade)
+        msg = _failure(module)
+        assert "has no default object store server" in msg
+        _no_writes(blade)
+
+    # ---------------- every form of the new name, in any letter case
+
+    @pytest.mark.parametrize(
+        "name,rename,old,new",
+        [
+            (
+                "tenant1::acme-s3",
+                "acme-object",
+                "tenant1::acme-s3",
+                "tenant1::acme-object",
+            ),
+            (
+                "TENANT1::ACME-S3",
+                "Acme-Object",
+                "tenant1::acme-s3",
+                "tenant1::Acme-Object",
+            ),
+            (
+                "tenant1::acme-s3",
+                "TENANT1::Acme-Object",
+                "tenant1::acme-s3",
+                "tenant1::Acme-Object",
+            ),
+            ("acme-s3", "acme-object", "acme-s3", "acme-object"),
+        ],
+    )
+    def test_rename_request_holds_the_name_alone_and_is_not_repeated(
+        self, name, rename, old, new
+    ):
+        """Whatever the form of the new name, the rename sends no list of
+        servers, the host keeps the servers it had, and a second run finds
+        the host under its new name with nothing left to do"""
+        hosts = _namesakes()
+        hosts[old].attached_servers = _server_refs(
+            ["tenant1::s3srv", "tenant1::s3srv2"]
+            if "::" in old
+            else ["tenant_a", "tenant_b"]
+        )
+        servers = _attached(_blade(hosts), old)
+        module = _module(name=name, rename=rename)
+        blade = _blade(hosts)
+        _run(module, blade)
+        blade.patch_object_store_virtual_hosts.assert_called_once_with(
+            names=[old], object_store_virtual_host={"name": new}
+        )
+        assert _changed(module) is True
+        assert old not in blade.hosts
+        assert _attached(blade, new) == servers
+        for check_mode in (False, True):
+            module = _module(check_mode=check_mode, name=name, rename=rename)
+            again = _blade(blade.hosts)
+            _run(module, again)
+            _no_writes(again)
+            assert _changed(module) is False
+            assert _attached(again, new) == servers
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name,rename",
+        [("tenant1::acme-s3", "ACME-OBJECT"), ("TENANT1::ACME-S3", "acme-object")],
+    )
+    def test_bare_new_name_in_another_case_onto_a_host_of_the_realm_refused(
+        self, check_mode, name, rename
+    ):
+        """The other host of the realm has the new name in any letter case"""
+        hosts = _namesakes()
+        hosts["tenant1::acme-object"] = _vhost(
+            "tenant1::acme-object", servers=["tenant1::s3srv2"]
+        )
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            rename=rename,
+            hostname="new.acme.com",
+            servers=["tenant1::s3srv2"],
+        )
+        blade = _blade(hosts)
+        _run(module, blade)
+        assert "already exists" in _failure(module)
+        _untouched(blade)
+        assert _attached(blade, "tenant1::acme-object") == ["tenant1::s3srv2"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name,rename",
+        [("tenant1::acme-old", "ACME-S3"), ("TENANT1::ACME-OLD", "acme-s3")],
+    )
+    def test_bare_new_name_already_done_in_another_case(self, check_mode, name, rename):
+        """name is gone and the realm has the new name in another letter case:
+        nothing to do, and the host found is guarded like any other"""
+        module = _module(check_mode=check_mode, name=name, rename=rename)
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        _untouched(blade)
+        assert _changed(module) is False
+        module = _module(check_mode=check_mode, name=name, rename=rename, servers=[])
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert "servers cannot be an empty list" in _failure(module)
+        _untouched(blade)
 
 
 class TestServerScope:

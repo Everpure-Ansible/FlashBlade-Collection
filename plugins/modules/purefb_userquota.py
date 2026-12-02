@@ -33,6 +33,8 @@ options:
         quotas.
       - A realm-scoped administrator must use the realm-qualified name; a bare
         name is not resolved to a filesystem in the administrator's realm.
+      - A name that holds a comma or a C(*), which the array reads as a list
+        of names or as a pattern, is refused.
     required: true
     type: str
   state:
@@ -156,6 +158,22 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
+
+
+def _check_name(module):
+    """Take name as the name of one file system.
+
+    In a look-up of file systems the array reads a comma in a name as a
+    separator of names and * as a pattern, and answers with every file system
+    that matches. A quota belongs to one file system, so such a name is
+    refused before anything is read, in check mode as well.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg="name {0} is not the name of one filesystem: the array reads "
+            "a comma as a separator of names and * as a pattern.".format(name)
+        )
 
 
 def get_quota(module, blade):
@@ -419,6 +437,7 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    _check_name(module)
     state = module.params["state"]
     blade = get_system(module)
     versions = get_rest_api_version(blade)

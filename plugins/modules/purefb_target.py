@@ -24,8 +24,7 @@ description:
 - Use this for non-FlashBlade targets.
 - Use I(everpure.flashblade.purefb_connect) for FlashBlade targets.
 - Targets are array-level objects. A target cannot be created in a realm,
-  so the module refuses to create one under a realm-qualified name
-  (C(realm::name)).
+  so the module refuses a realm-qualified I(name) (C(realm::name)).
 - To use a target for the buckets of a realm, share it with the realm using
   M(everpure.flashblade.purefb_resource_access) with I(resource_type=targets)
   and I(scope_type=realms). The remote credentials and the bucket replica
@@ -46,6 +45,8 @@ options:
     - Name of the S3-capable target
     - Targets are array-level objects, so the name cannot be realm-qualified
       (C(realm::name)).
+    - This is the name of one target. A name with a C(*) or a comma, which
+      the array reads as a pattern and as a separator of names, is refused.
     - The array matches the name of a target without regard to letter case.
     type: str
     required: true
@@ -106,11 +107,18 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
 )
 
+NAME_PATTERN_MSG = (
+    "Invalid name '{0}': a task manages one target. The array reads * in a "
+    "name as a pattern and a comma as a separator of names, so this is not "
+    "the name of one target. Use the exact name of one target."
+)
+
 REALM_NAME_MSG = (
-    "Target {0} cannot be created: targets are array-level objects and their "
-    "names cannot be realm-qualified (realm::name). Create the target under "
-    "an unqualified name and share it with the realm using the "
-    "purefb_resource_access module (resource_type targets, scope_type realms)."
+    "Invalid name '{0}': targets are array-level objects and their names "
+    "cannot be realm-qualified (realm::name). Use the unqualified name of "
+    "the target. To use a target in a realm, share it with the realm using "
+    "the purefb_resource_access module (resource_type targets, scope_type "
+    "realms)."
 )
 
 NO_INTERFACE_MSG = (
@@ -122,16 +130,30 @@ NO_INTERFACE_MSG = (
 )
 
 
+def _refuse_name_patterns(module):
+    """Refuse a name the array reads as more than one target, before any request
+
+    In a request the array reads * in a name as a pattern and a comma as a
+    separator of names, so a create under such a name does not ask for the
+    one target the task names. No target has such a name: left to the lookup,
+    state=absent would report an unchanged no-op and check mode a create.
+    """
+    name = module.params["name"]
+    if "*" in name or "," in name:
+        module.fail_json(msg=NAME_PATTERN_MSG.format(name))
+
+
 def _refuse_realm_name(module):
-    """Refuse to create a target under a realm-qualified name, before any request
+    """Refuse a realm-qualified name, before any request
 
     Targets are array-level objects. The name rule of the array rejects the
     realm separator with a message that does not mention realms, and only on
-    the real run, so check mode would report a change that cannot happen.
-    Such a name never matches a target, so state=absent stays a no-op.
+    the real run, so check mode would report a change that cannot happen. No
+    target has such a name: left to the lookup, state=absent would report an
+    unchanged no-op while the target exists under its unqualified name.
     """
     name = module.params["name"]
-    if module.params["state"] == "present" and "::" in name:
+    if "::" in name:
         module.fail_json(msg=REALM_NAME_MSG.format(name))
 
 
@@ -259,6 +281,7 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    _refuse_name_patterns(module)
     _refuse_realm_name(module)
     blade = get_system(module)
     targets = _get_targets(module, blade)

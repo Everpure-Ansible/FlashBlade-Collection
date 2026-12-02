@@ -54,6 +54,8 @@ from plugins.modules.purefb_ad import (  # noqa: E402
     _account_name,
     _ca_reference_kwargs,
     _check_certificate,
+    _check_server,
+    _get_account,
     _leaf,
     _reference_name,
     _server_of,
@@ -65,9 +67,15 @@ from plugins.modules.purefb_ad import (  # noqa: E402
 
 MODULE_PATH = "plugins.modules.purefb_ad"
 
-# What the array answers to a lookup by a name it does not hold.
+# What the array answers to a lookup by a name it does not hold. REST 2.30
+# answers both lookups with an error. REST 2.17 words the error of the account
+# lookup differently, listing the account part of the names, and answers the
+# server lookup with an empty list.
 AD_MISSING = "Active directory does not exist."
 SERVER_MISSING = "Server does not exist."
+AD_MISSING_LISTED = (
+    "Active Directory configurations with the following names do not exist: {0}"
+)
 
 
 def _error_message(response, default="Unknown error"):
@@ -192,25 +200,41 @@ def _response(status_code=200, items=None, message="array error"):
     return response
 
 
-def _array(accounts=(), servers=("_array_server",)):
+def _server(name):
+    """A server shaped like a GET result, under its stored spelling."""
+    server = Mock(spec=["id", "name", "dns", "directory_services"])
+    server.name = name
+    return server
+
+
+def _array(accounts=(), servers=("_array_server",), rest="2.30"):
     """A client that answers lookups by name the way the array does.
 
-    Names match without regard to case, and a name the array does not hold
-    is a 400 with its "does not exist" message.
+    Names match without regard to case and come back in their stored
+    spelling. A name the array does not hold is answered as the array of
+    that REST version does: see AD_MISSING above.
     """
     blade = _blade()
     held = dict((name.lower(), _current(name=name)) for name in accounts)
-    known_servers = [name.lower() for name in servers]
+    known_servers = dict((name.lower(), _server(name)) for name in servers)
 
     def get_active_directory(names=None, **kwargs):
         account = held.get(names[0].lower())
-        if account is None:
-            return _response(status_code=400, message=AD_MISSING)
-        return _response(items=[account])
+        if account is not None:
+            return _response(items=[account])
+        if rest == "2.17":
+            return _response(
+                status_code=400,
+                message=AD_MISSING_LISTED.format(_leaf(names[0])),
+            )
+        return _response(status_code=400, message=AD_MISSING)
 
     def get_servers(names=None, **kwargs):
-        if names[0].lower() in known_servers:
-            return _response(items=[Mock()])
+        server = known_servers.get(names[0].lower())
+        if server is not None:
+            return _response(items=[server])
+        if rest == "2.17":
+            return _response(items=[])
         return _response(status_code=400, message=SERVER_MISSING)
 
     blade.get_active_directory.side_effect = get_active_directory
@@ -1499,6 +1523,616 @@ class TestServerAndRealmAccounts:
         assert "holds no account name" in module.fail_json.call_args[1]["msg"]
         blade.get_active_directory.assert_not_called()
         blade.post_active_directory.assert_not_called()
+
+
+COMMA_MESSAGE = (
+    "{0} '{1}' holds a comma, which the array reads as a separator of names. "
+    "Give the name of one {2}."
+)
+
+
+@patch(MODULE_PATH + ".get_rest_api_version")
+@patch(MODULE_PATH + ".get_system")
+@patch(MODULE_PATH + ".AnsibleModule")
+@patch(MODULE_PATH + ".HAS_PYPURECLIENT", True)
+class TestSingleName:
+    """A task addresses one account: a comma in name or server is refused."""
+
+    def _setup(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        params,
+        accounts=(),
+        servers=("_array_server", "srv1", "srv2", "realm1::srv1"),
+        api_version="2.30",
+        check_mode=False,
+    ):
+        module = _module(**params)
+        module.check_mode = check_mode
+        mock_ansible_module.return_value = module
+        blade = _array(accounts=accounts, servers=servers)
+        mock_get_system.return_value = blade
+        mock_version.return_value = api_version
+        return module, blade
+
+    def _run(self):
+        try:
+            main()
+        except SystemExit:
+            pass
+
+    def _assert_nothing_sent(self, mock_get_system, blade):
+        mock_get_system.assert_not_called()
+        for call in (
+            "get_active_directory",
+            "get_servers",
+            "get_certificates",
+            "get_certificate_groups",
+            "post_active_directory",
+            "patch_active_directory",
+            "delete_active_directory",
+            "get_active_directory_test",
+            "patch_active_directory_test",
+            "post_keytabs",
+        ):
+            getattr(blade, call).assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct1,acct2", None),
+            ("acct1, acct2", None),
+            ("acct1,", None),
+            (",acct1", None),
+            (",", None),
+            ("srv1::acct1,acct2", None),
+            ("srv1::acct1,srv2::acct2", None),
+            ("realm1::srv1::acct1,realm1::srv1::acct2", None),
+            ("acct1,acct2", "srv1"),
+            ("acct1,acct2", "realm1::srv1"),
+            ("acct1,acct2", "_array_server"),
+            ("realm1::srv1::acct1,acct2", "realm1::srv1"),
+        ],
+    )
+    def test_comma_in_name_fails_before_the_array_is_contacted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        check_mode,
+        state,
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server, state=state),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("name", name, "Active Directory account")
+        )
+        module.exit_json.assert_not_called()
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct", "srv1,srv2"),
+            ("acct", "srv1,"),
+            ("acct", "realm1::srv1,realm1::srv2"),
+            ("acct", "_array_server,srv1"),
+        ],
+    )
+    def test_comma_in_server_fails_before_the_array_is_contacted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        check_mode,
+        state,
+    ):
+        """The server becomes part of the account name."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server, state=state),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("server", server, "server")
+        )
+        module.exit_json.assert_not_called()
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    def test_comma_in_name_is_reported_before_one_in_server(
+        self, mock_ansible_module, mock_get_system, mock_version
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="srv1,srv2::acct", server="srv1,srv2"),
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format(
+                "name", "srv1,srv2::acct", "Active Directory account"
+            )
+        )
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize(
+        "name, server",
+        [("acct1,acct2", None), ("acct1,acct2", "srv1"), ("acct", "srv1,srv2")],
+    )
+    def test_comma_is_refused_before_rest_2_16(
+        self, mock_ansible_module, mock_get_system, mock_version, name, server
+    ):
+        """The refusal reads the options only, whatever the array supports."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server),
+            api_version="2.15",
+        )
+        self._run()
+        module.fail_json.assert_called_once()
+        assert "holds a comma" in module.fail_json.call_args[1]["msg"]
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @patch(MODULE_PATH + ".HAS_AD_TEST_PATCH", False)
+    def test_comma_is_reported_before_the_sdk_check_of_the_ca_options(
+        self, mock_ansible_module, mock_get_system, mock_version
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="acct1,acct2", ca_certificate="ca1"),
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("name", "acct1,acct2", "Active Directory account")
+        )
+        self._assert_nothing_sent(mock_get_system, blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server, full_name",
+        [
+            ("acct", None, "acct"),
+            ("acct", "srv1", "srv1::acct"),
+            ("srv1::acct", None, "srv1::acct"),
+            ("realm1::srv1::acct", None, "realm1::srv1::acct"),
+            ("acct", "realm1::srv1", "realm1::srv1::acct"),
+        ],
+    )
+    @patch(MODULE_PATH + ".ActiveDirectoryPost")
+    def test_commas_in_other_options_do_not_stop_a_join(
+        self,
+        mock_post,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        name,
+        server,
+        full_name,
+        check_mode,
+    ):
+        """Only name and server are names in a request; join_ou is a DN."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(
+                name=name,
+                server=server,
+                join_ou="OU=Arrays,OU=Storage",
+                service_principals=["nfs/vip1.acme.com", "HOST/vip2.acme.com"],
+            ),
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[full_name])
+        assert mock_post.call_args[1]["join_ou"] == "OU=Arrays,OU=Storage"
+        if check_mode:
+            blade.post_active_directory.assert_not_called()
+        else:
+            assert blade.post_active_directory.call_args[1]["names"] == [full_name]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("state", ["absent", "test", "rotate"])
+    @pytest.mark.parametrize("name", ["acct", "srv1::acct", "realm1::srv1::acct"])
+    def test_one_name_still_reaches_the_account(
+        self, mock_ansible_module, mock_get_system, mock_version, name, state
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _params(name=name, state=state),
+            accounts=[name],
+        )
+        blade.get_active_directory_test.return_value = _response(items=[_component()])
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[name])
+        if state == "absent":
+            blade.delete_active_directory.assert_called_once_with(
+                names=[name], local_only=False
+            )
+        elif state == "test":
+            blade.get_active_directory_test.assert_called_once_with(names=[name])
+        else:
+            blade.post_keytabs.assert_called_once()
+
+
+class TestMissingAnswers:
+    """The answers of both REST versions to a name the array does not hold."""
+
+    @pytest.mark.parametrize(
+        "name, message",
+        [
+            ("acct", AD_MISSING),
+            ("srv1::acct", AD_MISSING),
+            ("realm1::srv1::acct", AD_MISSING),
+            ("acct", AD_MISSING_LISTED.format("acct")),
+            ("srv1::acct", AD_MISSING_LISTED.format("acct")),
+        ],
+    )
+    def test_account_read_takes_both_wordings_as_absent(self, name, message):
+        module = _module()
+        blade = _blade()
+        blade.get_active_directory.return_value = _response(
+            status_code=400, message=message
+        )
+        assert _get_account(module, blade, name) is None
+        module.fail_json.assert_not_called()
+
+    def test_account_read_reports_any_other_refusal(self):
+        module = _module()
+        blade = _blade()
+        blade.get_active_directory.return_value = _response(
+            status_code=403, message="Operation not permitted."
+        )
+        with pytest.raises(SystemExit):
+            _get_account(module, blade, "acct")
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Failed to read Active Directory Account acct. "
+                "Error: Operation not permitted."
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "An account of this name cannot exist on this server.",
+            "The request names a domain that may not exist.",
+        ],
+    )
+    def test_account_read_reports_a_refusal_that_only_sounds_alike(self, message):
+        """Stand-ins for a refusal whose words come close to a missing name."""
+        module = _module()
+        blade = _blade()
+        blade.get_active_directory.return_value = _response(
+            status_code=400, message=message
+        )
+        with pytest.raises(SystemExit):
+            _get_account(module, blade, "acct")
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read Active Directory Account acct. Error: " + message
+        )
+
+    def test_server_read_reports_a_refusal_that_only_sounds_alike(self):
+        module = _module(name="acct", server="srv1")
+        blade = _blade()
+        blade.get_servers.return_value = _response(
+            status_code=400, message="A server of this name cannot exist."
+        )
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Failed to read server srv1. "
+                "Error: A server of this name cannot exist."
+            )
+        )
+
+    @pytest.mark.parametrize(
+        "server, listed",
+        [
+            ("srv*", ["srv1"]),
+            ("srv*", ["srv1", "srv2"]),
+            ("srv1", ["srv10"]),
+            ("srv1", ["realm1::srv10"]),
+            ("realm1::srv1", ["realm2::srv1"]),
+        ],
+    )
+    def test_server_read_does_not_take_another_server_for_the_one_asked(
+        self, server, listed
+    ):
+        """An answer that lists only other servers does not hold the server."""
+        module = _module(name="acct", server=server)
+        blade = _blade()
+        blade.get_servers.return_value = _response(
+            items=[_server(name) for name in listed]
+        )
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Server {0} does not exist on this FlashBlade.".format(server)
+        )
+
+    @pytest.mark.parametrize(
+        "name, server, read",
+        [
+            ("acct", "nosrv", "nosrv"),
+            ("nosrv::acct", None, "nosrv"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            dict(status_code=400, message=SERVER_MISSING),
+            dict(items=[]),
+        ],
+    )
+    def test_server_read_takes_both_answers_as_missing(
+        self, answer, name, server, read
+    ):
+        module = _module(name=name, server=server)
+        blade = _blade()
+        blade.get_servers.return_value = _response(**answer)
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        blade.get_servers.assert_called_once_with(names=[read])
+        module.fail_json.assert_called_once_with(
+            msg="Server {0} does not exist on this FlashBlade.".format(read)
+        )
+
+    @pytest.mark.parametrize(
+        "server, stored",
+        [
+            ("srv1", "srv1"),
+            ("SRV1", "srv1"),
+            ("realm1::srv1", "Realm1::srv1"),
+            ("_array_server", "_array_server"),
+            ("_ARRAY_SERVER", "_array_server"),
+            (" srv1 ", "srv1"),
+            ("srv1", "realm1::srv1"),
+            ("realm1::srv1", "srv1"),
+        ],
+    )
+    def test_server_read_finds_the_server_in_its_stored_spelling(self, server, stored):
+        """The stored spelling counts in any letter case, with or without its realm."""
+        module = _module(name="acct", server=server)
+        blade = _blade()
+        blade.get_servers.return_value = _response(items=[_server(stored)])
+        _check_server(module, blade)
+        module.fail_json.assert_not_called()
+
+    def test_server_read_reports_any_other_refusal(self):
+        module = _module(name="acct", server="srv1")
+        blade = _blade()
+        blade.get_servers.return_value = _response(
+            status_code=403, message="Operation not permitted."
+        )
+        with pytest.raises(SystemExit):
+            _check_server(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read server srv1. Error: Operation not permitted."
+        )
+
+    def test_plain_name_makes_no_server_read(self):
+        module = _module(name="acct")
+        blade = _blade()
+        _check_server(module, blade)
+        blade.get_servers.assert_not_called()
+        module.fail_json.assert_not_called()
+
+
+@patch(MODULE_PATH + ".get_rest_api_version")
+@patch(MODULE_PATH + ".get_system")
+@patch(MODULE_PATH + ".AnsibleModule")
+@patch(MODULE_PATH + ".HAS_PYPURECLIENT", True)
+@pytest.mark.parametrize("rest", ["2.30", "2.17"])
+class TestMissingAccountOnBothRestVersions:
+    """A missing account or server is recognised however the array says so."""
+
+    def _setup(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        params,
+        rest,
+        accounts=(),
+        check_mode=False,
+    ):
+        module = _module(**params)
+        module.check_mode = check_mode
+        mock_ansible_module.return_value = module
+        blade = _array(accounts=accounts, servers=("_array_server", "srv1"), rest=rest)
+        mock_get_system.return_value = blade
+        mock_version.return_value = rest
+        return module, blade
+
+    def _run(self):
+        try:
+            main()
+        except SystemExit:
+            pass
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server, full_name",
+        [
+            ("acct", None, "acct"),
+            ("acct", "_array_server", "acct"),
+            ("acct", "srv1", "srv1::acct"),
+            ("acct", "SRV1", "SRV1::acct"),
+            ("srv1::acct", None, "srv1::acct"),
+        ],
+    )
+    def test_present_joins_a_missing_account(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        rest,
+        name,
+        server,
+        full_name,
+        check_mode,
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server),
+            rest,
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[full_name])
+        if check_mode:
+            blade.post_active_directory.assert_not_called()
+        else:
+            assert blade.post_active_directory.call_args[1]["names"] == [full_name]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [("acct", None), ("acct", "srv1"), ("acct", "nosrv"), ("nosrv::acct", None)],
+    )
+    def test_absent_on_a_missing_account_is_unchanged(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        rest,
+        name,
+        server,
+        check_mode,
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _params(name=name, server=server, state="absent"),
+            rest,
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.delete_active_directory.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state", ["test", "rotate"])
+    def test_test_and_rotate_name_the_missing_account(
+        self, mock_ansible_module, mock_get_system, mock_version, rest, state
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _params(name="acct", server="srv1", state=state),
+            rest,
+        )
+        self._run()
+        module.fail_json.assert_called_once_with(
+            msg="Active Directory Account srv1::acct does not exist."
+        )
+        blade.get_active_directory_test.assert_not_called()
+        blade.post_keytabs.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name, server", [("acct", "nosrv"), ("nosrv::acct", None)])
+    def test_join_onto_a_missing_server_fails_before_the_post(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_version,
+        rest,
+        name,
+        server,
+        check_mode,
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name=name, server=server),
+            rest,
+            check_mode=check_mode,
+        )
+        self._run()
+        blade.get_servers.assert_called_once_with(names=["nosrv"])
+        module.fail_json.assert_called_once_with(
+            msg="Server nosrv does not exist on this FlashBlade."
+        )
+        blade.post_active_directory.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_join_onto_a_server_the_answer_does_not_hold_fails_before_the_post(
+        self, mock_ansible_module, mock_get_system, mock_version, rest, check_mode
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="acct", server="srv*"),
+            rest,
+            check_mode=check_mode,
+        )
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _response(items=[_server("srv1")])
+        self._run()
+        blade.get_servers.assert_called_once_with(names=["srv*"])
+        module.fail_json.assert_called_once_with(
+            msg="Server srv* does not exist on this FlashBlade."
+        )
+        blade.post_active_directory.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_existing_account_is_found(
+        self, mock_ansible_module, mock_get_system, mock_version, rest, check_mode
+    ):
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _params(name="acct", server="srv1"),
+            rest,
+            accounts=["srv1::acct"],
+            check_mode=check_mode,
+        )
+        self._run()
+        module.fail_json.assert_not_called()
+        blade.get_servers.assert_not_called()
+        blade.post_active_directory.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
 
 class TestOptionalImport:

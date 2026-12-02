@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_alert - ``state=test`` in check mode no longer sends the test email and returns an empty
+    ``test_response``.

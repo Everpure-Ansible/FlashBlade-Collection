@@ -67,9 +67,12 @@ options:
       - Names are unique on the array whatever their case, and an existing
         resource access is found whatever the case of I(resource_name) and
         I(scope_name). To create one, give both names as the array holds
-        them. Purity//FB 4.8 does not find a realm, a DNS configuration, a
-        target or an OIDC identity provider under a name in another case
-        when a resource access is created.
+        them. Purity//FB 4.8 does not find a realm, a subnet, a DNS
+        configuration, a target or an OIDC identity provider under a name
+        in another case when a resource access is created.
+      - This is the name of one resource. For the resource types named
+        under I(resource_type) a name with a comma, which the array reads
+        as a separator of names, is refused.
     type: str
     required: true
   state:
@@ -89,7 +92,9 @@ options:
   scope_name:
     description:
       - The name of the scope, that should be using the resource.
-      - For a realm scope, the name of the realm as the array holds it.
+      - For a realm scope, the name of the realm as the array holds it. A
+        realm name with a comma, which the array reads as a separator of
+        names, is refused.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -102,9 +107,8 @@ notes:
   given. What these reads do not settle is reported with a warning and the
   change is predicted, because only the array decides it. This applies to a
   resource type or scope type other than the ones named here, a destroyed
-  realm, a subnet named in another case, a resource that belongs to a realm,
-  a read the array refuses and a read that does not return the name given,
-  as for a name with a comma in it.
+  realm, a resource that belongs to a realm, a read the array refuses and a
+  read that does not return the name given.
 - Whether the array accepts a revoke is only known when the request is
   sent, and so is whether an administrator who may read the resource
   accesses may also change them.
@@ -218,7 +222,37 @@ REALM_SHAREABLE = {
 
 # Purity//FB 4.8 reads these by name whatever the case, but was seen to
 # refuse a new resource access that names one in another case than it holds
-EXACT_NAME_ON_CREATE = ("realms", "dns", "targets", "sso/oidc/idps")
+EXACT_NAME_ON_CREATE = ("realms", "subnets", "dns", "targets", "sso/oidc/idps")
+
+ONE_NAME_MSG = (
+    "{0} must be the name of one {1}: in {2} the array reads a comma as a "
+    "separator of names."
+)
+
+
+def _refuse_list_of_names(module):
+    """Refuse a name that is not the name of one object, before any request
+
+    The array reads a comma as a separator of names when it looks a name up,
+    so a name with a comma is never the name of one realm or of one resource
+    the array shares with a realm: the read of such a name answers for other
+    objects than the one asked for, and no resource access is held under it.
+    A scope type or a resource type the module does not read by name is left
+    to the array.
+    """
+    scope_name = module.params["scope_name"]
+    if module.params["scope_type"] == "realms" and "," in scope_name:
+        module.fail_json(msg=ONE_NAME_MSG.format("scope_name", "realm", scope_name))
+    resource_type = module.params["resource_type"]
+    resource_name = module.params["resource_name"]
+    if resource_type in REALM_SHAREABLE and "," in resource_name:
+        module.fail_json(
+            msg=ONE_NAME_MSG.format(
+                "resource_name",
+                "resource of type {0}".format(resource_type),
+                resource_name,
+            )
+        )
 
 
 def _access_text(module):
@@ -283,9 +317,9 @@ def _read_by_name(module, blade, method, resource_type, name):
     """
     res = getattr(blade, method)(names=[name])
     if res.status_code == 200:
-        # Names are unique on the array whatever their case. A name with a
-        # comma in it is read as several names, so the answer can hold other
-        # objects than the one asked for: none of them is taken for it.
+        # Names are unique on the array whatever their case. The answer can
+        # hold other objects than the one asked for, as it does for a name
+        # the array reads as a pattern: none of them is taken for it.
         for item in list(res.items):
             if (getattr(item, "name", None) or "").lower() == name.lower():
                 return item
@@ -457,6 +491,7 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    _refuse_list_of_names(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):

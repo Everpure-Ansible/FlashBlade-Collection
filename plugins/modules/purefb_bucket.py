@@ -170,9 +170,16 @@ options:
       I(block_new_public_policies) set to C(true). Such a task fails before
       the bucket is created. Lift the setting of the account first, for
       example with M(everpure.flashblade.purefb_s3acc).
+    - While the object store account has its own I(block_public_access) set
+      to C(true), such a bucket can be read by the authorized users of the
+      account only.
     - The rule is added only when the bucket is created. On a bucket that
       exists only the two settings are changed. Its rules are managed with
       M(everpure.flashblade.purefb_bucket_access).
+    - A bucket that exists without a public rule therefore stays not public.
+      A task that sets both options to C(false) on such a bucket changes the
+      two settings where they differ and says in C(msg) that the bucket is
+      not public.
     type: bool
     version_added: '1.15.0'
   block_public_access:
@@ -336,6 +343,12 @@ QUOTA_UNITS = ("B", "K", "M", "G", "T", "P")
 # Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
 REALM_API_VERSION = "2.19"
 REALM_CONTEXT_API_VERSION = "2.24"
+# The public_status the array reports for a bucket without a public rule,
+# whatever its own blocks and those of its account are set to.
+NOT_PUBLIC = "bucket-and-objects-not-public"
+# Added to the failure of the two requests that make a new bucket public,
+# which the array answers after it has created the bucket.
+LEFT_BEHIND = "The bucket was created without its public rule and is not public."
 
 
 def _context_kwargs(module, api_version):
@@ -633,6 +646,45 @@ def _check_realm_is_shown(module, blade, api_version):
         module.fail_json(msg="Failed to get realm {0}. Error: {1}".format(realm, error))
 
 
+def _asks_for_public_bucket(module, api_version):
+    """Return True when the task asks for a public bucket.
+
+    That is a task with both blocks of the bucket given as false, from the
+    REST version that has them. Only such a task makes create_bucket add the
+    rule for all principals.
+    """
+    return (
+        LooseVersion(MODE_VERSION) <= LooseVersion(api_version)
+        and module.params["block_new_public_policies"] is False
+        and module.params["block_public_access"] is False
+    )
+
+
+def _not_public_result(module, bucket, api_version):
+    """Return what an update adds to its result for a bucket that is not public.
+
+    The rule that makes a bucket public is added only when the bucket is
+    created. A bucket that exists is given no rule, so one that was created
+    without it, or whose rule the array refused after the bucket had been
+    created, stays not public although the task asks for both blocks to be
+    false. The array reports such a bucket with a public_status that no
+    setting of the blocks changes, so the result says what the bucket is
+    instead of leaving an unchanged task to be read as a public bucket.
+    Nothing is read for it, and check mode and a real run say the same.
+    """
+    if (
+        not _asks_for_public_bucket(module, api_version)
+        or getattr(bucket, "public_status", None) != NOT_PUBLIC
+    ):
+        return {}
+    return {
+        "msg": "Bucket {0} is not public: the array reports its public_status "
+        "as {1}. The bucket access policy rule that makes a bucket public is "
+        "added only when the bucket is created. Add it with "
+        "purefb_bucket_access.".format(module.params["name"], NOT_PUBLIC)
+    }
+
+
 def _check_public_bucket(module, account, api_version):
     """Fail when a new public bucket is asked for in an account that blocks it.
 
@@ -643,12 +695,7 @@ def _check_public_bucket(module, account, api_version):
     rule. The account has been read, so the task is refused before anything
     is created, and check mode and a real run agree.
     """
-    if LooseVersion(MODE_VERSION) > LooseVersion(api_version):
-        return
-    if (
-        module.params["block_new_public_policies"] is not False
-        or module.params["block_public_access"] is not False
-    ):
+    if not _asks_for_public_bucket(module, api_version):
         return
     config = getattr(account, "public_access_config", None)
     if getattr(config, "block_new_public_policies", None) is True:
@@ -874,8 +921,8 @@ def create_bucket(module, blade):
                 if res.status_code != 200:
                     module.fail_json(
                         msg="Failed to set bucket access policy for bucket {0}. "
-                        "Error: {1}".format(
-                            module.params["name"], get_error_message(res)
+                        "Error: {1} {2}".format(
+                            module.params["name"], get_error_message(res), LEFT_BEHIND
                         )
                     )
                 rule = BucketAccessPolicyRulePost(
@@ -893,8 +940,8 @@ def create_bucket(module, blade):
                 if res.status_code != 200:
                     module.fail_json(
                         msg="Failed to set bucket access policy rule for bucket {0}. "
-                        "Error: {1}".format(
-                            module.params["name"], get_error_message(res)
+                        "Error: {1} {2}".format(
+                            module.params["name"], get_error_message(res), LEFT_BEHIND
                         )
                     )
         if (
@@ -1207,7 +1254,8 @@ def update_bucket(module, blade, bucket):
                         )
                     )
     module.exit_json(
-        changed=(changed or change_pac or change_worm or change_quota or change_lock)
+        changed=(changed or change_pac or change_worm or change_quota or change_lock),
+        **_not_public_result(module, bucket_detail, api_version)
     )
 
 

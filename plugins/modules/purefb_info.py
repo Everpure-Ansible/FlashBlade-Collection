@@ -224,8 +224,9 @@ options:
         that hold such entries. The same warning names, with the message
         of the array, the keytabs, which the array fails to list for an
         administrator limited to a realm, and a performance read that
-        the array fails; both are reported empty. A run in which the
-        array serves every read gives no warning.
+        the array fails; their data is empty or, for the samples of file
+        systems and buckets, incomplete. A run in which the array serves
+        every read gives no warning.
     required: false
     type: list
     elements: str
@@ -660,8 +661,8 @@ class _Unserved(object):
             )
         if self.failed:
             parts.append(
-                "The array failed these reads, so their data is empty: "
-                "{0}.".format(
+                "The array failed these reads, so their data is empty or "
+                "incomplete: {0}.".format(
                     ", ".join(
                         "{0} ({1})".format(name[4:].replace("_", " "), message)
                         for name, message in sorted(self.failed.items())
@@ -707,7 +708,8 @@ def _guard_reads(blade):
     failed, which the performance entries leave out without a failure. A
     query the array finds too wide, or that names what was removed or
     destroyed since it was listed, is not one of them: it is read again
-    or left out on purpose.
+    or left out on purpose. Every guarded read carries ``note_failed``,
+    which records it as failed with the answer it is given.
     """
     probe = getattr(blade, "get_hardware", None)
     restricted = []
@@ -742,6 +744,12 @@ def _guard_reads(blade):
                 failed(name, response)
             return response
 
+        def note_failed(response):
+            # for the caller left without the data of this read by the
+            # failure of another one it needs first
+            failed(name, response)
+
+        read.note_failed = note_failed
         return read
 
     for name in dir(blade.__class__):
@@ -1216,14 +1224,19 @@ def _performance_rows(read, listing):
     and the rows are read for ten of them at a time. The query that names
     none leaves out what is destroyed, so do the names. A file system or
     bucket removed since it was listed is skipped, and a failed read gives
-    no rows.
+    no rows. Without the names there are no rows either: when the array
+    fails their listing, ``read`` is noted as failed with that answer.
     """
     res = read()
     if not _query_too_wide(res):
         return _perf_items(res)
+    listed = listing()
+    note_failed = getattr(read, "note_failed", None)
+    if _read_failed(listed) and not _read_refused(listed) and callable(note_failed):
+        note_failed(listed)
     names = [
         item.name
-        for item in _perf_items(listing())
+        for item in _perf_items(listed)
         if not getattr(item, "destroyed", False)
     ]
     return _listing_in_tens(read, "names", names, strict=False)

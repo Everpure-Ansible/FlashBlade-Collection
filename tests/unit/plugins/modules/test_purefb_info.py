@@ -10313,7 +10313,7 @@ REFUSED_SECTIONS = (
     "The array refused reads of these sections to the credentials in use, "
     "so the data of those reads is empty: "
 )
-FAILED_READS = "The array failed these reads, so their data is empty: "
+FAILED_READS = "The array failed these reads, so their data is empty or incomplete: "
 KEYTABS_FAILED = "keytabs (Unexpected error.)"
 LOCK_SECTIONS = ["file_lock_clients", "file_locks", "file_sessions", "open_files"]
 CONNECTOR_SECTIONS = [
@@ -10637,13 +10637,12 @@ class TestPurefbInfoUnservedWarning:
         )
 
     def test_failed_protocol_reads_are_named_sorted(self):
-        """An answer that carries no message is named by its status code."""
+        """An answer that carries no message, as the SDK builds it for a
+        request the gateway turns away, is named by its status code."""
         client = _array_admin_client(
             get_arrays_s3_specific_performance=_server_error(),
             get_arrays_nfs_specific_performance=_server_error(),
-            get_targets_performance_replication=_Row(
-                status_code=502, errors=None, headers=None
-            ),
+            get_targets_performance_replication=_SdkError(429, None),
         )
 
         module, info = _run_main(client, "performance")
@@ -10653,13 +10652,60 @@ class TestPurefbInfoUnservedWarning:
                 failed=[
                     "arrays nfs specific performance (Unexpected error.)",
                     "arrays s3 specific performance (Unexpected error.)",
-                    "targets performance replication (502)",
+                    "targets performance replication (429)",
                 ]
             )
         )
         assert info["performance"]["nfs_ops"] == {}
         assert info["performance"]["s3_ops"] == {}
         assert info["performance"]["replication"]["targets"] == {}
+
+    @pytest.mark.parametrize(
+        "listing, section, named",
+        [
+            ("get_file_systems", "filesystems", ["file systems performance"]),
+            (
+                "get_buckets",
+                "buckets",
+                ["buckets performance", "buckets s3 specific performance"],
+            ),
+        ],
+    )
+    def test_failed_name_listing_names_the_samples_it_leaves_out(
+        self, listing, section, named
+    ):
+        """Above ten file systems or buckets the samples are read by name:
+        when the array fails the listing of the names there are none, and
+        the read of the samples is named with the message of the array."""
+        above_ten = TestPurefbInfoPerformanceAboveTen()
+        client = above_ten._client(**{listing: _server_error()})
+
+        module, info = _run_main(client, "performance")
+
+        module.warn.assert_called_once_with(
+            _warning(failed=[name + " (Unexpected error.)" for name in named])
+        )
+        assert info["performance"][section] == {}
+
+    def test_refused_name_listing_names_the_section_only(self):
+        """A role that may read the samples but not list the file systems:
+        a refusal, so the section is named and no read is called failed."""
+        above_ten = TestPurefbInfoPerformanceAboveTen()
+        client = above_ten._client(get_file_systems=_refused())
+
+        module, info = _run_main(client, "performance")
+
+        module.warn.assert_called_once_with(_warning(["performance"]))
+        assert info["performance"]["filesystems"] == {}
+
+    def test_name_listing_is_not_noted_for_an_unguarded_read(self):
+        """The helper also serves reads that were not guarded: the names
+        that cannot be listed give no rows and nothing is noted."""
+        rows = purefb_info_module._performance_rows(
+            lambda **kwargs: _SdkError(400, FS_QUERY_REFUSED), _server_error
+        )
+
+        assert rows == []
 
     @pytest.mark.parametrize(
         "subset, read, section, named",

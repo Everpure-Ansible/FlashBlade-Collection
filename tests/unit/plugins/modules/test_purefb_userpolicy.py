@@ -140,17 +140,25 @@ class _Array:
     account and a built-in policy an empty one, the name of an object in a
     realm carries the realm prefix, a name the array cannot resolve is a 400,
     and a policy of another account is refused.
+
+    With scope set to a realm it answers a realm-scoped administrator: what
+    lies outside of that realm is answered as if it did not exist, except
+    that a realm outside of the scope is read as an empty list.
     """
 
     def __init__(self):
         self.accounts = {}
         self.users = {}
         self.policies = {}
+        self.realms = {}
         self.attached = []
         self.refuse = {}
         self.contexts = []
+        self.realm_reads = []
+        self.scope = None
         blade = Mock()
         blade.get_fleets.side_effect = lambda **kwargs: _ok([])
+        blade.get_realms.side_effect = self._get_realms
         blade.get_object_store_users.side_effect = self._get_users
         blade.get_object_store_access_policies.side_effect = self._get_policies
         blade.get_object_store_access_policies_object_store_users.side_effect = (
@@ -169,8 +177,32 @@ class _Array:
         self.post = blade.post_object_store_access_policies_object_store_users
         self.delete = blade.delete_object_store_access_policies_object_store_users
 
+    def add_realm(self, name, destroyed=False):
+        self.realms[name.lower()] = SimpleNamespace(
+            id="realm-{0}".format(len(self.realms)), name=name, destroyed=destroyed
+        )
+
+    def _shown(self, name):
+        """True when the identity of the request is shown the object."""
+        if self.scope is None or name.lower().startswith("pure:policy/"):
+            return True
+        realm = name.split("::")[0] if "::" in name else ""
+        return realm.lower() == self.scope.lower()
+
+    def _get_realms(self, names=None, context_names=None):
+        self.realm_reads.append((names, context_names))
+        if "realms" in self.refuse:
+            return _error(self.refuse["realms"])
+        if names[0].lower() not in self.realms:
+            return _error("Realm does not exist.")
+        if self.scope is not None and names[0].lower() != self.scope.lower():
+            return _ok([])
+        return _ok([self.realms[names[0].lower()]])
+
     def add_user(self, name):
         account = name.split("/")[0]
+        if "::" in account and account.split("::")[0].lower() not in self.realms:
+            self.add_realm(account.split("::")[0])
         if account not in self.accounts:
             self.accounts[account] = SimpleNamespace(
                 id="account-{0}".format(len(self.accounts)), name=account
@@ -211,7 +243,7 @@ class _Array:
             return _error(self.refuse["users"])
         if names is None:
             return _ok(self.users.values())
-        if names[0].lower() not in self.users:
+        if names[0].lower() not in self.users or not self._shown(names[0]):
             return _error("Object store user does not exist.")
         return _ok([self.users[names[0].lower()]])
 
@@ -221,7 +253,7 @@ class _Array:
             return _error(self.refuse["policies"])
         if names is None:
             return _ok(self.policies.values())
-        if names[0].lower() not in self.policies:
+        if names[0].lower() not in self.policies or not self._shown(names[0]):
             return _error("Policy does not exist.")
         return _ok([self.policies[names[0].lower()]])
 
@@ -231,7 +263,9 @@ class _Array:
             return _error(self.refuse["members"])
         rows = list(self.attached)
         if member_names is not None:
-            if member_names[0].lower() not in self.users:
+            if member_names[0].lower() not in self.users or not self._shown(
+                member_names[0]
+            ):
                 return _error("Member does not exist.")
             owner = self.users[member_names[0].lower()]
             rows = [row for row in rows if row[0] is owner]
@@ -553,6 +587,298 @@ class TestPurefbUserpolicyRefusedReads:
             "Failed to remove policy myaccount/second-policy from account user "
             "myaccount/myuser. Error: " + REFUSED
         )
+
+
+class TestPurefbUserpolicyAbsentWithoutUser:
+    """state=absent for a user that does not exist, or whose account does not
+    exist, reports no change with a message: nothing can be attached to such a
+    user. The array answers both cases with the same words."""
+
+    MESSAGE = "Account User {0} does not exist, so it has no access policies to remove."
+
+    def _unchanged(self, array, username, **params):
+        module = _run(array, state="absent", **params)
+
+        result = _exit(module)
+        assert result["changed"] is False
+        assert result["policy_list"] == []
+        assert result["msg"] == self.MESSAGE.format(username)
+        # the user decides: no policy is looked up and nothing is written
+        array.blade.get_object_store_access_policies.assert_not_called()
+        array.blade.get_object_store_access_policies_object_store_users.assert_not_called()
+        array.delete.assert_not_called()
+        array.post.assert_not_called()
+
+    def test_user_missing_in_an_existing_account(self):
+        for check_mode in (False, True):
+            self._unchanged(
+                _array(), "myaccount/nouser", name="nouser", check_mode=check_mode
+            )
+
+    def test_account_missing(self):
+        for check_mode in (False, True):
+            self._unchanged(
+                _array(),
+                "noaccount/myuser",
+                account="noaccount",
+                check_mode=check_mode,
+            )
+
+    def test_realm_forms(self):
+        """A user, an account and a realm that do not exist."""
+        for account, name in (
+            (REALM_ACCOUNT, "nouser"),
+            ("myrealm::noaccount", "myuser"),
+            ("norealm::myaccount", "myuser"),
+        ):
+            for check_mode in (False, True):
+                self._unchanged(
+                    _array(),
+                    account + "/" + name,
+                    account=account,
+                    name=name,
+                    policy=[READ, REALM_POLICY],
+                    check_mode=check_mode,
+                )
+
+    def test_policies_are_not_looked_up(self):
+        """A policy that does not exist is not reported: the user comes first."""
+        self._unchanged(
+            _array(),
+            "noaccount/myuser",
+            account="noaccount",
+            policy=[READ, "noaccount/nopol"],
+        )
+
+    def test_bare_account_name_is_not_completed_with_a_realm(self):
+        """myrealm::other2 exists, other2 does not: its user keeps its policy."""
+        array = _array()
+        array.add_user("myrealm::other2/myuser")
+        array.attach("myrealm::other2/myuser", READ)
+
+        self._unchanged(array, "other2/myuser", account="other2", policy=[READ])
+
+        assert array.policies_of("myrealm::other2/myuser") == [READ]
+
+    def test_answer_without_the_user_fails(self):
+        """Only the array's "does not exist" means there is nothing to remove:
+        an answer that holds no user fails the task in every state."""
+        for state in ("absent", "present", "show"):
+            for check_mode in (False, True):
+                array = _array()
+                array.blade.get_object_store_users.side_effect = lambda **kwargs: _ok(
+                    []
+                )
+
+                module = _run(array, state=state, check_mode=check_mode)
+
+                assert _failure(module) == (
+                    "Failed to get account user myaccount/myuser. Error: the array "
+                    "answered without the user."
+                )
+                array.delete.assert_not_called()
+                array.post.assert_not_called()
+
+    def test_realm_that_does_not_exist(self):
+        """The realm is read once: the array says it does not exist."""
+        for check_mode in (False, True):
+            array = _array()
+
+            self._unchanged(
+                array,
+                "norealm::myaccount/myuser",
+                account="norealm::myaccount",
+                check_mode=check_mode,
+            )
+
+            assert array.realm_reads == [(["norealm"], None)]
+
+    def test_realm_in_another_letter_case_and_destroyed_realm(self):
+        """A realm the identity is shown, destroyed or not, has no such user."""
+        array = _array()
+        array.add_realm("oldrealm", destroyed=True)
+
+        for account in ("MYREALM::noaccount", "oldrealm::myaccount"):
+            self._unchanged(array, account + "/myuser", account=account)
+
+        assert array.realm_reads == [(["MYREALM"], None), (["oldrealm"], None)]
+
+    def test_account_outside_of_a_realm_reads_no_realm(self):
+        array = _array()
+
+        self._unchanged(array, "noaccount/myuser", account="noaccount")
+
+        array.blade.get_realms.assert_not_called()
+
+    def test_user_of_a_realm_that_is_not_shown_fails(self):
+        """A realm-scoped administrator is answered "does not exist" for every
+        user of another realm, and that realm is read as nothing: the user may
+        exist, so the task does not report that there is nothing to remove."""
+        for name in ("myuser", "nouser"):
+            for check_mode in (False, True):
+                array = _array()
+                array.scope = "otherrealm"
+                array.attach(REALM_USER, READ)
+
+                module = _run(
+                    array,
+                    account=REALM_ACCOUNT,
+                    name=name,
+                    policy=[READ],
+                    state="absent",
+                    check_mode=check_mode,
+                )
+
+                assert _failure(module) == (
+                    "Account User myrealm::myaccount/{0} cannot be looked up: realm "
+                    "myrealm is not shown to the identity of this task.".format(name)
+                )
+                assert array.realm_reads == [(["myrealm"], None)]
+                array.delete.assert_not_called()
+                assert array.policies_of(REALM_USER) == [READ]
+
+    def test_realm_scoped_administrator_in_its_own_realm(self):
+        array = _array()
+        array.scope = "myrealm"
+
+        self._unchanged(
+            array, "myrealm::myaccount/nouser", account=REALM_ACCOUNT, name="nouser"
+        )
+
+        assert array.realm_reads == [(["myrealm"], None)]
+
+    def test_array_level_user_that_is_not_shown_is_no_change(self):
+        """The array answers a realm-scoped administrator "does not exist" for
+        a user outside of every realm, and nothing tells that apart from a
+        user that does not exist. The user keeps its policies."""
+        array = _array()
+        array.scope = "myrealm"
+        array.attach("myaccount/myuser", READ)
+
+        self._unchanged(array, "myaccount/myuser", policy=[READ])
+
+        assert array.policies_of("myaccount/myuser") == [READ]
+        array.blade.get_realms.assert_not_called()
+
+    def test_refused_realm_read_fails(self):
+        for check_mode in (False, True):
+            array = _array()
+            array.refuse["realms"] = REFUSED
+
+            module = _run(
+                array,
+                account="myrealm::noaccount",
+                state="absent",
+                check_mode=check_mode,
+            )
+
+            assert _failure(module) == (
+                "Failed to get realm myrealm. Error: " + REFUSED
+            )
+
+    def test_realm_read_and_rest_version(self):
+        """An array without realms is not asked for one, and the realm read
+        takes a fleet context from REST 2.24."""
+        for api, context, reads in (
+            ("2.18", "", []),
+            ("2.19", "", [(["myrealm"], None)]),
+            ("2.23", "array1", []),
+            ("2.24", "array1", [(["myrealm"], ["array1"])]),
+            ("2.30", "array1", [(["myrealm"], ["array1"])]),
+        ):
+            array = _array()
+
+            self._unchanged(
+                array,
+                "myrealm::noaccount/myuser",
+                account="myrealm::noaccount",
+                api=api,
+                context=context,
+            )
+
+            assert array.realm_reads == reads
+
+    def test_second_run_of_a_teardown(self):
+        """Remove the policies, delete the user, remove the policies again."""
+        array = _array()
+        array.attach("myaccount/myuser", READ)
+        task = dict(policy=[READ, "myaccount/second-policy"], state="absent")
+
+        first = _exit(_run(array, **task))
+        del array.users["myaccount/myuser"]
+        second = _exit(_run(array, **task))
+        third = _exit(_run(array, check_mode=True, **task))
+
+        assert (first["changed"], second["changed"], third["changed"]) == (
+            True,
+            False,
+            False,
+        )
+        assert "msg" not in first
+        assert second["msg"] == third["msg"] == self.MESSAGE.format("myaccount/myuser")
+        assert array.delete.call_count == 1
+
+    def test_context_goes_with_the_user_read(self):
+        array = _array()
+
+        self._unchanged(
+            array, "noaccount/myuser", account="noaccount", context="array1"
+        )
+
+        assert array.contexts == [["array1"]]
+
+    def test_refused_user_read_still_fails(self):
+        """Only "does not exist" means absent: any other answer fails the task."""
+        for check_mode in (False, True):
+            array = _array()
+            array.refuse["users"] = REFUSED
+
+            module = _run(array, state="absent", check_mode=check_mode)
+
+            assert _failure(module) == (
+                "Failed to get account user myaccount/myuser. Error: " + REFUSED
+            )
+            array.delete.assert_not_called()
+
+    def test_present_and_show_still_fail(self):
+        for account, name in (
+            ("myaccount", "nouser"),
+            ("noaccount", "myuser"),
+            ("myrealm::noaccount", "myuser"),
+        ):
+            for state in ("present", "show"):
+                for check_mode in (False, True):
+                    array = _array()
+
+                    module = _run(
+                        array,
+                        account=account,
+                        name=name,
+                        state=state,
+                        check_mode=check_mode,
+                        policy=[READ],
+                    )
+
+                    assert _failure(module) == (
+                        "Account User {0}/{1} does not exist".format(account, name)
+                    )
+                    array.post.assert_not_called()
+
+    def test_existing_user_gets_no_message(self):
+        """The unchanged removal from a user that exists is as it was."""
+        array = _array()
+        array.attach("myaccount/myuser", LIST)
+
+        result = _exit(_run(array, policy=[READ], state="absent"))
+
+        assert result == dict(changed=False, policy_list=[LIST])
+
+    def test_unknown_policy_of_an_existing_user_still_fails(self):
+        array = _array()
+
+        module = _run(array, policy=["myaccount/nopol"], state="absent")
+
+        assert _failure(module) == "Access policy myaccount/nopol does not exist."
 
 
 class TestPurefbUserpolicyCheckMode:

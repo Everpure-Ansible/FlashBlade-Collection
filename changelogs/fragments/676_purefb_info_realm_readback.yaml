@@ -1,7 +1,7 @@
 bugfixes:
   - purefb_info - reads the array refuses to the identity in use, such as the array-wide reads for
     an administrator limited to a realm, no longer end in a traceback; the entries they feed are
-    returned empty or null.
+    returned empty or null and one warning names their sections.
   - purefb_info - ``junctions`` reports the file systems of a junction in a realm as
     ``realm::filesystem``, and ``quota_policies`` and ``eviction_policies`` match rules and file
     systems to their policy by policy ID, so a realm policy and an array-level policy of the same

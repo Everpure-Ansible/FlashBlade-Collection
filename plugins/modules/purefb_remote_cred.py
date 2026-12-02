@@ -32,12 +32,28 @@ description:
   realm, see M(everpure.flashblade.purefb_resource_access).
 - A realm-scoped administrator must use the realm-qualified name; a bare
   name is not placed in, or resolved to, the administrator's realm.
+- With I(state=absent) a I(target) that does not exist is not a failure. A
+  target that does not exist has no credential to delete, so the task
+  reports no change and returns a message that names the target.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   state:
     description:
     - Define state of remote credential
+    - With C(absent), a credential that does not exist is no change. That
+      includes the credential of a I(target) that does not exist. When the
+      array answers that it has no array connection and no target of that
+      name, and no such credential, the task reports no change and the
+      returned message names the target.
+    - The array gives a realm-scoped administrator that same answer for a
+      target that is not shared with its realm, and for a connected array
+      that is given by its management address. The module cannot tell these
+      from a target that does not exist, so it reports no change for them as
+      well. Nothing is deleted.
+    - A I(target) that exists but is not connected fails the task in either
+      state. So does a I(target) that is not the name of one target, because
+      it is empty or holds a comma or C(*).
     default: present
     choices: [ absent, present ]
     type: str
@@ -203,6 +219,80 @@ def _items(module, res, what, absent_ok=False):
     return []
 
 
+def _context_kwargs(module, blade):
+    """Return the fleet context of the task as keyword arguments of a read"""
+    if (
+        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(get_rest_api_version(blade))
+        and module.params["context"]
+    ):
+        return {"context_names": [module.params["context"]]}
+    return {}
+
+
+def _does_not_exist(module, res, what):
+    """Return True when the array answered a read by name with "does not exist"
+
+    An answer of 200 is not that answer, with or without items: the array
+    answers a realm-scoped administrator 200 and no item for an array
+    connection that it has but does not show. Any other error fails the task
+    with the array's message.
+    """
+    if res.status_code == 200:
+        return False
+    error = get_error_message(res)
+    if "does not exist" not in str(error).lower():
+        module.fail_json(msg="Failed to get {0}. Error: {1}".format(what, error))
+    return True
+
+
+def _exit_when_target_is_missing(module, blade):
+    """End state absent with no change when the array has no such target
+
+    The array is asked for the target by name, as an array connection and as
+    a target, and then for the credential itself. Only when it answers "does
+    not exist" to all three is there nothing to delete: the task ends
+    unchanged with a message that names the target. With any other answer
+    this returns and the task fails as it does for state present, so a
+    credential that the array shows is never reported as absent.
+
+    A name that is empty or holds a comma or * is not asked for: the array
+    would read a list of names or a pattern, which is no answer about one
+    target.
+
+    The array gives a realm-scoped administrator the same three answers for
+    a target that is not shared with its realm, and for a connected array
+    given by its management address, as for a target that does not exist.
+    The module cannot tell these apart; the state option says so.
+    """
+    target = module.params["target"]
+    if not target.strip() or "," in target or "*" in target:
+        return
+    kwargs = _context_kwargs(module, blade)
+    if not _does_not_exist(
+        module,
+        blade.get_array_connections(remote_names=[target], **kwargs),
+        "array connection {0}".format(target),
+    ):
+        return
+    if not _does_not_exist(
+        module,
+        blade.get_targets(names=[target], **kwargs),
+        "target {0}".format(target),
+    ):
+        return
+    if get_remote_cred(module, blade):
+        return
+    msg = "Target {0} does not exist, so it has no remote credential {1}.".format(
+        target, module.params["name"]
+    )
+    if "::" in target:
+        msg += (
+            " The name of a target has no realm prefix: for a remote credential"
+            " in a realm give name as realm::name."
+        )
+    module.exit_json(changed=False, msg=msg)
+
+
 def _fail_not_connected(module):
     """Fail for a target that is not among the connected arrays and targets"""
     target = module.params["target"]
@@ -224,12 +314,16 @@ def _fail_not_connected(module):
 
 
 def get_connected(module, blade):
-    """Return the name of the connected array or target, or None
+    """Return the name of the connected array or target, and whether it exists
 
     The name the array stores is returned, so that a target given in another
     letter case, or a connected array given by its management address, is
-    addressed by its own name.
+    addressed by its own name. The name is None when nothing connected
+    matches. The second value is then True when an array connection matches
+    that is not in a connected state: such a connection exists, which a read
+    by name cannot tell for one given by its management address.
     """
+    exists = False
     api_version = get_rest_api_version(blade)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -242,15 +336,13 @@ def get_connected(module, blade):
         connected_blades = blade.get_array_connections()
     for target in _items(module, connected_blades, "array connections"):
         remote = getattr(getattr(target, "remote", None), "name", None)
-        if (
-            remote
-            and (
-                _same_name(remote, module.params["target"])
-                or target.management_address == module.params["target"]
-            )
-            and target.status in CONNECTED
+        if remote and (
+            _same_name(remote, module.params["target"])
+            or target.management_address == module.params["target"]
         ):
-            return remote
+            if target.status in CONNECTED:
+                return remote, True
+            exists = True
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
@@ -263,8 +355,8 @@ def get_connected(module, blade):
             _same_name(target.name, module.params["target"])
             and target.status in CONNECTED
         ):
-            return target.name
-    return None
+            return target.name, True
+    return None, exists
 
 
 def get_remote_cred(module, blade):
@@ -424,9 +516,11 @@ def main():
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
             module.params["context"] = list(blade.get_arrays().items)[0].name
-    target = get_connected(module, blade)
+    target, exists = get_connected(module, blade)
 
     if not target:
+        if module.params["state"] == "absent" and not exists:
+            _exit_when_target_is_missing(module, blade)
         _fail_not_connected(module)
     # The credential is addressed by the name the array stores for its target
     module.params["target"] = target

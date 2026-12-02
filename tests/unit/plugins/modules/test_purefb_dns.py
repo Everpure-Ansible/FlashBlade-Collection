@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, call, patch, MagicMock
@@ -73,6 +74,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.modules.purefb_dns import (
+    DOCUMENTATION,
     main,
     _all_https,
     _fail_if_ca_without_https,
@@ -1511,3 +1513,332 @@ class TestPurefbDnsRefusedReads:
             "Failed to read DNS configuration cc46-dns. "
             "Error: Operation not permitted."
         )
+
+
+# ---------------- one name per option ----------------
+
+
+def _names_read(objects, kind, patterns=True):
+    """A GET that reads a names query as the array does.
+
+    A comma separates names, blanks around a name and empty names are
+    ignored, and names match without regard to case. A name the array does
+    not hold is a 400 "<kind> does not exist.". For network interfaces,
+    certificates and certificate groups a * is a pattern, and a pattern
+    without a match is a 400 "<kind> was not found."; a DNS read takes the
+    * literally.
+    """
+
+    def get(names=None, **_kwargs):
+        if names is None:
+            return _response(items=list(objects))
+        found = []
+        for entry in names:
+            for wanted in entry.split(","):
+                wanted = wanted.strip().lower()
+                if not wanted:
+                    continue
+                if patterns and "*" in wanted:
+                    hits = [
+                        obj
+                        for obj in objects
+                        if fnmatch.fnmatchcase(obj.name.lower(), wanted)
+                    ]
+                    if not hits:
+                        return _refused("{0} was not found.".format(kind))
+                else:
+                    hits = [obj for obj in objects if obj.name.lower() == wanted]
+                    if not hits:
+                        return _refused("{0} does not exist.".format(kind))
+                found.extend(hit for hit in hits if hit not in found)
+        return _response(items=found)
+
+    return Mock(side_effect=get)
+
+
+def _lists_array(configs, interfaces=(), certificates=(), groups=()):
+    """Blade holding the given objects, with the array's names queries."""
+    blade = Mock()
+    blade.get_dns = _names_read(configs, "DNS", patterns=False)
+    blade.get_network_interfaces = _names_read(
+        [_named(name) for name in interfaces], "Network"
+    )
+    blade.get_certificates = _names_read(
+        [_named(name) for name in certificates], "Certificate"
+    )
+    blade.get_certificate_groups = _names_read(
+        [_named(name) for name in groups], "Certificate group"
+    )
+    blade.post_dns.return_value = _response()
+    blade.patch_dns.return_value = _response()
+    blade.delete_dns.return_value = _response()
+    return blade
+
+
+def _refusal(module, blade, api_version="2.30"):
+    """Run main() and return the refusal, which comes before the login."""
+    get_system = Mock(return_value=blade)
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", get_system
+    ), patch(MODULE + ".HAS_PYPURECLIENT", True), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".get_rest_api_version", Mock(return_value=api_version)
+    ), patch(
+        MODULE + ".remove_duplicates", _dedupe
+    ), patch(
+        MODULE + ".get_error_message", _error_message
+    ), patch(
+        MODULE + ".Reference", _ref
+    ), patch(
+        MODULE + ".Dns", _body
+    ), patch(
+        MODULE + ".DnsPost", _body
+    ):
+        _run()
+    module.exit_json.assert_not_called()
+    module.fail_json.assert_called_once()
+    get_system.assert_not_called()
+    assert blade.mock_calls == []
+    return module.fail_json.call_args[1]["msg"]
+
+
+SOURCE_LISTS = ["vip1,vip2", "vip1, vip2", "vip1,", ",vip1", "vip*", "*"]
+SOURCE_REFUSAL = (
+    "Invalid source '{0}': the array reads a comma as a separator of names "
+    "and * as a pattern, so this is not the name of one network interface."
+)
+NAME_LISTS = ["dns1,dns2", "dns1,", ",dns1", "realm1::dns1,realm1::dns2"]
+NAME_REFUSAL = (
+    "Invalid name '{0}': the array reads a comma as a separator of names, "
+    "and a task manages one DNS configuration."
+)
+CA_LISTS = [
+    ("ca_certificate", "cert1,cert2", "certificate"),
+    ("ca_certificate", "cert*", "certificate"),
+    ("ca_certificate_group", "group1,group2", "certificate group"),
+    ("ca_certificate_group", "group*", "certificate group"),
+]
+CA_REFUSAL = (
+    "Invalid {0} '{1}': the array reads a comma as a separator of names "
+    "and * as a pattern, so this is not the name of one {2}."
+)
+
+
+class TestPurefbDnsOneName:
+    """A value the array reads as several names is refused before the login"""
+
+    def _array(self, *configs):
+        return _lists_array(
+            [_dns(name="management")] + list(configs),
+            interfaces=["vip1", "vip2", "realm1::vip1", "realm1::vip2"],
+            certificates=["cert1", "cert2"],
+            groups=["group1", "group2"],
+        )
+
+    def test_the_mocked_reads_answer_as_the_array_does(self):
+        blade = self._array(_dns(name="dns1"), _dns(name="dns2"))
+        read = blade.get_network_interfaces
+        assert [i.name for i in read(names=["vip1, VIP2"]).items] == ["vip1", "vip2"]
+        assert [i.name for i in read(names=["vip1,"]).items] == ["vip1"]
+        assert [i.name for i in read(names=["vip*"]).items] == ["vip1", "vip2"]
+        assert _error_message(read(names=["vip1,vip9"])) == "Network does not exist."
+        assert _error_message(read(names=["zz*"])) == "Network was not found."
+        assert [i.name for i in blade.get_dns(names=["dns1,dns2"]).items] == [
+            "dns1",
+            "dns2",
+        ]
+        assert _error_message(blade.get_dns(names=["dns*"])) == "DNS does not exist."
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", SOURCE_LISTS)
+    def test_source_list_on_an_existing_configuration(self, source, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=source)
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        assert _refusal(module, blade) == SOURCE_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", SOURCE_LISTS)
+    def test_source_list_on_create(self, source, check_mode):
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[IP], source=source
+        )
+
+        assert _refusal(module, self._array()) == SOURCE_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_source_list_in_a_realm(self, check_mode):
+        source = "realm1::vip1,realm1::vip2"
+        module = _module(check_mode=check_mode, name="realm1::dns1", source=source)
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        assert _refusal(module, blade) == SOURCE_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_source_list_with_state_absent(self, check_mode):
+        module = _module(
+            check_mode=check_mode, state="absent", name="dns1", source="vip1,vip2"
+        )
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        assert _refusal(module, blade) == SOURCE_REFUSAL.format("vip1,vip2")
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_source_list_with_a_context(self, check_mode):
+        """The source is not read with a context, and it is still one name."""
+        module = _module(
+            check_mode=check_mode,
+            name="dns1",
+            nameservers=[IP],
+            source="vip1,vip2",
+            context="member-2",
+        )
+
+        assert _refusal(module, self._array()) == SOURCE_REFUSAL.format("vip1,vip2")
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAME_LISTS)
+    def test_name_list(self, name, check_mode, state):
+        module = _module(
+            check_mode=check_mode, state=state, name=name, nameservers=[IP]
+        )
+        blade = self._array(
+            _dns(name="dns1"),
+            _dns(name="dns2"),
+            _dns(name="realm1::dns1", source="realm1::vip1"),
+            _dns(name="realm1::dns2", source="realm1::vip1"),
+        )
+
+        assert _refusal(module, blade) == NAME_REFUSAL.format(name)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("param, value, label", CA_LISTS)
+    def test_ca_reference_list_on_an_existing_configuration(
+        self, param, value, label, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: value}
+        )
+        blade = self._array(_dns(name="dns1"))
+
+        assert _refusal(module, blade) == CA_REFUSAL.format(param, value, label)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("param, value, label", CA_LISTS)
+    def test_ca_reference_list_on_create(self, param, value, label, check_mode):
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: value}
+        )
+
+        assert _refusal(module, self._array()) == CA_REFUSAL.format(param, value, label)
+
+    @pytest.mark.parametrize("name", ["dns1,dns2", "management,dns1"])
+    def test_lists_are_refused_whatever_the_rest_version(self, name):
+        """Decided from the values alone, before the version is known."""
+        module = _module(name=name, nameservers=[IP])
+        blade = Mock()
+
+        assert _refusal(module, blade, api_version="2.14") == NAME_REFUSAL.format(name)
+
+    def test_the_name_is_checked_first(self):
+        module = _module(name="dns1,dns2", nameservers=[IP], source="vip1,vip2")
+
+        assert _refusal(module, self._array()) == NAME_REFUSAL.format("dns1,dns2")
+
+    # ---------------- what is not refused ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, source",
+        [("dns1", "vip2"), ("realm1::dns1", "realm1::vip2"), ("dns1", "VIP2")],
+    )
+    def test_one_source_is_read_and_sent_as_given(self, name, source, check_mode):
+        module = _module(check_mode=check_mode, name=name, source=source)
+        current = "realm1::vip1" if "::" in name else "vip1"
+        blade = self._array(_dns(name=name, source=current))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=[source])
+        if check_mode:
+            _no_write(blade)
+        else:
+            assert blade.patch_dns.call_args[1]["names"] == [name]
+            assert blade.patch_dns.call_args[1]["dns"]["sources"] == [{"name": source}]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_one_source_on_create(self):
+        module = _module(name="dns1", nameservers=[IP], source="vip1")
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.post_dns.assert_called_once_with(
+            names=["dns1"],
+            dns={
+                "services": ["data"],
+                "domain": "example.com",
+                "nameservers": [IP],
+                "sources": [{"name": "vip1"}],
+            },
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_empty_source_still_clears_an_array_level_source(self):
+        module = _module(name="dns1", source="")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_not_called()
+        assert blade.patch_dns.call_args[1]["dns"]["sources"] == [{"name": ""}]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize(
+        "param, name", [("ca_certificate", "CERT1"), ("ca_certificate_group", "Group2")]
+    )
+    def test_one_ca_reference_is_sent_in_the_stored_spelling(self, param, name):
+        module = _module(name="dns1", nameservers=[DOH], **{param: name})
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["dns"][param] == {"name": name.lower()}
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_a_pattern_character_in_name_is_left_to_the_array(self):
+        """A DNS read takes * literally, so the array judges such a name."""
+        module = _module(name="dns*", nameservers=[IP])
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["names"] == ["dns*"]
+
+    def test_the_default_name_is_not_a_list(self):
+        module = _module(name="management", domain="example.com")
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize(
+        "option", ["name", "source", "ca_certificate", "ca_certificate_group"]
+    )
+    def test_the_option_text_states_the_rule(self, option):
+        start = DOCUMENTATION.index("\n  {0}:\n".format(option))
+        end = DOCUMENTATION.index("\n    type: str", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert "comma" in text
+        assert "is refused" in text
+        assert ("C(*)" in text) is (option != "name")

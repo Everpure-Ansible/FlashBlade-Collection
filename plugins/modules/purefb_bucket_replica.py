@@ -25,8 +25,8 @@ description:
     - This module manages bucket replica links between Everpure FlashBlades.
     - An unhealthy link, for example while its target is unreachable, can be
       paused or deleted, and re-applying its current settings is a no-op.
-      Resuming it, or changing its credential or cascading setting, is
-      refused until the link is healthy again.
+      Resuming it, or changing its credential, is refused until the link is
+      healthy again.
     - The array itself refuses to pause a link whose set-up has not completed,
       for example when the target bucket has no versioning enabled; the
       failure message then includes the link's status details.
@@ -43,6 +43,9 @@ options:
       - Local Bucket Name.
       - A bucket in a realm is named C(realm::bucket). Its replica link
         belongs to the same realm.
+      - A task manages the replica link of one bucket. A name with a C(*) or
+        a comma, which the array reads as a pattern or as a list of names, is
+        refused.
     required: true
     type: str
   state:
@@ -83,6 +86,8 @@ options:
       - The task fails, and nothing is changed, when I(name) and
         I(credential) are not in the same realm.
       - The name is not case sensitive.
+      - A name with a C(*) or a comma, which the array reads as a pattern or
+        as a list of names, is refused.
     required: false
     type: str
   cascading:
@@ -90,8 +95,11 @@ options:
       - Objects replicated to this bucket via a replica link from
         another array will also be replicated by this link to the
         remote bucket
+      - This is set when the replica link is created and cannot be changed
+        afterwards. A link created without it does not cascade.
+      - On an existing link a different value is reported with a warning and
+        the link is left unchanged.
     type: bool
-    default: false
     version_added: "1.14.0"
   context:
     description:
@@ -183,6 +191,52 @@ def _same_name(first, second):
     not return is the same as no name.
     """
     return (first or "").lower() == (second or "").lower()
+
+
+def _check_one_name(module, option, what, rule):
+    """Fail when an option holds a list of names or a pattern
+
+    In a look-up the array reads a comma in a name as the separator of a
+    list of names and * as a pattern, so such a name answers with several
+    objects and the first of them would be taken for the object of the task.
+    A replica link is created, changed and deleted for one bucket with one
+    remote credential, so such a name is refused before the array is asked,
+    in check mode too.
+    """
+    name = module.params[option]
+    if not name:
+        return
+    if "," in name:
+        module.fail_json(
+            msg="{0} {1} is a list of names: a comma separates names, and "
+            "{2}.".format(what, name, rule)
+        )
+    if "*" in name:
+        module.fail_json(
+            msg="{0} {1} is a pattern: the array reads * as any characters, and "
+            "{2}.".format(what, name, rule)
+        )
+
+
+def _warn_cascading(module, local_replica_link):
+    """Warn when cascading differs from the setting of an existing link
+
+    The cascading setting is part of the request that creates a replica link
+    and is not part of the request that changes one. A different value on an
+    existing link is therefore never sent and never reported as a change: the
+    task warns and the link keeps its setting. A task that does not give
+    cascading says nothing about it.
+    """
+    wanted = module.params["cascading"]
+    current = bool(local_replica_link.cascading_enabled)
+    if wanted is None or wanted == current:
+        return
+    module.warn(
+        "cascading is set when a replica link is created and cannot be changed "
+        "afterwards. The replica link of bucket {0} keeps cascading {1}.".format(
+            module.params["name"], "enabled" if current else "disabled"
+        )
+    )
 
 
 def _check_same_realm(module):
@@ -337,7 +391,7 @@ def create_rl(module, blade, remote_cred):
         else:
             module.params["target_bucket"] = module.params["target_bucket"].lower()
         new_rl = BucketReplicaLinkPost(
-            cascading_enabled=module.params["cascading"],
+            cascading_enabled=bool(module.params["cascading"]),
             paused=module.params["paused"],
         )
         if (
@@ -368,7 +422,11 @@ def create_rl(module, blade, remote_cred):
 
 
 def update_rl_policy(module, blade, local_replica_link):
-    """Update Bucket Replica Link"""
+    """Update Bucket Replica Link
+
+    Only the paused state and the remote credential of a link can be
+    changed; cascading is set when the link is created.
+    """
     api_version = get_rest_api_version(blade)
     changed = False
     new_cred = local_replica_link.remote.name + "/" + module.params["credential"]
@@ -382,11 +440,6 @@ def update_rl_policy(module, blade, local_replica_link):
         changed = True
     else:
         new_rl_cred = local_replica_link.remote_credentials.name
-    if local_replica_link.cascading_enabled != module.params["cascading"]:
-        cascading = module.params["cascading"]
-        changed = True
-    else:
-        cascading = local_replica_link.cascading_enabled
     if not module.check_mode and changed:
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -399,7 +452,6 @@ def update_rl_policy(module, blade, local_replica_link):
                 bucket_replica_link=BucketReplicaLink(
                     paused=paused,
                     remote_credentials=ReferenceWritable(name=new_rl_cred),
-                    cascading_enabled=cascading,
                 ),
                 context_names=[module.params["context"]],
             )
@@ -411,7 +463,6 @@ def update_rl_policy(module, blade, local_replica_link):
                 bucket_replica_link=BucketReplicaLink(
                     paused=paused,
                     remote_credentials=ReferenceWritable(name=new_rl_cred),
-                    cascading_enabled=cascading,
                 ),
             )
         if res.status_code != 200:
@@ -463,8 +514,9 @@ def get_unhealthy_blocked_changes(module, local_replica_link):
 
     Pausing a link does not need its remote side, so an unhealthy link may
     be paused (it also reports unhealthy for a while after a resume, until
-    the first sync completes). Resuming it, or changing its remote credential
-    or cascading setting, needs a healthy link.
+    the first sync completes). Resuming it, or changing its remote
+    credential, needs a healthy link. The cascading setting of an existing
+    link is never changed, so it is not among the refused changes.
     """
     blocked = []
     if local_replica_link.paused and not module.params["paused"]:
@@ -472,8 +524,6 @@ def get_unhealthy_blocked_changes(module, local_replica_link):
     new_cred = local_replica_link.remote.name + "/" + module.params["credential"]
     if not _same_name(local_replica_link.remote_credentials.name, new_cred):
         blocked.append("credential")
-    if local_replica_link.cascading_enabled != module.params["cascading"]:
-        blocked.append("cascading")
     return blocked
 
 
@@ -485,7 +535,7 @@ def main():
             target=dict(type="str"),
             target_bucket=dict(type="str"),
             paused=dict(type="bool", default=False),
-            cascading=dict(type="bool", default=False),
+            cascading=dict(type="bool"),
             credential=dict(type="str"),
             state=dict(default="present", choices=["present", "absent"]),
             context=dict(type="str", default=""),
@@ -499,7 +549,16 @@ def main():
 
     state = module.params["state"]
     module.params["name"] = module.params["name"].lower()
+    _check_one_name(
+        module, "name", "Bucket", "a task manages the replica link of one bucket"
+    )
     if state == "present":
+        _check_one_name(
+            module,
+            "credential",
+            "Remote credential",
+            "a replica link uses one remote credential",
+        )
         _check_same_realm(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -571,6 +630,9 @@ def main():
             msg="Selected local bucket {0} is destroyed. Recover the bucket "
             "before creating a replica link.".format(module.params["name"])
         )
+
+    if local_replica_link:
+        _warn_cascading(module, local_replica_link)
 
     if local_replica_link and local_replica_link.status == "unhealthy":
         blocked = get_unhealthy_blocked_changes(module, local_replica_link)

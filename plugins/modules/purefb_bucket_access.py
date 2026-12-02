@@ -29,6 +29,16 @@ options:
   state:
     description:
     - Create or delete policy or rule.
+    - With C(absent), a bucket that does not exist has no policy, so the task
+      reports no change and says so in its message. A destroyed bucket
+      still fails the task.
+    - The array gives the answer for a bucket that does not exist also for a
+      bucket that the identity of the task is not shown. A bucket named
+      C(realm::bucket) in a realm that the identity is not shown fails the
+      task. For a name without a realm the module cannot tell a bucket that
+      a realm-scoped administrator is not shown from one that does not
+      exist, so the task reports no change and its message says only what
+      the array answered.
     default: present
     type: str
     choices: [ absent, present ]
@@ -41,7 +51,8 @@ options:
   name:
     description:
     - Name of Object Store bucket the policy applies to.
-    - The name of one bucket is needed. A pattern or a list of names is
+    - A task manages the policy of one bucket. A name with a C(*) or a
+      comma, which the array reads as a pattern or as a list of names, is
       refused.
     - For a bucket in a realm use C(realm::bucket). A realm-scoped
       administrator must use the realm-qualified name; a bare name is not
@@ -219,6 +230,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 
 MIN_API_VERSION = "2.12"
 CONTEXT_API_VERSION = "2.17"
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
 # GET /object-store-access-policy-actions lists the rule actions the array
 # knows. It grows with Purity//FB releases, so `actions` is validated against
 # it rather than against a list frozen in the collection. Which of these a
@@ -322,6 +336,12 @@ def _check_actions(module, blade, api_version):
 # What the array answers when it is asked for a bucket that is missing or
 # destroyed; any other failed read of the bucket is reported as it is.
 _NO_BUCKET_ERRORS = ("does not exist", "has been destroyed")
+# Only this answer means that there is no such bucket. A destroyed bucket
+# still exists and can be recovered.
+_BUCKET_MISSING = "does not exist"
+# What the array answers when it is asked for a realm that does not exist.
+# A realm outside the scope of the identity is listed as nothing instead.
+_REALM_MISSING = "does not exist"
 
 
 def _leaf(name):
@@ -329,23 +349,105 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _check_one_name(module):
+    """Fail when name is a list of bucket names or a pattern.
+
+    The array reads a comma as the separator of a list of names, ignoring
+    an empty entry, and * as a pattern, and a read answers with every
+    bucket that matches. A task manages the policy of one bucket, and no
+    bucket name holds either character, so such a name is refused before
+    the array is asked, with the words used for a name the array matches
+    to another bucket.
+    """
+    name = module.params["name"]
+    if "," in name:
+        reads = "a comma as the separator of a list of names"
+    elif "*" in name:
+        reads = "* as a pattern"
+    else:
+        return
+    module.fail_json(
+        msg="{0} is not the name of one bucket: the array reads {1}. "
+        "A pattern or a list of names is not accepted, a task manages the "
+        "policy of one bucket.".format(name, reads)
+    )
+
+
 def _named_bucket(name, items):
     """Return the bucket called name from the answer to a look-up, or None.
 
-    The array reads a name as a pattern (*) and a comma as the separator of
-    a list of names, and answers with every bucket that matches. Only a
-    bucket that has the name asked for is taken, never one the array
-    returned because it matches that name in some other way. Letter case,
-    blanks around the name and an empty entry of a list are ignored, as
-    the array ignores them.
+    Only a bucket that has the name asked for is taken, never one the
+    array returned for another reason. Letter case and blanks around the
+    name are ignored, as the array ignores them.
     """
-    wanted = [part.strip().lower() for part in name.split(",") if part.strip()]
-    if len(wanted) != 1:
-        return None
+    wanted = name.strip().lower()
     for item in items:
-        if str(getattr(item, "name", "")).lower() == wanted[0]:
+        if str(getattr(item, "name", "")).lower() == wanted:
             return item
     return None
+
+
+def _realm_of(name):
+    """Return the realm of a name given as realm::name, or an empty string"""
+    if "::" not in name:
+        return ""
+    return name.partition("::")[0].strip()
+
+
+def _bucket_is_known_missing(module, blade, api_version):
+    """Return whether a bucket the array answered "does not exist" for is missing.
+
+    The array gives that answer for a bucket that does not exist and for a
+    bucket outside the scope of the identity of the task. For a bucket named
+    realm::bucket the realm read tells the two apart: the array lists a
+    realm outside that scope as nothing, and answers with an error for a
+    realm that does not exist. A realm that is listed as nothing fails the
+    task, because the bucket may exist and hold its policy. A realm that is
+    shown, or that does not exist, has no such bucket. A name without a
+    realm leaves nothing to read, so the answer is False and the caller
+    passes on what the array said.
+    """
+    bucket = module.params["name"]
+    realm = _realm_of(bucket)
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return False
+    ctx = _context_kwargs(module, api_version)
+    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return False
+    res = blade.get_realms(names=[realm], **ctx)
+    if res.status_code == 200:
+        if not list(res.items):
+            module.fail_json(
+                msg="Bucket {0} cannot be looked up: realm {1} is not shown to "
+                "the identity of this task.".format(bucket, realm)
+            )
+        return True
+    error = get_error_message(res)
+    if _REALM_MISSING not in str(error).lower():
+        module.fail_json(
+            msg="Failed to read realm {0}. Error: {1}".format(realm, error)
+        )
+    return True
+
+
+def _no_bucket_message(module, known_missing):
+    """Return what a delete reports when the array says the bucket does not exist.
+
+    The message states that the bucket does not exist only when that is
+    known; otherwise it passes on what the array answered.
+    """
+    kind = _ACCESS_RULES if module.params["policy_type"] == "access" else _CORS_RULES
+    what = kind["label"]
+    if module.params["rule"]:
+        what = "{0} rule {1}".format(what, module.params["rule"])
+    if known_missing:
+        return "Bucket {0} does not exist, so it has no {1}.".format(
+            module.params["name"], what
+        )
+    return (
+        "The array reports that bucket {0} does not exist, so its {1} is "
+        "taken as absent.".format(module.params["name"], what)
+    )
 
 
 def _stored_bucket_name(module, blade, api_version):
@@ -357,6 +459,11 @@ def _stored_bucket_name(module, blade, api_version):
     the array matches to other buckets fails the task: the policy
     endpoints take the name of one bucket, and a task never acts on a
     bucket it did not name.
+
+    A bucket that does not exist has no policy and no rule, so a delete
+    then ends here with no change and a message that names the bucket,
+    unless the bucket is in a realm the identity of the task is not shown.
+    Any other refusal of the read fails the task in every state.
     """
     bucket = module.params["name"]
     res = blade.get_buckets(
@@ -367,6 +474,11 @@ def _stored_bucket_name(module, blade, api_version):
         items = list(res.items)
     else:
         error = get_error_message(res)
+        if module.params["state"] == "absent" and _BUCKET_MISSING in str(error).lower():
+            known_missing = _bucket_is_known_missing(module, blade, api_version)
+            module.exit_json(
+                changed=False, msg=_no_bucket_message(module, known_missing)
+            )
         if not any(text in str(error).lower() for text in _NO_BUCKET_ERRORS):
             module.fail_json(
                 msg="Failed to read bucket {0}. Error: {1}".format(bucket, error)
@@ -847,6 +959,8 @@ def main():
                 module.params["effect"]
             )
         )
+    # Decided from the name alone, before the array is asked
+    _check_one_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

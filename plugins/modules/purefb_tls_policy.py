@@ -363,6 +363,9 @@ def _check_realm(module, blade, api_version):
     fails with a statement of the module, which names the realm; an error
     of the array is quoted as the array gave it.
 
+    A realm read that the array refuses for any other reason says nothing
+    about the realm, so it fails the task with the error of the array.
+
     The array finds a realm without regard to letter case, but it compares
     the realm of a certificate with the realm prefix as it is written in the
     name of the new policy. The new policy therefore takes the realm prefix
@@ -376,7 +379,10 @@ def _check_realm(module, blade, api_version):
     if res.status_code != 200:
         reason = get_error_message(res)
         if "does not exist" not in str(reason).lower():
-            return
+            module.fail_json(
+                msg="Failed to read realm {0}, in which TLS policy {1} is to be "
+                "created. Error: {2}".format(realm, name, reason)
+            )
     else:
         items = list(res.items)
         if not items:

@@ -2384,14 +2384,26 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
         assert "Realm does not exist." in result["msg"]
         assert "appliance_certificate" not in result["msg"]
 
-    def test_realm_lookup_that_is_not_answered_is_left_to_the_create(self):
-        blade = _array()
-        blade.get_realms = Mock(return_value=_answer(error="Operation not permitted."))
-        outcome, result = _run(
-            blade, name="realm1::data-tls", appliance_certificate="realm1::tls-cert"
-        )
-        assert (outcome, result["changed"]) == ("exit", True)
-        blade.post_tls_policies.assert_called_once()
+    def test_refused_realm_read_fails_with_the_error_of_the_array(self):
+        """It is neither a realm that does not exist nor one that is not visible"""
+        for check_mode in (True, False):
+            blade = _array()
+            blade.get_realms = Mock(
+                return_value=_answer(error="Operation not permitted.")
+            )
+            outcome, result = _run(
+                blade,
+                check_mode=check_mode,
+                name="realm1::data-tls",
+                appliance_certificate="realm1::tls-cert",
+            )
+            assert outcome == "fail"
+            assert result["msg"] == (
+                "Failed to read realm realm1, in which TLS policy realm1::data-tls "
+                "is to be created. Error: Operation not permitted."
+            )
+            assert "not visible" not in result["msg"]
+            assert _writes(blade) == []
 
     def test_realm_the_caller_is_not_shown_fails_before_the_create(self):
         """A realm-scoped administrator reads another realm as 200 without items
@@ -2528,17 +2540,6 @@ class TestPurefbTlsPolicyRealmOfANewPolicy:
             api_version="2.18",
             name="Realm1::data-tls",
             appliance_certificate="Realm1::tls-cert",
-        )
-        assert (outcome, result["changed"]) == ("exit", True)
-        blade.post_tls_policies.assert_called_once_with(
-            names=["Realm1::data-tls"],
-            policy={"appliance_certificate": {"name": "Realm1::tls-cert"}},
-        )
-
-        blade = _array(realms=())
-        blade.get_realms = Mock(return_value=_answer(error="Operation not permitted."))
-        outcome, result = _run(
-            blade, name="Realm1::data-tls", appliance_certificate="Realm1::tls-cert"
         )
         assert (outcome, result["changed"]) == ("exit", True)
         blade.post_tls_policies.assert_called_once_with(

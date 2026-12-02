@@ -39,6 +39,10 @@ options:
     description:
     - Create update, delete or test syslog servers configuration
     - C(test) fails if I(name) is not a configured syslog server.
+    - The array tests every configured syslog server, not only I(name), and
+      C(test) returns the results of I(name) in C(test_response).
+    - In check mode C(test) sends no test, C(test_response) is empty and a
+      message says that the server was not tested.
     default: present
     type: str
     choices: [ absent, present, test ]
@@ -91,6 +95,43 @@ EXAMPLES = r"""
 """
 
 RETURN = r"""
+test_response:
+    description: Results of the syslog test for the server I(name), one
+        entry per component that ran it. Empty in check mode, where no
+        test is sent.
+    type: list
+    elements: dict
+    returned: when I(state) is C(test)
+    contains:
+        component_address:
+            description: Address of the component that ran the test.
+            type: str
+        component_name:
+            description: Name of the component that ran the test.
+            type: str
+        description:
+            description: Description of the test.
+            type: str
+        destination:
+            description: Address of the syslog server the test was sent to.
+            type: str
+        enabled:
+            description: Whether the syslog server is enabled, as the
+                string C(true) or C(false).
+            type: str
+        result_details:
+            description: Additional details about the test result.
+            type: str
+        success:
+            description: Whether the test succeeded, as the string C(true)
+                or C(false).
+            type: str
+        test_type:
+            description: Type of test that was run.
+            type: str
+        resource_name:
+            description: Name of the syslog server that was tested.
+            type: str
 """
 
 
@@ -252,6 +293,15 @@ def test_syslog(module, blade, name):
     test_response = []
     # The syslog test endpoint takes no names filter, so the array tests
     # every configured server; only the results for I(name) are returned.
+    # Check mode therefore sends no test and returns an empty list of results.
+    if module.check_mode:
+        module.exit_json(
+            changed=False,
+            test_response=test_response,
+            msg="Syslog server {0} was not tested: check mode sends no syslog "
+            "test, because the array tests every configured syslog "
+            "server.".format(name),
+        )
     res = blade.get_syslog_servers_test()
     if res.status_code != 200:
         module.fail_json(

@@ -200,6 +200,11 @@ def _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, REALM_SERVER), accou
     keytabs of the default server are stored under the plain prefix, also
     when the prefix names it, and are not found under a name that names it.
 
+    A read of servers returns the stored names. A server the array does not
+    have answers 400 for the whole read, as Purity//FB 4.8.8 does. With the
+    quirk missing_server_is_no_item the answer is 200 with the servers the
+    array has, as Purity//FB 4.5.17 gives it: no item for one missing name.
+
     blade.saved lists (path, mode) of every file the SDK saved.
     blade.quirks makes a request fail: keytabs, download, upload, delete,
     servers, accounts or rotate map to (status, message). loose_filter makes
@@ -282,9 +287,14 @@ def _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, REALM_SERVER), accou
     def _get_servers(**kwargs):
         if "servers" in blade.quirks:
             return _error(*blade.quirks["servers"])
-        if kwargs["names"][0] not in servers:
+        stored = dict((server.lower(), server) for server in servers)
+        wanted = [name.strip().lower() for name in _each(kwargs["names"])]
+        found = [_named(stored[name]) for name in wanted if name in stored]
+        if len(found) < len(wanted) and not blade.quirks.get(
+            "missing_server_is_no_item"
+        ):
             return _error(400, SERVER_NOT_FOUND)
-        return _response([_named(kwargs["names"][0])])
+        return _response(found)
 
     def _get_active_directory(**kwargs):
         if "accounts" in blade.quirks:
@@ -719,6 +729,75 @@ class TestImport:
         blade.get_servers.assert_called_once_with(names=[server])
         blade.get_keytabs.assert_not_called()
         blade.post_keytabs_upload.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "prefix,server",
+        [
+            ("nosrv::kt", "nosrv"),
+            ("NOSRV::kt", "NOSRV"),
+            ("realm1::nosrv::kt", "realm1::nosrv"),
+            # one name of the list exists: the answer holds that server only
+            ("srv1,nosrv::kt", "srv1,nosrv"),
+        ],
+    )
+    def test_server_missing_from_a_successful_read_fails_in_both_modes(
+        self, tmp_path, check_mode, prefix, server
+    ):
+        """A read of a server the array does not have may answer 200 without it"""
+        blade = _blade(tmp_path)
+        blade.quirks["missing_server_is_no_item"] = True
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        module = _import(blade, path, prefix=prefix, check_mode=check_mode)
+        assert _failure(module) == (
+            "Server {0} named in prefix {1} does not exist.".format(server, prefix)
+        )
+        blade.get_servers.assert_called_once_with(names=[server])
+        blade.get_keytabs.assert_not_called()
+        blade.post_keytabs_upload.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_list_of_servers_is_not_the_server_of_a_prefix(self, tmp_path, check_mode):
+        """A comma makes a list: both servers exist, none has that name"""
+        blade = _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, "srv2"))
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        module = _import(blade, path, prefix="srv1,srv2::kt", check_mode=check_mode)
+        assert _failure(module) == (
+            "Server srv1,srv2 named in prefix srv1,srv2::kt does not exist."
+        )
+        blade.get_keytabs.assert_not_called()
+        blade.post_keytabs_upload.assert_not_called()
+
+    @pytest.mark.parametrize("quirk", [False, True])
+    @pytest.mark.parametrize(
+        "prefix,stored",
+        [
+            ("srv1::kt", "srv1::kt.1"),
+            ("realm1::srv1::kt", "realm1::srv1::kt.1"),
+            ("_array_server::kt", "kt.1"),
+        ],
+    )
+    def test_server_that_exists_is_found_in_both_answers(
+        self, tmp_path, quirk, prefix, stored
+    ):
+        blade = _blade(tmp_path)
+        blade.quirks["missing_server_is_no_item"] = quirk
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        assert _changed(_import(blade, path, prefix=prefix, check_mode=True)) is True
+        assert _changed(_import(blade, path, prefix=prefix)) is True
+        assert _changed(_import(blade, path, prefix=prefix)) is False
+        assert sorted(blade.slots) == [stored]
+
+    @pytest.mark.parametrize("quirk", [False, True])
+    @pytest.mark.parametrize("prefix", ["SRV1::kt", "Realm1::SRV1::kt", " srv1::kt"])
+    def test_server_in_another_case_is_the_stored_server(self, tmp_path, quirk, prefix):
+        """The array returns the stored spelling of the server"""
+        blade = _blade(tmp_path)
+        blade.quirks["missing_server_is_no_item"] = quirk
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        module = _import(blade, path, prefix=prefix, check_mode=True)
+        assert _changed(module) is True
+        blade.get_servers.assert_called_once_with(names=[prefix.rpartition("::")[0]])
 
     def test_default_server_prefix_reads_no_server(self, tmp_path):
         blade = _blade(tmp_path)

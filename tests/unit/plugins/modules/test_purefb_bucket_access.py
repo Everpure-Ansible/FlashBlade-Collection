@@ -1838,47 +1838,15 @@ _ABSENT_TASKS = [
 @patch("plugins.modules.purefb_bucket_access.get_system")
 @patch("plugins.modules.purefb_bucket_access.AnsibleModule")
 class TestAbsentWithoutBucket:
-    """state absent on a bucket that does not exist is no change.
+    """state absent on a bucket the array says does not exist is no change.
 
     A bucket that does not exist, or whose account does not exist, is read
     as 400 "Bucket does not exist." It has no policy and no rule, so a
     delete reports no change with a message that names the bucket. Any
     other answer to the bucket read fails the task as it does for present.
+    What the message says, and the realm read behind it, is tested in
+    TestAbsentHiddenOrMissing.
     """
-
-    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", [BUCKET, REALM_BUCKET, "realm2::bkt"])
-    def test_missing_bucket_is_no_change_with_a_message(
-        self,
-        mock_ansible_module,
-        mock_get_system,
-        mock_spec,
-        mock_version,
-        name,
-        check_mode,
-        task,
-        what,
-    ):
-        module = _module(name=name, **task)
-        module.check_mode = check_mode
-        blade = _blade(rule_exists=True)
-        _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
-        blade.get_buckets.return_value = _response(400)
-
-        with patch(
-            "plugins.modules.purefb_bucket_access.get_error_message",
-            return_value="Bucket does not exist.",
-        ):
-            _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
-
-        module.exit_json.assert_called_once_with(
-            changed=False,
-            msg="Bucket {0} does not exist, so it has no {1}.".format(name, what),
-        )
-        module.fail_json.assert_not_called()
-        blade.get_buckets.assert_called_once_with(names=[name], destroyed=False)
-        _assert_no_policy_call(blade)
 
     def test_fleet_context_reaches_the_bucket_read(
         self, mock_ansible_module, mock_get_system, mock_spec, mock_version
@@ -1898,8 +1866,10 @@ class TestAbsentWithoutBucket:
         )
         module.exit_json.assert_called_once_with(
             changed=False,
-            msg="Bucket bkt does not exist, so it has no access policy rule rule1.",
+            msg="The array reports that bucket bkt does not exist, so its access "
+            "policy rule rule1 is taken as absent.",
         )
+        blade.get_realms.assert_not_called()
 
     @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
     @pytest.mark.parametrize("check_mode", [False, True])
@@ -2125,3 +2095,375 @@ class TestAbsentWithoutBucket:
         module.fail_json.assert_not_called()
         assert _write_sequence(blade, _ACCESS_RULES) == []
         assert _write_sequence(blade, _CORS_RULES) == []
+
+
+# A small array: bucket bkt outside of any realm, in realm1 and in realm2,
+# and the realms realm1, realm2 and realm3, of which realm3 is destroyed.
+_ARRAY_BUCKETS = ["bkt", "realm1::bkt", "realm2::bkt"]
+_ARRAY_REALMS = {"realm1": False, "realm2": False, "realm3": True}
+
+
+def _refusal(text, status=400):
+    """A refused read that carries the array's message."""
+    res = _response(status)
+    res.error_text = text
+    return res
+
+
+def _error_text(res):
+    """Stand-in for get_error_message: the message the answer carries."""
+    return res.error_text
+
+
+def _array_as_seen_by(scope=None):
+    """Build a mock blade that answers reads as the array does for one identity.
+
+    scope None is the array administrator, who is shown every bucket and
+    every realm, a destroyed realm included. scope realm1 is an
+    administrator scoped to that realm: the array answers 400 "Bucket does
+    not exist." for a bucket outside of the realm as it does for a missing
+    one, and lists a realm outside of the scope as nothing (200 without an
+    item). A name that is no realm is answered 400 "Realm does not exist."
+    for both identities.
+    """
+    blade = _blade(rule_exists=True)
+    _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
+
+    def shown(realm):
+        return scope is None or realm == scope
+
+    def get_buckets(names, **kwargs):
+        wanted = names[0].strip().lower()
+        if wanted in _ARRAY_BUCKETS and shown(wanted.rpartition("::")[0]):
+            return _response(200, [_bucket(wanted)])
+        return _refusal("Bucket does not exist.")
+
+    def get_realms(names, **kwargs):
+        wanted = names[0].strip().lower()
+        if wanted not in _ARRAY_REALMS:
+            return _refusal("Realm does not exist.")
+        if not shown(wanted):
+            return _response(200, [])
+        realm = Mock()
+        realm.name = wanted
+        realm.destroyed = _ARRAY_REALMS[wanted]
+        return _response(200, [realm])
+
+    blade.get_buckets.side_effect = get_buckets
+    blade.get_realms.side_effect = get_realms
+    return blade
+
+
+@patch("plugins.modules.purefb_bucket_access.get_error_message", _error_text)
+@patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
+@patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", True)
+@patch("plugins.modules.purefb_bucket_access.get_rest_api_version", return_value="2.30")
+@patch("plugins.modules.purefb_bucket_access.purefb_argument_spec", return_value={})
+@patch("plugins.modules.purefb_bucket_access.get_system")
+@patch("plugins.modules.purefb_bucket_access.AnsibleModule")
+class TestAbsentHiddenOrMissing:
+    """state absent tells a bucket that is not shown from a missing one.
+
+    The array answers "does not exist" for a bucket outside the scope of
+    the identity of the task as it does for a missing bucket. For a bucket
+    named realm::bucket the realm is read: a realm that is not shown fails
+    the task, a realm that is shown or does not exist has no such bucket.
+    A name without a realm has no realm to read, so the message passes on
+    what the array answered.
+    """
+
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "scope, name",
+        [
+            (None, "nothere"),
+            ("realm1", "nothere"),
+            ("realm1", "bkt"),
+            ("realm1", " BKT "),
+            (None, "::bkt"),
+        ],
+    )
+    def test_name_without_a_realm_passes_on_what_the_array_said(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        scope,
+        name,
+        check_mode,
+        task,
+        what,
+    ):
+        module = _module(name=name, **task)
+        module.check_mode = check_mode
+        blade = _array_as_seen_by(scope)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="The array reports that bucket {0} does not exist, so its {1} "
+            "is taken as absent.".format(name, what),
+        )
+        module.fail_json.assert_not_called()
+        blade.get_buckets.assert_called_once_with(names=[name], destroyed=False)
+        blade.get_realms.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "scope, name, realm",
+        [
+            # the realm is shown and holds no such bucket
+            (None, "realm1::nothere", "realm1"),
+            ("realm1", "realm1::nothere", "realm1"),
+            (None, " REALM2::Nothere ", "REALM2"),
+            # a destroyed realm, which the array administrator is shown
+            (None, "realm3::bkt", "realm3"),
+            # no such realm
+            (None, "realm4::bkt", "realm4"),
+            ("realm1", "realm4::bkt", "realm4"),
+            ("realm1", "realm 1::bkt", "realm 1"),
+        ],
+    )
+    def test_bucket_of_a_shown_or_missing_realm_is_no_change(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        scope,
+        name,
+        realm,
+        check_mode,
+        task,
+        what,
+    ):
+        module = _module(name=name, **task)
+        module.check_mode = check_mode
+        blade = _array_as_seen_by(scope)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="Bucket {0} does not exist, so it has no {1}.".format(name, what),
+        )
+        module.fail_json.assert_not_called()
+        blade.get_buckets.assert_called_once_with(names=[name], destroyed=False)
+        blade.get_realms.assert_called_once_with(names=[realm])
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize("task, what", _ABSENT_TASKS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, realm",
+        [
+            ("realm2::bkt", "realm2"),
+            ("realm2::nothere", "realm2"),
+            (" REALM2::Bkt ", "REALM2"),
+            ("realm3::bkt", "realm3"),
+        ],
+    )
+    def test_bucket_of_a_realm_that_is_not_shown_fails(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        name,
+        realm,
+        check_mode,
+        task,
+        what,
+    ):
+        module = _module(name=name, **task)
+        module.check_mode = check_mode
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket {0} cannot be looked up: realm {1} is not shown to the "
+            "identity of this task.".format(name, realm)
+        )
+        module.exit_json.assert_not_called()
+        blade.get_realms.assert_called_once_with(names=[realm])
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize(
+        "status, error",
+        [(403, "Operation not permitted."), (400, "Cannot find array in fleet")],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_realm_read_fails_with_the_array_message(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        check_mode,
+        status,
+        error,
+    ):
+        module = _module(name="realm2::bkt", state="absent")
+        module.check_mode = check_mode
+        blade = _array_as_seen_by("realm1")
+        blade.get_realms.side_effect = None
+        blade.get_realms.return_value = _refusal(error, status)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read realm realm2. Error: {0}".format(error)
+        )
+        module.exit_json.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    def test_no_realm_read_below_rest_2_19(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        mock_version.return_value = "2.18"
+        module = _module(name="realm2::bkt", state="absent")
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="The array reports that bucket realm2::bkt does not exist, so "
+            "its access policy rule rule1 is taken as absent.",
+        )
+        blade.get_realms.assert_not_called()
+
+    def test_realm_read_takes_no_fleet_context_below_rest_2_24(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        mock_version.return_value = "2.23"
+        module = _module(name="realm2::bkt", state="absent")
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert "realm realm2 is not shown" in module.fail_json.call_args[1]["msg"]
+        blade.get_realms.assert_called_once_with(names=["realm2"])
+
+    def test_no_realm_read_with_a_fleet_context_below_rest_2_24(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        mock_version.return_value = "2.23"
+        module = _module(name="realm2::bkt", state="absent", context="array-b")
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="The array reports that bucket realm2::bkt does not exist, so "
+            "its access policy rule rule1 is taken as absent.",
+        )
+        blade.get_buckets.assert_called_once_with(
+            names=["realm2::bkt"], destroyed=False, context_names=["array-b"]
+        )
+        blade.get_realms.assert_not_called()
+
+    def test_fleet_context_reaches_the_realm_read_from_rest_2_24(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        mock_version.return_value = "2.24"
+        module = _module(name="realm2::bkt", state="absent", context="array-b")
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert "realm realm2 is not shown" in module.fail_json.call_args[1]["msg"]
+        blade.get_realms.assert_called_once_with(
+            names=["realm2"], context_names=["array-b"]
+        )
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "scope, name",
+        [
+            (None, "bkt"),
+            (None, "realm1::bkt"),
+            (None, "realm2::bkt"),
+            ("realm1", "realm1::bkt"),
+        ],
+    )
+    def test_bucket_that_is_found_reads_no_realm(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        scope,
+        name,
+        state,
+    ):
+        module = _module(name=name, state=state)
+        blade = _array_as_seen_by(scope)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        blade.get_realms.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=state == "absent")
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["bkt", "realm2::bkt", "realm4::bkt"])
+    def test_present_reads_no_realm_and_still_fails(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        name,
+        check_mode,
+    ):
+        module = _module(name=name)
+        module.check_mode = check_mode
+        blade = _array_as_seen_by("realm1")
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Bucket {0} does not exist, or is destroyed.".format(name)
+        )
+        blade.get_realms.assert_not_called()
+        _assert_no_policy_call(blade)
+
+    @pytest.mark.parametrize(
+        "error, message",
+        [
+            (
+                "Bucket has been destroyed.",
+                "Bucket realm2::bkt does not exist, or is destroyed.",
+            ),
+            (
+                "Operation not permitted.",
+                "Failed to read bucket realm2::bkt. Error: Operation not permitted.",
+            ),
+        ],
+    )
+    def test_other_answers_to_the_bucket_read_read_no_realm(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        error,
+        message,
+    ):
+        module = _module(name="realm2::bkt", state="absent")
+        blade = _array_as_seen_by("realm1")
+        blade.get_buckets.side_effect = None
+        blade.get_buckets.return_value = _refusal(error)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == message
+        blade.get_realms.assert_not_called()
+        _assert_no_policy_call(blade)

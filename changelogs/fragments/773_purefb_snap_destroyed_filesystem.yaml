@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_snap - ``state=present`` on a destroyed filesystem fails, in check mode as well, and says to
-    recover the filesystem first, where it reported success without doing anything.

@@ -1,3 +1,0 @@
-bugfixes:
-  - purefb_kmip - a ``name`` that holds a comma or a ``*``, which the array reads as a list of names
-    or as a pattern, is refused.

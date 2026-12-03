@@ -1481,6 +1481,1033 @@ releases:
     fragments:
     - v1.3.0_summary.yaml
     release_date: '2020-08-06'
+  1.30.0:
+    changes:
+      bugfixes:
+      - all modules - an administrator limited to a realm, who may not read the hardware
+        list, can now log in, and a refused login fails with a clear message.
+      - purefb_ad - ``computer`` defaults to the account part of ``name``, without
+        its server and realm.
+      - purefb_ad - ``state=test`` and ``state=rotate`` fail when the account does
+        not exist.
+      - purefb_ad - a ``name`` or ``server`` with a comma, which the array reads as
+        a list of names, is refused in every state before the array is contacted.
+      - purefb_ad - a join onto a missing server or without ``domain``, ``username``
+        and ``password`` is refused before it is sent, in check mode too.
+      - purefb_ad - a lookup the array refuses fails the task instead of being taken
+        for a missing account.
+      - purefb_ad - an account on a named ``server``, or on a server in a realm, is
+        addressed as ``server::name``, so it can be created and is found again.
+      - purefb_ad - an empty ``name`` is refused before any request.
+      - purefb_admin - a read of the Global Admin settings that the array refuses
+        fails with the message of the array instead of a traceback.
+      - purefb_alert - ``state=test`` in check mode no longer sends the test email
+        and returns an empty ``test_response``.
+      - purefb_alert - ``state=test`` now fails with the message of the array, instead
+        of a traceback, when the array refuses or fails the test.
+      - purefb_alert - ``state=test`` of an address that is not a configured alert
+        watcher fails without sending a test email instead of ending in a traceback.
+      - purefb_alert - an address in another letter case than the array stored now
+        finds the alert watcher.
+      - purefb_apiclient - a lookup the array refuses fails the task instead of being
+        taken for a missing API client.
+      - purefb_bucket - ``name`` and ``account`` must be in the same realm, and a
+        task fails with nothing changed when the bucket belongs to another account.
+      - purefb_bucket - ``state=absent`` no longer checks ``quota``, which it does
+        not use.
+      - purefb_bucket - ``state=absent`` now reports no change, with a message, instead
+        of failing when the object store account does not exist.
+      - purefb_bucket - a ``name`` with a comma or ``*``, which the array reads as
+        a list of names or a pattern, is refused before the array is contacted.
+      - purefb_bucket - a ``quota`` that is not ``0`` or a whole number followed by
+        one unit letter fails instead of removing the quota of an existing bucket.
+      - purefb_bucket - a bucket created without ``quota`` or ``hard_limit`` takes
+        the bucket defaults of its account, and ``quota`` ``0`` creates an unlimited
+        bucket.
+      - purefb_bucket - a create the array refuses fails with the array's message
+        instead of trying to destroy a bucket of that name.
+      - purefb_bucket - a public bucket in an account that blocks new public policies
+        fails before the bucket is created, instead of leaving a bucket that is not
+        public.
+      - purefb_bucket - a read the array refuses fails the task instead of being taken
+        for a missing bucket or account.
+      - purefb_bucket_access - ``state=absent`` in check mode reports whether a rule
+        or policy would be deleted.
+      - purefb_bucket_access - ``state=absent`` now reports no change, with a message,
+        instead of failing when the bucket does not exist.
+      - purefb_bucket_access - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused before the array is contacted.
+      - purefb_bucket_access - a bucket name in another letter case than the array
+        stores no longer prevents a rule from being created or recognised.
+      - purefb_bucket_access - a read of the bucket, the policy or its rules that
+        the array refuses fails the task instead of being taken for nothing to delete.
+      - purefb_bucket_access - a rule on a bucket in a realm (``realm::bucket``) is
+        recognised once it exists instead of failing on every run.
+      - purefb_bucket_access - a rule that differs is replaced through a temporary
+        copy, so a replacement the array refuses leaves the existing rule in place.
+      - purefb_bucket_access - rule ``actions`` are checked against the list the array
+        publishes, so actions of newer Purity//FB releases are accepted.
+      - purefb_bucket_access - the examples name the module correctly, and a rule
+        for all principals is documented as a public policy.
+      - purefb_bucket_replica - ``cascading`` has no default and is set only when
+        the link is created; a different value on an existing link is a warning.
+      - purefb_bucket_replica - a ``credential`` or ``target`` in another letter case
+        than the array stores is no longer a change on every run or reported as not
+        connected.
+      - purefb_bucket_replica - a ``name`` or ``credential`` with a comma or ``*``,
+        which the array reads as a list of names or a pattern, is refused.
+      - purefb_bucket_replica - a bucket and a remote credential that are not in the
+        same realm are refused before anything is written, in check mode too.
+      - purefb_bucket_replica - a new replica link for a destroyed bucket is refused
+        before anything is written, in check mode too.
+      - purefb_bucket_replica - a read the array refuses fails the task instead of
+        being taken for a missing bucket, credential, target or link.
+      - purefb_bucket_replica - an unhealthy replica link accepts a pause and a rerun
+        of its settings; only a resume or a credential change waits for a healthy
+        link.
+      - purefb_bucket_replica - the failure of an update to an unhealthy link carries
+        the link's status details.
+      - purefb_certgrp - a ``name`` with a comma or ``*``, which the array reads as
+        a list of names or a pattern, is refused.
+      - purefb_certgrp - a certificate from another scope than the group is refused
+        before any request, in check mode too.
+      - purefb_certgrp - a read of the certificate group that the array refuses fails
+        the task instead of being taken for a group that does not exist.
+      - purefb_certgrp - certificate names are compared without regard to case or
+        surrounding white space, so such a member is no longer a change on every run.
+      - purefb_certgrp - check mode fails for a new group named into a realm that
+        does not exist, has been destroyed or is not open to the caller, as the real
+        run does.
+      - purefb_certs - ``state=sign`` and ``state=export`` of a certificate that does
+        not exist fail with a message, in check mode too.
+      - purefb_certs - a ``name`` with a comma or ``*`` is refused, and ``global``
+        is refused for ``state=absent`` whatever its letter case or surrounding white
+        space.
+      - purefb_certs - a read of the certificate that the array refuses fails the
+        task instead of being taken for a missing certificate.
+      - purefb_certs - check mode no longer reports a change for a certificate in
+        a missing realm or a signing request from an ``external`` certificate.
+      - purefb_connect - ``state=absent`` without ``target_api`` now names the missing
+        option when a connection that another array formed has to be identified.
+      - purefb_connect - ``state=present`` no longer creates a connection key on the
+        target array in check mode.
+      - purefb_connect - a refused or failed read, login to the target array or connection
+        key is reported with the message of the array instead of a traceback.
+      - purefb_connect - an update no longer reports a change on every run when the
+        array lists the replication addresses of the connection in an unsorted order.
+      - purefb_connect - an update with ``context`` now reads the connection on the
+        fleet member that is changed instead of on the array that received the request.
+      - purefb_connect - check mode now refuses a disconnect on the array that did
+        not form the connection, as the real run does.
+      - purefb_dns - ``name`` and ``source`` are compared without regard to case,
+        as the array does.
+      - purefb_dns - a ``name`` with a comma and a ``source`` with a comma or ``*``
+        are refused before any request, in check mode too.
+      - purefb_dns - a ``source`` the array does not return is reported as not existing
+        or not visible, and any other read error with the message of the array.
+      - purefb_dns - a configuration in a realm without a ``source`` of that realm,
+        or with the ``management`` service, is refused before any request.
+      - purefb_ds - ``nfs_server`` set to ``_array_server`` is recognised in any letter
+        case.
+      - purefb_ds - ``state=absent`` in check mode reports changed only when there
+        is something to clear, as the run does.
+      - purefb_ds - a directory service that does not exist, or that the user may
+        not see, fails ``state=present`` and ``state=test`` instead of reporting ok.
+      - purefb_ds - a read or a test the array refuses is reported with the array's
+        error instead of "does not exist" or a traceback.
+      - purefb_ds - an ``nfs_server`` with a comma, which the array reads as a list
+        of names, is refused.
+      - purefb_dsrole - ``group`` and ``group_base`` are compared without regard to
+        case, so an unchanged mapping no longer reports a change.
+      - purefb_dsrole - ``state=present`` now creates a built-in mapping that is missing
+        from the array instead of failing.
+      - purefb_dsrole - a read of the mapping that the array refuses fails the task
+        instead of being taken for a missing mapping.
+      - purefb_eula - a read of the EULA or a signature that the array refuses fails
+        with the message of the array instead of a traceback.
+      - purefb_export - a ``name`` or ``rename`` with a realm prefix is refused before
+        any request, as an export name is never realm-qualified.
+      - purefb_export - a ``server`` that does not exist fails the task, also on an
+        array that answers the lookup with an empty list.
+      - purefb_export - a file system in a realm with a server outside that realm
+        is refused before any request, in check mode too.
+      - purefb_export - a read the array refuses fails the task instead of being taken
+        for an export or a server that does not exist.
+      - purefb_export - a rename of an export that does not exist now fails unless
+        the file system already has an export with the new name, instead of reporting
+        ok.
+      - purefb_export - an NFS export without ``export_policy`` fails with a clear
+        message, in check mode as well, instead of asking the array for a policy named
+        ``None``.
+      - purefb_export - an empty ``name``, ``filesystem`` or ``server`` and a comma
+        or ``*`` in ``filesystem``, ``server`` or a policy name are refused.
+      - purefb_export - only the export of the named file system on the named server
+        is changed or removed, also when a name holds an asterisk or a quote.
+      - purefb_export - the file system and the policies of a task are looked up first,
+        so check mode fails for a missing one as the real run does.
+      - purefb_export - with ``state=present`` a policy of another realm than the
+        export is refused before any request, in check mode as well.
+      - purefb_fleet - ``member_api`` is now ``no_log``, so the API token of the remote
+        array no longer appears in task output or logs.
+      - purefb_fleet - ``rename`` finds the fleet of the array when ``name`` is omitted,
+        and an array without a fleet fails with a clear message instead of a traceback.
+      - purefb_fleet - a refused or failed read of the fleets, the fleet members or
+        the remote array and a failed login to the array at ``member_url`` are reported
+        with the message of the array instead of a traceback.
+      - purefb_fleet - adding a member with ``member_url`` no longer creates a fleet
+        key when the array is already a member of the fleet.
+      - purefb_fleet - check mode no longer deletes the fleet (``state=absent``) or
+        creates a fleet key (``member_url``).
+      - purefb_fs - ``export_policy``, ``share_policy`` and ``client_policy`` are
+        refused for a filesystem in a realm, where the array does not accept them.
+      - purefb_fs - ``promote=false`` demotes a writable filesystem and fails before
+        anything is changed when ``discard_snaps`` is not set.
+      - purefb_fs - ``storage_class`` is compared by name, so a task that sets it
+        no longer reports a change on every run, and it honours check mode.
+      - purefb_fs - a ``policy`` with a comma or ``*`` is refused before the array
+        is contacted, in check mode too.
+      - purefb_fs - a create fails before anything is written, in check mode too,
+        when the realm or ``policy`` does not exist or the policy is in another realm.
+      - purefb_fs - a destroyed filesystem is recovered before ``policy`` is attached
+        or detached, so one task recovers the filesystem and changes its snapshot
+        policy.
+      - purefb_fs - check mode no longer attaches or detaches the snapshot policy
+        named by ``policy``.
+      - purefb_fs - with ``realm`` set a short ``name`` is resolved inside the realm
+        for every state, and a ``name`` qualified with another realm is refused.
+      - purefb_fs_replica - a ``name``, ``target_array``, ``target_fs`` or ``policy``
+        with a comma or ``*``, and an empty ``name``, are refused.
+      - purefb_fs_replica - a ``target_array`` written in another letter case is matched
+        as the array matches it instead of being reported as not connected.
+      - purefb_fs_replica - a read the array refuses fails the task instead of ending
+        in a traceback or being taken for a missing file system, replica link or policy.
+      - purefb_fs_replica - check mode fails like the real run when ``target_array``
+        is not connected.
+      - purefb_fs_replica - the refusal of a target that is not a connected array
+        says when no array connection is visible to the identity in use.
+      - purefb_fs_replica - with ``target_array`` set only the replica link to that
+        array is changed or deleted, not the first link the array lists.
+      - purefb_groupquota - a ``gname`` that holds a single quote is found, so ``state=present``
+        is idempotent and ``state=absent`` deletes the quota.
+      - purefb_groupquota - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused before any request.
+      - purefb_groupquota - a quota read that the array refuses fails the task instead
+        of being taken for a group without a quota.
+      - purefb_hardware - ``enabled`` on a component without an identification LED
+        no longer reports a change on every run; ``false`` warns and ``true`` fails.
+      - purefb_hardware - a component that does not exist or is not a connector fails
+        the task before any change instead of silently doing nothing.
+      - purefb_info - ``keep_current_version_until`` of a lifecycle rule is rendered
+        in UTC instead of the controller's time zone.
+      - purefb_info - ``source.location`` in the ``filesystems`` subset is no longer
+        always null.
+      - purefb_info - ``worm_data_policies`` names the file systems of a WORM data
+        policy in a realm as ``realm::filesystem``.
+      - purefb_info - reads the array refuses to the identity in use no longer end
+        in a traceback; their entries are returned empty and one warning names them.
+      - purefb_info - the ``admins`` and ``config`` subsets no longer fail on an admin
+        or directory service role mapping without a legacy role.
+      - purefb_info - the ``capacity`` subset no longer fails on arrays before REST
+        2.11, nor the ``accounts`` subset on REST 2.8 to 2.10.
+      - purefb_info - the ``file-system`` and ``object-store`` blocks of the ``capacity``
+        subset report their own figures instead of those of the whole array.
+      - purefb_info - the ``filesystems`` subset no longer ends in a traceback when
+        a file system is eradicated while it is gathered.
+      - purefb_info - the policy counters of the default subset (``access_policies``,
+        ``nfs_policies`` and the like) count their policies instead of always reporting
+        0.
+      - purefb_inventory - a hardware read that the array refuses fails with the message
+        of the array instead of a traceback.
+      - purefb_keytabs - ``state=export`` and ``state=absent`` need only ``name``.
+      - purefb_keytabs - ``state=import`` fails before anything is sent, in check
+        mode as well, when the prefix names a server that does not exist.
+      - purefb_keytabs - ``state=import`` is idempotent, in check mode as well, and
+        uploads the file only when one of its entries is missing.
+      - purefb_keytabs - ``state=rotate`` no longer rotates the first Active Directory
+        account the array lists; with several accounts ``ad_account`` must name one.
+      - purefb_keytabs - a keytab read the array refuses fails the task instead of
+        being taken for an absent keytab.
+      - purefb_keytabs - a prefix on the default server (``_array_server::prefix``)
+        addresses the keytabs of the plain prefix, and ``state=absent`` refuses a
+        list of names.
+      - purefb_keytabs - an import leaves no copy of the keytab in the temporary directory,
+        and an exported file is readable by its owner only.
+      - purefb_kmip - a ``name`` with a comma or ``*``, which the array reads as a
+        list of names or a pattern, is refused.
+      - purefb_kmip - a read the array refuses fails the task instead of being taken
+        for a KMIP object that does not exist.
+      - purefb_lag - ``state=absent`` of the preconfigured LAG ``uplink`` is refused
+        also with white space around ``name``, and a comma in ``name`` is refused.
+      - purefb_lag - ``state=present`` with an empty ``ports`` list, no value or an
+        empty entry is refused before the array is contacted.
+      - purefb_lag - a read of the LAGs that the array refuses fails the task instead
+        of a traceback (``state=present``) or an unchanged result (``state=absent``).
+      - purefb_lifecycle - ``state=absent`` now reports no change, with a message,
+        instead of failing when the bucket does not exist.
+      - purefb_lifecycle - a bucket name given in another letter case than the array
+        stores no longer prevents a rule from being changed.
+      - purefb_lifecycle - a pattern for ``bucket``, a comma in ``bucket`` or ``name``
+        and a rule for a destroyed bucket are refused, in check mode as well.
+      - purefb_lifecycle - a read the array refuses fails the task instead of being
+        taken for a missing bucket or a missing rule.
+      - purefb_lifecycle - a rule can be created with ``keep_current_for``, ``keep_current_until``
+        or ``abort_uploads_after`` alone.
+      - purefb_lifecycle - on an existing rule ``keep_current_until`` takes the place
+        of ``keep_current_for``, and the reverse, instead of both being sent.
+      - purefb_local_ds - a ``name`` with a comma, which the array reads as a list
+        of names, is refused before any request.
+      - purefb_local_ds - the examples use ``local_directory_service`` to attach to
+        a server and a ``domain`` the array accepts.
+      - purefb_local_ds - the warning for a domain change on an attached local directory
+        service no longer says that the change needs a detach.
+      - purefb_local_group - a group name with a realm prefix is refused; the realm
+        is given in ``local_directory_service`` as ``realm::name``.
+      - purefb_local_group - a missing local directory service fails ``state=present``
+        in check mode as in a real run, and ``state=absent`` reports no change.
+      - purefb_local_group - a name with a comma, which the array reads as a list
+        of names, is refused.
+      - purefb_local_group - a read the array refuses fails the task with the message
+        of the array.
+      - purefb_local_group - a rename task that is run again carries on with the group
+        found under the new name instead of creating the old name again.
+      - purefb_local_group - members in ``local_users`` are compared without regard
+        to case, so a member named in another case is no longer a change.
+      - purefb_local_user - a name with a comma, which the array reads as a list of
+        names, is refused before any request.
+      - purefb_local_user - a primary group change no longer fails when the user is
+        not yet a member of the new group; the membership is added first.
+      - purefb_local_user - a rename task that is run again continues with the user
+        found under the new name instead of failing or creating the old name again.
+      - purefb_local_user - the local directory service is read first, so a task that
+        names one that does not exist fails in check mode as in the real run.
+      - purefb_local_user - user and group names are compared without regard to case,
+        and a group the local directory service lacks fails before any write.
+      - purefb_mgmt_auth_policy - members are compared without regard to letter case,
+        so a member is no longer attached again on every run and a duplicate is refused.
+      - purefb_mgmt_policy - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused.
+      - purefb_mgmt_policy - a read the array refuses fails the task instead of being
+        taken for a policy that does not exist or has no members.
+      - purefb_mgmt_policy - a rule for a realm that does not exist fails before any
+        write, in check mode too, and a scope that is a list or holds ``*`` is refused.
+      - purefb_mgmt_policy - a rule whose role changes is modified in place and new
+        rules are added before stale ones are removed, so no scope is left without
+        a rule.
+      - purefb_mgmt_policy - an empty ``rules`` list on an array older than REST 2.26
+        is refused before any write, in check mode too.
+      - purefb_mgmt_role - ``object=ds_attach`` with ``context`` fails with a message
+        instead of an exception, as role mappings have no fleet context.
+      - purefb_mgmt_role - a read of a role, an admin or a role mapping that the array
+        refuses fails the task instead of being taken for a missing object.
+      - purefb_mgmt_role - a role name with a comma or ``*`` and a comma-separated
+        list in ``admin`` or ``ds_role`` are refused.
+      - purefb_mgmt_role - a role that a policy rule still grants is no longer deleted
+        when it is named in another letter case or the policy rules cannot be listed.
+      - purefb_network - ``services`` is applied to an existing interface when the
+        task sets it, and an omitted value leaves the service unchanged.
+      - purefb_network - a ``data`` interface in a realm without a server, a server
+        of another realm and a missing server or realm are refused before any request,
+        in check mode too.
+      - purefb_network - a ``name`` with a comma or ``*``, which the array reads as
+        a list of names or a pattern, is refused.
+      - purefb_network - a read the array refuses fails the task instead of being
+        taken for an interface that does not exist.
+      - purefb_network - an ``attached_server`` named without its realm or in another
+        letter case no longer reports a change on every run.
+      - purefb_network - an array-level ``data`` or ``sts`` interface without a server
+        is attached to ``_array_server`` when ``services`` or an empty ``attached_server``
+        is given.
+      - purefb_network - an interface named in another letter case than the array
+        holds is addressed by the name the array reports.
+      - purefb_phonehome - a read of the support settings or a Phone Home test that
+        the array refuses fails with the message of the array instead of a traceback.
+      - purefb_pingtrace - documentation of ``source`` names what the array accepts,
+        and the trace example uses options that exist.
+      - purefb_policy - SMB share policy rules are changed and deleted by id, which
+        also works for an administrator whose access is limited to the realm of the
+        policy.
+      - purefb_policy - WORM data policies are created ``unlocked`` when ``retention_lock``
+        is not set, as the array requires the lock state on creation.
+      - purefb_policy - ``actions`` of an access policy rule are checked against the
+        list the array publishes, so actions of newer Purity//FB releases are accepted.
+      - purefb_policy - ``before_rule`` on an existing WORM data policy no longer
+        fails with ``AttributeError`` (WORM policies have no rules).
+      - purefb_policy - ``replica_link`` on an existing snapshot policy no longer
+        fails with an AttributeError.
+      - purefb_policy - a new SMB share or SMB client policy without ``principal``
+        or ``client`` fails before the policy is created, in check mode too.
+      - purefb_policy - a read the array refuses fails the task instead of being taken
+        for a missing policy.
+      - purefb_policy - a realm on the ``name`` of an access policy is refused with
+        a pointer to ``account``.
+      - purefb_policy - a rename keeps the realm of the policy, and a rename of a
+        missing policy, onto an existing name or into another realm fails, in check
+        mode too.
+      - purefb_policy - a rename of a snapshot policy, which no Purity//FB release
+        allows, fails with a message that says so.
+      - purefb_policy - a snapshot policy and its ``filesystem`` and ``replica_link``
+        members must share a realm, and members are checked before the policy is created.
+      - purefb_policy - check mode no longer attaches or detaches the file systems
+        and replica links of a snapshot policy.
+      - purefb_proxy - ``state=present`` without ``host`` and ``port`` is refused
+        before the array is contacted instead of ending in a traceback.
+      - purefb_proxy - a read of the support settings that the array refuses fails
+        with the message of the array instead of a traceback.
+      - purefb_ra - a read of the support settings or a Remote Assist test that the
+        array refuses fails with the message of the array instead of a traceback.
+      - purefb_realm - ``rename`` is refused before any write, in check mode too,
+        when the new name contains ``::``, is taken or differs only in letter case.
+      - purefb_realm - ``state=absent`` fails naming the resource accesses and management
+        access policy rules that still refer to the realm, also in check mode.
+      - purefb_realm - a name with a comma, which the array reads as a list of names,
+        is refused before any request.
+      - purefb_realm - a read the array refuses fails the task instead of being taken
+        for a missing realm, and ``qos_policy`` below REST 2.20 fails naming the version.
+      - purefb_realm - a realm with a default inbound TLS policy is renamed by clearing
+        the policy, renaming the realm and setting the policy again.
+      - purefb_realm - an empty ``qos_policy`` detaches the QoS policy, and ``state=absent``
+        detaches it before the destroy, which the array otherwise refuses.
+      - purefb_realm - names are compared without regard to letter case, as the array
+        matches them, so another spelling no longer reports changed on every run.
+      - purefb_realm - options given with ``rename``, or on the run that recovers
+        a destroyed realm, are applied in the same run instead of being dropped.
+      - purefb_remote_cred - ``state=absent`` now reports no change, with a message,
+        instead of failing when the target does not exist.
+      - purefb_remote_cred - ``target`` is matched whatever its letter case, and a
+        connected array given by its management address is addressed by its name.
+      - purefb_remote_cred - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused.
+      - purefb_remote_cred - a read the array refuses fails the task instead of ending
+        in a traceback or being taken for a credential that does not exist.
+      - purefb_remote_cred - the failure for a target that is not connected says that
+        the target may not be visible to the user or shared with the realm.
+      - purefb_resource_access - a read of the resource accesses that the array refuses
+        fails the task instead of being taken to mean that nothing is shared.
+      - purefb_resource_access - a realm name or the name of a shareable resource
+        with a comma is refused before the array is contacted.
+      - purefb_resource_access - an existing resource access is found when ``resource_name``
+        differs from the name on the array only by case.
+      - purefb_resource_access - check mode reads the realm and the resource of a
+        new share and fails, as the real run does, when the array does not hold one
+        of them.
+      - purefb_resource_access - failure messages name the scope and the resource
+        by type and name.
+      - purefb_s3_export_policy - a ``name`` or ``rename`` with a comma, which the
+        array reads as a list of names, is refused.
+      - purefb_s3_export_policy - a read the array refuses fails the task instead
+        of being taken for a missing policy or an empty rule list.
+      - purefb_s3_export_policy - a rename stays in the realm of ``name``, and a new
+        name in another realm is refused before any change, in check mode too.
+      - purefb_s3_export_policy - a rename to a name that is taken or differs only
+        in case is refused before the rules are changed.
+      - purefb_s3_export_policy - when ``name`` does not exist a policy with the new
+        name in another realm is no longer modified, and ``state=absent`` no longer
+        deletes the policy called ``rename``.
+      - purefb_s3acc - ``hard_limit`` or ``default_hard_limit`` without its quota
+        on a new account fails before the account is created, in check mode too.
+      - purefb_s3acc - a read of the account, its users or its buckets that the array
+        refuses fails the task instead of being taken for a missing account.
+      - purefb_s3acc - blanks around ``name`` are dropped, and an empty name or a
+        comma-separated list of names is refused.
+      - purefb_s3acc - check mode fails like the real run for a missing realm, a refused
+        quota or hard limit and the delete of an account that still has users or buckets.
+      - purefb_s3acc - quotas and hard limits are checked before an account is created,
+        and a new account whose quotas the array still refuses is deleted again.
+      - purefb_s3acc_export - an account and a server that are not in the same realm
+        are refused for every state, in check mode as well.
+      - purefb_s3acc_export - an export lookup the array refuses fails the task instead
+        of being taken for a missing export.
+      - purefb_s3acc_export - blanks around a name are ignored.
+      - purefb_s3acc_export - check mode looks up the account, the server and the
+        policy of an export and fails for one the array does not find, as a real run
+        does.
+      - purefb_s3acc_export - only the export of the named account on the named server
+        is changed or removed, also when a name holds an asterisk or a quote.
+      - purefb_s3acc_export - the failure for a ``py-pure-client`` that cannot be
+        imported carries the import traceback.
+      - purefb_s3acc_export - the policy name is compared without regard to case,
+        so another letter case is no longer a change on every run.
+      - purefb_s3acc_export - with ``state=present`` a policy of another realm than
+        the export is refused before any request, in check mode as well.
+      - purefb_s3acc_export - with ``state=present`` an empty name and a name with
+        a comma or ``*`` are refused before the export is looked up.
+      - purefb_s3user - ``state=absent`` and ``state=remove_key`` now report no change,
+        with a message, instead of failing when the object store account does not
+        exist.
+      - purefb_s3user - ``state=keystate`` and ``state=remove_key`` now refuse an
+        access key that belongs to another user instead of disabling or deleting it.
+      - purefb_s3user - ``state=keystate`` now reports its change in check mode, requires
+        ``key_name`` and fails when the user or the access key does not exist.
+      - purefb_s3user - a ``policy`` that does not exist or belongs to another account
+        fails the task before the user is created, in check mode too.
+      - purefb_s3user - a comma or ``*`` in ``name``, ``account``, ``key_name``, ``imported_key``
+        or an entry of ``policy`` is refused before any object is read.
+      - purefb_s3user - a new user that imports an access key ID held by another user
+        now fails before the user is created, in check mode too.
+      - purefb_s3user - a policy that the array refuses after the user was created
+        now fails the task and removes the new user again instead of giving a warning.
+      - purefb_s3user - a read the array refuses fails the task instead of being taken
+        for a missing object or ending in a traceback.
+      - purefb_s3user - an access key ID given without the realm prefix in ``key_name``
+        or ``imported_key`` is resolved in the realm of ``account``.
+      - purefb_saml - ``enabled``, ``sign_request`` and ``encrypt_asserts`` have no
+        default, so a task that omits them no longer turns them off.
+      - purefb_saml - ``state=test`` fails with a message when the array refuses the
+        test or the identity provider does not exist, instead of a traceback or ok.
+      - purefb_saml - ``x509_cert`` is the name of a certificate managed by ``purefb_certs``
+        and is sent and compared as a reference.
+      - purefb_saml - ``x509_cert``, ``signing_credential`` and ``decryption_credential``
+        in another letter case than the certificate are no longer a change.
+      - purefb_saml - a ``name`` with a comma or ``*``, which the array reads as a
+        list of names or a pattern, is refused.
+      - purefb_saml - a read of the identity provider that the array refuses fails
+        the task instead of being taken for a missing provider.
+      - purefb_saml - a realm-qualified ``name`` or certificate reference is refused
+        before any request, in check mode too.
+      - purefb_server - ``directory_service`` is read-only on an existing server;
+        a difference now fails the task instead of reporting a change on every run.
+      - purefb_server - a DNS configuration or local directory service named in another
+        case than the array stores is no longer sent again on every run.
+      - purefb_server - a ``name`` with a comma, which the array reads as a list of
+        names, is refused.
+      - purefb_server - a read of the server that the array refuses fails the task
+        instead of being taken for a missing server.
+      - purefb_server - a server with an object store virtual host attached is not
+        deleted; the message names the virtual hosts to detach or delete first.
+      - purefb_server - when the array refuses a DNS configuration or local directory
+        service for a server in a realm, the message says what such a server can use.
+      - purefb_smtp - a read of the SMTP configuration that the array refuses fails
+        with the message of the array instead of a traceback.
+      - purefb_snap - ``state=present`` on a missing or destroyed filesystem and ``state=restore``
+        on a missing one fail instead of reporting success.
+      - purefb_snap - ``state=restore`` without ``suffix`` works when ``name`` is
+        written in another letter case than the filesystem has.
+      - purefb_snap - a ``name`` or ``suffix`` with a comma or ``*`` is refused, and
+        blanks around ``name`` are ignored.
+      - purefb_snap - a read the array refuses fails the task instead of being taken
+        to mean that the filesystem or snapshot does not exist.
+      - purefb_snmp_agent - a read of the SNMP agent that the array refuses fails
+        with the message of the array instead of a fixed text.
+      - purefb_snmp_mgr - ``state=test`` no longer sends a test trap in check mode
+        and returns an empty ``test_response`` there.
+      - purefb_snmp_mgr - a name that differs only in letter case from a stored SNMP
+        manager now fails with the stored spelling, for every state and in check mode
+        too.
+      - purefb_snmp_mgr - a read of the SNMP managers or a manager test that the array
+        refuses fails with the message of the array instead of a traceback.
+      - purefb_subnet - a ``name`` of the form ``realm::name`` is refused before any
+        request, so check mode no longer predicts a create that the array refuses.
+      - purefb_subnet - a ``name`` with a comma, which the array reads as a list of
+        names, is refused.
+      - purefb_subnet - a read of the subnets or of the LAG that the array refuses
+        fails the task instead of being taken for a missing object.
+      - purefb_subnet - an existing subnet named in another letter case is changed
+        under the name the array holds instead of failing.
+      - purefb_subnet - the LAG is read only when a subnet is created, so a change
+        or a delete no longer fails for an administrator limited to a realm.
+      - purefb_syslog - ``state=test`` for a syslog server that is not configured
+        now fails instead of returning no result.
+      - purefb_syslog - ``state=test`` in check mode no longer sends the syslog test
+        and returns an empty ``test_response``.
+      - purefb_syslog - a ``name`` with a comma, which the array reads as a list of
+        names, is refused.
+      - purefb_syslog - a read of the syslog servers that the array refuses fails
+        the task instead of being taken for a server that is not configured.
+      - purefb_syslog - the name of the server is matched without regard to case or
+        surrounding white space, as the array matches it.
+      - purefb_target - a ``name`` with a comma or ``*``, which the array reads as
+        a list of names or a pattern, is refused.
+      - purefb_target - a read of the targets or the network interfaces that the array
+        refuses fails with the message of the array instead of a traceback.
+      - purefb_target - a replication network interface is required only to create
+        a target, so an administrator limited to a realm can re-assert or delete one.
+      - purefb_target - an existing target is found whatever the letter case of ``name``.
+      - purefb_target - check mode fails like the real run for an address another
+        target already has, and a realm-qualified ``name`` is refused in every state.
+      - purefb_tls_policy - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused.
+      - purefb_tls_policy - a certificate outside the realm of the policy and a new
+        policy in a missing or hidden realm are refused before any write, in check
+        mode too.
+      - purefb_tls_policy - a certificate, certificate group or network interface
+        in another letter case than the array stores is no longer a change on every
+        run.
+      - purefb_tls_policy - a policy in a realm named in another letter case than
+        the array stores can be created and given another certificate.
+      - purefb_tls_policy - a read the array refuses fails the task instead of being
+        taken for a missing policy or a policy without interfaces.
+      - purefb_tls_policy - the failure of a create without ``appliance_certificate``
+        no longer advises ``global`` for a policy in a realm, which the array refuses.
+      - purefb_user - a ``role`` is accepted on a user that holds several or custom
+        management access policies when it is one of them, instead of failing.
+      - purefb_user - a read of the admin that the array refuses fails the task instead
+        of being taken for a missing user.
+      - purefb_user - a realm-qualified ``name`` is refused before the array is contacted,
+        as user accounts are array-level objects.
+      - purefb_user - an API token create that the array still answered with "already
+        created" right after the previous token was deleted is retried once.
+      - purefb_userpolicy - ``policy_list`` holds the policies of the user once each,
+        also when nothing changed.
+      - purefb_userpolicy - ``state=absent`` now reports no change, with a message,
+        instead of failing when the user or its account does not exist.
+      - purefb_userpolicy - a read the array refuses fails the task with the message
+        of the array.
+      - purefb_userpolicy - an ``account``, a ``name`` or an entry of ``policy`` with
+        a comma or ``*`` is refused before anything is read.
+      - purefb_userpolicy - check mode reports what a run changes instead of always
+        unchanged, and a policy of another account is refused before any write.
+      - purefb_userpolicy - every policy is checked before the first write, so a policy
+        the array cannot resolve fails the task with a message instead of a traceback.
+      - purefb_userquota - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused before any request.
+      - purefb_userquota - a quota read that the array refuses fails the task instead
+        of being taken for a user without a quota.
+      - purefb_virtualhost - a ``name`` with a comma or ``*``, which the array reads
+        as a list of names or a pattern, is refused.
+      - purefb_virtualhost - a new virtual host is attached to the default object
+        store server (REST 2.20), and the create is refused when there is none.
+      - purefb_virtualhost - a read the array refuses fails the task instead of being
+        taken for an absent virtual host.
+      - purefb_virtualhost - a virtual host named in another letter case than the
+        array stores is addressed by the name the array reports.
+      - purefb_virtualhost - the module no longer refuses a create once ten virtual
+        hosts exist; the array decides how many it holds.
+      minor_changes:
+      - collection - py-pure-client 1.97.0 or later is now required.
+      - collection - the README installation section now leads with Red Hat Ansible
+        Automation Hub.
+      - purefb_ad - add ``ca_certificate`` and ``ca_certificate_group`` to pin the
+        CA that validates the directory, global catalog and Kerberos servers (REST
+        2.27).
+      - purefb_apiclient - add ``access_policies`` to create an API client with one
+        or more management access policies (REST 2.19).
+      - purefb_apiclient - documentation says that API clients are array-level objects
+        that take no realm-qualified ``name``.
+      - purefb_apiclient - warn when an option fixed at creation differs on an existing
+        client; ``token_ttl`` has no argument default and 86400 still applies on create.
+      - purefb_banner - add ``context`` to manage the login banner of another fleet
+        member (REST 2.30).
+      - purefb_bladename - add ``context`` to rename a fleet member through another
+        array in the fleet (REST 2.30).
+      - purefb_bucket - a task that sets both public-access blocks to ``false`` on
+        a bucket without a public rule says that the bucket is not public.
+      - purefb_certs - documentation describes the ``realm::certificate`` form of
+        ``name`` for a certificate in a realm.
+      - purefb_dns - add ``ca_certificate`` and ``ca_certificate_group`` to validate
+        DNS over HTTPS nameservers (REST 2.25).
+      - purefb_dns - add ``context`` to manage a DNS configuration on another fleet
+        member (REST 2.25).
+      - purefb_dns - documentation describes a configuration in a realm, named ``realm::name``.
+      - purefb_dsrole - ``role`` now ensures the management access policy of the same
+        name is attached to the mapping and leaves other attached policies in place.
+      - purefb_dsrole - add ``name`` and ``policies`` to create and delete custom
+        role mappings with a list of management access policies (REST 2.19).
+      - purefb_export - documentation describes exports of a file system in a realm
+        and has an example for one.
+      - purefb_fleet - add ``member_name`` to remove members from the coordinator
+        alone.
+      - purefb_fleet - add ``members``, with ``member_username``, ``member_password``,
+        ``validate_certificates``, ``wait`` and ``timeout``, to join arrays to the
+        fleet in one batch (REST 2.27).
+      - purefb_fs - add ``quiesce`` and ``abort_quiesce`` for the planned failover
+        of a replicated filesystem (REST 2.28).
+      - purefb_fs - add ``worm_policy`` and ``eradication_mode`` to create WORM-protected
+        filesystems (REST 2.15); both are set at creation only.
+      - purefb_fs_replica - add ``link_type`` to create ``partial-replica`` links
+        and ``replicate_now`` to synchronise one (REST 2.17).
+      - purefb_fs_replica - add ``remote_default_exports`` to choose the default exports
+        of the remote filesystem when a replica link is created (REST 2.25).
+      - purefb_fs_replica - documentation describes the ``realm::name`` form of ``name``
+        and ``policy`` and the supported targets.
+      - purefb_hardware - add ``port_speed`` and ``lanes_per_port`` for 200Gb and
+        400Gb port configurations (REST 2.20).
+      - purefb_hardware - connectors are managed through ``/network-interfaces/connectors``
+        on REST 2.17 and later, with the older endpoint as fallback.
+      - purefb_info - ``arrays`` entries report ``connection_paths``, the network
+        paths of each array connection.
+      - purefb_info - ``config.saml2sso`` reports the services, binding, entity IDs,
+        URLs and certificate references of each identity provider.
+      - purefb_info - ``policies`` and ``snapshot_policies`` entries report ``members``
+        with ``name`` and ``resource_type`` (REST 2.2).
+      - purefb_info - ``remote_assist`` reports ``edge_management_enabled`` and ``edge_agent_update_enabled``
+        (REST 2.18).
+      - purefb_info - ``tls_policies`` entries report ``array_wide``, true when the
+        policy applies to the array as a whole rather than to individual network interfaces.
+      - purefb_info - ``worm_data_policies`` reports ``commit_mode`` and ``autocommit_config``
+        (REST 2.29).
+      - purefb_info - add ``admin_cache``, ``certificate_uses``, ``rapid_data_locking``,
+        ``management_access_policies``, ``management_access_roles`` and ``management_authentication_policies``.
+      - purefb_info - add ``realm_connections`` and ``remote_realms`` to the realms
+        subset.
+      - purefb_info - add the ``telemetry`` subset with telemetry targets, metrics
+        policies and metrics collections (REST 2.29).
+      - purefb_info - add the opt-in ``clients`` subset (not part of ``all``) with
+        per-client NFS and S3 performance.
+      - purefb_info - add the opt-in ``connections`` subset (not part of ``all``)
+        with the current TCP connections of the array (REST 2.18).
+      - purefb_info - buckets and object store accounts report ``shared_space`` and
+        ``total_used_space``, and each ``capacity`` block ``total_used``.
+      - purefb_info - file systems, accounts, account exports, virtual hosts, certificates,
+        DNS, Active Directory accounts, servers, interfaces and policies report ``realms``.
+      - purefb_info - lifecycle rules now report ``keep_previous_versions_count``
+        and ``tags``.
+      - purefb_info - report ``ca_certificate`` and ``ca_certificate_group`` in the
+        ``active_directory`` subset.
+      - purefb_info - report ``default_object_server`` for each realm in the ``realms``
+        subset.
+      - purefb_info - the ``admins`` and ``config`` subsets report ``management_access_policies``
+        (REST 2.19).
+      - purefb_info - the ``admins`` subset reports ``admin_type`` and ``authorization_model``
+        (REST 2.24) and always carries ``token_created`` and ``token_expires``.
+      - purefb_info - the ``config`` subset adds ``directory_services``, ``local_directory_services``
+        (REST 2.24) and ``saml2_idps``.
+      - purefb_info - the ``config`` subset reports ``ca_certificate`` and ``ca_certificate_group``
+        for each DNS configuration.
+      - purefb_info - the ``filesystems`` subset reports ``eradication_mode`` and
+        ``worm_policy`` of each filesystem (REST 2.15).
+      - purefb_info - the ``filesystems`` subset reports ``junctions`` and the ``policies``
+        subset ``quota_policies`` and ``eviction_policies``.
+      - purefb_info - the ``filesystems`` subset reports ``storage_class``, the name
+        of the file system's storage class (REST 2.17).
+      - purefb_info - the ``filesystems`` subset reports the ``display_name`` and
+        ``resource_type`` of a filesystem copy's source.
+      - purefb_info - the ``filesystems`` subset reports the space of each file system,
+        ``data_reduction`` included, under the names the bucket entries use.
+      - purefb_info - the ``fleet`` subset adds ``presets``, ``workloads``, ``tgroups``
+        and ``storage_class_members`` and more detail for each fleet member.
+      - purefb_info - the ``minimum`` subset reports ``network_access_policy``; the
+        misspelt ``network_access_protocol`` key stays until 2.0.0.
+      - purefb_info - the ``network`` subset adds ``network_connectors``, ``network_connector_performance``,
+        ``network_connector_settings`` and ``lldp_neighbors`` (REST 2.17, LLDP 2.20).
+      - purefb_info - the ``network`` subset reports ``rdma_enabled``.
+      - purefb_info - the ``performance`` subset adds SMB, per-operation NFS, S3 and
+        HTTP, replication, per-file-system and per-bucket figures.
+      - purefb_info - the ``realms`` subset adds ``realm_connection_keys`` with the
+        creation and expiry time of each realm connection key, never the key.
+      - purefb_info - the ``replication`` subset reports filesystem replica link transfers
+        as ``fs_replica_transfers``, keyed by snapshot name and remote array.
+      - purefb_info - the ``servers`` subset reports ``local_directory_service`` for
+        each server.
+      - purefb_inventory - add status details, MAC addresses, temperature sensor readings
+        and a ``connectors`` dictionary.
+      - purefb_keytabs - add ``ad_account`` to name the Active Directory account that
+        ``state=rotate`` rotates.
+      - purefb_keytabs - documentation describes the ``server::prefix`` and ``realm::server::prefix``
+        forms of a keytab prefix and name.
+      - purefb_local_ds - documentation states the ``realm::name`` form and the array's
+        rule for ``domain``.
+      - purefb_messages - add ``flag`` and ``unflag`` to flag or dismiss alerts by
+        name or ID.
+      - purefb_mgmt_auth_policy - documentation says that management authentication
+        policies and their members are array-level objects.
+      - purefb_mgmt_role - documentation now states that API-client policies are fixed
+        when the client is created.
+      - purefb_network - add ``egress-only`` (REST 2.19) and ``sts`` (REST 2.17) to
+        the ``services`` choices.
+      - purefb_network - add ``rdma_enabled`` to control RDMA on data interfaces (REST
+        2.28).
+      - 'purefb_network - detach an interface from its server with ``attached_server:
+        ""``.'
+      - purefb_network - documentation and examples name an interface in a realm as
+        ``realm::name`` and say that its subnet is first shared with the realm.
+      - purefb_ntp - add ``context`` to manage the NTP servers of another fleet member
+        (REST 2.30).
+      - purefb_phonehome - add ``edge_management`` and ``edge_agent_update`` to opt
+        in to or out of Pure1 Edge Services (REST 2.18).
+      - purefb_policy - ``policy_type=worm`` gains ``commit_mode``, ``autocommit_delay_on``
+        and ``autocommit_delay_period`` (REST 2.29), also for ``state=copy``.
+      - purefb_realm - add ``default_inbound_tls_policy`` to set or clear the default
+        inbound TLS policy of a realm.
+      - purefb_realm - add ``default_object_server`` to set or clear the default object
+        store server of a realm (REST 2.20).
+      - purefb_resource_access - documentation lists ``targets``, ``sso/oidc/idps``
+        and ``sso/saml2/idps`` among the resources that can be shared with a realm.
+      - purefb_s3acc - a new account takes the array's default for ``block_new_public_policies``
+        and ``block_public_access`` when the task omits them, instead of ``false``.
+      - purefb_s3acc - add ``account_exports`` to create an account without an export
+        or exported on specific servers (REST 2.20); it applies on create only.
+      - purefb_s3acc_export - documentation describes exports of an account in a realm
+        and has an example for one.
+      - purefb_s3user - ``s3user_info`` now also returns ``access_key_id``, the access
+        key ID without the realm prefix that ``access_id`` carries for a user in a
+        realm.
+      - purefb_saml - add ``services``, ``binding``, ``metadata_url_ca_certificate``
+        and ``metadata_url_ca_certificate_group`` (REST 2.17), ``sp_entity_id`` and
+        ``trust_other_saml_sps_in_fleet`` (REST 2.24).
+      - purefb_saml - return ``prn`` and the resolved ``sp_entity_id``.
+      - purefb_server - add ``create_local_directory_service`` to create a local directory
+        service together with the server (REST 2.24).
+      - purefb_snap - add ``detach_policies`` and ``detach_all_policies`` to turn
+        a policy snapshot into a manual snapshot that retention no longer destroys.
+      - purefb_snap - add ``state=copy`` with ``target_fs`` to create a writable filesystem
+        from a snapshot (REST 2.25); an existing filesystem is never overwritten.
+      - purefb_snmp_mgr - the ``test_response`` return value is now documented.
+      - purefb_timeout - add ``context`` to manage the GUI idle timeout of another
+        fleet member (REST 2.30).
+      - purefb_tls_policy - documentation and one example name a policy in a realm,
+        its certificates and its network interfaces as ``realm::name``.
+      - purefb_tz - add ``context`` to set the timezone of another fleet member (REST
+        2.30).
+      - purefb_user - add ``admin_type`` to create REST-only service accounts, which
+        take no password or public key (REST 2.26).
+      - purefb_user - add ``authorization_model`` to fix the policies of a remote
+        user on the array or return it to directory service authorization (REST 2.24).
+      - purefb_user - add ``management_access_policies`` to give a local user or service
+        account its policies in place of ``role`` (REST 2.19).
+      - purefb_userquota - documentation describes the ``realm::name`` form of ``name``
+        for a file system in a realm, with an example.
+      - purefb_virtualhost - add ``hostname``, ``servers`` (the exact set of attached
+        object store servers) and ``rename`` (REST 2.20).
+      release_summary: "Release 1.30.0 brings realm support to the modules that manage
+        objects a realm can hold, check\nmode that agrees with the real run, clear
+        failures for an identity limited to a realm, new modules\nand new options,
+        among them ``state=copy`` of ``purefb_snap``, ``quiesce`` and ``worm_policy``
+        of\n``purefb_fs``, ``access_policies`` of ``purefb_apiclient``, service accounts
+        in ``purefb_user``,\n``servers`` of ``purefb_virtualhost`` and a fleet ``context``
+        for ``purefb_dns`` and ``purefb_ntp``.\n\nUpgrade notes:\n\n- ``py-pure-client``
+        1.97.0 or later is required.\n- Names. A name that holds a comma or ``*``
+        fails the task before the array is contacted, wherever\n  the array would
+        read it as a list or a pattern. Use one task per object.\n- A read the array
+        refuses fails the task instead of being taken for \"absent\" or an empty result.\n
+        \ ``purefb_info`` returns the entries of such a read empty and names them
+        in one warning.\n- ``state: absent`` reports no change, with a message, when
+        the parent object does not exist, in\n  ``purefb_bucket``, ``purefb_s3user``,
+        ``purefb_bucket_access``, ``purefb_lifecycle``,\n  ``purefb_userpolicy`` and
+        ``purefb_remote_cred``.\n- Check mode. ``state: test`` of ``purefb_syslog``,
+        ``purefb_snmp_mgr`` and ``purefb_alert`` sends\n  nothing. Check mode now
+        reads the objects a task depends on, so a whole-playbook ``--check`` can\n
+        \ fail at a task whose dependency an earlier task would create, such as the
+        policies of a\n  ``purefb_s3user`` task.\n- ``purefb_s3acc``. A new account
+        takes the array's defaults for ``block_new_public_policies`` and\n  ``block_public_access``
+        when the task omits them. Set both to ``false`` where public access is\n  wanted.\n-
+        ``purefb_bucket``. ``quota`` is ``0`` or a whole number with one unit letter,
+        and a new bucket\n  without ``quota`` or ``hard_limit`` takes the bucket defaults
+        of its account.\n- ``purefb_bucket_replica``. ``cascading`` has no default
+        and applies on create only.\n- ``purefb_s3user``. A policy that does not exist
+        fails the task, and a new user is not created.\n- ``purefb_saml``. ``enabled``,
+        ``sign_request`` and ``encrypt_asserts`` are sent only when the\n  task sets
+        them, and ``x509_cert`` is the name of a certificate, not its text.\n- ``purefb_network``.
+        ``services`` is applied to an existing interface when the task sets it.\n-
+        ``purefb_virtualhost``. A create without ``servers`` names the default object
+        store server and\n  is refused when there is none, and the module no longer
+        stops at ten virtual hosts.\n- Tasks that reported ok and now fail, among
+        them ``rename`` of a ``purefb_export`` export or a\n  ``purefb_policy`` policy
+        that exists under neither name, ``state: present`` of ``purefb_snap``\n  on
+        a missing or destroyed file system and of ``purefb_ds`` on a missing directory
+        service,\n  ``state: test`` of a missing object in ``purefb_ad``, ``purefb_saml``
+        and ``purefb_syslog``,\n  ``state: keystate`` of ``purefb_s3user`` for a missing
+        access key, and a ``directory_service``\n  of ``purefb_server`` that differs
+        from the one the server has.\n- ``purefb_lag``. An empty ``ports`` is refused.\n-
+        ``purefb_fleet``. ``member_api`` is masked in task output.\n- Active Directory.
+        ``purefb_ad`` addresses an account on a named ``server`` as ``server::name``\n
+        \ and does not adopt an account that 1.29.0 created with ``server`` set. ``state:
+        rotate`` of\n  ``purefb_keytabs`` needs ``ad_account`` when the array has
+        several accounts.\n"
+    fragments:
+    - 603_purity_488_followups.yaml
+    - 604_purefb_fs_storage_class_drift.yaml
+    - 605_purefb_policy_access_actions.yaml
+    - 606_purefb_server_create_lds.yaml
+    - 607_purefb_s3acc_export_lookup.yaml
+    - 608_purefb_snap_copy.yaml
+    - 609_purefb_messages_flag.yaml
+    - 610_mgmt_policy_rules.yaml
+    - 611_purefb_policy_worm_autocommit.yaml
+    - 612_purefb_network_rdma_services.yaml
+    - 613_purefb_apiclient_access_policies.yaml
+    - 614_null_role.yaml
+    - 615_purefb_virtualhost_servers.yaml
+    - 619_purefb_s3acc_account_exports.yaml
+    - 623_purefb_phonehome_edge.yaml
+    - 624_purefb_info_telemetry.yaml
+    - 625_hardware_connectors.yaml
+    - 626_purefb_bucket_access_actions.yaml
+    - 627_purefb_dns_doh_ca.yaml
+    - 630_purefb_ad_ca_certificate.yaml
+    - 632_purefb_info_lifecycle_fields.yaml
+    - 633_dsrole_policies.yaml
+    - 634_purefb_user_service_accounts.yaml
+    - 635_purefb_realm_default_object_server.yaml
+    - 636_purefb_fs_quiesce.yaml
+    - 637_purefb_snap_detach_policies.yaml
+    - 638_purefb_fs_replica_link_options.yaml
+    - 639_purefb_saml_fields.yaml
+    - 641_purefb_fs_worm_policy.yaml
+    - 644_purefb_tz_context.yaml
+    - 647_purefb_bladename_context.yaml
+    - 648_purefb_ntp_context.yaml
+    - 649_purefb_banner_context.yaml
+    - 650_purefb_timeout_context.yaml
+    - 651_purefb_dns_context.yaml
+    - 652_purefb_info_performance.yaml
+    - 653_purefb_info_policy_members.yaml
+    - 654_purefb_info_network_connectors.yaml
+    - 659_purefb_fleet_members_batch.yaml
+    - 660_purefb_info_security_fleet.yaml
+    - 663_purefb_bucket_replica_unhealthy_pause.yaml
+    - 670_purefb_fs_realm_short_name.yaml
+    - 674_realm_admin_login.yaml
+    - 675_purefb_info_data_reduction.yaml
+    - 676_purefb_info_realm_readback.yaml
+    - 681_purefb_resource_access_oidc_docs.yaml
+    - 683_purefb_server_virtualhost_guard.yaml
+    - 684_purefb_virtualhost_attached_server_guard.yaml
+    - 685_purefb_s3_export_policy_realm_rename.yaml
+    - 686_purefb_ad_server_realm_names.yaml
+    - 687_purefb_bucket_realm_account.yaml
+    - 688_purefb_s3user_realm_keys.yaml
+    - 689_purefb_virtualhost_realm_scope.yaml
+    - 690_purefb_fs_check_mode_realm_policies.yaml
+    - 691_purefb_policy_check_mode_realms.yaml
+    - 692_purefb_info_samples_counters_realms.yaml
+    - 693_purefb_bucket_access_realm.yaml
+    - 694_purefb_keytabs_servers_and_realms.yaml
+    - 695_purefb_mgmt_role_failed_reads.yaml
+    - 696_purefb_export_realm_scope.yaml
+    - 697_purefb_snap_realm.yaml
+    - 698_purefb_mgmt_policy_realm_scopes.yaml
+    - 699_purefb_resource_access_check_mode.yaml
+    - 700_purefb_realm_qos_rename_destroy.yaml
+    - 701_purefb_local_group_lds_lookup.yaml
+    - 702_purefb_local_user_lds_rename_primary_group.yaml
+    - 703_purefb_server_directory_service_realm.yaml
+    - 704_purefb_network_realm_servers.yaml
+    - 705_purefb_bucket_replica_realm_credential.yaml
+    - 706_purefb_s3acc_realm_check_mode.yaml
+    - 707_purefb_userpolicy_realm.yaml
+    - 708_purefb_ds_realm.yaml
+    - 709_purefb_lifecycle_realm.yaml
+    - 710_purefb_saml_refused_test_realm_names.yaml
+    - 711_purefb_dns_realm.yaml
+    - 712_purefb_tls_policy_realm_certificates.yaml
+    - 713_purefb_certs_missing_certificate.yaml
+    - 714_purefb_admin_refused_read.yaml
+    - 715_purefb_certgrp_realm.yaml
+    - 716_purefb_eula_refused_read.yaml
+    - 717_purefb_s3acc_export_realm_scope.yaml
+    - 718_purefb_fleet_refused_reads.yaml
+    - 719_purefb_inventory_refused_reads.yaml
+    - 720_purefb_lag_refused_read.yaml
+    - 721_purefb_phonehome_refused_reads.yaml
+    - 722_purefb_proxy_refused_read.yaml
+    - 723_purefb_ra_refused_read.yaml
+    - 724_purefb_smtp_refused_read.yaml
+    - 725_purefb_snmp_mgr_refused_read.yaml
+    - 726_purefb_syslog_refused_read.yaml
+    - 727_purefb_kmip_refused_reads.yaml
+    - 728_purefb_snmp_agent_refused_read.yaml
+    - 729_purefb_connect_refused_reads.yaml
+    - 730_purefb_alert_test_and_letter_case.yaml
+    - 731_purefb_target_refused_reads.yaml
+    - 732_purefb_subnet_refused_reads.yaml
+    - 734_purefb_userquota_quota_read.yaml
+    - 736_purefb_local_ds_realm_docs.yaml
+    - 737_purefb_user_realm_name.yaml
+    - 739_purefb_mgmt_auth_policy_realm_docs.yaml
+    - 740_purefb_pingtrace_source_docs.yaml
+    - 741_purefb_apiclient_realm_docs.yaml
+    - 742_purefb_fs_replica_realm_docs.yaml
+    - 743_purefb_remote_cred_refused_reads.yaml
+    - 745_purefb_syslog_test_check_mode.yaml
+    - 746_purefb_lag_empty_ports.yaml
+    - 747_purefb_snmp_mgr_check_mode_test_letter_case.yaml
+    - 748_purefb_server_name_comma.yaml
+    - 749_purefb_ad_comma_names.yaml
+    - 750_purefb_fleet_member_api_no_log.yaml
+    - 751_purefb_network_default_server.yaml
+    - 752_purefb_target_name_refusals.yaml
+    - 753_purefb_bucket_quota_text_absent_account.yaml
+    - 754_purefb_kmip_one_name.yaml
+    - 755_purefb_certgrp_one_name.yaml
+    - 756_purefb_groupquota_quota_read.yaml
+    - 757_purefb_bucket_replica_one_name_cascading.yaml
+    - 758_purefb_mgmt_auth_policy_member_case.yaml
+    - 759_purefb_fs_policy_comma.yaml
+    - 761_purefb_bucket_access_one_name_absent.yaml
+    - 762_purefb_userpolicy_absent_without_user.yaml
+    - 763_purefb_remote_cred_absent_missing_target.yaml
+    - 764_purefb_dns_one_name.yaml
+    - 765_purefb_lifecycle_absent_missing_bucket.yaml
+    - 766_purefb_alert_test_check_mode.yaml
+    - 768_purefb_export_missing_server.yaml
+    - 768_purefb_export_rename_policy_realm.yaml
+    - 769_purefb_s3acc_public_access_hard_limit.yaml
+    - 770_purefb_s3acc_export_scopes.yaml
+    - 771_purefb_userquota_name.yaml
+    - 772_purefb_s3user_policy_check_absent_account.yaml
+    - 776_purefb_resource_access_one_name.yaml
+    - 778_release_tidy.yaml
+    - 779_purefb_keytabs_missing_server.yaml
+    - v1.30.0_summary.yaml
+    modules:
+    - description: List FlashBlade audit trail records
+      name: purefb_audits
+      namespace: ''
+    - description: Manage FlashBlade bucket lifecycle policy rules
+      name: purefb_bucket_lifecycle
+      namespace: ''
+    - description: Manage FlashBlade data eviction policies
+      name: purefb_eviction_policy
+      namespace: ''
+    - description: Manage FlashBlade file system junctions
+      name: purefb_fs_junction
+      namespace: ''
+    - description: List and clear FlashBlade file locks, file sessions and open files
+      name: purefb_fs_lock
+      namespace: ''
+    - description: Manage FlashBlade file legal holds
+      name: purefb_legal_hold
+      namespace: ''
+    - description: Manage the FlashBlade maintenance window
+      name: purefb_maintenance
+      namespace: ''
+    - description: Manage FlashBlade Object Store Roles
+      name: purefb_object_role
+      namespace: ''
+    - description: Manage FlashBlade OIDC identity providers
+      name: purefb_oidc
+      namespace: ''
+    - description: Manage FlashBlade public keys
+      name: purefb_public_key
+      namespace: ''
+    - description: Manage FlashBlade user and group quota policies
+      name: purefb_quota_policy
+      namespace: ''
+    - description: Manage FlashBlade user and group quota notification settings
+      name: purefb_quota_settings
+      namespace: ''
+    - description: Manage realm connections between Everpure FlashBlades
+      name: purefb_realm_connection
+      namespace: ''
+    - description: List FlashBlade management sessions
+      name: purefb_sessions
+      namespace: ''
+    - description: Manage Purity//FB software packages and upgrade checks
+      name: purefb_software
+      namespace: ''
+    - description: Install Purity//FB software patches
+      name: purefb_software_patch
+      namespace: ''
+    - description: Manage FlashBlade SSH Certificate Authority policies and their
+        members
+      name: purefb_ssh_ca_policy
+      namespace: ''
+    - description: Run FlashBlade self-diagnostics and report the results
+      name: purefb_support_diagnostics
+      namespace: ''
+    - description: Manage FlashBlade syslog server settings
+      name: purefb_syslog_settings
+      namespace: ''
+    - description: Manage FlashBlade telemetry metrics policies
+      name: purefb_telemetry_policy
+      namespace: ''
+    - description: Manage FlashBlade telemetry metrics targets
+      name: purefb_telemetry_target
+      namespace: ''
+    - description: Manage Fusion topology groups on Everpure FlashBlades
+      name: purefb_tgroup
+      namespace: ''
+    release_date: '2026-12-02'
   1.4.0:
     changes:
       bugfixes:

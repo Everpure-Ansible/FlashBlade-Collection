@@ -1,3 +1,0 @@
-minor_changes:
-  - purefb_lifecycle - ``state=absent`` now reports no change, with a message, instead of failing
-    when the bucket does not exist.

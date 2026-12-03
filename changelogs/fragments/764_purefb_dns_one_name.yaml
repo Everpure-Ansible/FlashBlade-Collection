@@ -1,5 +1,0 @@
-bugfixes:
-  - purefb_dns - a ``source`` with a comma or a ``*``, which the array reads as a list of names
-    or as a pattern, is refused before any request, in check mode too.
-  - purefb_dns - a ``name`` with a comma, which the array reads as a list of names, is refused in
-    every state.

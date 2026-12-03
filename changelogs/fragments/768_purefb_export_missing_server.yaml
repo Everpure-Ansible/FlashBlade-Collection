@@ -1,4 +1,0 @@
-bugfixes:
-  - purefb_export - a ``server`` that does not exist now fails the task on an array that answers
-    the lookup with an empty list instead of an error, where check mode reported a create and
-    ``state=absent`` reported no change.

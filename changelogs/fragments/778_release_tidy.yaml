@@ -1,6 +1,0 @@
-minor_changes:
-  - collection - py-pure-client 1.97.0 or later is now required.
-  - collection - the README installation section now leads with Red Hat Ansible Automation Hub.
-  - purefb_snmp_mgr - the ``test_response`` return value is now documented.
-trivial:
-  - collection - module author lines and names in the unit tests tidied.

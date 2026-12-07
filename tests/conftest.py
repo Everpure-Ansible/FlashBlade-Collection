@@ -7,8 +7,41 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
+import os
+import sys
+import types
+
 import pytest
 from unittest.mock import Mock, MagicMock
+
+COLLECTION = "ansible_collections.everpure.flashblade"
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    """Make the checkout importable under its collection name.
+
+    plugins/module_utils imports its own files by that name. It is registered
+    here where nothing else provides it; trylast lets a plugin that does
+    provide it, such as pytest-ansible, go first.
+    """
+    try:
+        importlib.import_module(COLLECTION)
+        return
+    except ImportError:
+        pass
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parts = COLLECTION.split(".")
+    for depth in range(1, len(parts) + 1):
+        name = ".".join(parts[:depth])
+        if name in sys.modules:
+            continue
+        module = types.ModuleType(name)
+        module.__path__ = [root] if depth == len(parts) else []
+        sys.modules[name] = module
+        if depth > 1:
+            setattr(sys.modules[".".join(parts[: depth - 1])], parts[depth - 1], module)
 
 
 @pytest.fixture

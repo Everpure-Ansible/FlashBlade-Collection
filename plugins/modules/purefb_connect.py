@@ -63,6 +63,10 @@ options:
     - Default maximum bandwidth threshold for outbound traffic in bytes.
     - B, K, M, or G units. See examples.
     - Must be 0 or between 5MB and 28GB
+    - The module reads 0 as no limit. A 0 changes nothing on a connection
+      that has no default limit. On a connection that has one, and on a new
+      connection, the 0 is sent to the array as it is. The REST API does not
+      say that a 0 removes a limit.
     - Once exceeded, bandwidth throttling occurs
     type: str
     version_added: "1.9.0"
@@ -72,6 +76,10 @@ options:
       time range in bytes.
     - B, K, M, or G units. See examples.
     - Must be 0 or between 5MB and 28GB
+    - The module reads 0 as no limit. A 0 changes nothing on a connection
+      that has no window limit. On a connection that has one, and on a new
+      connection, the 0 is sent to the array as it is. The REST API does not
+      say that a 0 removes a limit.
     - Once exceeded, bandwidth throttling occurs
     type: str
     version_added: "1.9.0"
@@ -452,8 +460,9 @@ def update_connection(module, blade):
         target_repl = sorted(module.params["target_repl"])
     else:
         target_repl = sorted(remote_connection.replication_addresses)
-    # A limit of 0 asks for no limit. It is sent to remove a limit that is
-    # set, and is no change for a connection that has none
+    # A limit of 0 asks for no limit. It is no change for a connection that
+    # has none; where a limit is set the 0 is sent as it is, because a limit
+    # that is left out of the request stays
     if module.params["default_limit"]:
         default_limit = human_to_bytes(module.params["default_limit"])
         if default_limit == 0 and not remote_connection.throttle.default_limit:

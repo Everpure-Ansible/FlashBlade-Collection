@@ -175,6 +175,20 @@ def _blade(connections=(), total=None):
     return blade
 
 
+def _by_remote_name(connections):
+    """A read of the array connections that honours a filter on the name of
+    the remote array, as the array does."""
+
+    def read(**kwargs):
+        found = list(connections)
+        if kwargs.get("filter"):
+            name = kwargs["filter"].split("'")[1]
+            found = [item for item in found if item.remote.name == name]
+        return _ok(found)
+
+    return read
+
+
 def _remote(connections=0):
     """The array at target_url, holding a number of array connections."""
     array = Mock(spec=["name"])
@@ -399,6 +413,25 @@ class TestCheckConnected:
         target = _target(status="incompatible")
 
         assert _check_connected(_module(), _blade([target])) is target
+        client.assert_not_called()
+
+    def test_connection_listed_without_a_status_is_found(self, client):
+        """The address decides, not the status, so a connection that is
+        listed without one is the connection to that address too."""
+        target = _target(status=None)
+
+        assert _check_connected(_module(), _blade([target])) is target
+        client.assert_not_called()
+
+    def test_first_connection_at_the_address_is_returned(self, client):
+        """Two connections that hold the same management address are matched
+        in the order the array lists them, whatever their status."""
+        first = _target(status="incompatible")
+        first.remote.name = "old-array"
+        second = _target()
+
+        assert _check_connected(_module(), _blade([first, second])) is first
+        assert _check_connected(_module(), _blade([second, first])) is second
         client.assert_not_called()
 
     def test_another_address_is_not_connected(self, client):
@@ -1045,6 +1078,23 @@ class TestUpdateConnection:
         assert _writes(blade) == []
         module.exit_json.assert_called_once_with(changed=False)
 
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_limit_of_zero_with_a_stored_zero_is_no_change(self, client, option):
+        """Should an array keep the 0 it was sent and list it, the next run
+        still has nothing to change."""
+        target = _target()
+        setattr(target.throttle, option, 0)
+        module = _module(**{option: "0"})
+        blade = _blade([target])
+        remote = client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _writes(blade) == []
+        assert _writes(remote) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
     def test_another_default_limit_is_sent(self, client):
         target = _target()
         target.throttle.default_limit = 5242880
@@ -1263,3 +1313,70 @@ class TestMain:
         assert _writes(remote) == []
         assert _writes(blade) == ["patch_array_connections"]
         module.exit_json.assert_called_once_with(changed=True)
+
+    def test_absent_removes_only_the_connection_at_that_address(self, client):
+        """An incompatible connection is removed by the name of its own remote
+        array: a connection to another array at another address stays."""
+        stale = _target(management_address="10.0.0.9", status="incompatible")
+        stale.remote.name = "old-array"
+        module = _module(state="absent", target_url="10.0.0.9", target_api=None)
+        blade = _blade([stale, _target()])
+
+        _run_main(module, blade)
+
+        client.assert_not_called()
+        assert _writes(blade) == ["delete_array_connections"]
+        blade.delete_array_connections.assert_called_once_with(
+            remote_names=["old-array"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_absent_leaves_an_incompatible_connection_at_another_address(self, client):
+        stale = _target(management_address="10.0.0.9", status="incompatible")
+        stale.remote.name = "old-array"
+        module = _module(state="absent", target_api=None)
+        blade = _blade([stale, _target()])
+
+        _run_main(module, blade)
+
+        client.assert_not_called()
+        assert _writes(blade) == ["delete_array_connections"]
+        blade.delete_array_connections.assert_called_once_with(
+            remote_names=["peer-array"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_present_leaves_an_incompatible_connection_at_another_address(self, client):
+        stale = _target(management_address="10.0.0.9", status="incompatible")
+        stale.remote.name = "old-array"
+        connections = [stale, _target()]
+        module = _module()
+        blade = _blade(connections)
+        blade.get_array_connections.side_effect = _by_remote_name(connections)
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        assert _writes(remote) == []
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_fails_when_the_connection_is_with_another_array(
+        self, client, check_mode
+    ):
+        """The connection at target_url was formed with an array of another
+        name than the array that answers there now. It is not updated, and no
+        connection key or second connection is asked for."""
+        stale = _target(status="incompatible")
+        stale.remote.name = "old-array"
+        module = _module(check_mode=check_mode)
+        blade = _blade([stale])
+        blade.get_array_connections.side_effect = _by_remote_name([stale])
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        assert _failure(module) == "No connection to remote array peer-array found"
+        assert _writes(remote) == []
+        assert _writes(blade) == []

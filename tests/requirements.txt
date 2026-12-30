@@ -5,4 +5,4 @@ ansible-core>=2.16.0
 
 # required by tests/unit/test_sdk_contract.py, which validates module
 # code against the real SDK models rather than a MagicMock
-py-pure-client >= 1.100.0
+py-pure-client >= 1.101.0

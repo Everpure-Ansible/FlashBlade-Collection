@@ -3,6 +3,8 @@ bugfixes:
     contacted instead of deleting the whole policy with ``state=absent``.
   - purefb_bucket_access - a ``rule`` that holds only blanks is refused before the array is
     contacted.
+  - purefb_bucket_access - a policy created for a new rule is removed again when the array
+    refuses the rule, instead of being left on the bucket without a rule.
   - purefb_bucket_access - blanks around ``rule`` are ignored, so a rule named with blanks around
     it is recognised once it exists and is deleted with ``state=absent``.
   - purefb_bucket_access - documentation says that the array refuses a rule with ``principals``

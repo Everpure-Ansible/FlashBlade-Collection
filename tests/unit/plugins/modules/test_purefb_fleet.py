@@ -2009,7 +2009,7 @@ class TestFleetMemberUrlFleetName:
 
 
 class TestFleetMemberLetterCase:
-    """A member is removed whatever the letter case of the name that is given"""
+    """member_name finds a member whatever the letter case of the name given"""
 
     def _blade(self, status="joined"):
         blade = Mock()
@@ -2105,28 +2105,136 @@ class TestFleetMemberLetterCase:
             module.fail_json.assert_not_called()
             module.exit_json.assert_called_once_with(changed=False)
 
-    def test_remove_by_member_url_when_the_fleet_lists_another_letter_case(self):
+    def test_name_that_matches_several_members_in_another_letter_case_fails(self):
+        for check_mode in [False, True]:
+            blade = self._blade()
+            blade.get_fleets_members.return_value = _response(
+                [
+                    _member("Local1", is_local=True),
+                    _member("array2", "joined"),
+                    _member("ARRAY2", "joined"),
+                ]
+            )
+            module = _run_main(
+                _base_params(state="absent", member_name=["Array2"]),
+                blade,
+                check_mode=check_mode,
+            )
+            # no member is picked on a guess
+            blade.delete_fleets_members.assert_not_called()
+            module.fail_json.assert_called_once_with(
+                msg="Array2 matches more than one fleet member (ARRAY2, array2). "
+                "Give the name as the fleet lists it."
+            )
+            module.exit_json.assert_not_called()
+
+    def test_this_array_named_after_another_member_removes_nothing(self):
+        for names in [["Array2", "Local1"], ["ARRAY2", "local1"]]:
+            for check_mode in [False, True]:
+                blade = self._blade()
+                module = _run_main(
+                    _base_params(state="absent", member_name=names),
+                    blade,
+                    check_mode=check_mode,
+                )
+                # the refusal is decided before the first member is removed
+                blade.delete_fleets_members.assert_not_called()
+                module.fail_json.assert_called_once()
+                msg = module.fail_json.call_args[1]["msg"]
+                assert "{0} is this array".format(names[1]) in msg
+                module.exit_json.assert_not_called()
+
+    def test_ambiguous_name_after_another_member_removes_nothing(self):
+        blade = self._blade()
+        blade.get_fleets_members.return_value = _response(
+            [
+                _member("Local1", is_local=True),
+                _member("Array2", "joined"),
+                _member("array3", "joined"),
+                _member("ARRAY3", "joined"),
+            ]
+        )
+        module = _run_main(
+            _base_params(state="absent", member_name=["array2", "Array3"]), blade
+        )
+        blade.delete_fleets_members.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "matches more than one fleet member" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        module.exit_json.assert_not_called()
+
+    def test_members_are_removed_in_the_order_they_are_named(self):
+        blade = self._blade()
+        blade.get_fleets_members.return_value = _response(
+            [
+                _member("Local1", is_local=True),
+                _member("Array2", "joined"),
+                _member("Array3", "joining"),
+            ]
+        )
+        module = _run_main(
+            _base_params(state="absent", member_name=["ARRAY3", "array2", "array3"]),
+            blade,
+        )
+        calls = blade.delete_fleets_members.call_args_list
+        assert [call[1] for call in calls] == [
+            {"member_names": ["Array3"], "unreachable": True},
+            {"member_names": ["Array2"]},
+        ]
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_by_member_url_compares_the_exact_name_of_the_array(self):
+        # the name is read from the array at member_url, not typed, so only
+        # the member listed under exactly that name is that array
+        for check_mode in [False, True]:
+            for reported in ["ARRAY2", "array2"]:
+                blade = self._blade()
+                module = _run_member_url(
+                    _member_url_params(state="absent"),
+                    blade,
+                    _remote(reported),
+                    check_mode=check_mode,
+                )[0]
+                blade.delete_fleets_members.assert_not_called()
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+
+    def test_remove_by_member_url_never_removes_a_member_of_a_similar_name(self):
+        for check_mode in [False, True]:
+            # an array that is no member, named like this array or like
+            # two other members in another letter case
+            for reported in ["LOCAL1", "Array2"]:
+                blade = self._blade()
+                blade.get_fleets_members.return_value = _response(
+                    [
+                        _member("Local1", is_local=True),
+                        _member("array2", "joined"),
+                        _member("ARRAY2", "joined"),
+                    ]
+                )
+                module = _run_member_url(
+                    _member_url_params(state="absent"),
+                    blade,
+                    _remote(reported),
+                    check_mode=check_mode,
+                )[0]
+                blade.delete_fleets_members.assert_not_called()
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+
+    def test_remove_by_member_url_exact_name(self):
         for status, extra in [("joined", {}), ("joining", {"unreachable": True})]:
             blade = self._blade(status)
             module = _run_member_url(
-                _member_url_params(state="absent"), blade, _remote("ARRAY2")
+                _member_url_params(state="absent"), blade, _remote("Array2")
             )[0]
             blade.delete_fleets_members.assert_called_once_with(
                 member_names=["Array2"], **extra
             )
             module.fail_json.assert_not_called()
             module.exit_json.assert_called_once_with(changed=True)
-
-    def test_remove_by_member_url_in_another_letter_case_check_mode(self):
-        blade = self._blade()
-        module = _run_member_url(
-            _member_url_params(state="absent"),
-            blade,
-            _remote("array2"),
-            check_mode=True,
-        )[0]
-        blade.delete_fleets_members.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=True)
 
 
 class TestFleetKeyAnswer:

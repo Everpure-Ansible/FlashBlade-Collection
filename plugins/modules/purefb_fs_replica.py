@@ -137,8 +137,9 @@ notes:
       realm, is only known when the request is sent.
     - The array does not show the replica links of a destroyed file system.
       I(state=present) is refused for a destroyed file system; recover it
-      first, see M(everpure.flashblade.purefb_fs). I(state=absent) reports
-      no change, with a warning.
+      first, see M(everpure.flashblade.purefb_fs). I(state=absent) finds no
+      replica link and reports no change. For some seconds after the file
+      system is recovered the array may still not show its replica link.
 extends_documentation_fragment:
     - everpure.flashblade.everpure.fb
 """
@@ -398,28 +399,21 @@ def _remote_of_address(module, connections):
     return None
 
 
-def _check_destroyed(module, file_system, state):
-    """Say that the replica link of a destroyed file system cannot be seen.
+def _check_destroyed(module, file_system):
+    """Refuse to declare a replica link for a destroyed file system.
 
     The array answers the link read of a destroyed file system with no link,
     whether it has one or not. A link cannot be declared on that answer: the
     array would be asked to create a link that may be there. It is refused
-    here, before the check-mode exit. For state=absent nothing is sent
-    either way, so the task goes on unchanged with a warning.
+    here, before the check-mode exit. state=absent does not come here: with
+    no link shown it sends nothing and reports no change.
     """
-    if not getattr(file_system, "destroyed", False):
-        return
-    if state == "present":
+    if getattr(file_system, "destroyed", False):
         module.fail_json(
             msg="File system {0} is destroyed and the array does not show the "
             "replica links of a destroyed file system. Recover the file system "
             "to manage its replica link.".format(module.params["name"])
         )
-    module.warn(
-        "File system {0} is destroyed; the array does not show the replica "
-        "links of a destroyed file system, so no replica link was found and "
-        "nothing was changed.".format(module.params["name"])
-    )
 
 
 def _not_connected_message(module, connections):
@@ -650,8 +644,8 @@ def main():
             )
         )
     local_replica_link = get_local_rl(module, blade)
-    if not local_replica_link:
-        _check_destroyed(module, local_fs, state)
+    if state == "present" and not local_replica_link:
+        _check_destroyed(module, local_fs)
 
     existing_type = None
     if local_replica_link:

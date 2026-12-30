@@ -3,6 +3,3 @@ bugfixes:
     whatever the status of the array connection.
   - purefb_fs_replica - ``state=present`` is refused for a destroyed file system, whose replica
     links the array does not show, instead of predicting a new link.
-minor_changes:
-  - purefb_fs_replica - ``state=absent`` for a destroyed file system warns that its replica links
-    cannot be seen.

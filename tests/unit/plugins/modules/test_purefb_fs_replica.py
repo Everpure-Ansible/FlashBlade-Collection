@@ -1168,11 +1168,6 @@ DESTROYED_PRESENT = (
     "links of a destroyed file system. Recover the file system to manage its "
     "replica link."
 )
-DESTROYED_ABSENT = (
-    "File system fs1 is destroyed; the array does not show the replica links "
-    "of a destroyed file system, so no replica link was found and nothing was "
-    "changed."
-)
 
 
 class TestDestroyedFileSystem:
@@ -1204,14 +1199,15 @@ class TestDestroyedFileSystem:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("extra", [{}, {"policy": "daily"}])
-    def test_absent_is_no_change_with_a_warning(self, extra, check_mode):
+    def test_absent_is_no_change(self, extra, check_mode):
+        """No link is shown: nothing is sent, refused or warned about"""
         params = _params(target_array="arrayB", state="absent")
         params.update(extra)
         module = _module(params, check_mode=check_mode)
         blade = _blade(destroyed=True, connections=[_connection()])
         _run_main(module, blade)
         module.fail_json.assert_not_called()
-        module.warn.assert_called_once_with(DESTROYED_ABSENT)
+        module.warn.assert_not_called()
         blade.delete_file_system_replica_links.assert_not_called()
         blade.delete_file_system_replica_links_policies.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
@@ -1232,6 +1228,21 @@ class TestDestroyedFileSystem:
         _run_main(module, blade)
         module.warn.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+    def test_recovered_file_system_whose_link_is_not_shown_yet(self):
+        """For some seconds after a recover the array still shows no link; it
+        answers the create of the link that is there with its own refusal"""
+        module = _module(_params(target_array="arrayB"))
+        blade = _blade(connections=[_connection()])
+        blade.post_file_system_replica_links.return_value = _refused(
+            400, "Current filesystem replica link already exists."
+        )
+        _run_main(module, blade)
+        assert _fail_msg(module) == (
+            "Failed to create filesystem replica link for fs1. Error: "
+            "Current filesystem replica link already exists."
+        )
+        module.exit_json.assert_not_called()
 
     def test_file_system_without_the_destroyed_field(self):
         file_system = Mock(spec=["name"])

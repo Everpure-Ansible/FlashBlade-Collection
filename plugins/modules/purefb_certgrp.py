@@ -49,7 +49,11 @@ options:
       remove from the group (I(state=absent)).
     - Certificates already in the group are left alone, so repeated runs
       report no change.
-    - With I(state=absent) and no certificates the whole group is deleted.
+    - When I(certificates) is not given, I(state=absent) deletes the whole
+      group. A value of null, such as a variable that has no value, is read
+      as not given.
+    - An empty list names no certificate. No certificate is added or
+      removed, and I(state=absent) keeps the group.
     - A group can only hold certificates of its own realm. Certificates in a
       realm are named C(realm::certificate), and a group at array level
       holds only certificates at array level. A certificate from another
@@ -379,10 +383,12 @@ def main():
     elif state == "present" and not certgrp:
         create_certgrp(module, blade)
     elif state == "absent" and certgrp:
-        if module.params["certificates"]:
-            update_certgrp(module, blade)
-        else:
+        # Only a task without certificates deletes the group. A list that
+        # names no certificate, such as an empty one, removes nothing.
+        if module.params["certificates"] is None:
             delete_certgrp(module, blade)
+        else:
+            update_certgrp(module, blade)
 
     module.exit_json(changed=False)
 

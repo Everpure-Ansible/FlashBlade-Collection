@@ -91,6 +91,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.modules.purefb_fs import (
+    DOCUMENTATION,
     main,
     create_fs,
     delete_fs,
@@ -7820,10 +7821,39 @@ class TestPurefbFs:
         "name {0} is not the name of one filesystem: the array reads a comma "
         "as a separator of names and * as a pattern."
     )
-    NAME_STATES = (
-        {"state": "present", "size": "1G"},
+    NOTHING_REMOVED = " No filesystem has such a name, so nothing is removed."
+    PRESENT = {"state": "present", "size": "1G"}
+    ABSENT_STATES = (
         {"state": "absent"},
         {"state": "absent", "eradicate": True},
+        {"state": "absent", "eradicate": True, "delete_link": True},
+    )
+    COMMA_NAMES = (
+        "fs1,fs2",
+        "fs1, fs2",
+        "fs1 ,fs2",
+        "fs1,",
+        ",fs1",
+        "realm1::fs1,realm1::fs2",
+        "realm1::fs1,fs2",
+        "fs1,realm1::fs2",
+    )
+    STAR_NAMES = (
+        "fs*",
+        "*",
+        "*fs1",
+        "f*1",
+        "realm1::*",
+        "realm1::fs*",
+        "*::fs1",
+        "realm*::fs1",
+    )
+    REALM_NAMES = (
+        ("fs*", "realm1", "realm1::fs*"),
+        ("fs1,fs2", "realm1", "realm1::fs1,fs2"),
+        ("realm1::fs*", "realm1", "realm1::fs*"),
+        ("fs1", "realm*", "realm*::fs1"),
+        ("fs1", "realm1,realm2", "realm1,realm2::fs1"),
     )
 
     def _arrays_for(self, name):
@@ -7837,9 +7867,31 @@ class TestPurefbFs:
         )
 
     def _assert_not_one_filesystem(self, options, resolved):
-        """The task fails from the name alone, for every state and in check
-        mode: no filesystem is looked up and the array receives no request."""
-        for state in self.NAME_STATES:
+        """With state=present the task fails from the name alone, in check
+        mode too: no filesystem is looked up and the array receives no
+        request."""
+        for found in self._arrays_for(resolved):
+            for check_mode in (False, True):
+                params = self._fu_params(**dict(self.PRESENT, **options))
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, found, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_called_once_with(
+                    msg=self.NOT_ONE_FS.format(resolved)
+                )
+                assert lookups == []
+                assert mock_blade.mock_calls == []
+                mock_module.exit_json.assert_not_called()
+                mock_module.warn.assert_not_called()
+
+    def _assert_absent_is_no_change(self, options, resolved):
+        """With state=absent the filesystem such a name stands for is
+        absent: the task ends without a change, in check mode too, with or
+        without eradicate, whatever the array holds. No filesystem is
+        looked up and the array receives no request, so nothing is
+        destroyed or eradicated."""
+        for state in self.ABSENT_STATES:
             for found in self._arrays_for(resolved):
                 for check_mode in (False, True):
                     params = self._fu_params(**dict(state, **options))
@@ -7847,56 +7899,66 @@ class TestPurefbFs:
                         params, found, check_mode=check_mode
                     )
 
-                    mock_module.fail_json.assert_called_once_with(
-                        msg=self.NOT_ONE_FS.format(resolved)
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.exit_json.assert_called_once_with(changed=False)
+                    mock_module.warn.assert_called_once_with(
+                        self.NOT_ONE_FS.format(resolved) + self.NOTHING_REMOVED
                     )
                     assert lookups == []
                     assert mock_blade.mock_calls == []
-                    mock_module.exit_json.assert_not_called()
 
     def test_main_name_with_a_comma_is_refused(self):
         """A comma makes the name a list of names: the array answers the
         read with every filesystem of the list. Blanks next to the comma
         and an empty entry do not change that."""
-        for name in (
-            "fs1,fs2",
-            "fs1, fs2",
-            "fs1 ,fs2",
-            "fs1,",
-            ",fs1",
-            "realm1::fs1,realm1::fs2",
-            "realm1::fs1,fs2",
-            "fs1,realm1::fs2",
-        ):
+        for name in self.COMMA_NAMES:
             self._assert_not_one_filesystem({"name": name}, name)
 
     def test_main_name_with_a_star_is_refused(self):
         """A * makes the name a pattern, which the array also matches
         across the realm separator."""
-        for name in (
-            "fs*",
-            "*",
-            "*fs1",
-            "f*1",
-            "realm1::*",
-            "realm1::fs*",
-            "*::fs1",
-            "realm*::fs1",
-        ):
+        for name in self.STAR_NAMES:
             self._assert_not_one_filesystem({"name": name}, name)
 
     def test_main_name_is_checked_with_the_realm_option_resolved(self):
         """The name every request would use is the one that is checked, so
         a list or a pattern is refused in a short name and in the realm
         option alike."""
-        for name, realm, resolved in (
-            ("fs*", "realm1", "realm1::fs*"),
-            ("fs1,fs2", "realm1", "realm1::fs1,fs2"),
-            ("realm1::fs*", "realm1", "realm1::fs*"),
-            ("fs1", "realm*", "realm*::fs1"),
-            ("fs1", "realm1,realm2", "realm1,realm2::fs1"),
-        ):
+        for name, realm, resolved in self.REALM_NAMES:
             self._assert_not_one_filesystem({"name": name, "realm": realm}, resolved)
+
+    def test_main_absent_name_with_a_comma_is_no_change(self):
+        """No filesystem has a name with a comma, so there is none to
+        remove, and the filesystems of the list are left alone."""
+        for name in self.COMMA_NAMES:
+            self._assert_absent_is_no_change({"name": name}, name)
+
+    def test_main_absent_name_with_a_star_is_no_change(self):
+        """No filesystem has a name with a *, so there is none to remove,
+        and the filesystems the pattern matches are left alone."""
+        for name in self.STAR_NAMES:
+            self._assert_absent_is_no_change({"name": name}, name)
+
+    def test_main_absent_name_is_judged_with_the_realm_option_resolved(self):
+        for name, realm, resolved in self.REALM_NAMES:
+            self._assert_absent_is_no_change({"name": name, "realm": realm}, resolved)
+
+    def test_main_absent_name_and_realm_option_of_two_realms_still_fail(self):
+        """Unchanged: a task that names two realms does not say which
+        filesystem it means, whatever the name holds."""
+        for name in ("realm1::fs1", "realm1::fs*", "realm1::fs1,fs2"):
+            for check_mode in (False, True):
+                params = self._fu_params(state="absent", name=name, realm="realm2")
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, {name: self._existing_fs(name="fs1")}, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_called_once()
+                msg = mock_module.fail_json.call_args.kwargs["msg"]
+                assert "is in realm realm1, but realm is set to realm2" in msg
+                mock_module.exit_json.assert_not_called()
+                assert lookups == []
+                assert mock_blade.mock_calls == []
 
     @patch("plugins.modules.purefb_fs.get_system")
     @patch("plugins.modules.purefb_fs.AnsibleModule")
@@ -7905,11 +7967,35 @@ class TestPurefbFs:
     ):
         """The refusal comes before the login to the array."""
         for name in ("fs1,fs2", "fs*", "realm1::fs*"):
-            for state in self.NAME_STATES:
+            for check_mode in (False, True):
+                mock_module = Mock()
+                mock_module.check_mode = check_mode
+                mock_module.params = self._fu_params(**dict(self.PRESENT, name=name))
+                mock_module.fail_json.side_effect = SystemExit(1)
+                mock_ansible_module.return_value = mock_module
+                mock_get_system.reset_mock()
+
+                with pytest.raises(SystemExit):
+                    main()
+
+                mock_module.fail_json.assert_called_once_with(
+                    msg=self.NOT_ONE_FS.format(name)
+                )
+                mock_get_system.assert_not_called()
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_main_absent_name_of_no_filesystem_never_contacts_the_array(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """The task ends before the login to the array."""
+        for name in ("fs1,fs2", "fs*", "realm1::fs*"):
+            for state in self.ABSENT_STATES:
                 for check_mode in (False, True):
                     mock_module = Mock()
                     mock_module.check_mode = check_mode
                     mock_module.params = self._fu_params(**dict(state, name=name))
+                    mock_module.exit_json.side_effect = SystemExit(0)
                     mock_module.fail_json.side_effect = SystemExit(1)
                     mock_ansible_module.return_value = mock_module
                     mock_get_system.reset_mock()
@@ -7917,10 +8003,56 @@ class TestPurefbFs:
                     with pytest.raises(SystemExit):
                         main()
 
-                    mock_module.fail_json.assert_called_once_with(
-                        msg=self.NOT_ONE_FS.format(name)
-                    )
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.exit_json.assert_called_once_with(changed=False)
                     mock_get_system.assert_not_called()
+
+    def test_main_absent_of_one_filesystem_removes_that_filesystem(self):
+        """Unchanged: a name of one filesystem is removed under that name,
+        and only when the array holds it."""
+        for options, sent in (
+            ({"name": "fs1"}, "fs1"),
+            ({"name": "realm1::fs1"}, "realm1::fs1"),
+            ({"name": "fs1", "realm": "realm1"}, "realm1::fs1"),
+        ):
+            for eradicate in (False, True):
+                for check_mode in (False, True):
+                    params = self._fu_params(
+                        state="absent", eradicate=eradicate, **options
+                    )
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params,
+                        {sent: self._existing_fs(name=sent)},
+                        check_mode=check_mode,
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.warn.assert_not_called()
+                    assert lookups == [sent]
+                    wanted = [sent, sent] if eradicate else [sent]
+                    assert self._written_names(mock_blade) == (
+                        [] if check_mode else wanted
+                    )
+                    mock_module.exit_json.assert_called_once_with(changed=True)
+
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params, {}, check_mode=check_mode
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.warn.assert_not_called()
+                    assert lookups == [sent]
+                    assert self._written_names(mock_blade) == []
+                    mock_module.exit_json.assert_called_once_with(changed=False)
+
+    def test_name_option_text_states_what_each_state_does(self):
+        start = DOCUMENTATION.index("\n  name:\n")
+        end = DOCUMENTATION.index("\n    required: true", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert "for every I(state)" not in text
+        assert "With I(state=present) such a name fails the task" in text
+        assert "With I(state=absent) the task reports no change" in text
+        assert "removes nothing" in text
 
     def test_main_name_of_one_filesystem_is_not_refused(self):
         """Unchanged: a single name is looked up and written as it is given,

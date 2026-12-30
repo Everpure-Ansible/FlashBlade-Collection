@@ -28,10 +28,12 @@ options:
   name:
     description:
       - Filesystem Name.
-      - The name of one filesystem. A name that holds a comma or C(*) fails
-        the task before anything is read or changed, for every I(state), as
-        the array reads a comma as a separator of names and C(*) as a
-        pattern. Use one task for each filesystem.
+      - The name of one filesystem. The array reads a comma as a separator
+        of names and C(*) as a pattern, so no filesystem has a name that
+        holds one. With I(state=present) such a name fails the task before
+        anything is read or changed. With I(state=absent) the task reports
+        no change, with a warning, and removes nothing. Use one task for
+        each filesystem.
       - A filesystem in a realm is named C(realm::name). Give that name, or
         give the short name together with I(realm).
       - Without I(realm) the name is sent to the array as it is given. The
@@ -753,16 +755,25 @@ def _check_name(module):
     separator of names and * as a pattern, which it also matches across the
     realm separator, and answers with every filesystem that matches. The
     task would go on with the first of them and write under the value as
-    given. Such a name is refused before the array is contacted, for every
-    state and in check mode too. The name is checked after the ``realm``
-    option has been resolved into it, so that option is covered as well.
+    given. No filesystem has such a name, so the name alone settles the
+    task before the array is contacted, in check mode too: with
+    ``state=present`` it is refused, and with ``state=absent`` the
+    filesystem it names is absent, so the task ends without a change and
+    without a request. The name is checked after the ``realm`` option has
+    been resolved into it, so that option is covered as well.
     """
     name = module.params["name"]
-    if "," in name or "*" in name:
-        module.fail_json(
-            msg="name {0} is not the name of one filesystem: the array reads "
-            "a comma as a separator of names and * as a pattern.".format(name)
-        )
+    if "," not in name and "*" not in name:
+        return
+    reason = (
+        "name {0} is not the name of one filesystem: the array reads a comma "
+        "as a separator of names and * as a pattern.".format(name)
+    )
+    if module.params["state"] == "absent":
+        module.warn(reason + " No filesystem has such a name, so nothing is removed.")
+        module.exit_json(changed=False)
+    else:
+        module.fail_json(msg=reason)
 
 
 def _realm_of(name):

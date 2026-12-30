@@ -47,6 +47,8 @@ options:
     - The letter case of the address is not significant. An alert watcher
       whose address differs only in letter case is the one that is updated,
       deleted or tested.
+    - One line break at the end of the address, as a YAML block scalar
+      leaves it, is ignored.
     required: true
   enabled:
     type: bool
@@ -332,6 +334,11 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client SDK is required for this module")
 
+    # A YAML block scalar ends in a line break, which the array ignores. It
+    # is dropped here, so the address the module compares, sends and reports
+    # is the address of the alert watcher.
+    if module.params["address"].endswith("\n"):
+        module.params["address"] = module.params["address"][:-1]
     # \Z is the end of the address; $ would also match before a final line break.
     pattern = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\Z")
     if not pattern.match(module.params["address"]):

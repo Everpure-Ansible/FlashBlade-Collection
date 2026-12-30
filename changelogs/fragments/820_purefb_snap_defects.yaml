@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - purefb_snap - ``detach_policies`` now detaches a policy that is named in another letter case
+    than the array has it, instead of reporting no change.
+  - purefb_snap - ``state=copy`` to a new filesystem now fails, in check mode as well, when the
+    source filesystem already has a copy, and names that copy.

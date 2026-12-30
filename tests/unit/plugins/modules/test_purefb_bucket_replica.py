@@ -1410,3 +1410,368 @@ class TestPurefbBucketReplicaCascading:
         _no_write(blade)
         assert "keeps cascading disabled" in _warning(module)
         assert module.exit_json.call_args[1]["changed"] is False
+
+
+# ---------------- the link of the task: one link for each target ----------------
+
+S3_TARGET = "s3target"
+S3_BUCKET = "s3bar"
+MORE_THAN_ONE = "has replica links to more than one target"
+
+
+def _link_to(remote, remote_bucket, credential=CRED, **settings):
+    """A replica link of bucket foo to the given remote"""
+    link = _link(credential=credential, **settings)
+    link.remote = _ref(remote)
+    link.remote_bucket = _ref(remote_bucket)
+    link.remote_credentials = _ref(remote + "/" + credential)
+    return link
+
+
+def _array_link(**settings):
+    return _link_to(REMOTE, REMOTE_BUCKET, **settings)
+
+
+def _s3_link(**settings):
+    return _link_to(S3_TARGET, S3_BUCKET, **settings)
+
+
+def _targets_blade(links):
+    """The array with connected array arrayb and connected S3 target s3target
+
+    The read of the replica links of a bucket answers with every link of
+    the bucket, in the order the array keeps them. Each target has the
+    remote credentials cred_1 and cred_2.
+    """
+    blade = _blade()
+    blade.get_bucket_replica_links.return_value = _response(links)
+    target = _ref(S3_TARGET)
+    target.status = "connected"
+    blade.get_targets.return_value = _response([target])
+    blade.get_object_store_remote_credentials.side_effect = (
+        lambda names, **kwargs: _response([_ref(names[0])])
+    )
+    return blade
+
+
+class TestPurefbBucketReplicaTarget:
+    """target selects the replica link of the task"""
+
+    def test_main_absent_deletes_the_link_to_the_target(self):
+        """The link to the named target is deleted, not the first link"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(state="absent", target=S3_TARGET), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[S3_TARGET],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[S3_BUCKET],
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_absent_for_a_target_without_a_link_is_unchanged(self):
+        """A bucket linked to another target only has nothing to delete"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(
+            params=_base_params(state="absent", target=S3_TARGET), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_absent_for_a_target_without_a_link_in_check_mode(self):
+        """Check mode predicts no change for it either"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(
+            params=_base_params(state="absent", target=S3_TARGET),
+            blade=blade,
+            check_mode=True,
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_absent_without_any_link_and_a_target_is_unchanged(self):
+        """A bucket without a link stays unchanged when a target is named"""
+        blade = _targets_blade([])
+        module, mocks = _main(
+            params=_base_params(state="absent", target=S3_TARGET), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_second_target_creates_a_second_link(self):
+        """A linked bucket gets a new link to a target it is not linked to"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(
+            params=_base_params(
+                target=S3_TARGET, target_bucket=S3_BUCKET, credential=CRED
+            ),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        blade.patch_bucket_replica_links.assert_not_called()
+        blade.delete_bucket_replica_links.assert_not_called()
+        blade.get_object_store_remote_credentials.assert_called_once_with(
+            names=[S3_TARGET + "/" + CRED]
+        )
+        blade.post_bucket_replica_links.assert_called_once_with(
+            local_bucket_names=["foo"],
+            remote_bucket_names=[S3_BUCKET],
+            remote_credentials_names=[S3_TARGET + "/" + CRED],
+            bucket_replica_link=mocks["post"].return_value,
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_second_target_in_check_mode(self):
+        """Check mode predicts the new link and sends nothing"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(
+            params=_base_params(
+                target=S3_TARGET, target_bucket=S3_BUCKET, credential=CRED
+            ),
+            blade=blade,
+            check_mode=True,
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_second_target_needs_its_own_credential(self):
+        """The credential of another link is not borrowed for a new link"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(params=_base_params(target=S3_TARGET), blade=blade)
+
+        msg = _failure(module)
+        assert "credential parameter is required" in msg
+        _no_write(blade)
+
+    def test_main_second_target_not_connected(self):
+        """A target that is not connected is refused as before"""
+        blade = _targets_blade([_array_link()])
+        module, mocks = _main(
+            params=_base_params(target="s3other", credential=CRED), blade=blade
+        )
+
+        assert _failure(module) == "Selected target s3other is not connected."
+        _no_write(blade)
+
+    def test_main_pauses_the_link_to_the_target(self):
+        """A change is sent for the link to the named target"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(target=S3_TARGET, paused=True), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        blade.patch_bucket_replica_links.assert_called_once_with(
+            local_bucket_names=["foo"],
+            remote_bucket_names=[S3_BUCKET],
+            remote_names=[S3_TARGET],
+            bucket_replica_link=mocks["link"].return_value,
+        )
+        mocks["link"].assert_called_once_with(
+            paused=True, remote_credentials=mocks["reference"].return_value
+        )
+        mocks["reference"].assert_called_once_with(name=S3_TARGET + "/" + CRED)
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_changes_the_credential_of_the_link_to_the_target(self):
+        """The new credential is one of the named target"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(target=S3_TARGET, credential="cred_2"), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["remote_names"] == [S3_TARGET]
+        assert call_kwargs["remote_bucket_names"] == [S3_BUCKET]
+        mocks["reference"].assert_called_once_with(name=S3_TARGET + "/cred_2")
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_link_to_the_target_rerun_is_idempotent(self):
+        """The settings of the named link decide, not those of another link"""
+        blade = _targets_blade([_array_link(), _s3_link(paused=True)])
+        module, mocks = _main(
+            params=_base_params(target=S3_TARGET, credential=CRED, paused=True),
+            blade=blade,
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_first_target_of_two_is_still_managed(self):
+        """Naming the target of the first link manages the first link"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(target=REMOTE, paused=True), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["remote_names"] == [REMOTE]
+        assert call_kwargs["remote_bucket_names"] == [REMOTE_BUCKET]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_main_target_case_selects_the_existing_link(self):
+        """A target in another case is the target of the existing link"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(target="S3Target", credential=CRED), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_absent_target_case_selects_the_existing_link(self):
+        """The same holds when the link is deleted"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(state="absent", target="S3Target"), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        call_kwargs = blade.delete_bucket_replica_links.call_args[1]
+        assert call_kwargs["remote_names"] == [S3_TARGET]
+        assert call_kwargs["remote_bucket_names"] == [S3_BUCKET]
+
+    def test_main_unhealthy_other_link_does_not_block_the_named_link(self):
+        """Only the state of the named link can refuse a resume"""
+        blade = _targets_blade(
+            [_array_link(paused=True, status="unhealthy"), _s3_link(paused=True)]
+        )
+        module, mocks = _main(
+            params=_base_params(target=S3_TARGET, paused=False), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["remote_names"] == [S3_TARGET]
+        mocks["link"].assert_called_once_with(
+            paused=False, remote_credentials=mocks["reference"].return_value
+        )
+
+    def test_main_cascading_warning_is_about_the_named_link(self):
+        """cascading is compared with the named link"""
+        blade = _targets_blade([_array_link(), _s3_link(cascading=True)])
+        module, mocks = _main(
+            params=_base_params(target=S3_TARGET, cascading=True), blade=blade
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_main_two_links_without_a_target_is_refused(self):
+        """Without a target nothing says which of two links is meant"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(params=_base_params(paused=True), blade=blade)
+
+        msg = _failure(module)
+        assert MORE_THAN_ONE in msg
+        assert "(" + REMOTE + ", " + S3_TARGET + ")" in msg
+        assert "target parameter" in msg
+        _no_write(blade)
+        module.exit_json.assert_not_called()
+
+    def test_main_two_links_without_a_target_in_check_mode(self):
+        """Check mode refuses it with the same message"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        module, mocks = _main(
+            params=_base_params(paused=True), blade=blade, check_mode=True
+        )
+
+        assert MORE_THAN_ONE in _failure(module)
+        module.exit_json.assert_not_called()
+
+    def test_main_absent_two_links_without_a_target_is_refused(self):
+        """Neither link is deleted when the task does not say which"""
+        blade = _targets_blade([_array_link(), _s3_link()])
+        for check_mode in (True, False):
+            module, mocks = _main(
+                params=_base_params(state="absent"),
+                blade=blade,
+                check_mode=check_mode,
+            )
+
+            assert MORE_THAN_ONE in _failure(module)
+            _no_write(blade)
+            module.exit_json.assert_not_called()
+
+    def test_main_one_link_without_a_target_is_managed(self):
+        """The only link of a bucket needs no target, whatever its target is"""
+        blade = _targets_blade([_s3_link()])
+        module, mocks = _main(params=_base_params(paused=True), blade=blade)
+
+        module.fail_json.assert_not_called()
+        call_kwargs = blade.patch_bucket_replica_links.call_args[1]
+        assert call_kwargs["remote_names"] == [S3_TARGET]
+        mocks["reference"].assert_called_once_with(name=S3_TARGET + "/" + CRED)
+
+        blade = _targets_blade([_s3_link()])
+        module, mocks = _main(params=_base_params(state="absent"), blade=blade)
+
+        module.fail_json.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[S3_TARGET],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[S3_BUCKET],
+        )
+
+    def test_main_refused_link_read_with_a_target_is_reported(self):
+        """A refused read is reported when a target is named, too"""
+        blade = _targets_blade([])
+        blade.get_bucket_replica_links.return_value = _error("Operation not permitted.")
+        module, mocks = _main(
+            params=_base_params(state="absent", target=S3_TARGET), blade=blade
+        )
+
+        msg = _failure(module)
+        assert "Failed to get replica link of bucket foo." in msg
+        assert "Operation not permitted." in msg
+        _no_write(blade)
+
+    @patch("plugins.modules.purefb_bucket_replica.HAS_PYPURECLIENT", True)
+    @patch("plugins.modules.purefb_bucket_replica.LooseVersion")
+    @patch("plugins.modules.purefb_bucket_replica.get_system")
+    @patch("plugins.modules.purefb_bucket_replica.AnsibleModule")
+    def test_main_absent_with_a_fleet_context_deletes_the_link_to_the_target(
+        self, mock_ansible_module, mock_get_system, mock_loose_version
+    ):
+        """The link of a fleet member is selected by its target as well"""
+        mock_loose_version.return_value.__le__ = Mock(return_value=True)
+        module = _module(
+            _base_params(state="absent", target=S3_TARGET, context="array2")
+        )
+        blade = _targets_blade([_array_link(), _s3_link()])
+        mock_ansible_module.return_value = module
+        mock_get_system.return_value = blade
+        try:
+            main()
+        except SystemExit:
+            pass
+
+        module.fail_json.assert_not_called()
+        blade.get_bucket_replica_links.assert_called_once_with(
+            local_bucket_names=["foo"], context_names=["array2"]
+        )
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[S3_TARGET],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[S3_BUCKET],
+            context_names=["array2"],
+        )
+        assert module.exit_json.call_args[1]["changed"] is True

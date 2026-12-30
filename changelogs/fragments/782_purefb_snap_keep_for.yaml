@@ -1,0 +1,2 @@
+minor_changes:
+  - purefb_snap - add ``keep_for`` to set how long the array keeps a new snapshot (REST 2.31).

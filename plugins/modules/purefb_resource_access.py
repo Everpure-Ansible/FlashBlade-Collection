@@ -94,7 +94,8 @@ options:
       - The name of the scope, that should be using the resource.
       - For a realm scope, the name of the realm as the array holds it. A
         realm name with a comma, which the array reads as a separator of
-        names, is refused.
+        names, is refused, and so is a realm name with a C(*), which the
+        array reads as a pattern.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -236,6 +237,10 @@ ONE_NAME_MSG = (
     "{0} must be the name of one {1}: in {2} the array reads a comma as a "
     "separator of names."
 )
+ONE_REALM_MSG = (
+    "scope_name must be the name of one realm: in {0} the array reads * as a "
+    "pattern."
+)
 
 
 def _refuse_list_of_names(module):
@@ -245,12 +250,17 @@ def _refuse_list_of_names(module):
     so a name with a comma is never the name of one realm or of one resource
     the array shares with a realm: the read of such a name answers for other
     objects than the one asked for, and no resource access is held under it.
+    It reads a * in the name of a realm as a pattern, in the read of the
+    realm and in the look-up of the resource access, so such a name answers
+    for the realms the pattern matches and for their resource accesses.
     A scope type or a resource type the module does not read by name is left
     to the array.
     """
     scope_name = module.params["scope_name"]
     if module.params["scope_type"] == "realms" and "," in scope_name:
         module.fail_json(msg=ONE_NAME_MSG.format("scope_name", "realm", scope_name))
+    if module.params["scope_type"] == "realms" and "*" in scope_name:
+        module.fail_json(msg=ONE_REALM_MSG.format(scope_name))
     resource_type = module.params["resource_type"]
     resource_name = module.params["resource_name"]
     if resource_type in REALM_SHAREABLE and "," in resource_name:
@@ -419,16 +429,21 @@ def get_resource_access(module, blade):
     The filter of the look-up quotes each value, and the array has no escape
     for a quote inside one: the value would end the quoted text and the rest
     of it would be read as part of the query. A value with a quote is left
-    out of the filter and compared here instead, whatever its case, as the
-    filter compares it.
+    out of the filter.
+
+    The filter narrows the answer, it does not decide it: the array reads a
+    * in a value as a pattern and a value in parentheses as a list of
+    values, so the answer can hold other resource accesses than the one
+    asked for. Only a resource access whose resource type, scope name and
+    scope type are the ones of the task is returned, whatever their case,
+    as the filter compares them.
     """
     terms = []
     compared = []
     for attribute, option in LOOKUP_TERMS:
         value = module.params[option]
-        if "'" in value:
-            compared.append((attribute, value.lower()))
-        else:
+        compared.append((attribute, value.lower()))
+        if "'" not in value:
             terms.append("{0}='{1}'".format(attribute, value))
     kwargs = {"filter": " and ".join(terms)} if terms else {}
     res = blade.get_resource_accesses(**kwargs)

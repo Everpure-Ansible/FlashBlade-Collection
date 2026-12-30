@@ -23,6 +23,9 @@ version_added: '1.0.0'
 short_description:  Manage bucket replica links between Everpure FlashBlades
 description:
     - This module manages bucket replica links between Everpure FlashBlades.
+    - A bucket has one replica link for each target it replicates to. A task
+      manages the link to I(target), or the only link of the bucket when
+      I(target) is not given.
     - An unhealthy link, for example while its target is unreachable, can be
       paused or deleted, and re-applying its current settings is a no-op.
       Resuming it, or changing its credential, is refused until the link is
@@ -58,6 +61,14 @@ options:
   target:
     description:
       - Remote array or target name to create replica on.
+      - Selects the replica link the task manages. A bucket that has no
+        replica link to this target gets a new one with I(state=present) and
+        is left unchanged with I(state=absent), whatever other replica links
+        it has.
+      - Required to create a replica link, and for a bucket that has replica
+        links to more than one target. Without it the task manages the only
+        replica link of the bucket.
+      - The name is not case sensitive.
       - The name of a target never carries a realm prefix. For a bucket in a
         realm use an S3 target that has been shared with the realm, see
         M(everpure.flashblade.purefb_resource_access).
@@ -144,6 +155,14 @@ EXAMPLES = """
 - name: Delete bucket replica link foo
   everpure.flashblade.purefb_bucket_replica:
     name: foo
+    state: absent
+    fb_url: 10.10.10.2
+    api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
+
+- name: Delete the replica link of bucket foo to S3 target s3target only
+  everpure.flashblade.purefb_bucket_replica:
+    name: foo
+    target: s3target
     state: absent
     fb_url: 10.10.10.2
     api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
@@ -328,7 +347,15 @@ def get_remote_cred(module, blade, target):
 
 
 def get_local_rl(module, blade):
-    """Return Bucket Replica Link or None"""
+    """Return the Bucket Replica Link the task manages, or None
+
+    A bucket has one replica link for each target it replicates to. With a
+    target the link to that target is the link of the task, so a bucket that
+    is linked to other targets only has no link for the task. Without a
+    target the only link of the bucket is taken; a bucket with links to more
+    than one target fails the task, in check mode too, because nothing says
+    which of them is meant.
+    """
     api_version = get_rest_api_version(blade)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -343,6 +370,21 @@ def get_local_rl(module, blade):
     items = _items(
         module, res, "replica link of bucket {0}".format(module.params["name"])
     )
+    if module.params["target"]:
+        items = [
+            item
+            for item in items
+            if _same_name(item.remote.name, module.params["target"])
+        ]
+    elif len(items) > 1:
+        module.fail_json(
+            msg="Bucket {0} has replica links to more than one target ({1}). "
+            "Name the target of the replica link to manage with the target "
+            "parameter.".format(
+                module.params["name"],
+                ", ".join(item.remote.name for item in items),
+            )
+        )
     return items[0] if items else None
 
 

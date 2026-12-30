@@ -799,6 +799,18 @@ def _context_kwargs(module, api_version):
     return {}
 
 
+def _removal_context(module, blade):
+    """Return the fleet context argument of a destroy or eradicate request.
+
+    The filesystem is read on the array named in ``context``, so it is
+    destroyed and eradicated on that array and on no other. A task without
+    a context sends none.
+    """
+    if not module.params.get("context"):
+        return {}
+    return _context_kwargs(module, get_rest_api_version(blade))
+
+
 def _is_missing(res):
     """Return True when a refused read says that the object does not exist.
 
@@ -1978,6 +1990,7 @@ def _delete_fs(module, blade):
     fs_name = module.params["name"]
     if realm_name and "::" not in fs_name:
         fs_name = "{0}::{1}".format(realm_name, fs_name)
+    context = _removal_context(module, blade)
     res = blade.patch_file_systems(
         names=[fs_name],
         file_system=FileSystemPatch(
@@ -1987,6 +2000,7 @@ def _delete_fs(module, blade):
             multi_protocol=MultiProtocol(access_control_style="shared"),
             destroyed=True,
         ),
+        **context
     )
     if res.status_code != 200:
         module.fail_json(
@@ -1995,7 +2009,7 @@ def _delete_fs(module, blade):
             )
         )
 
-    res = blade.delete_file_systems(names=[fs_name])
+    res = blade.delete_file_systems(names=[fs_name], **context)
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to eradicate deleted filesystem {0}. Error: {1}".format(
@@ -2018,6 +2032,7 @@ def delete_fs(module, blade):
         fs_name = "{0}::{1}".format(realm_name, fs_name)
     changed = True
     if not module.check_mode:
+        context = _removal_context(module, blade)
         res = blade.patch_file_systems(
             names=[fs_name],
             file_system=FileSystemPatch(
@@ -2027,6 +2042,7 @@ def delete_fs(module, blade):
                 destroyed=True,
             ),
             delete_link_on_eradication=module.params["delete_link"],
+            **context
         )
         if res.status_code != 200:
             module.fail_json(
@@ -2035,7 +2051,7 @@ def delete_fs(module, blade):
                 )
             )
         if module.params["eradicate"]:
-            res = blade.delete_file_systems(names=[fs_name])
+            res = blade.delete_file_systems(names=[fs_name], **context)
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to eradicate filesystem {0}. Error: {1}".format(
@@ -2059,7 +2075,9 @@ def eradicate_fs(module, blade):
         fs_name = "{0}::{1}".format(realm_name, fs_name)
     changed = True
     if not module.check_mode:
-        res = blade.delete_file_systems(names=[fs_name])
+        res = blade.delete_file_systems(
+            names=[fs_name], **_removal_context(module, blade)
+        )
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to eradicate filesystem {0}. Error: {1}".format(

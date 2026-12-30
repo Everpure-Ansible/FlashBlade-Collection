@@ -7992,18 +7992,20 @@ class TestPurefbFs:
         for name in ("realm1::fs1", "realm1::fs*", "realm1::fs1,fs2"):
             self._assert_two_realms_fail(self.PRESENT, name, "realm2")
 
-    def _run_main_at(self, api, params, fs, check_mode=False):
+    def _run_main_at(self, api, params, fs, check_mode=False, client=None, read=None):
         """Run main() on an array of REST version ``api`` that holds ``fs``
         under the name of the task, or nothing when ``fs`` is None. Every
-        write answers 200. Returns the module and the blade."""
+        write answers 200. ``client`` and ``read`` replace the client and
+        the read of the filesystem. Returns the module and the blade."""
         mock_module = Mock()
         mock_module.check_mode = check_mode
         mock_module.params = params
         mock_module.exit_json.side_effect = SystemExit(0)
         mock_module.fail_json.side_effect = SystemExit(1)
-        mock_blade = Mock()
+        mock_blade = client or Mock()
         for write in ("post_file_systems", "patch_file_systems", "delete_file_systems"):
-            getattr(mock_blade, write).return_value = self._ok()
+            if client is None:
+                getattr(mock_blade, write).return_value = self._ok()
         target = "plugins.modules.purefb_fs."
         with ExitStack() as stack:
             enter = stack.enter_context
@@ -8013,7 +8015,7 @@ class TestPurefbFs:
             enter(patch(target + "LooseVersion", RealLooseVersion))
             enter(patch(target + "get_rest_api_version", Mock(return_value=api)))
             enter(patch(target + "get_error_message", _array_message))
-            enter(patch(target + "get_filesystem", Mock(return_value=fs)))
+            enter(patch(target + "get_filesystem", read or Mock(return_value=fs)))
             for model in ("FileSystemPatch", "NfsPatch", "Smb", "Http"):
                 enter(patch(target + model))
             try:
@@ -8131,6 +8133,175 @@ class TestPurefbFs:
             "With C(absent) only I(name), I(realm), I(eradicate), I(delete_link) "
             "and I(context) are used. No other option is read or checked."
         ) in text
+
+    # ---- a removal goes to the array that the filesystem was read on ----
+
+    def _run_recorded(
+        self, params, held, api="2.30", check_mode=False, fleet_member=None
+    ):
+        """Run main() against a client that records every request for a
+        filesystem. ``held`` is the filesystem the array holds under the
+        name of the task. The read of the filesystem goes through the
+        client with the context of the task, as the shared helper sends it
+        from the REST version that knows a context. ``fleet_member`` is the
+        name of the array when it is a member of a fleet. Returns the
+        module and the requests as (request, keyword arguments)."""
+        requests = []
+
+        def answer(request, res):
+            def call(**kwargs):
+                requests.append((request, kwargs))
+                return res
+
+            return call
+
+        client = Mock()
+        client.get_file_systems = answer("get_file_systems", self._ok(held))
+        client.patch_file_systems = answer("patch_file_systems", self._ok())
+        client.delete_file_systems = answer("delete_file_systems", self._ok())
+        if fleet_member:
+            array = Mock()
+            array.name = fleet_member
+            client.get_fleets.return_value = self._ok(Mock())
+            client.get_arrays.return_value = self._ok(array)
+        else:
+            client.get_fleets.return_value = self._ok()
+
+        def read(module, blade):
+            kwargs = {"names": [module.params["name"]]}
+            if module.params["context"] and RealLooseVersion(
+                "2.17"
+            ) <= RealLooseVersion(api):
+                kwargs["context_names"] = [module.params["context"]]
+            return blade.get_file_systems(**kwargs).items[0]
+
+        mock_module, client = self._run_main_at(
+            api, params, held, check_mode, client=client, read=read
+        )
+        # nothing else was asked of the array
+        assert {call[0] for call in client.mock_calls} <= {"get_fleets", "get_arrays"}
+        return mock_module, requests
+
+    READ = "get_file_systems"
+    DESTROY = "patch_file_systems"
+    ERADICATE = "delete_file_systems"
+    # options of the task, whether the filesystem is destroyed already, and
+    # the requests of the removal
+    REMOVALS = (
+        ({}, False, [READ, DESTROY]),
+        ({"delete_link": True}, False, [READ, DESTROY]),
+        ({"eradicate": True}, False, [READ, DESTROY, ERADICATE]),
+        ({"eradicate": True, "delete_link": True}, False, [READ, DESTROY, ERADICATE]),
+        ({"eradicate": True}, True, [READ, ERADICATE]),
+    )
+
+    def _removal_requests(self, options, destroyed, **run):
+        task = run.pop("task", {})
+        params = self._fu_params(state="absent", name="fs1", **dict(options, **task))
+        held = self._existing_fs(name="fs1", destroyed=destroyed)
+        mock_module, requests = self._run_recorded(params, held, **run)
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        return requests
+
+    def test_removal_with_a_context_goes_to_the_array_of_the_context(self):
+        """The filesystem is read on the array named in context, so every
+        request that destroys or eradicates it names that array as well."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, task={"context": "array2"}
+            )
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["names"] == ["fs1"]
+                assert kwargs["context_names"] == ["array2"]
+
+    def test_removal_without_a_context_names_no_array(self):
+        """Unchanged: without a context no request carries one, and each
+        request is the one that was sent before."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(options, destroyed)
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["names"] == ["fs1"]
+                assert "context_names" not in kwargs
+                if request == self.DESTROY:
+                    assert sorted(kwargs) == [
+                        "delete_link_on_eradication",
+                        "file_system",
+                        "names",
+                    ]
+                    assert kwargs["delete_link_on_eradication"] is bool(
+                        options.get("delete_link")
+                    )
+                else:
+                    assert kwargs == {"names": ["fs1"]}
+
+    def test_removal_below_the_rest_version_of_context_names_no_array(self):
+        """Unchanged: an array below REST 2.17 knows no context, so none is
+        sent, for the removal as for the read."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, api="2.16", task={"context": "array2"}
+            )
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert "context_names" not in kwargs
+
+    def test_removal_with_a_context_in_check_mode_only_reads(self):
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, check_mode=True, task={"context": "array2"}
+            )
+
+            assert requests == [
+                (self.READ, {"names": ["fs1"], "context_names": ["array2"]})
+            ]
+
+    def test_removal_on_a_fleet_member_names_the_member_itself(self):
+        """Without a context a member of a fleet stands for itself: the
+        removal names it, as the read and every other write of the module
+        do."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(options, destroyed, fleet_member="array1")
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["context_names"] == ["array1"]
+
+    def test_create_that_is_taken_back_is_removed_on_the_array_of_the_context(self):
+        """A filesystem whose policy cannot be attached is removed again,
+        on the array it was created on."""
+
+        def refuse_policy(mock_blade):
+            mock_blade.post_policies_file_systems.return_value = self._refused(
+                "Policy cannot be attached."
+            )
+
+        for context, wanted in (
+            ("array2", {"context_names": ["array2"]}),
+            ("", {}),
+        ):
+            mock_module, mock_blade, models = self._create(
+                prepare=refuse_policy, name="fs1", policy="policy1", context=context
+            )
+
+            mock_module.fail_json.assert_called_once()
+            assert mock_module.fail_json.call_args.kwargs["msg"].startswith(
+                "Failed to apply policy policy1 when creating filesystem fs1."
+            )
+            created = mock_blade.post_file_systems.call_args.kwargs
+            assert created.get("context_names") == wanted.get("context_names")
+            mock_blade.patch_file_systems.assert_called_once()
+            destroyed = mock_blade.patch_file_systems.call_args.kwargs
+            assert destroyed["names"] == ["fs1"]
+            assert destroyed.get("context_names") == wanted.get("context_names")
+            mock_blade.delete_file_systems.assert_called_once_with(
+                names=["fs1"], **wanted
+            )
 
     @patch("plugins.modules.purefb_fs.get_system")
     @patch("plugins.modules.purefb_fs.AnsibleModule")

@@ -3,3 +3,5 @@ bugfixes:
     and removes no filesystem.
   - purefb_fs - ``state=absent`` no longer fails on a value of ``quiesce``, ``abort_quiesce``, ``worm_policy``,
     ``eradication_mode`` or ``smb_aclmode``, which a removal does not use.
+  - purefb_fs - with ``context`` a filesystem is destroyed and eradicated on the fleet member named there,
+    where it is read, instead of on the array that receives the request.

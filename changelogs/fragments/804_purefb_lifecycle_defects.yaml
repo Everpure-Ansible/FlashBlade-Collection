@@ -6,5 +6,7 @@ bugfixes:
   - purefb_lifecycle - an empty ``prefix`` now removes the prefix of an existing rule, it was ignored.
   - purefb_lifecycle - an empty ``keep_current_until`` now removes the date of an existing rule and is left out of a
     new rule, it was ignored on an existing rule and ended in a traceback on a new one.
+  - purefb_lifecycle - ``state=absent`` no longer checks the options for the durations and the date, a wrong unit or
+    date format failed the task.
   - purefb_lifecycle - a task that would leave a rule without a duration and without a date now fails in check mode
     as it does in the run.

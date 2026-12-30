@@ -1166,10 +1166,12 @@ class TestPurefbLocalDsOneName:
 
 # ---------------- a lookup the array does not answer ----------------
 
-# What the array answers for a name it does not have, and for a fleet
-# context that is no member of its fleet. Both come with status 400.
+# What the array answers for a name it does not have, for a fleet context
+# that is no member of its fleet and for a blank name. All come with
+# status 400.
 MISSING = "Local directory service does not exist."
 NOT_IN_FLEET = "Cannot find array in fleet"
+BLANK_NAME = "Missing or invalid parameter."
 
 
 def _refused(message=None, status_code=400):
@@ -1356,3 +1358,24 @@ class TestPurefbLocalDsLookup:
             )
             module.exit_json.assert_not_called()
             _assert_nothing_written(blade)
+
+    def test_blank_name_is_not_read_as_absent(self, _mock_err):
+        # the array refuses a blank name; that is no answer about an LDS
+        for name in ("", " "):
+            for state in ("present", "absent"):
+                for check_mode in (False, True):
+                    module, blade, post_model, _patch_model = _run_main(
+                        lookup=_refused(BLANK_NAME),
+                        params=_base_params(name=name, state=state),
+                        check_mode=check_mode,
+                    )
+
+                    module.fail_json.assert_called_once()
+                    msg = module.fail_json.call_args[1]["msg"]
+                    assert msg == (
+                        "Failed to read local directory service {0}. "
+                        "Error: Missing or invalid parameter.".format(name)
+                    )
+                    module.exit_json.assert_not_called()
+                    post_model.assert_not_called()
+                    _assert_nothing_written(blade)

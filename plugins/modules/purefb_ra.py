@@ -36,9 +36,12 @@ options:
     description:
     - Specifies the duration of the remote-assist session in hours
     - It determines the length of time the session will remain active after
-      it's initiated.
+      it's initiated. If not set, a session is opened for 24 hours.
+    - The array takes the duration only when a session is opened. If a
+      session is already open with another duration the task fails; close
+      the session with I(state) set to C(absent) before opening one with a
+      new duration.
     type: int
-    default: 24
     version_added: '1.18.0'
 extends_documentation_fragment:
 - everpure.flashblade.everpure.fb
@@ -57,6 +60,39 @@ EXAMPLES = r"""
 """
 
 RETURN = r"""
+test_response:
+    description: Result of the Remote Assist connectivity test, one entry per
+        component that ran it.
+    type: list
+    elements: dict
+    returned: when I(state) is C(test)
+    contains:
+        component_address:
+            description: Address of the component that ran the test.
+            type: str
+        component_name:
+            description: Name of the component that ran the test.
+            type: str
+        description:
+            description: Description of the test.
+            type: str
+        destination:
+            description: Destination the component tried to reach.
+            type: str
+        enabled:
+            description: Whether the tested service is enabled, as the
+                string C(true) or C(false).
+            type: str
+        result_details:
+            description: Additional details about the test result.
+            type: str
+        success:
+            description: Whether the test succeeded, as the string C(true)
+                or C(false).
+            type: str
+        test_type:
+            description: Type of test that was run.
+            type: str
 """
 
 HAS_PYPURECLIENT = True
@@ -82,6 +118,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 DURATION_API = "2.14"
+DEFAULT_DURATION = 24
+HOUR_MS = 3600000
 
 
 def _get_support(module, blade):
@@ -103,13 +141,37 @@ def _get_support(module, blade):
     return items[0]
 
 
+def _check_open_session(module, support):
+    """Fail when the open session has another duration than the task gives.
+
+    The array takes the duration only when a session is opened, so a new
+    duration cannot be applied to the session that is open. A task that
+    gives no duration accepts the open session as it is, and so does an
+    array that does not report the duration of its session.
+    """
+    wanted = module.params["duration"]
+    current = getattr(support, "remote_assist_duration", None)
+    if wanted is None or not current:
+        return
+    if wanted * HOUR_MS != current:
+        module.fail_json(
+            msg="A Remote Assist session is open with a duration of {0:g} "
+            "hours. The duration is set when a session is opened and cannot "
+            "be changed to {1} hours: close the session with state absent, "
+            "then open it again.".format(current / HOUR_MS, wanted)
+        )
+
+
 def enable_ra(module, blade):
     """Enable Remote Assist"""
     changed = True
     if not module.check_mode:
         api_version = get_rest_api_version(blade)
         if LooseVersion(DURATION_API) <= LooseVersion(api_version):
-            duration = module.params["duration"] * 3600000
+            duration = module.params["duration"]
+            if duration is None:
+                duration = DEFAULT_DURATION
+            duration = duration * HOUR_MS
             ra_settings = Support(
                 remote_assist_active=True, remote_assist_duration=duration
             )
@@ -182,7 +244,7 @@ def main():
             state=dict(
                 type="str", default="present", choices=["present", "absent", "test"]
             ),
-            duration=dict(type="int", default=24),
+            duration=dict(type="int"),
         )
     )
 
@@ -192,7 +254,10 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="pypureclient SDK is required for this module")
-    active = _get_support(module, blade).remote_assist_active
+    support = _get_support(module, blade)
+    active = support.remote_assist_active
+    if module.params["state"] == "present" and active:
+        _check_open_session(module, support)
     if module.params["state"] == "present" and not active:
         enable_ra(module, blade)
     elif module.params["state"] == "absent" and active:

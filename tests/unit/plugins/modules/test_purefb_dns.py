@@ -1679,15 +1679,6 @@ class TestPurefbDnsOneName:
         assert _refusal(module, blade) == SOURCE_REFUSAL.format(source)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_source_list_with_state_absent(self, check_mode):
-        module = _module(
-            check_mode=check_mode, state="absent", name="dns1", source="vip1,vip2"
-        )
-        blade = self._array(_dns(name="dns1", source="vip1"))
-
-        assert _refusal(module, blade) == SOURCE_REFUSAL.format("vip1,vip2")
-
-    @pytest.mark.parametrize("check_mode", [False, True])
     def test_source_list_with_a_context(self, check_mode):
         """The source is not read with a context, and it is still one name."""
         module = _module(
@@ -1700,13 +1691,10 @@ class TestPurefbDnsOneName:
 
         assert _refusal(module, self._array()) == SOURCE_REFUSAL.format("vip1,vip2")
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("name", NAME_LISTS)
-    def test_name_list(self, name, check_mode, state):
-        module = _module(
-            check_mode=check_mode, state=state, name=name, nameservers=[IP]
-        )
+    def test_name_list(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, nameservers=[IP])
         blade = self._array(
             _dns(name="dns1"),
             _dns(name="dns2"),
@@ -1990,7 +1978,7 @@ class TestPurefbDnsSourceWhiteSpace:
         )
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_absent_reads_the_source_without_its_blanks(self, check_mode):
+    def test_absent_does_not_read_the_source(self, check_mode):
         module = _module(
             check_mode=check_mode, state="absent", name="dns1", source=" vip1 "
         )
@@ -1999,7 +1987,7 @@ class TestPurefbDnsSourceWhiteSpace:
         _main(module, blade)
 
         module.fail_json.assert_not_called()
-        blade.get_network_interfaces.assert_called_once_with(names=["vip1"])
+        blade.get_network_interfaces.assert_not_called()
         if check_mode:
             _no_write(blade)
         else:
@@ -2060,13 +2048,10 @@ class TestPurefbDnsSourceWhiteSpace:
 
     # ---------------- white space only ----------------
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("source", ONLY_BLANKS)
-    def test_white_space_only_on_an_existing_configuration(
-        self, source, check_mode, state
-    ):
-        module = _module(check_mode=check_mode, state=state, name="dns1", source=source)
+    def test_white_space_only_on_an_existing_configuration(self, source, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=source)
         blade = self._array(_dns(name="dns1", source="vip1"))
 
         assert _refusal(module, blade) == BLANK_REFUSAL.format(source)
@@ -2354,13 +2339,10 @@ class TestPurefbDnsNameWhiteSpace:
 
     # ---------------- white space only ----------------
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("name", ONLY_BLANKS)
-    def test_white_space_only_is_refused(self, name, check_mode, state):
-        module = _module(
-            check_mode=check_mode, state=state, name=name, nameservers=[IP]
-        )
+    def test_white_space_only_is_refused(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, nameservers=[IP])
         blade = self._array(_dns(name="dns1"))
 
         assert _refusal(module, blade) == NAME_BLANK_REFUSAL.format(name)
@@ -2635,19 +2617,14 @@ class TestPurefbDnsCaWhiteSpace:
 
     # ---------------- white space only ----------------
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("value", ONLY_BLANKS)
     @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
     def test_white_space_only_is_refused(
-        self, param, stem, kind, label, value, check_mode, state
+        self, param, stem, kind, label, value, check_mode
     ):
         module = _module(
-            check_mode=check_mode,
-            state=state,
-            name="dns1",
-            nameservers=[DOH],
-            **{param: value}
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: value}
         )
         blade = self._array(_dns(name="dns1", nameservers=[DOH]))
 
@@ -2735,3 +2712,295 @@ class TestPurefbDnsCaWhiteSpace:
         text = _option_text(param)
         assert "White space around the name is ignored" in text
         assert "A value of white space only is refused" in text
+
+
+# ---------------- state=absent ----------------
+
+NOTHING_REMOVED = " No DNS configuration has such a name, so nothing is removed."
+NO_CONFIGURATION = [
+    (name, NAME_REFUSAL)
+    for name in NAME_LISTS + ["management,dns1", " dns1,dns2 ", "dns1 , "]
+] + [(name, NAME_BLANK_REFUSAL) for name in ONLY_BLANKS]
+# Values of the options that decide nothing for a delete: lists, patterns,
+# white space only, objects the array does not hold, and plain names.
+ABSENT_OPTIONS = [
+    {"source": "vip1,vip2"},
+    {"source": "vip*"},
+    {"source": " "},
+    {"source": " \t\r\n"},
+    {"source": "vip9"},
+    {"source": " vip1 "},
+    {"source": "vip1"},
+    {"source": ""},
+    {"source": "realm1::vip1"},
+    {"ca_certificate": "cert1,cert2"},
+    {"ca_certificate": "cert*"},
+    {"ca_certificate": " "},
+    {"ca_certificate": "\t"},
+    {"ca_certificate": "cert9"},
+    {"ca_certificate": " cert1 "},
+    {"ca_certificate_group": "group1,group2"},
+    {"ca_certificate_group": "group*"},
+    {"ca_certificate_group": "   "},
+    {"ca_certificate_group": "group9"},
+    {"nameservers": [IP, DOH]},
+    {"nameservers": ["https://dns.example.com/dns-query"]},
+    {"service": "management"},
+    {"domain": None},
+]
+
+
+def _no_such_name(module, blade, api_version="2.30"):
+    """Run main() for a state=absent task whose name no configuration can
+    have. It ends without a change before the login. Returns the warning."""
+    get_system = Mock(return_value=blade)
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", get_system
+    ), patch(MODULE + ".HAS_PYPURECLIENT", True), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".get_rest_api_version", Mock(return_value=api_version)
+    ), patch(
+        MODULE + ".remove_duplicates", _dedupe
+    ), patch(
+        MODULE + ".get_error_message", _error_message
+    ), patch(
+        MODULE + ".Reference", _ref
+    ), patch(
+        MODULE + ".Dns", _body
+    ), patch(
+        MODULE + ".DnsPost", _body
+    ):
+        _run()
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    get_system.assert_not_called()
+    assert blade.mock_calls == []
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
+def _no_option_read(blade):
+    blade.get_network_interfaces.assert_not_called()
+    blade.get_certificates.assert_not_called()
+    blade.get_certificate_groups.assert_not_called()
+
+
+class TestPurefbDnsAbsent:
+    """state=absent fails only when the array refuses a read or the delete"""
+
+    def _array(self):
+        return _lists_array(
+            [
+                _dns(name="management"),
+                _dns(name="dns1", source="vip1"),
+                _dns(name="dns2"),
+                _dns(name="realm1::dns1", source="realm1::vip1"),
+            ],
+            interfaces=["vip1", "vip2", "realm1::vip1"],
+            certificates=["cert1", "cert2"],
+            groups=["group1", "group2"],
+        )
+
+    # ---------------- a name no configuration can have ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name, reason", NO_CONFIGURATION)
+    def test_a_name_of_no_configuration_is_no_change(self, name, reason, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+
+        warning = _no_such_name(module, self._array())
+
+        assert warning == reason.format(name) + NOTHING_REMOVED
+
+    @pytest.mark.parametrize("name, reason", NO_CONFIGURATION)
+    def test_a_name_of_no_configuration_with_a_context(self, name, reason):
+        module = _module(state="absent", name=name, context="member-2")
+
+        warning = _no_such_name(module, self._array())
+
+        assert warning == reason.format(name) + NOTHING_REMOVED
+
+    @pytest.mark.parametrize("name", ["dns1,dns2", "management,dns1", " "])
+    def test_a_name_of_no_configuration_whatever_the_rest_version(self, name):
+        """Decided from the name alone, before the version is known."""
+        module = _module(state="absent", name=name)
+
+        _no_such_name(module, Mock(), api_version="2.14")
+
+    @pytest.mark.parametrize("options", ABSENT_OPTIONS)
+    @pytest.mark.parametrize("name", ["dns1,dns2", " "])
+    def test_a_name_of_no_configuration_whatever_the_other_options(self, name, options):
+        module = _module(state="absent", name=name, **options)
+
+        _no_such_name(module, self._array())
+
+    # ---------------- the options decide nothing for a delete ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options", ABSENT_OPTIONS)
+    def test_the_configuration_is_deleted_whatever_the_options(
+        self, options, check_mode
+    ):
+        module = _module(check_mode=check_mode, state="absent", name="dns1", **options)
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        _no_option_read(blade)
+        blade.post_dns.assert_not_called()
+        blade.patch_dns.assert_not_called()
+        if check_mode:
+            blade.delete_dns.assert_not_called()
+        else:
+            blade.delete_dns.assert_called_once_with(names=["dns1"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options", ABSENT_OPTIONS)
+    def test_a_configuration_the_array_does_not_hold_is_no_change(
+        self, options, check_mode
+    ):
+        module = _module(check_mode=check_mode, state="absent", name="dns9", **options)
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        _no_option_read(blade)
+        _no_write(blade)
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("options", ABSENT_OPTIONS)
+    def test_the_configuration_of_a_realm_is_deleted_whatever_the_options(
+        self, options
+    ):
+        """The options are not held to the realm of the configuration."""
+        module = _module(state="absent", name=" Realm1::DNS1 ", **options)
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_option_read(blade)
+        blade.delete_dns.assert_called_once_with(names=["realm1::dns1"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("options", ABSENT_OPTIONS)
+    def test_the_configuration_is_deleted_with_a_context(self, options):
+        module = _module(state="absent", name="dns1", context="member-2", **options)
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_option_read(blade)
+        blade.delete_dns.assert_called_once_with(
+            names=["dns1"], context_names=["member-2"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    # ---------------- what still fails ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["dns1", "dns9"])
+    def test_a_refused_read_of_the_configurations_fails(self, name, check_mode):
+        """The array did not say whether it holds the configuration."""
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = self._array()
+        blade.get_dns = Mock(return_value=_refused("Operation not permitted.", 403))
+
+        _main(module, blade)
+
+        _no_write(blade)
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read DNS configurations. Error: Operation not permitted."
+        )
+
+    def test_a_refused_delete_fails(self):
+        module = _module(state="absent", name="dns1", source=" ")
+        blade = self._array()
+        blade.delete_dns.return_value = _refused("Operation not permitted.")
+
+        _main(module, blade)
+
+        blade.delete_dns.assert_called_once_with(names=["dns1"])
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete DNS configuration dns1. Error: Operation not permitted."
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["management", "MANAGEMENT", " management\n"])
+    @pytest.mark.parametrize("options", [{}, {"source": " "}, {"ca_certificate": ","}])
+    def test_the_management_configuration_is_not_deleted(
+        self, options, name, check_mode
+    ):
+        module = _module(check_mode=check_mode, state="absent", name=name, **options)
+        blade = self._array()
+
+        _main(module, blade)
+
+        _no_write(blade)
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Management DNS configuration cannot be deleted"
+        )
+
+    # ---------------- state=present keeps its refusals ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "options, refusal",
+        [
+            ({"name": "dns1,dns2"}, NAME_REFUSAL.format("dns1,dns2")),
+            ({"name": " "}, NAME_BLANK_REFUSAL.format(" ")),
+            ({"source": "vip1,vip2"}, SOURCE_REFUSAL.format("vip1,vip2")),
+            ({"source": " "}, BLANK_REFUSAL.format(" ")),
+            (
+                {"ca_certificate": "cert*"},
+                CA_REFUSAL.format("ca_certificate", "cert*", "certificate"),
+            ),
+            (
+                {"ca_certificate_group": " "},
+                CA_BLANK_REFUSAL.format(
+                    "ca_certificate_group", " ", "certificate group"
+                ),
+            ),
+        ],
+    )
+    def test_present_refuses_before_the_login(self, options, refusal, check_mode):
+        params = dict({"name": "dns1", "nameservers": [DOH]}, **options)
+        module = _module(check_mode=check_mode, **params)
+
+        assert _refusal(module, self._array()) == refusal
+        module.warn.assert_not_called()
+
+    def test_present_still_reads_the_source(self):
+        module = _module(name="dns1", source="vip9")
+        blade = self._array()
+
+        _main(module, blade)
+
+        blade.get_network_interfaces.assert_called_once_with(names=["vip9"])
+        _no_write(blade)
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Specified VIP vip9 does not exist"
+        )
+
+    # ---------------- the option text ----------------
+
+    def test_the_state_text_says_what_absent_uses(self):
+        text = _option_text("state")
+        assert "With C(absent) only I(name) and I(context) are used" in text
+        assert "not read or checked" in text
+
+    def test_the_name_text_says_what_each_state_does(self):
+        text = _option_text("name")
+        assert "is refused with I(state=present)" in text
+        assert "with I(state=absent) such a name reports no change" in text
+        assert "nothing is removed" in text

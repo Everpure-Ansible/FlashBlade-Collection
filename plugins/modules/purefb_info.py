@@ -933,6 +933,22 @@ def _policy_realms(policy):
     return realms
 
 
+def _credential_realms(credential):
+    """Names of the realms of an object store remote credential
+
+    The name of a credential in a realm is ``remote/realm::name``. It
+    gives the realm of a credential the array lists without one.
+    """
+    realms = _realm_names(credential)
+    if not realms:
+        name = getattr(credential, "name", None)
+        if isinstance(name, str):
+            realm = _name_realm(name.rpartition("/")[2])
+            if realm:
+                realms = [realm]
+    return realms
+
+
 def generate_directory_service_roles_dict(blade, api_version):
     """Return the directory service role mappings
 
@@ -1985,7 +2001,7 @@ def generate_remote_creds_dict(blade):
             "access_key": remote_cred.access_key_id,
             "remote_array": remote_cred.remote.name,
             "secret_access_key": remote_cred.secret_access_key,
-            "realms": _realm_names(remote_cred),
+            "realms": _credential_realms(remote_cred),
         }
     return remote_creds_info
 

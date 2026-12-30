@@ -11668,6 +11668,42 @@ class TestPurefbInfoRemoteCredentialRealms:
         assert info["remote_credentials"]["target1/cred1"]["realms"] == []
         assert info["remote_credentials"]["target1/cred1"]["access_key"] == KEY_ID
 
+    @pytest.mark.parametrize("version", ["2.30", "2.19"])
+    def test_realm_of_a_credential_listed_without_its_realm(self, version):
+        """The name of a credential in a realm is remote/realm::name. It
+        gives the realm of a credential whose row carries none, be the
+        list empty or missing; the realm is never read from the name of
+        the remote."""
+        client = _array_admin_client(
+            get_object_store_remote_credentials=_listing(
+                [
+                    self._credential("target1/realm1::cred1", "target1", realms=[]),
+                    self._credential("target1/realm2::cred1", "target1"),
+                    self._credential("target1/cred1", "target1", realms=[]),
+                ]
+            )
+        )
+
+        module, info = _run_main(client, "replication", version=version)
+
+        assert {
+            name: entry["realms"] for name, entry in info["remote_credentials"].items()
+        } == {
+            "target1/realm1::cred1": ["realm1"],
+            "target1/realm2::cred1": ["realm2"],
+            "target1/cred1": [],
+        }
+        module.warn.assert_not_called()
+
+    def test_realms_the_array_reports_come_before_the_name(self):
+        credential = self._credential(
+            "target1/realm1::cred1", "target1", realms=_realm_refs("realm1")
+        )
+
+        assert purefb_info_module._credential_realms(credential) == ["realm1"]
+        assert purefb_info_module._credential_realms(_Row(name=None)) == []
+        assert purefb_info_module._credential_realms(_Row()) == []
+
 
 def _qos_membership(realm, policy):
     return _Row(

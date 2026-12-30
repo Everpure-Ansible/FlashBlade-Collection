@@ -1881,3 +1881,304 @@ class TestFleetMemberUrlConnection:
         except SystemExit:
             pass
         module.fail_json.assert_called_once_with(msg=CONNECTION_FAILURE)
+
+
+class TestFleetMemberUrlFleetName:
+    """The array at member_url is told the name of the fleet to join"""
+
+    def test_add_member_without_name_joins_the_fleet_of_this_array(self):
+        for token in [FB_TOKEN, FA_TOKEN]:
+            blade = _fleet_blade()
+            remote = _remote("array2")
+            module = _run_member_url(
+                _member_url_params(name=None, member_api=token), blade, remote
+            )[0]
+            blade.post_fleets_fleet_key.assert_called_once_with()
+            remote.post_fleets_members.assert_called_once()
+            assert remote.post_fleets_members.call_args[1]["fleet_names"] == ["fleet1"]
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_add_member_without_name_skips_the_fleets_of_other_arrays(self):
+        blade = _fleet_blade()
+        blade.get_fleets.return_value = _response(
+            [_fleet("fleet9", is_local=False), _fleet("fleet1")]
+        )
+        remote = _remote("array2")
+        module = _run_member_url(_member_url_params(name=None), blade, remote)[0]
+        assert remote.post_fleets_members.call_args[1]["fleet_names"] == ["fleet1"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_add_member_without_name_check_mode_sends_nothing(self):
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        module = _run_member_url(
+            _member_url_params(name=None), blade, remote, check_mode=True
+        )[0]
+        _assert_no_write(blade)
+        remote.post_fleets_members.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_add_existing_member_without_name_is_unchanged(self):
+        for check_mode in [False, True]:
+            blade = _fleet_blade(
+                [_member("local", is_local=True), _member("array2", "joined")]
+            )
+            remote = _remote("array2")
+            module = _run_member_url(
+                _member_url_params(name=None), blade, remote, check_mode=check_mode
+            )[0]
+            _assert_no_write(blade)
+            remote.post_fleets_members.assert_not_called()
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+
+    def test_refused_join_without_name_names_the_fleet(self):
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        remote.post_fleets_members.return_value = _error_response("Invalid fleet key.")
+        module = _run_member_url(_member_url_params(name=None), blade, remote)[0]
+        module.fail_json.assert_called_once_with(
+            "Array array2 failed to join fleet fleet1. Error: Invalid fleet key."
+        )
+        module.exit_json.assert_not_called()
+
+    def test_add_member_without_name_refused_fleet_read_requests_no_fleet_key(self):
+        for check_mode in [False, True]:
+            blade = _fleet_blade()
+            blade.get_fleets.side_effect = [
+                _response([_fleet("fleet1")]),
+                _error_response(),
+            ]
+            remote = _remote("array2")
+            module, mock_fb, mock_fa = _run_member_url(
+                _member_url_params(name=None), blade, remote, check_mode=check_mode
+            )
+            module.fail_json.assert_called_once_with(
+                msg="Failed to read fleets. Error: Operation not permitted."
+            )
+            # the fleet is resolved before the array at member_url is contacted
+            mock_fb.Client.assert_not_called()
+            mock_fa.Client.assert_not_called()
+            _assert_no_write(blade)
+            remote.post_fleets_members.assert_not_called()
+            module.exit_json.assert_not_called()
+
+    def test_add_member_without_name_and_without_own_fleet_fails(self):
+        for check_mode in [False, True]:
+            blade = _fleet_blade()
+            blade.get_fleets.return_value = _response(
+                [_fleet("fleet9", is_local=False)]
+            )
+            remote = _remote("array2")
+            module, mock_fb, mock_fa = _run_member_url(
+                _member_url_params(name=None), blade, remote, check_mode=check_mode
+            )
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert "This array is not a member of a fleet" in msg
+            mock_fb.Client.assert_not_called()
+            mock_fa.Client.assert_not_called()
+            _assert_no_write(blade)
+            remote.post_fleets_members.assert_not_called()
+            module.exit_json.assert_not_called()
+
+    def test_add_member_with_name_sends_the_name_as_given(self):
+        for name in ["fleet1", "FLEET1", "other"]:
+            blade = _fleet_blade()
+            remote = _remote("array2")
+            module = _run_member_url(_member_url_params(name=name), blade, remote)[0]
+            # the fleets are read once, by main(); a given name is not looked up
+            blade.get_fleets.assert_called_once_with()
+            assert remote.post_fleets_members.call_args[1]["fleet_names"] == [name]
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_member_without_name_sends_no_fleet_name(self):
+        blade = _fleet_blade(
+            [_member("local", is_local=True), _member("array2", "joined")]
+        )
+        module = _run_member_url(
+            _member_url_params(name=None, state="absent"), blade, _remote("array2")
+        )[0]
+        blade.get_fleets.assert_called_once_with()
+        blade.delete_fleets_members.assert_called_once_with(member_names=["array2"])
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestFleetMemberLetterCase:
+    """A member is removed whatever the letter case of the name that is given"""
+
+    def _blade(self, status="joined"):
+        blade = Mock()
+        blade.get_fleets.return_value = _response([_fleet("fleet1")])
+        blade.get_fleets_members.return_value = _response(
+            [_member("Local1", is_local=True), _member("Array2", status)]
+        )
+        blade.delete_fleets_members.return_value = _response([])
+        return blade
+
+    def test_remove_by_name_in_another_letter_case(self):
+        for given in ["array2", "ARRAY2", "Array2"]:
+            blade = self._blade()
+            module = _run_main(_base_params(state="absent", member_name=[given]), blade)
+            # the request carries the name as the fleet lists it
+            blade.delete_fleets_members.assert_called_once_with(member_names=["Array2"])
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_by_name_in_another_letter_case_check_mode(self):
+        blade = self._blade()
+        module = _run_main(
+            _base_params(state="absent", member_name=["ARRAY2"]),
+            blade,
+            check_mode=True,
+        )
+        blade.delete_fleets_members.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_by_name_in_another_letter_case_not_joined(self):
+        blade = self._blade("joining")
+        module = _run_main(_base_params(state="absent", member_name=["array2"]), blade)
+        blade.delete_fleets_members.assert_called_once_with(
+            member_names=["Array2"], unreachable=True
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_this_array_in_another_letter_case_is_refused(self):
+        for check_mode in [False, True]:
+            blade = self._blade()
+            module = _run_main(
+                _base_params(state="absent", member_name=["LOCAL1"]),
+                blade,
+                check_mode=check_mode,
+            )
+            blade.delete_fleets_members.assert_not_called()
+            module.fail_json.assert_called_once()
+            assert "LOCAL1 is this array" in module.fail_json.call_args[1]["msg"]
+            module.exit_json.assert_not_called()
+
+    def test_member_named_twice_is_removed_once(self):
+        for given in [["ARRAY2", "array2"], ["Array2", "Array2"]]:
+            blade = self._blade()
+            module = _run_main(_base_params(state="absent", member_name=given), blade)
+            blade.delete_fleets_members.assert_called_once_with(member_names=["Array2"])
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_exact_spelling_wins_between_members_that_differ_in_letter_case(self):
+        for given in ["array2", "ARRAY2"]:
+            blade = self._blade()
+            blade.get_fleets_members.return_value = _response(
+                [
+                    _member("Local1", is_local=True),
+                    _member("array2", "joined"),
+                    _member("ARRAY2", "joined"),
+                ]
+            )
+            module = _run_main(_base_params(state="absent", member_name=[given]), blade)
+            blade.delete_fleets_members.assert_called_once_with(member_names=[given])
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_removal_names_the_member_as_listed(self):
+        blade = self._blade()
+        blade.delete_fleets_members.return_value = _error_response()
+        module = _run_refused(
+            _base_params(state="absent", member_name=["ARRAY2"]), blade
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Failed to remove Array2 from the fleet. "
+            "Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+
+    def test_name_that_is_no_member_in_any_letter_case_is_unchanged(self):
+        for check_mode in [False, True]:
+            blade = self._blade()
+            module = _run_main(
+                _base_params(state="absent", member_name=["array3", "Array"]),
+                blade,
+                check_mode=check_mode,
+            )
+            blade.delete_fleets_members.assert_not_called()
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+
+    def test_remove_by_member_url_when_the_fleet_lists_another_letter_case(self):
+        for status, extra in [("joined", {}), ("joining", {"unreachable": True})]:
+            blade = self._blade(status)
+            module = _run_member_url(
+                _member_url_params(state="absent"), blade, _remote("ARRAY2")
+            )[0]
+            blade.delete_fleets_members.assert_called_once_with(
+                member_names=["Array2"], **extra
+            )
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_remove_by_member_url_in_another_letter_case_check_mode(self):
+        blade = self._blade()
+        module = _run_member_url(
+            _member_url_params(state="absent"),
+            blade,
+            _remote("array2"),
+            check_mode=True,
+        )[0]
+        blade.delete_fleets_members.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestFleetKeyAnswer:
+    """An answer to the fleet key request that holds no key is a failure"""
+
+    def test_answer_without_an_item_is_reported_not_raised(self):
+        for token in [FB_TOKEN, FA_TOKEN]:
+            blade = _fleet_blade()
+            blade.post_fleets_fleet_key.return_value = _response([])
+            remote = _remote("array2")
+            module = _run_member_url(
+                _member_url_params(member_api=token), blade, remote
+            )[0]
+            blade.post_fleets_fleet_key.assert_called_once_with()
+            module.fail_json.assert_called_once_with(
+                msg="Fleet key generation failed. The array returned no fleet key."
+            )
+            remote.post_fleets_members.assert_not_called()
+            module.exit_json.assert_not_called()
+            assert module.no_log_values == {token}
+
+    def test_item_without_a_key_is_reported_and_nothing_joins(self):
+        for key in [None, ""]:
+            blade = _fleet_blade()
+            blade.post_fleets_fleet_key.return_value = _response([_fleet_key(key)])
+            remote = _remote("array2")
+            module = _run_member_url(_member_url_params(), blade, remote)[0]
+            module.fail_json.assert_called_once_with(
+                msg="Fleet key generation failed. The array returned no fleet key."
+            )
+            remote.post_fleets_members.assert_not_called()
+            module.exit_json.assert_not_called()
+
+    @patch(MODULE + ".FleetMemberPostMembers")
+    def test_first_key_of_the_answer_is_used(self, mock_entry):
+        blade = _fleet_blade()
+        blade.post_fleets_fleet_key.return_value = _response(
+            [_fleet_key("fleet-key-1"), _fleet_key("fleet-key-2")]
+        )
+        remote = _remote("array2")
+        module = _run_member_url(_member_url_params(), blade, remote)[0]
+        assert mock_entry.call_args[1]["key"] == "fleet-key-1"
+        remote.post_fleets_members.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_no_fleet_key_is_requested_in_check_mode(self):
+        blade = _fleet_blade()
+        blade.post_fleets_fleet_key.return_value = _response([])
+        module = _run_member_url(
+            _member_url_params(), blade, _remote("array2"), check_mode=True
+        )[0]
+        blade.post_fleets_fleet_key.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)

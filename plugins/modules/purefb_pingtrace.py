@@ -124,6 +124,39 @@ EXAMPLES = r"""
 """
 
 RETURN = r"""
+pingfact:
+    description:
+    - Result of the ping for each hardware component that ran it. The key
+      of an entry is the name of the component with the dot replaced by an
+      underscore.
+    - Each entry holds C(destination) and C(source) as given to the module,
+      the number of packets sent in C(packet_tx) and received in
+      C(packet_rx), the share of lost packets in C(packet_loss), the run
+      time of the ping in C(time) and its full output in C(details).
+    - A component whose output has no ping statistics is named in a warning
+      and has no entry.
+    type: dict
+    returned: when I(action) is C(ping)
+    sample:
+        CH1_FM1:
+            destination: 8.8.8.8
+            source: vir0
+            packet_loss: 0%
+            packet_tx: 1
+            packet_rx: 1
+            time: 0ms
+            details: "PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data. ..."
+tracefact:
+    description:
+    - Result of the trace for each hardware component that ran it. The key
+      of an entry is the name of the component with the dot replaced by an
+      underscore.
+    - Each entry holds the full output of the trace in C(details).
+    type: dict
+    returned: when I(action) is C(trace)
+    sample:
+        CH1_FM1:
+            details: "traceroute to 8.8.8.8 (8.8.8.8), 30 hops max, 60 byte packets ..."
 """
 
 from ansible.module_utils.basic import AnsibleModule
@@ -190,8 +223,11 @@ def run_ping(module, blade):
         responses = list(res.items)
         for resp in responses:
             comp_name = resp.component_name.replace(".", "_")
+            # Between the packets received and the packet loss the ping
+            # statistics may count further events, such as "+1 errors".
             match = re.search(
-                r"(\d+)\s+packets transmitted,\s+(\d+)\s+received,\s+(\d+)%\s+packet loss,\s+time\s+(\d+)ms",
+                r"(\d+)\s+packets transmitted,\s+(\d+)\s+received,\s+"
+                r"(?:\+\d+\s+\w+,\s+)*(\d+)%\s+packet loss,\s+time\s+(\d+)ms",
                 resp.details,
             )
 

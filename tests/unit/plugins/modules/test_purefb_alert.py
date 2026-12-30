@@ -852,6 +852,38 @@ class TestPurefbAlertBeforeTheArray:
         assert _failure(module) == INVALID_ADDRESS
         assert blade.mock_calls == []
 
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", STATES)
+    def test_address_followed_by_a_line_break(self, state, check_mode):
+        """An address that ends in a line break, as a YAML block scalar
+        gives it, is not an email address. It is refused for every state,
+        although the array holds a watcher on the address without it."""
+        module = _module(check_mode=check_mode, state=state, address=ADDRESS + "\n")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == INVALID_ADDRESS
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            ADDRESS + "\r\n",
+            ADDRESS + "\n\n",
+            ADDRESS + " ",
+            ADDRESS + "\t",
+            "\n" + ADDRESS,
+            " " + ADDRESS,
+            "user@example.com\nother@example.com",
+        ],
+    )
+    @pytest.mark.parametrize("state", STATES)
+    def test_address_with_other_white_space(self, state, address):
+        module = _module(state=state, address=address)
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == INVALID_ADDRESS
+        assert blade.mock_calls == []
+
     def test_sdk_missing(self):
         module = _module()
         blade = _blade()

@@ -332,7 +332,8 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client SDK is required for this module")
 
-    pattern = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
+    # \Z is the end of the address; $ would also match before a final line break.
+    pattern = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\Z")
     if not pattern.match(module.params["address"]):
         module.fail_json(msg="Valid email address not provided.")
 

@@ -127,8 +127,8 @@ options:
     - Name of the local admin whose policy list should be reconciled.
     - Required for I(object=admin_attach).
     - Admins are array-level objects, named without a realm prefix.
-    - This is the name of one admin. A comma-separated list of names is
-      refused.
+    - This is the name of one admin. A name that holds a comma or a C(*),
+      which the array reads as a list of names or as a pattern, is refused.
     - The array refuses policy changes on built-in users (such as
       C(pureuser)); use a local admin created by
       M(everpure.flashblade.purefb_user).
@@ -147,6 +147,8 @@ options:
     - List of management access policy names to attach (with I(state=present))
       or detach (with I(state=absent)) from the subject.
     - Names are matched against the attached policies case-insensitively.
+    - Each entry is the name of one policy. An entry that holds a comma,
+      which the array reads as a list of names, is refused.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - Required for I(object=admin_attach) and I(object=ds_attach).
@@ -651,6 +653,29 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
                 "as a separator of names."
             ).format(kind, subject, "admin" if kind == "admin" else "role mapping")
         )
+    if kind == "admin" and subject and "*" in subject:
+        # The array reads * in an admin name as a pattern and answers the
+        # lookup with every admin that matches, while the policies of a
+        # pattern cannot be read. No admin name holds the character.
+        module.fail_json(
+            msg=(
+                "admin {0} must be the name of one admin: the array reads * "
+                "as a pattern."
+            ).format(subject)
+        )
+    for policy in module.params["policies"] or []:
+        if "," in policy:
+            # The array reads a comma as a separator of names, so the entry
+            # would be attached as several policies and never match the
+            # policies the subject holds: a second attach is refused by the
+            # array and a detach finds nothing to do.
+            module.fail_json(
+                msg=(
+                    "policies entry {0} must be the name of one management "
+                    "access policy: the array reads a comma as a separator "
+                    "of names. Give each policy as its own entry."
+                ).format(policy)
+            )
 
     state = module.params["state"]
     if not _subject_exists(module, blade, kind, ctx_kwargs):

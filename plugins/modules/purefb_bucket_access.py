@@ -65,8 +65,9 @@ options:
     - Required if I(state) is C(present)
     - With I(state=absent) the named rule is deleted. Without I(rule) the
       whole policy is deleted, with all of its rules.
-    - An empty string is not the name of a rule and fails the task. To
-      delete the whole policy leave I(rule) out.
+    - Blanks around the name are ignored, as the array ignores them.
+    - An empty string, or one that holds only blanks, is not the name of a
+      rule and fails the task. To delete the whole policy leave I(rule) out.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the
@@ -383,14 +384,22 @@ def _check_one_name(module):
 
 
 def _check_rule_name(module):
-    """Fail when rule is given as an empty string.
+    """Take rule without the blanks around it; fail when nothing is left.
+
+    The array takes a rule name without the blanks around it and stores it
+    that way, so a name compared as typed would never be found again. The
+    blanks are therefore removed here, for every later lookup, request and
+    message.
 
     An empty string is not the name of a rule. Read as no rule it would
     delete the whole policy with state absent, and with state present the
     array refuses it only after the policy of the bucket has been created.
     It is therefore refused before the array is asked, in both states.
     """
-    if module.params["rule"] != "":
+    if module.params["rule"] is None:
+        return
+    module.params["rule"] = module.params["rule"].strip()
+    if module.params["rule"]:
         return
     msg = "rule is an empty string, which is not the name of a rule."
     if module.params["state"] == "absent":
@@ -991,7 +1000,7 @@ def main():
         )
     # Decided from the name alone, before the array is asked
     _check_one_name(module)
-    # Likewise decided from the task alone
+    # Likewise decided from the task alone; rule loses the blanks around it
     _check_rule_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

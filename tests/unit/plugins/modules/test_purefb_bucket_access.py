@@ -1824,6 +1824,9 @@ class TestOneNamedBucket:
 
 
 _EMPTY_RULE = "rule is an empty string, which is not the name of a rule."
+# An empty string, and what is one once the blanks around it are taken off.
+_NO_RULE_NAMES = ["", " ", "  \t "]
+_NO_RULE_IDS = ["empty", "blank", "blanks_and_tab"]
 
 
 @patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
@@ -1835,8 +1838,9 @@ _EMPTY_RULE = "rule is an empty string, which is not the name of a rule."
 class TestEmptyRule:
     """rule given as an empty string is not read as no rule.
 
-    Only a task without rule deletes the whole policy. An empty string is
-    refused before the array is contacted, in both states and in check mode.
+    Only a task without rule deletes the whole policy. An empty string, and
+    a rule that holds only blanks, is refused before the array is contacted,
+    in both states and in check mode.
     """
 
     @pytest.mark.parametrize(
@@ -1847,17 +1851,19 @@ class TestEmptyRule:
         ],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("rule", _NO_RULE_NAMES, ids=_NO_RULE_IDS)
     def test_empty_rule_does_not_delete_the_policy(
         self,
         mock_ansible_module,
         mock_get_system,
         mock_spec,
         mock_version,
+        rule,
         check_mode,
         task,
         label,
     ):
-        module = _module(state="absent", rule="", **task)
+        module = _module(state="absent", rule=rule, **task)
         module.check_mode = check_mode
         blade = _blade(rule_exists=True)
         _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
@@ -1874,16 +1880,18 @@ class TestEmptyRule:
 
     @pytest.mark.parametrize("task", [{}, {"policy_type": "cors"}])
     @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("rule", _NO_RULE_NAMES, ids=_NO_RULE_IDS)
     def test_empty_rule_is_not_created(
         self,
         mock_ansible_module,
         mock_get_system,
         mock_spec,
         mock_version,
+        rule,
         check_mode,
         task,
     ):
-        module = _module(rule="", **task)
+        module = _module(rule=rule, **task)
         module.check_mode = check_mode
         blade = _blade(policy_exists=False)
         _wire_policy(
@@ -1925,21 +1933,6 @@ class TestEmptyRule:
         getattr(blade, delete_policies).assert_called_once_with(bucket_names=[BUCKET])
         module.exit_json.assert_called_once_with(changed=True)
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    def test_blank_rule_is_a_rule_that_does_not_exist(
-        self, mock_ansible_module, mock_get_system, mock_spec, mock_version, check_mode
-    ):
-        module = _module(state="absent", rule=" ")
-        module.check_mode = check_mode
-        blade = _blade(rule_exists=True)
-
-        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
-
-        blade.delete_buckets_bucket_access_policies.assert_not_called()
-        assert _write_sequence(blade, _ACCESS_RULES) == []
-        assert sorted(blade.rule_store) == [RULE]
-        module.exit_json.assert_called_once_with(changed=False)
-
     @pytest.mark.parametrize(
         "delete, kind",
         [
@@ -1973,28 +1966,6 @@ class TestEmptyRule:
         assert sorted(blade.rule_store) == [RULE]
         module.exit_json.assert_called_once_with(changed=False)
 
-    def test_blank_rule_is_sent_to_the_array_with_state_present(
-        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
-    ):
-        """The array answers for a rule name of blanks as for any other name."""
-        module = _module(rule=" ")
-        blade = _blade(post_status=400)
-
-        with patch(
-            "plugins.modules.purefb_bucket_access.get_error_message",
-            return_value="Missing or invalid parameter.",
-        ):
-            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
-
-        kwargs = module.fail_json.call_args[1]
-        assert kwargs["msg"] == (
-            "Failed to create access policy rule   in policy bkt. "
-            "Error: Missing or invalid parameter."
-        )
-        assert "changed" not in kwargs
-        assert _write_sequence(blade, _ACCESS_RULES) == [("post", " ")]
-        assert blade.rule_store == {}
-
     def test_unsupported_effect_is_still_reported_first(
         self, mock_ansible_module, mock_get_system, mock_spec, mock_version
     ):
@@ -2018,6 +1989,230 @@ class TestEmptyRule:
             "bk* is not the name of one bucket"
         )
         mock_get_system.assert_not_called()
+
+
+# A rule name with blanks around it, and per policy kind: the task, the
+# blade, the SDK table and a stored rule that differs from the request.
+_PADDED = " " + RULE + "  "
+_RULE_KINDS = [
+    (
+        {},
+        _blade,
+        _ACCESS_RULES,
+        lambda: _stored_rule(resources=[BUCKET + "/old/*"]),
+    ),
+    (
+        {"policy_type": "cors"},
+        _cors_blade,
+        _CORS_RULES,
+        lambda: _stored_cors_rule(methods=["GET"]),
+    ),
+]
+_RULE_KIND_IDS = ["access", "cors"]
+
+
+@patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
+@patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", True)
+@patch("plugins.modules.purefb_bucket_access.get_rest_api_version", return_value="2.30")
+@patch("plugins.modules.purefb_bucket_access.purefb_argument_spec", return_value={})
+@patch("plugins.modules.purefb_bucket_access.get_system")
+@patch("plugins.modules.purefb_bucket_access.AnsibleModule")
+class TestRuleNameBlanks:
+    """Blanks around rule are not part of the name.
+
+    The array takes a rule name without the blanks around it and stores it
+    that way, so the module does the same before it looks for the rule: a
+    padded name and the bare name are the same rule in every state.
+    """
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_matching_rule_is_unchanged(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(rule=_PADDED, **task)
+        blade = make_blade(rule_exists=True)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _write_sequence(blade, kind) == []
+        assert sorted(blade.rule_store) == [RULE]
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    @pytest.mark.parametrize("padded", [_PADDED, "\t" + RULE + "\n"])
+    def test_new_rule_is_posted_without_the_blanks(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        padded,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(rule=padded, **task)
+        blade = make_blade()
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _write_sequence(blade, kind) == [("post", RULE)]
+        assert sorted(blade.rule_store) == [RULE]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_differing_rule_is_replaced(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(rule=_PADDED, **task)
+        blade = make_blade(rule_exists=True, existing=differs())
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _write_sequence(blade, kind) == [
+            ("post", TEMP),
+            ("delete", RULE),
+            ("post", RULE),
+            ("delete", TEMP),
+        ]
+        assert sorted(blade.rule_store) == [RULE]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rule_is_deleted(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        check_mode,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(state="absent", rule=_PADDED, **task)
+        module.check_mode = check_mode
+        blade = make_blade(rule_exists=True)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        getattr(blade, kind["delete_policies"]).assert_not_called()
+        if check_mode:
+            assert _write_sequence(blade, kind) == []
+            assert sorted(blade.rule_store) == [RULE]
+        else:
+            assert _write_sequence(blade, kind) == [("delete", RULE)]
+            assert blade.rule_store == {}
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_missing_rule_is_unchanged(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(state="absent", rule=_PADDED, **task)
+        blade = make_blade()
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        getattr(blade, kind["delete_policies"]).assert_not_called()
+        assert _write_sequence(blade, kind) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_refusal_names_the_rule_without_the_blanks(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(rule=_PADDED)
+        blade = _blade(post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Invalid rule for a bucket access policy.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to create access policy rule rule1 in policy bkt. "
+            "Error: Invalid rule for a bucket access policy."
+        )
+        assert _write_sequence(blade, _ACCESS_RULES) == [("post", RULE)]
+
+    def test_missing_bucket_names_the_rule_without_the_blanks(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(state="absent", rule=_PADDED)
+        blade = _blade()
+        blade.get_buckets.return_value = _response(400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Bucket does not exist.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            msg="The array reports that bucket bkt does not exist, so its access "
+            "policy rule rule1 is taken as absent.",
+        )
+
+    def test_blanks_inside_the_name_are_kept(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        refusal = (
+            "Bucket Access Policy Rule name must be between 1 and 63 characters "
+            "(alphanumeric) in length and begin and end with a letter or number. "
+            "The name must include at least one letter."
+        )
+        module = _module(rule=" a b ")
+        blade = _blade(post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value=refusal,
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to create access policy rule a b in policy bkt. Error: " + refusal
+        )
+        assert _write_sequence(blade, _ACCESS_RULES) == [("post", "a b")]
 
 
 _NOT_ALL_PRINCIPALS = "Invalid rule for a bucket access policy."

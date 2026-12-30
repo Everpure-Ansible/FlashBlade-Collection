@@ -72,7 +72,9 @@ options:
         in another case when a resource access is created.
       - This is the name of one resource. For the resource types named
         under I(resource_type) a name with a comma, which the array reads
-        as a separator of names, is refused.
+        as a separator of names, is refused with I(state=present). With
+        I(state=absent) no resource access is held under such a name and
+        the task reports no change.
     type: str
     required: true
   state:
@@ -98,6 +100,9 @@ options:
         array reads as a pattern. A C(*) is refused whatever the letter
         case of I(scope_type), because an existing resource access is
         found under any letter case of it.
+      - These names are refused with I(state=present). With I(state=absent)
+        no resource access is held under such a name, so the task reports
+        no change and revokes nothing.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -259,7 +264,15 @@ def _refuse_list_of_names(module):
     * is refused whatever its case.
     A scope type or a resource type the module does not read by name is left
     to the array.
+
+    Only a resource access that is to exist is refused. To see that one is
+    absent the module reads nothing by name, and the look-up returns a
+    resource access only under the names and types of the task: no resource
+    access is held under such a name, so the task finds none and reports no
+    change.
     """
+    if module.params["state"] == "absent":
+        return
     scope_name = module.params["scope_name"]
     if module.params["scope_type"] == "realms" and "," in scope_name:
         module.fail_json(msg=ONE_NAME_MSG.format("scope_name", "realm", scope_name))

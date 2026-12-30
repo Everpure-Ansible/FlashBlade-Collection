@@ -1255,6 +1255,8 @@ EVERY_MODE = [
     ("absent", False),
     ("absent", True),
 ]
+# A resource access that is to exist, in a real run and in check mode
+TO_EXIST = [("present", False), ("present", True)]
 
 
 def _not_contacted(blade, connect):
@@ -1265,15 +1267,74 @@ def _not_contacted(blade, connect):
     _nothing_sent(blade)
 
 
+def _only_looked_up(blade, module, sent):
+    """A revoke that found no resource access: one look-up, no change"""
+    blade.get_resource_accesses.assert_called_once_with(filter=sent)
+    for method, _missing in NAME_READS.values():
+        getattr(blade, method).assert_not_called()
+    _nothing_sent(blade)
+    module.exit_json.assert_called_once_with(changed=False)
+    module.fail_json.assert_not_called()
+    module.warn.assert_not_called()
+
+
 class TestResourceAccessOneName:
-    """A name with a comma is refused before the array is contacted
+    """A new resource access under a name with a comma is refused
 
     The array reads a comma as a separator of names: a read of name1,name2
     answers with the objects name1 and name2, so such a name is not the
-    name of one realm or of one resource that is shared with a realm.
+    name of one realm or of one resource that is shared with a realm. It is
+    refused before the array is contacted when the resource access is to
+    exist. No resource access is held under such a name, so a revoke finds
+    none and reports no change.
     """
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("resource_type", [row[0] for row in SHAREABLE])
+    def test_revoke_under_a_resource_name_with_a_comma(self, resource_type, check_mode):
+        params = _params(
+            resource_type=resource_type, resource_name="name1,name2", state="absent"
+        )
+        # the array holds both names and a resource access of each
+        blade = _blade(
+            accesses=[
+                _access(ACCESS_ID, "name1", resource_type=resource_type),
+                _access(ACCESS_ID_2, "name2", resource_type=resource_type),
+            ],
+            held={"realms": ["realm1"], resource_type: ["name1", "name2"]},
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _filter(resource_type, "realm1"))
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("resource_type", ["dns", "telemetry-targets"])
+    def test_revoke_under_a_realm_name_with_a_comma(self, resource_type, check_mode):
+        params = _params(
+            resource_type=resource_type,
+            resource_name="name1",
+            scope_name="realm1,realm2",
+            state="absent",
+        )
+        # both realms hold a resource access of the resource, and the array
+        # answers the look-up with both, whatever it makes of the comma
+        blade = _blade(
+            accesses=[
+                _access(ACCESS_ID, "name1", resource_type=resource_type),
+                _access(
+                    ACCESS_ID_2,
+                    "name1",
+                    resource_type=resource_type,
+                    scope_name="realm2",
+                ),
+            ],
+            held={"realms": ["realm1", "realm2"], "dns": ["name1"]},
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _filter(resource_type, "realm1,realm2"))
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("resource_type", [row[0] for row in SHAREABLE])
     def test_resource_name_with_a_comma(self, resource_type, state, check_mode):
         params = _params(
@@ -1298,7 +1359,7 @@ class TestResourceAccessOneName:
         module.warn.assert_not_called()
         _not_contacted(blade, connect)
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("resource_type", ["dns", "telemetry-targets"])
     def test_realm_name_with_a_comma(self, resource_type, state, check_mode):
         params = _params(
@@ -1501,6 +1562,14 @@ class TestResourceAccessDocumentation:
         text = " ".join(resource_access.DOCUMENTATION.split())
         assert "a realm name with a C(*), which the array reads as a pattern" in text
         assert "refused whatever the letter case of I(scope_type)" in text
+
+    def test_a_revoke_under_such_a_name_is_documented_as_no_change(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert (
+            "of names, is refused with I(state=present). With I(state=absent)" in text
+        )
+        assert "These names are refused with I(state=present)." in text
+        assert "the task reports no change and revokes nothing" in text
 
 
 ERR_SYNTAX = "Syntax error in query."
@@ -1833,8 +1902,9 @@ class TestResourceAccessOnlyTheOneOfTheTask:
     Purity//FB 4.8 reads a * in a value of the filter as a pattern and a
     value such as ("realm2","realm1") as a list of values, so the answer to
     the look-up can hold the resource accesses of other realms, or of other
-    types, than the ones of the task. A realm name with a * is refused
-    before the array is contacted; any other such value selects nothing.
+    types, than the ones of the task. A new resource access under a realm
+    name with a * is refused before the array is contacted; a revoke under
+    it, and any other such value, selects nothing.
     """
 
     def test_what_the_array_does_with_a_pattern_and_a_list(self):
@@ -1855,7 +1925,50 @@ class TestResourceAccessOnlyTheOneOfTheTask:
         assert invalid.status_code == 400
         assert invalid.errors[0].message == ERR_PATTERN_IN_A_LIST
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("scope_type", ["realms", "Realms", "REALMS"])
+    @pytest.mark.parametrize("scope_name", ["realm*", "*", "re*1", "realm1*"])
+    def test_revoke_under_a_realm_name_with_a_pattern_revokes_nothing(
+        self, scope_name, scope_type, check_mode
+    ):
+        # no realm name holds a *, so no resource access is held under it:
+        # the shares of the realms the pattern matches are not the task's
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(
+            scope_type=scope_type, scope_name=scope_name, state="absent"
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        sent = _as_sent_before(params)
+        answer = blade.get_resource_accesses.side_effect(filter=sent)
+        assert answer.total_item_count > 0
+        _only_looked_up(blade, module, sent)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_name": "realm*"},
+            {"scope_name": "*", "scope_type": "Realms"},
+            {"scope_name": "realm1,realm2"},
+            {"resource_name": "dns1,dns2"},
+            {"resource_name": "dns1,dns2", "scope_name": "realm1,realm*"},
+        ],
+    )
+    def test_revoke_under_such_a_name_whatever_the_array_answers(
+        self, values, check_mode
+    ):
+        # an array that answers the look-up with every resource access it
+        # holds: none of them has the names of the task
+        blade = _blade(
+            accesses=_both_shares(), held={"realms": ["realm1"], "dns": ["dns1"]}
+        )
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _as_sent_before(params))
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("scope_name", ["realm*", "*", "re*1", "realm1*"])
     def test_realm_name_with_a_pattern_is_refused(self, scope_name, state, check_mode):
         blade = _dns_blade(accesses=_both_shares())
@@ -1878,7 +1991,7 @@ class TestResourceAccessOnlyTheOneOfTheTask:
         )
         _not_contacted(blade, connect)
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("scope_type", ["Realms", "REALMS", "rEaLmS"])
     @pytest.mark.parametrize("scope_name", ["realm*", "*"])
     def test_pattern_is_refused_whatever_the_case_of_the_scope_type(

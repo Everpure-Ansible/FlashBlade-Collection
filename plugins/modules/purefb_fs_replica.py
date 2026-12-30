@@ -65,6 +65,8 @@ options:
       - The name of the array is not case sensitive.
       - When the local filesystem replicates to several arrays (fan-out),
         this selects the replica link the module acts on.
+      - An existing replica link is found by the name or the management
+        address of its array whatever the status of the array connection.
     required: false
     type: str
   target_fs:
@@ -133,6 +135,10 @@ notes:
       policy exist and that I(target_array) is a connected array. Whether the
       array accepts the replica link, for example for a file system in a
       realm, is only known when the request is sent.
+    - The array does not show the replica links of a destroyed file system.
+      I(state=present) is refused for a destroyed file system; recover it
+      first, see M(everpure.flashblade.purefb_fs). I(state=absent) reports
+      no change, with a warning.
 extends_documentation_fragment:
     - everpure.flashblade.everpure.fb
 """
@@ -315,11 +321,13 @@ def get_local_rl(module, blade):
     for link in links:
         if _same_name(link.remote.name, target):
             return link
-    # target_array may be the management address rather than the array name
-    remote_array = _check_connected(module, blade)
-    if remote_array:
+    # target_array may be the management address rather than the array name.
+    # A replica link stays on the array while its array connection is down,
+    # so the address is looked up in every connection, whatever its status.
+    remote_name = _remote_of_address(module, _array_connections(module, blade))
+    if remote_name:
         for link in links:
-            if _same_name(link.remote.name, remote_array.remote.name):
+            if _same_name(link.remote.name, remote_name):
                 return link
     return None
 
@@ -377,8 +385,41 @@ def _connected_target(module, connections):
     return None
 
 
-def _check_connected(module, blade):
-    return _connected_target(module, _array_connections(module, blade))
+def _remote_of_address(module, connections):
+    """Return the name of the array whose management address is target_array.
+
+    The status of the array connection is not looked at: this finds the
+    array of an existing replica link, which does not need a connected array.
+    """
+    wanted = module.params["target_array"]
+    for connection in connections:
+        if _same_name(connection.management_address, wanted):
+            return connection.remote.name
+    return None
+
+
+def _check_destroyed(module, file_system, state):
+    """Say that the replica link of a destroyed file system cannot be seen.
+
+    The array answers the link read of a destroyed file system with no link,
+    whether it has one or not. A link cannot be declared on that answer: the
+    array would be asked to create a link that may be there. It is refused
+    here, before the check-mode exit. For state=absent nothing is sent
+    either way, so the task goes on unchanged with a warning.
+    """
+    if not getattr(file_system, "destroyed", False):
+        return
+    if state == "present":
+        module.fail_json(
+            msg="File system {0} is destroyed and the array does not show the "
+            "replica links of a destroyed file system. Recover the file system "
+            "to manage its replica link.".format(module.params["name"])
+        )
+    module.warn(
+        "File system {0} is destroyed; the array does not show the replica "
+        "links of a destroyed file system, so no replica link was found and "
+        "nothing was changed.".format(module.params["name"])
+    )
 
 
 def _not_connected_message(module, connections):
@@ -601,13 +642,16 @@ def main():
     if link_type == PARTIAL_REPLICA and policy:
         module.fail_json(msg="Policies cannot be attached to partial-replica links")
 
-    if not get_local_fs(module, blade):
+    local_fs = get_local_fs(module, blade)
+    if not local_fs:
         module.fail_json(
             msg="Selected local filesystem {0} does not exist.".format(
                 module.params["name"]
             )
         )
     local_replica_link = get_local_rl(module, blade)
+    if not local_replica_link:
+        _check_destroyed(module, local_fs, state)
 
     existing_type = None
     if local_replica_link:

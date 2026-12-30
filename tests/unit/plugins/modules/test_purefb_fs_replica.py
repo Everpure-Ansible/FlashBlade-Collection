@@ -133,9 +133,25 @@ def _module(params, check_mode=False):
     return module
 
 
-def _blade(fs_exists=True, links=None, connections=None, policy_attached=False):
+def _file_system(name="fs1", destroyed=False):
+    """A file system as the array returns it: destroyed is always a boolean."""
+    file_system = Mock()
+    file_system.name = name
+    file_system.destroyed = destroyed
+    return file_system
+
+
+def _blade(
+    fs_exists=True,
+    links=None,
+    connections=None,
+    policy_attached=False,
+    destroyed=False,
+):
     blade = Mock()
-    blade.get_file_systems.return_value = _response(items=[Mock()] if fs_exists else [])
+    blade.get_file_systems.return_value = _response(
+        items=[_file_system(destroyed=destroyed)] if fs_exists else []
+    )
     blade.get_file_system_replica_links.return_value = _response(items=links or [])
     blade.get_array_connections.return_value = _response(items=connections or [])
     blade.get_policies.return_value = _response(items=[Mock()])
@@ -1006,3 +1022,234 @@ class TestRefusedReads:
         _run_main(module, blade)
         assert _fail_msg(module) == "Selected policy daily does not exist."
         blade.post_file_system_replica_links_policies.assert_not_called()
+
+
+# Every status but the three the module takes as connected for a new link
+NOT_CONNECTED = ["incompatible", "disconnected", None]
+ANY_STATUS = ["connected", "partially_connected", "connecting"] + NOT_CONNECTED
+
+
+class TestLinkByManagementAddress:
+    """An existing link is found by the management address of its array
+    whatever the status of the array connection"""
+
+    @pytest.mark.parametrize("status", ANY_STATUS)
+    def test_link_is_found_whatever_the_status(self, status):
+        links = [_link("arrayB"), _link("arrayC")]
+        module = _module(_params(target_array="10.0.0.3"))
+        blade = _blade(
+            links=links,
+            connections=[
+                _connection("arrayB", address="10.0.0.2"),
+                _connection("arrayC", address="10.0.0.3", status=status),
+            ],
+        )
+        assert get_local_rl(module, blade) is links[1]
+        blade.get_array_connections.assert_called_once_with()
+
+    @pytest.mark.parametrize("status", NOT_CONNECTED)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_deletes_the_link(self, check_mode, status):
+        module = _module(
+            _params(target_array="10.0.0.2", state="absent", in_progress=True),
+            check_mode=check_mode,
+        )
+        blade = _blade(
+            links=[_link(remote_fs="fs1-dr")],
+            connections=[_connection(address="10.0.0.2", status=status)],
+        )
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_file_system_replica_links.assert_not_called()
+        else:
+            blade.delete_file_system_replica_links.assert_called_once_with(
+                local_file_system_names=["fs1"],
+                remote_file_system_names=["fs1-dr"],
+                remote_names=["arrayB"],
+                cancel_in_progress_transfers=True,
+            )
+
+    @pytest.mark.parametrize("status", NOT_CONNECTED)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_is_no_change(self, check_mode, status):
+        """The link is there: nothing is created and nothing is refused"""
+        module = _module(_params(target_array="10.0.0.2"), check_mode=check_mode)
+        blade = _blade(
+            links=[_link()],
+            connections=[_connection(address="10.0.0.2", status=status)],
+        )
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        blade.post_file_system_replica_links.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_policy_change_reaches_the_link(self, state):
+        module = _module(_params(target_array="10.0.0.2", policy="daily", state=state))
+        blade = _blade(
+            links=[_link()],
+            connections=[_connection(address="10.0.0.2", status="incompatible")],
+            policy_attached=state == "absent",
+        )
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        changes = (
+            blade.post_file_system_replica_links_policies
+            if state == "present"
+            else blade.delete_file_system_replica_links_policies
+        )
+        changes.assert_called_once_with(
+            policy_names=["daily"],
+            local_file_system_names=["fs1"],
+            remote_names=["arrayB"],
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_address_in_another_letter_case(self):
+        links = [_link("arrayB")]
+        module = _module(_params(target_array="FB2.EXAMPLE.COM"))
+        blade = _blade(
+            links=links,
+            connections=[_connection(address="fb2.example.com", status="incompatible")],
+        )
+        assert get_local_rl(module, blade) is links[0]
+
+    def test_link_of_another_array_is_not_taken(self):
+        """The address names arrayC, which has no link from this file system"""
+        module = _module(_params(target_array="10.0.0.3", state="absent"))
+        blade = _blade(
+            links=[_link("arrayB")],
+            connections=[
+                _connection("arrayB", address="10.0.0.2"),
+                _connection("arrayC", address="10.0.0.3", status="incompatible"),
+            ],
+        )
+        _run_main(module, blade)
+        blade.delete_file_system_replica_links.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("address", [None, "", "10.0.0.2"])
+    def test_address_of_no_connection(self, address):
+        """A connection made from the other array carries no management address"""
+        module = _module(_params(target_array="10.0.0.9", state="absent"))
+        blade = _blade(
+            links=[_link("arrayB")], connections=[_connection(address=address)]
+        )
+        _run_main(module, blade)
+        blade.delete_file_system_replica_links.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("status", NOT_CONNECTED)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_link_still_needs_a_connected_array(self, check_mode, status):
+        """Without a link the address is that of an array that is not connected"""
+        module = _module(_params(target_array="10.0.0.2"), check_mode=check_mode)
+        blade = _blade(connections=[_connection(address="10.0.0.2", status=status)])
+        _run_main(module, blade)
+        assert _fail_msg(module) == "Target array 10.0.0.2 is not connected"
+        blade.post_file_system_replica_links.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    def test_link_named_by_its_array_reads_no_connection(self):
+        module = _module(_params(target_array="arrayB", state="absent"))
+        blade = _blade(
+            links=[_link()], connections=[_connection(status="incompatible")]
+        )
+        _run_main(module, blade)
+        blade.get_array_connections.assert_not_called()
+        blade.delete_file_system_replica_links.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+DESTROYED_PRESENT = (
+    "File system fs1 is destroyed and the array does not show the replica "
+    "links of a destroyed file system. Recover the file system to manage its "
+    "replica link."
+)
+DESTROYED_ABSENT = (
+    "File system fs1 is destroyed; the array does not show the replica links "
+    "of a destroyed file system, so no replica link was found and nothing was "
+    "changed."
+)
+
+
+class TestDestroyedFileSystem:
+    """The array answers the link read of a destroyed file system with 200 and
+    no items, whether or not the file system has a replica link"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {},
+            {"target_array": "10.0.0.2"},
+            {"policy": "daily"},
+            {"link_type": "partial-replica", "remote_default_exports": []},
+            {"replicate_now": True},
+        ],
+    )
+    def test_present_is_refused(self, extra, check_mode):
+        params = _params(target_array="arrayB")
+        params.update(extra)
+        module = _module(params, check_mode=check_mode)
+        blade = _blade(destroyed=True, connections=[_connection()])
+        _run_main(module, blade)
+        assert _fail_msg(module) == DESTROYED_PRESENT
+        blade.get_array_connections.assert_not_called()
+        blade.post_file_system_replica_links.assert_not_called()
+        blade.patch_file_system_replica_links.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("extra", [{}, {"policy": "daily"}])
+    def test_absent_is_no_change_with_a_warning(self, extra, check_mode):
+        params = _params(target_array="arrayB", state="absent")
+        params.update(extra)
+        module = _module(params, check_mode=check_mode)
+        blade = _blade(destroyed=True, connections=[_connection()])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(DESTROYED_ABSENT)
+        blade.delete_file_system_replica_links.assert_not_called()
+        blade.delete_file_system_replica_links_policies.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_file_system_that_is_not_destroyed_gets_its_link(self, check_mode):
+        module = _module(_params(target_array="arrayB"), check_mode=check_mode)
+        blade = _blade(connections=[_connection()])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.post_file_system_replica_links.called is not check_mode
+
+    def test_absent_without_link_does_not_warn(self):
+        module = _module(_params(target_array="arrayB", state="absent"))
+        blade = _blade()
+        _run_main(module, blade)
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_file_system_without_the_destroyed_field(self):
+        file_system = Mock(spec=["name"])
+        file_system.name = "fs1"
+        module = _module(_params(target_array="arrayB"))
+        blade = _blade(connections=[_connection()])
+        blade.get_file_systems.return_value = _response(items=[file_system])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("state,changed", [("present", False), ("absent", True)])
+    def test_link_the_array_does_show_is_acted_on(self, state, changed):
+        """Nothing is refused where the array returns the link"""
+        module = _module(_params(target_array="arrayB", state=state))
+        blade = _blade(destroyed=True, links=[_link()])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert blade.delete_file_system_replica_links.called is changed
+        module.exit_json.assert_called_once_with(changed=changed)

@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_fs - a filesystem created with ``policy_state`` set to ``absent`` is created without
+    ``policy`` instead of being attached to it.
+  - purefb_fs - a refused read of the filesystem after an update fails the task with the message
+    of the array instead of a traceback.

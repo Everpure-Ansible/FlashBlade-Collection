@@ -4753,9 +4753,9 @@ def _filtered_read(filtered, unfiltered):
     "function,getter,poster,policy_getter,params", CLIENT_RULE_READS
 )
 class TestClientRuleFilterWithoutMatch:
-    """Purity//FB 4.8.8 answers 500 "Unexpected error." to a read of NFS
-    export policy rules whose filter matches nothing. A filtered read that
-    fails is repeated without the filter to tell the two cases apart."""
+    """Purity//FB 4.8 can answer 500 "Unexpected error." to a read of NFS
+    export policy rules whose filter matches nothing. A filtered read with
+    that answer is repeated without the filter to tell the two cases apart."""
 
     @staticmethod
     def _blade(getter, poster, policy_getter, params, filtered, unfiltered):
@@ -4907,3 +4907,155 @@ class TestClientRuleRereadContext:
             {"policy_names": [NET_POLICY]},
         ]
         module.exit_json.assert_called_once_with(changed=False)
+
+
+SYNTAX = "Syntax error in query."
+
+
+class TestClientFilterMatches:
+    """A client is matched the way the REST filter matches it: without
+    regard to case, with * for any characters."""
+
+    @pytest.mark.parametrize(
+        "client,wanted,matches",
+        [
+            ("192.0.2.10", "192.0.2.10", True),
+            ("Host1.example.com", "HOST1.EXAMPLE.COM", True),
+            ("192.0.2.10", "192.0.2.*", True),
+            ("host1.example.com", "*.example.com", True),
+            ("192.0.2.0/24", "*", True),
+            ("*", "*", True),
+            ("192.0.2.10", "192.0.2.1", False),
+            ("192.0.2.10", "192.0.2.11", False),
+            ("192x0x2x10", "192.0.2.10", False),
+            ("host1.example.com", "*.example.org", False),
+            ("*", "192.0.2.10", False),
+            (None, "192.0.2.10", False),
+        ],
+    )
+    def test_match(self, client, wanted, matches):
+        assert _fn("_client_filter_matches")(client, wanted) is matches
+
+
+def _client_rule(client):
+    rule = Mock()
+    rule.client = client
+    return rule
+
+
+@pytest.mark.usefixtures("no_context")
+@pytest.mark.parametrize(
+    "function,getter,poster,policy_getter,params", CLIENT_RULE_READS
+)
+class TestClientRuleFilterFailure:
+    """Only "Unexpected error." for a policy that has no rule for the client
+    means there is no such rule. Every other failed read of the rules fails
+    the task with the array's message."""
+
+    _blade = staticmethod(TestClientRuleFilterWithoutMatch._blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "status,message", [(403, REFUSED), (400, SYNTAX), (503, REFUSED)]
+    )
+    def test_any_other_answer_fails_and_is_not_read_again(
+        self,
+        function,
+        getter,
+        poster,
+        policy_getter,
+        params,
+        status,
+        message,
+        check_mode,
+    ):
+        """A refusal does not become "no rule" through a second read the
+        array happens to answer."""
+        module = _main_module(check_mode=check_mode, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(message, status=status),
+            _found(_client_rule("192.0.2.99")),
+        )
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Failed to read the rules of ")
+        assert msg.endswith(params["name"] + ". Error: " + message)
+        getattr(blade, getter).assert_called_once()
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_unexpected_error_while_a_rule_matches_fails(
+        self, function, getter, poster, policy_getter, params, check_mode
+    ):
+        """The policy has a rule for the client, so the read failed for
+        another reason: no second rule is added, and the delete does not
+        report ok."""
+        module = _main_module(check_mode=check_mode, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(UNEXPECTED, status=500),
+            _found(_client_rule("192.0.2.99"), _client_rule("192.0.2.10")),
+        )
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Failed to read the rules of ")
+        assert msg.endswith(params["name"] + ". Error: " + UNEXPECTED)
+        assert getattr(blade, getter).call_count == 2
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_unexpected_error_for_a_policy_without_rules_is_no_match(
+        self, function, getter, poster, policy_getter, params, check_mode
+    ):
+        module = _main_module(check_mode=check_mode, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(UNEXPECTED, status=500),
+            _found(),
+        )
+
+        _fn(function)(module, blade)
+
+        module.fail_json.assert_not_called()
+        if poster:
+            assert _writes(blade) == ([] if check_mode else [poster])
+            module.exit_json.assert_called_once_with(changed=True)
+        else:
+            assert _writes(blade) == []
+            module.exit_json.assert_called_once_with(changed=False)
+
+    def test_policy_removed_before_the_second_read_is_no_match(
+        self, function, getter, poster, policy_getter, params
+    ):
+        module = _main_module(check_mode=True, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(UNEXPECTED, status=500),
+            _error_response("NFS export policy does not exist."),
+        )
+
+        _fn(function)(module, blade)
+
+        assert getattr(blade, getter).call_count == 2
+        module.fail_json.assert_not_called()

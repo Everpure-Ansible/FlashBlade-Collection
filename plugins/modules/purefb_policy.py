@@ -974,22 +974,47 @@ def _answered(module, res, what):
     module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
 
 
+def _client_filter_matches(client, wanted):
+    """Return True when the REST filter client='I(wanted)' selects a rule
+    whose client is I(client).
+
+    The array compares the two without regard to case and takes ``*`` in the
+    filter for any run of characters.
+    """
+    pattern = ".*".join(re.escape(part) for part in str(wanted).lower().split("*"))
+    return re.fullmatch(pattern, str(client or "").lower()) is not None
+
+
 def _client_rules_answered(module, res, getter, ctx, what):
     """Return True when the read of the rules of policy I(name) for one
     client answered, False when the policy has no rule for that client.
 
-    I(res) is the read filtered by client. Purity//FB 4.8.8 answers that
-    read with "Unexpected error." for an NFS export policy when no rule
-    matches the filter, where it otherwise answers 200 with no items. A
-    filtered read that fails is therefore repeated without the filter: when
-    the array answers that read, no rule matched the filter, and when it
-    refuses that read as well the task fails with the array's message.
+    I(res) is the read filtered by client. Purity//FB 4.8 can answer that
+    read with 500 "Unexpected error." for an NFS export policy when no rule
+    matches the filter, where it otherwise answers 200 with no items. Only
+    that answer is looked into: the rules are read again without the filter
+    and matched here. When none of them is a rule for the client, the policy
+    has no such rule. A rule that does match shows that the filtered read
+    failed for another reason, and that fails the task with the array's
+    message, like every other answer that is not 200: a failed read is never
+    taken for "no rule", which would add a second rule for the client or
+    report a delete as done.
     """
     if res.status_code == 200:
         return True
-    if "does not exist" not in str(get_error_message(res)).lower():
-        _answered(module, getter(policy_names=[module.params["name"]], **ctx), what)
-    return False
+    error = get_error_message(res)
+    if "does not exist" in str(error).lower():
+        return False
+    if res.status_code == 500:
+        unfiltered = getter(policy_names=[module.params["name"]], **ctx)
+        if not _answered(module, unfiltered, what):
+            return False
+        if not any(
+            _client_filter_matches(rule.client, module.params["client"])
+            for rule in unfiltered.items
+        ):
+            return False
+    module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
 
 
 def _current_policy(module, res, what):

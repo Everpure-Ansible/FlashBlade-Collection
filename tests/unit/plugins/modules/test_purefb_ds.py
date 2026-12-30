@@ -14,6 +14,7 @@ import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
+import yaml
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -74,7 +75,8 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
-from plugins.modules.purefb_ds import main
+from plugins.modules import purefb_ds
+from plugins.modules.purefb_ds import DOCUMENTATION, RETURN, main
 
 MOD = "plugins.modules.purefb_ds"
 # The answer of the array for a name it does not show to the caller: a server
@@ -692,6 +694,107 @@ class TestPresent:
         assert REFUSED in msg
 
 
+class TestUnconfiguredService:
+    """A service nothing was configured on is compared like any other.
+
+    The array creates the directory services, so state=present has one
+    path: the comparison with the current values.
+    """
+
+    def test_module_has_no_separate_create_path(self):
+        assert not hasattr(purefb_ds, "create_ds")
+        functions = sorted(
+            name
+            for name, value in vars(purefb_ds).items()
+            if name.endswith("_ds") and callable(value)
+        )
+        assert functions == ["_get_ds", "delete_ds", "test_ds", "update_ds"]
+
+    @pytest.mark.parametrize("dstype", ["management", "nfs"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_is_decided_by_the_comparison(self, dstype, check_mode):
+        blade = _blade(_ds(dstype))
+        module = _module(check_mode=check_mode, dstype=dstype)
+        with patch(MOD + ".update_ds", side_effect=SystemExit) as update_ds:
+            _run(module, blade)
+        update_ds.assert_called_once_with(module, blade)
+        assert _patches(blade) == []
+
+    @pytest.mark.parametrize("dstype", ["management", "nfs"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_no_values_on_an_unconfigured_service_is_unchanged(
+        self, dstype, check_mode
+    ):
+        blade = _blade(_ds(dstype))
+        module = _module(check_mode=check_mode, dstype=dstype)
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        assert _patches(blade) == []
+
+    @pytest.mark.parametrize("dstype", ["management", "nfs"])
+    def test_ldap_on_an_unconfigured_service_sends_the_given_values(self, dstype):
+        blade = _blade(_ds(dstype))
+        module = _module(dstype=dstype, bind_password="secret", **LDAP)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        wanted = dict(
+            uris=LDAP["uri"],
+            base_dn=LDAP["base_dn"],
+            bind_user=LDAP["bind_user"],
+            bind_password="secret",
+        )
+        # enable was not given, so the service keeps its state
+        assert _patches(blade) == [(dstype, wanted)]
+        assert blade.store[dstype].enabled is False
+        again = _module(dstype=dstype, **LDAP)
+        _run(again, blade)
+        assert _result(again) == {"changed": False}
+        assert len(_patches(blade)) == 1
+
+    def test_ldap_and_enable_on_an_unconfigured_service(self):
+        blade = _blade(_ds("management"))
+        module = _module(
+            dstype="management", enable=True, bind_password="secret", **LDAP
+        )
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        assert _patches(blade)[0][1]["enabled"] is True
+        assert blade.store["management"].enabled is True
+
+    def test_nis_on_the_unconfigured_default_service(self):
+        blade = _blade(_ds("nfs"))
+        module = _module(**NIS)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        wanted = {"nis_domains": ["example.com"], "nis_servers": ["192.0.2.10"]}
+        assert _patches(blade) == [("nfs", {"nfs": wanted})]
+        again = _module(**NIS)
+        _run(again, blade)
+        assert _result(again) == {"changed": False}
+
+    def test_enable_alone_on_an_unconfigured_service(self):
+        blade = _blade(_ds("nfs"))
+        module = _module(enable=True)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        assert _patches(blade) == [("nfs", {"enabled": True})]
+
+    @pytest.mark.parametrize("dstype", ["management", "nfs"])
+    def test_check_mode_on_an_unconfigured_service_writes_nothing(self, dstype):
+        blade = _blade(_ds(dstype))
+        module = _module(check_mode=True, dstype=dstype, bind_password="secret", **LDAP)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        assert _patches(blade) == []
+
+    def test_new_ldap_values_without_the_password_fail(self):
+        blade = _blade(_ds("management"))
+        module = _module(dstype="management", **LDAP)
+        _run(module, blade)
+        assert "'bind_password' must be provided" in _failure(module)
+        assert _patches(blade) == []
+
+
 class TestStateTest:
     """state=test returns what the array reports for the named service."""
 
@@ -730,3 +833,38 @@ class TestGates:
         _run(module, blade, has_sdk=False)
         assert "py-pure-client" in _failure(module)
         blade.get_directory_services.assert_not_called()
+
+
+class TestDocumentation:
+    """The documentation names what the module returns and does."""
+
+    def test_return_documents_the_test_result(self):
+        documented = yaml.safe_load(RETURN)
+        assert list(documented) == ["test_response"]
+        entry = documented["test_response"]
+        assert entry["type"] == "list"
+        assert entry["elements"] == "dict"
+        assert entry["returned"] == "when I(state) is C(test)"
+        blade = _blade(_nis_ds(REALM_DS))
+        module = _module(state="test", nfs_server=REALM_SERVER)
+        _run(module, blade)
+        returned = _result(module)["test_response"]
+        assert returned
+        for component in returned:
+            assert sorted(component) == sorted(entry["contains"])
+            for key, value in component.items():
+                assert entry["contains"][key]["type"] == "str"
+                assert isinstance(value, str)
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_other_states_return_no_test_result(self, state):
+        blade = _blade(_nis_ds(REALM_DS))
+        module = _module(check_mode=True, state=state, nfs_server=REALM_SERVER)
+        _run(module, blade)
+        assert "test_response" not in _result(module)
+
+    def test_enable_does_not_describe_a_create(self):
+        option = yaml.safe_load(DOCUMENTATION)["options"]["enable"]
+        text = " ".join(option["description"])
+        assert "keeps its current state" in text
+        assert "created" not in text

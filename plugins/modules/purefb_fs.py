@@ -46,6 +46,8 @@ options:
   state:
     description:
       - Create, delete or modifies a filesystem.
+      - With C(absent) only I(name), I(realm), I(eradicate), I(delete_link)
+        and I(context) are used. No other option is read or checked.
     required: false
     default: present
     type: str
@@ -730,6 +732,10 @@ def _resolve_name(module):
     must name the same realm as the ``realm`` option when both are given.
     The two realm names are compared without regard to case, so that a
     spelling the array may resolve to the same realm is not refused.
+
+    With ``state=absent`` a name that holds a comma or * is not held to the
+    ``realm`` option: no filesystem has such a name in either realm, and
+    _check_name() ends the task without a change.
     """
     name = module.params["name"]
     realm = module.params.get("realm")
@@ -739,6 +745,8 @@ def _resolve_name(module):
         return "{0}::{1}".format(realm, name)
     name_realm = name.split("::")[0]
     if name_realm.lower() != realm.lower():
+        if module.params.get("state") == "absent" and ("," in name or "*" in name):
+            return name
         module.fail_json(
             msg="Filesystem name {0} is in realm {1}, but realm is set to {2}. "
             "Use the same realm in both, or give only one of them.".format(
@@ -2128,7 +2136,11 @@ def main():
     _check_policy_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    if module.params.get("quiesce") is not None or module.params.get("abort_quiesce"):
+    # The checks of option values below belong to state=present. A removal
+    # uses none of those options, so state=absent checks none of them.
+    if state == "present" and (
+        module.params.get("quiesce") is not None or module.params.get("abort_quiesce")
+    ):
         # Planned failover controls: gate and validate before any write.
         if LooseVersion(QUIESCE_API_VERSION) > LooseVersion(api_version):
             module.fail_json(
@@ -2143,8 +2155,10 @@ def main():
         if module.params.get("abort_quiesce") and not module.params["promote"]:
             module.fail_json(msg="abort_quiesce is only valid with promote=true")
     if (
-        module.params.get("worm_policy") or module.params.get("eradication_mode")
-    ) and LooseVersion(WORM_API_VERSION) > LooseVersion(api_version):
+        state == "present"
+        and (module.params.get("worm_policy") or module.params.get("eradication_mode"))
+        and LooseVersion(WORM_API_VERSION) > LooseVersion(api_version)
+    ):
         module.fail_json(
             msg="worm_policy and eradication_mode require Purity//FB REST API "
             "{0} or later".format(WORM_API_VERSION)
@@ -2166,7 +2180,7 @@ def main():
     if module.params["eradicate"] and state == "present":
         module.warn("Eradicate flag ignored without state=absent")
 
-    if module.params["smb_aclmode"] == "native":
+    if state == "present" and module.params["smb_aclmode"] == "native":
         module.fail_json(
             msg="Native SMB ACL mode is no longer supported. "
             "Use the access_control parameter."

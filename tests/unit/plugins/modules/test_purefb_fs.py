@@ -7943,22 +7943,194 @@ class TestPurefbFs:
         for name, realm, resolved in self.REALM_NAMES:
             self._assert_absent_is_no_change({"name": name, "realm": realm}, resolved)
 
+    TWO_REALMS = "Filesystem name {0} is in realm {1}, but realm is set to {2}."
+
+    def _assert_two_realms_fail(self, state, name, realm):
+        for check_mode in (False, True):
+            params = self._fu_params(**dict(state, name=name, realm=realm))
+            mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                params, {name: self._existing_fs(name="fs1")}, check_mode=check_mode
+            )
+
+            mock_module.fail_json.assert_called_once()
+            msg = mock_module.fail_json.call_args.kwargs["msg"]
+            assert msg.startswith(
+                self.TWO_REALMS.format(name, name.split("::")[0], realm)
+            )
+            mock_module.exit_json.assert_not_called()
+            mock_module.warn.assert_not_called()
+            assert lookups == []
+            assert mock_blade.mock_calls == []
+
     def test_main_absent_name_and_realm_option_of_two_realms_still_fail(self):
-        """Unchanged: a task that names two realms does not say which
-        filesystem it means, whatever the name holds."""
+        """Unchanged: a task that names one filesystem and two realms does
+        not say which filesystem it means."""
+        for name, realm in (
+            ("realm1::fs1", "realm2"),
+            ("REALM1::fs1", "realm2"),
+            ("realm1::fs1", "realm1,realm2"),
+            ("realm1::fs1", "realm*"),
+        ):
+            for state in self.ABSENT_STATES:
+                self._assert_two_realms_fail(state, name, realm)
+
+    def test_main_absent_list_or_pattern_of_another_realm_is_no_change(self):
+        """A name with a comma or * is the name of no filesystem, in the
+        realm it names and in the realm of the realm option alike, so there
+        is none to remove and nothing to choose between."""
+        for name in (
+            "realm1::fs*",
+            "realm1::fs1,fs2",
+            "*::fs1",
+            "realm1::fs1,realm2::fs1",
+        ):
+            self._assert_absent_is_no_change({"name": name, "realm": "realm2"}, name)
+
+    def test_main_present_name_and_realm_option_of_two_realms_fail(self):
+        """Unchanged: state=present fails on the two realms, whatever the
+        name holds."""
         for name in ("realm1::fs1", "realm1::fs*", "realm1::fs1,fs2"):
+            self._assert_two_realms_fail(self.PRESENT, name, "realm2")
+
+    def _run_main_at(self, api, params, fs, check_mode=False):
+        """Run main() on an array of REST version ``api`` that holds ``fs``
+        under the name of the task, or nothing when ``fs`` is None. Every
+        write answers 200. Returns the module and the blade."""
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = params
+        mock_module.exit_json.side_effect = SystemExit(0)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_blade = Mock()
+        for write in ("post_file_systems", "patch_file_systems", "delete_file_systems"):
+            getattr(mock_blade, write).return_value = self._ok()
+        target = "plugins.modules.purefb_fs."
+        with ExitStack() as stack:
+            enter = stack.enter_context
+            enter(patch(target + "AnsibleModule", Mock(return_value=mock_module)))
+            enter(patch(target + "get_system", Mock(return_value=mock_blade)))
+            enter(patch(target + "HAS_PYPURECLIENT", True))
+            enter(patch(target + "LooseVersion", RealLooseVersion))
+            enter(patch(target + "get_rest_api_version", Mock(return_value=api)))
+            enter(patch(target + "get_error_message", _array_message))
+            enter(patch(target + "get_filesystem", Mock(return_value=fs)))
+            for model in ("FileSystemPatch", "NfsPatch", "Smb", "Http"):
+                enter(patch(target + model))
+            try:
+                main()
+            except SystemExit:
+                pass
+        return mock_module, mock_blade
+
+    # Values that state=present refuses, of options a removal does not use:
+    # the options, the REST version of the array, the refusal of present.
+    NOT_USED_BY_ABSENT = (
+        ({"quiesce": True}, "2.30", "quiesce is only valid with promote=false"),
+        (
+            {"quiesce": False, "promote": True},
+            "2.30",
+            "quiesce is only valid with promote=false",
+        ),
+        (
+            {"abort_quiesce": True},
+            "2.30",
+            "abort_quiesce is only valid with promote=true",
+        ),
+        (
+            {"quiesce": True, "promote": False},
+            "2.27",
+            "Planned failover (quiesce, abort_quiesce) requires",
+        ),
+        (
+            {"abort_quiesce": True, "promote": True},
+            "2.27",
+            "Planned failover (quiesce, abort_quiesce) requires",
+        ),
+        (
+            {"worm_policy": "worm1"},
+            "2.14",
+            "worm_policy and eradication_mode require",
+        ),
+        (
+            {"eradication_mode": "retention-based"},
+            "2.14",
+            "worm_policy and eradication_mode require",
+        ),
+        (
+            {"smb_aclmode": "native"},
+            "2.30",
+            "Native SMB ACL mode is no longer supported",
+        ),
+    )
+
+    def test_main_absent_checks_no_option_that_a_removal_does_not_use(self):
+        """state=absent uses the name alone: a value that state=present
+        refuses for another option does not fail the removal. The
+        filesystem is destroyed, eradicated, or found to be absent."""
+        for options, api, refusal in self.NOT_USED_BY_ABSENT:
             for check_mode in (False, True):
-                params = self._fu_params(state="absent", name=name, realm="realm2")
-                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
-                    params, {name: self._existing_fs(name="fs1")}, check_mode=check_mode
+                params = self._fu_params(state="absent", name="fs1", **options)
+                mock_module, mock_blade = self._run_main_at(
+                    api, params, self._existing_fs(name="fs1"), check_mode
                 )
 
-                mock_module.fail_json.assert_called_once()
-                msg = mock_module.fail_json.call_args.kwargs["msg"]
-                assert "is in realm realm1, but realm is set to realm2" in msg
-                mock_module.exit_json.assert_not_called()
-                assert lookups == []
-                assert mock_blade.mock_calls == []
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                assert self._written_names(mock_blade) == (
+                    [] if check_mode else ["fs1"]
+                )
+                mock_blade.delete_file_systems.assert_not_called()
+
+                params = self._fu_params(
+                    state="absent", eradicate=True, name="fs1", **options
+                )
+                mock_module, mock_blade = self._run_main_at(
+                    api,
+                    params,
+                    self._existing_fs(name="fs1", destroyed=True),
+                    check_mode,
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                mock_blade.patch_file_systems.assert_not_called()
+                assert self._written_names(mock_blade) == (
+                    [] if check_mode else ["fs1"]
+                )
+
+                mock_module, mock_blade = self._run_main_at(
+                    api, params, None, check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=False)
+                assert self._written_names(mock_blade) == []
+
+    def test_main_present_keeps_the_checks_of_those_options(self):
+        """Unchanged: state=present refuses the same values before any
+        write, for a new filesystem and for an existing one."""
+        for options, api, refusal in self.NOT_USED_BY_ABSENT:
+            for fs in (None, self._existing_fs(name="fs1")):
+                for check_mode in (False, True):
+                    params = self._fu_params(name="fs1", size="1G", **options)
+                    mock_module, mock_blade = self._run_main_at(
+                        api, params, fs, check_mode
+                    )
+
+                    mock_module.fail_json.assert_called_once()
+                    msg = mock_module.fail_json.call_args.kwargs["msg"]
+                    assert msg.startswith(refusal)
+                    mock_module.exit_json.assert_not_called()
+                    assert self._written_names(mock_blade) == []
+
+    def test_state_option_text_says_what_absent_uses(self):
+        start = DOCUMENTATION.index("\n  state:\n")
+        end = DOCUMENTATION.index("\n    required: false", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert (
+            "With C(absent) only I(name), I(realm), I(eradicate), I(delete_link) "
+            "and I(context) are used. No other option is read or checked."
+        ) in text
 
     @patch("plugins.modules.purefb_fs.get_system")
     @patch("plugins.modules.purefb_fs.AnsibleModule")

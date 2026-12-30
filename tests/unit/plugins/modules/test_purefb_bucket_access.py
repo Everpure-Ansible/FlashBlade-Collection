@@ -80,6 +80,8 @@ from plugins.modules.purefb_bucket_access import (
     _check_actions,
     _temp_rule_name,
     _valid_actions,
+    delete_access_policy,
+    delete_cors_policy,
     main,
 )
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
@@ -1937,6 +1939,61 @@ class TestEmptyRule:
         assert _write_sequence(blade, _ACCESS_RULES) == []
         assert sorted(blade.rule_store) == [RULE]
         module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "delete, kind",
+        [
+            (delete_access_policy, _ACCESS_RULES),
+            (delete_cors_policy, _CORS_RULES),
+        ],
+        ids=["access", "cors"],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_delete_takes_an_empty_rule_for_a_rule(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        check_mode,
+        delete,
+        kind,
+    ):
+        """The delete itself deletes the whole policy only without a rule."""
+        module = _module(state="absent", rule="")
+        module.check_mode = check_mode
+        blade = _blade(rule_exists=True)
+        _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
+
+        with pytest.raises(SystemExit, match="exit_json"):
+            delete(module, blade)
+
+        getattr(blade, kind["delete_policies"]).assert_not_called()
+        assert _write_sequence(blade, kind) == []
+        assert sorted(blade.rule_store) == [RULE]
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_blank_rule_is_sent_to_the_array_with_state_present(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        """The array answers for a rule name of blanks as for any other name."""
+        module = _module(rule=" ")
+        blade = _blade(post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Missing or invalid parameter.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        kwargs = module.fail_json.call_args[1]
+        assert kwargs["msg"] == (
+            "Failed to create access policy rule   in policy bkt. "
+            "Error: Missing or invalid parameter."
+        )
+        assert "changed" not in kwargs
+        assert _write_sequence(blade, _ACCESS_RULES) == [("post", " ")]
+        assert blade.rule_store == {}
 
     def test_unsupported_effect_is_still_reported_first(
         self, mock_ansible_module, mock_get_system, mock_spec, mock_version

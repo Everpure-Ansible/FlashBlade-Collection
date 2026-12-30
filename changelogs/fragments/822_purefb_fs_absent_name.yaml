@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_fs - ``state=absent`` with a ``name`` that holds a comma or ``*`` reports no change, with a warning,
+    and removes no filesystem.

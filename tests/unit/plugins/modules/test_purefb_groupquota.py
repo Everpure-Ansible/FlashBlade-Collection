@@ -108,6 +108,7 @@ NO_NAME_SERVICE = (
     "service enabled or an Active Directory configuration created with "
     "service principal names for the NFS service."
 )
+ZERO_QUOTA = "Quota must be greater than zero."
 
 
 def _base_params(**overrides):
@@ -179,7 +180,8 @@ def _blade(quotas=None, file_systems=FILE_SYSTEMS, fleet=False):
     included. quotas maps (file system, gid or group name) to the quota in
     bytes. POST, PATCH and DELETE change that state so that a later GET reads
     it back. blade.fail maps get, post, patch or delete to the message the
-    array refuses that request with (get is the quota read).
+    array refuses that request with (get is the quota read). A quota of 0 is
+    refused.
 
     A name is read the way the array reads it. In the file system read a
     comma separates names and * makes a pattern. The quota read takes one
@@ -256,6 +258,8 @@ def _blade(quotas=None, file_systems=FILE_SYSTEMS, fleet=False):
     def _post(**kwargs):
         if "post" in blade.fail:
             return _error(blade.fail["post"])
+        if kwargs["quota"]["quota"] == 0:
+            return _error(ZERO_QUOTA)
         fsys = kwargs["file_system_names"][0]
         state[(fsys, _group(kwargs))] = kwargs["quota"]["quota"]
         return _response()
@@ -263,6 +267,8 @@ def _blade(quotas=None, file_systems=FILE_SYSTEMS, fleet=False):
     def _patch(**kwargs):
         if "patch" in blade.fail:
             return _error(blade.fail["patch"])
+        if kwargs["quota"]["quota"] == 0:
+            return _error(ZERO_QUOTA)
         fsys = kwargs["file_system_names"][0]
         state[(fsys, _group(kwargs))] = kwargs["quota"]["quota"]
         return _response()
@@ -653,6 +659,98 @@ class TestDelete:
         assert GROUP in msg
         assert REFUSED in msg
         assert blade.quotas == {(REALM_FS, GROUP): GIB}
+
+
+class TestRefusedWrite:
+    """A refused write names what was asked, the group and the array's reason"""
+
+    # request, group of the task, the word for the request, the group as reported
+    CASES = [
+        ("post", {"gid": GID}, "create", "GID 1234"),
+        ("post", {"gid": 0}, "create", "GID 0"),
+        ("post", {"gname": GROUP}, "create", "groupname staff"),
+        ("patch", {"gid": GID}, "update", "GID 1234"),
+        ("patch", {"gid": 0}, "update", "GID 0"),
+        ("patch", {"gname": GROUP}, "update", "groupname staff"),
+        ("delete", {"gid": GID}, "delete", "GID 1234"),
+        ("delete", {"gid": 0}, "delete", "GID 0"),
+        ("delete", {"gname": GROUP}, "delete", "groupname staff"),
+    ]
+
+    @staticmethod
+    def _refused(verb, group, name=REALM_FS, context="", message=REFUSED):
+        """Run the task whose only write is verb, refused with message."""
+        key = list(group.values())[0]
+        quotas = {} if verb == "post" else {(name, key): GIB}
+        blade = _blade(quotas=quotas)
+        blade.fail[verb] = message
+        module = _module(
+            name=name,
+            state="absent" if verb == "delete" else "present",
+            quota=None if verb == "delete" else "2G",
+            context=context,
+            **group
+        )
+        _run(module, blade)
+        getattr(blade, verb + "_quotas_groups").assert_called_once()
+        assert blade.quotas == quotas
+        return _failure(module)
+
+    @pytest.mark.parametrize("verb, group, action, reported", CASES)
+    @pytest.mark.parametrize("name", SCOPES)
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_whole_message(self, verb, group, action, reported, name, context):
+        msg = self._refused(verb, group, name=name, context=context)
+        assert (
+            msg
+            == "Failed to {0} quota for {1} on filesystem {2}. Error: {3}".format(
+                action, reported, name, REFUSED
+            )
+        )
+
+    @pytest.mark.parametrize("verb", ["post", "patch", "delete"])
+    def test_group_id_is_not_called_a_uid(self, verb):
+        msg = self._refused(verb, {"gid": GID})
+        assert "GID 1234" in msg
+        assert "UID" not in msg
+        assert "groupname" not in msg
+
+    @pytest.mark.parametrize("verb", ["post", "patch", "delete"])
+    def test_group_name_is_not_called_a_uid(self, verb):
+        msg = self._refused(verb, {"gname": GROUP})
+        assert "groupname staff" in msg
+        assert "UID" not in msg
+        assert "GID" not in msg
+
+    @pytest.mark.parametrize("group", [{"gid": GID}, {"gname": GROUP}])
+    @pytest.mark.parametrize("message", [REFUSED, NO_FILE_SYSTEM])
+    def test_refused_delete_has_the_array_message(self, group, message):
+        msg = self._refused("delete", group, message=message)
+        assert msg.endswith(". Error: " + message)
+
+    @pytest.mark.parametrize("group", [{"gid": GID}, {"gname": GROUP}])
+    def test_zero_quota_refused_on_create(self, group):
+        """The array takes no quota of 0; its message is passed on."""
+        blade = _blade()
+        module = _module(quota="0M", **group)
+        _run(module, blade)
+        msg = _failure(module)
+        assert msg.startswith("Failed to create quota for ")
+        assert msg.endswith(" on filesystem tenant1::projects. Error: " + ZERO_QUOTA)
+        assert blade.post_quotas_groups.call_args[1]["quota"] == {"quota": 0}
+        assert not blade.quotas
+
+    @pytest.mark.parametrize("group", [{"gid": GID}, {"gname": GROUP}])
+    def test_zero_quota_refused_on_update(self, group):
+        key = list(group.values())[0]
+        blade = _blade(quotas={(REALM_FS, key): GIB})
+        module = _module(quota="0M", **group)
+        _run(module, blade)
+        msg = _failure(module)
+        assert msg.startswith("Failed to update quota for ")
+        assert msg.endswith(" on filesystem tenant1::projects. Error: " + ZERO_QUOTA)
+        assert blade.patch_quotas_groups.call_args[1]["quota"] == {"quota": 0}
+        assert blade.quotas == {(REALM_FS, key): GIB}
 
 
 class TestFileSystem:

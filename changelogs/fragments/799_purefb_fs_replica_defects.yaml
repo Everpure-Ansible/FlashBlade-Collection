@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_fs_replica - a replica link named by the management address of its array is found
+    whatever the status of the array connection.
+  - purefb_fs_replica - ``state=present`` is refused for a destroyed file system, whose replica
+    links the array does not show, instead of predicting a new link.

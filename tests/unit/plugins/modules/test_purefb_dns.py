@@ -1526,12 +1526,15 @@ def _names_read(objects, kind, patterns=True):
     not hold is a 400 "<kind> does not exist.". For network interfaces,
     certificates and certificate groups a * is a pattern, and a pattern
     without a match is a 400 "<kind> was not found."; a DNS read takes the
-    * literally.
+    * literally. A query of white space only is a 400 "Missing or invalid
+    parameter.".
     """
 
     def get(names=None, **_kwargs):
         if names is None:
             return _response(items=list(objects))
+        if not "".join(names).strip():
+            return _refused("Missing or invalid parameter.")
         found = []
         for entry in names:
             for wanted in entry.split(","):
@@ -1842,3 +1845,893 @@ class TestPurefbDnsOneName:
         assert "comma" in text
         assert "is refused" in text
         assert ("C(*)" in text) is (option != "name")
+
+
+# ---------------- white space around a source ----------------
+
+SOURCE_BLANKS = [
+    " vip1",
+    "vip1 ",
+    "  vip1  ",
+    "\tvip1",
+    "vip1\n",
+    "vip1\r\n",
+    " VIP1 ",
+]
+ONLY_BLANKS = [" ", "   ", "\t", "\n", " \t\r\n"]
+BLANK_REFUSAL = (
+    "Invalid source '{0}': it holds only white space and is not the name of "
+    "a network interface."
+)
+
+
+def _source_text():
+    start = DOCUMENTATION.index("\n  source:\n")
+    end = DOCUMENTATION.index("\n    type: str", start)
+    return " ".join(DOCUMENTATION[start:end].split())
+
+
+class TestPurefbDnsSourceWhiteSpace:
+    """White space around a source is no part of the name of the interface"""
+
+    def _array(self, *configs):
+        return _lists_array(
+            [_dns(name="management")] + list(configs),
+            interfaces=["vip1", "vip2", "realm1::vip1", "realm1::vip2"],
+        )
+
+    def test_the_mocked_read_ignores_white_space_as_the_array_does(self):
+        read = self._array().get_network_interfaces
+        for source in SOURCE_BLANKS:
+            assert [i.name for i in read(names=[source]).items] == ["vip1"]
+        for source in ONLY_BLANKS:
+            assert _error_message(read(names=[source])) == (
+                "Missing or invalid parameter."
+            )
+        assert _error_message(read(names=["vip 1"])) == "Network does not exist."
+
+    # ---------------- an existing configuration ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", SOURCE_BLANKS)
+    def test_the_stored_source_with_blanks_is_not_a_change(self, source, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=source)
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=[source.strip()])
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", [" vip2", "vip2 ", "\tvip2\n"])
+    def test_another_source_is_sent_without_its_blanks(self, source, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=source)
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=["vip2"])
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_dns.assert_called_once_with(
+                names=["dns1"],
+                dns={
+                    "domain": "example.com",
+                    "nameservers": [IP],
+                    "sources": [{"name": "vip2"}],
+                },
+            )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_a_first_source_is_sent_without_its_blanks(self, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=" vip1 ")
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=["vip1"])
+        if check_mode:
+            _no_write(blade)
+        else:
+            assert blade.patch_dns.call_args[1]["dns"]["sources"] == [{"name": "vip1"}]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_another_change_carries_the_source_without_its_blanks(self):
+        module = _module(name="dns1", domain="example.net", source=" vip1 ")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        blade.patch_dns.assert_called_once_with(
+            names=["dns1"],
+            dns={
+                "domain": "example.net",
+                "nameservers": [IP],
+                "sources": [{"name": "vip1"}],
+            },
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "source", [" realm1::vip1", "realm1::vip1 ", "\tREALM1::VIP1\n"]
+    )
+    def test_the_stored_realm_source_with_blanks_is_not_a_change(
+        self, source, check_mode
+    ):
+        module = _module(check_mode=check_mode, name="realm1::dns1", source=source)
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=[source.strip()])
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_blanks_do_not_hide_a_source_of_another_realm(self, check_mode):
+        module = _module(check_mode=check_mode, name="realm1::dns1", source=" vip1 ")
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        _main(module, blade)
+
+        _no_write(blade)
+        blade.get_network_interfaces.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Source vip1 is not in realm realm1."
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_reads_the_source_without_its_blanks(self, check_mode):
+        module = _module(
+            check_mode=check_mode, state="absent", name="dns1", source=" vip1 "
+        )
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=["vip1"])
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_dns.assert_called_once_with(names=["dns1"])
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    # ---------------- create ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, source, sent",
+        [
+            ("dns1", " vip1", "vip1"),
+            ("dns1", "vip1\n", "vip1"),
+            ("dns1", " VIP1 ", "vip1"),
+            ("realm1::dns1", " realm1::vip1 ", "realm1::vip1"),
+        ],
+    )
+    def test_create_sends_the_source_without_its_blanks(
+        self, name, source, sent, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode, name=name, nameservers=[IP], source=source
+        )
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_called_once_with(names=[source.strip()])
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.post_dns.assert_called_once_with(
+                names=[name],
+                dns={
+                    "services": ["data"],
+                    "domain": "example.com",
+                    "nameservers": [IP],
+                    "sources": [{"name": sent}],
+                },
+            )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_with_a_context_sends_the_source_without_its_blanks(self):
+        """The source is not read with a context, and is still one name."""
+        module = _module(
+            name="dns1", nameservers=[IP], source=" vip9 ", context="member-2"
+        )
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_not_called()
+        assert blade.post_dns.call_args[1]["dns"]["sources"] == [{"name": "vip9"}]
+        assert blade.post_dns.call_args[1]["context_names"] == ["member-2"]
+
+    # ---------------- white space only ----------------
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", ONLY_BLANKS)
+    def test_white_space_only_on_an_existing_configuration(
+        self, source, check_mode, state
+    ):
+        module = _module(check_mode=check_mode, state=state, name="dns1", source=source)
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        assert _refusal(module, blade) == BLANK_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("source", ONLY_BLANKS)
+    def test_white_space_only_on_create(self, source, check_mode):
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[IP], source=source
+        )
+
+        assert _refusal(module, self._array()) == BLANK_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_white_space_only_in_a_realm_is_not_an_empty_source(self, check_mode):
+        module = _module(check_mode=check_mode, name="realm1::dns1", source="  ")
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        assert _refusal(module, blade) == BLANK_REFUSAL.format("  ")
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_white_space_only_with_a_context(self, check_mode):
+        module = _module(
+            check_mode=check_mode,
+            name="dns1",
+            nameservers=[IP],
+            source=" ",
+            context="member-2",
+        )
+
+        assert _refusal(module, self._array()) == BLANK_REFUSAL.format(" ")
+
+    def test_white_space_only_is_refused_whatever_the_rest_version(self):
+        """Decided from the value alone, before the version is known."""
+        module = _module(name="management", nameservers=[IP], source=" ")
+
+        assert _refusal(module, Mock(), api_version="2.14") == BLANK_REFUSAL.format(" ")
+
+    def test_a_list_as_name_is_refused_first(self):
+        module = _module(name="dns1,dns2", nameservers=[IP], source=" ")
+
+        assert _refusal(module, self._array()) == NAME_REFUSAL.format("dns1,dns2")
+
+    # ---------------- what stays as it was ----------------
+
+    @pytest.mark.parametrize("source", [" vip1,vip2 ", " vip* ", "vip1 , "])
+    def test_a_list_or_pattern_with_blanks_is_still_refused(self, source):
+        module = _module(name="dns1", source=source)
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        assert _refusal(module, blade) == SOURCE_REFUSAL.format(source)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_a_blank_inside_the_name_is_left_to_the_array(self, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source="vip 1")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        blade.get_network_interfaces.assert_called_once_with(names=["vip 1"])
+        _no_write(blade)
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Specified VIP vip 1 does not exist"
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_an_unknown_source_with_blanks_is_reported_by_its_name(self, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source=" vip9 ")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        _no_write(blade)
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Specified VIP vip9 does not exist"
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_an_empty_source_still_clears_an_array_level_source(self, check_mode):
+        module = _module(check_mode=check_mode, name="dns1", source="")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            assert blade.patch_dns.call_args[1]["dns"]["sources"] == [{"name": ""}]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_an_empty_source_in_a_realm_keeps_its_own_refusal(self):
+        module = _module(name="realm1::dns1", source="")
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        _main(module, blade)
+
+        _no_write(blade)
+        assert "cannot be left without a source" in module.fail_json.call_args[1]["msg"]
+
+    def test_no_source_sends_none(self):
+        module = _module(name="dns1", domain="example.net")
+        blade = self._array(_dns(name="dns1", source="vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.get_network_interfaces.assert_not_called()
+        assert blade.patch_dns.call_args[1]["dns"] == {
+            "domain": "example.net",
+            "nameservers": [IP],
+        }
+
+    # ---------------- the option text ----------------
+
+    def test_the_option_text_states_the_white_space_rule(self):
+        text = _source_text()
+        assert "White space around the name is ignored" in text
+        assert "A value of white space only is refused" in text
+
+    def test_the_option_text_names_both_services_of_an_array_level_source(self):
+        text = _source_text()
+        assert (
+            "The network interface of an array-level configuration has the "
+            "C(data) or the C(egress-only) service."
+        ) in text
+        assert "must have" not in text
+        assert "I(data)" not in text
+
+
+# ---------------- white space around the name of a configuration ----------------
+
+NAME_BLANKS = [" dns1", "dns1 ", "  dns1  ", "\tdns1", "dns1\n", "dns1\r\n", " DNS1 "]
+NAME_BLANK_REFUSAL = (
+    "Invalid name '{0}': it holds only white space and is not the name of a "
+    "DNS configuration."
+)
+
+
+def _option_text(option):
+    start = DOCUMENTATION.index("\n  {0}:\n".format(option))
+    end = DOCUMENTATION.index("\n    type: str", start)
+    return " ".join(DOCUMENTATION[start:end].split())
+
+
+class TestPurefbDnsNameWhiteSpace:
+    """White space around the name is no part of the name of a configuration"""
+
+    def _array(self, *configs):
+        return _lists_array(
+            [_dns(name="management")] + list(configs),
+            interfaces=["vip1", "realm1::vip1"],
+        )
+
+    def test_the_mocked_read_ignores_white_space_as_the_array_does(self):
+        read = self._array(_dns(name="dns1")).get_dns
+        for name in NAME_BLANKS:
+            assert [i.name for i in read(names=[name]).items] == ["dns1"]
+        for name in ONLY_BLANKS:
+            assert _error_message(read(names=[name])) == (
+                "Missing or invalid parameter."
+            )
+        assert _error_message(read(names=["dns 1"])) == "DNS does not exist."
+
+    # ---------------- an existing configuration ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NAME_BLANKS)
+    def test_the_stored_name_with_blanks_is_the_same_configuration(
+        self, name, check_mode
+    ):
+        module = _module(check_mode=check_mode, name=name)
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [" dns1", "dns1\n", "\tDNS1 "])
+    def test_a_change_goes_to_the_configuration_under_its_name(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, domain="example.net")
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.post_dns.assert_not_called()
+        assert blade.get_dns.call_args_list == [call(), call(names=["dns1"])]
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_dns.assert_called_once_with(
+                names=["dns1"], dns={"domain": "example.net", "nameservers": [IP]}
+            )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name", [" realm1::dns1", "realm1::dns1 ", "\tREALM1::DNS1\n"]
+    )
+    def test_the_realm_is_read_from_the_name_without_its_blanks(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, source="realm1::vip1")
+        blade = self._array(_dns(name="realm1::dns1", source="realm1::vip1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [" dns1 ", "dns1\n"])
+    def test_absent_deletes_the_configuration_under_its_name(self, name, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_dns.assert_called_once_with(names=["dns1"])
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_the_management_configuration_with_blanks_is_not_deleted(self, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=" management ")
+        blade = self._array()
+
+        _main(module, blade)
+
+        _no_write(blade)
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Management DNS configuration cannot be deleted"
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_the_management_configuration_with_blanks_is_not_created(self, check_mode):
+        module = _module(check_mode=check_mode, name=" MANAGEMENT\n", nameservers=[IP])
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    # ---------------- create ----------------
+
+    @pytest.mark.parametrize(
+        "name, sent",
+        [
+            (" dns1", "dns1"),
+            ("dns1\n", "dns1"),
+            (" Dns1 ", "Dns1"),
+            (" realm1::dns1 ", "realm1::dns1"),
+        ],
+    )
+    def test_create_sends_the_name_without_its_blanks(self, name, sent):
+        source = "realm1::vip1" if "::" in name else None
+        module = _module(name=name, nameservers=[IP], source=source)
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["names"] == [sent]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_with_a_context_sends_the_name_without_its_blanks(self):
+        module = _module(name=" dns1 ", nameservers=[IP], context="member-2")
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["names"] == ["dns1"]
+        assert blade.post_dns.call_args[1]["context_names"] == ["member-2"]
+
+    # ---------------- white space only ----------------
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ONLY_BLANKS)
+    def test_white_space_only_is_refused(self, name, check_mode, state):
+        module = _module(
+            check_mode=check_mode, state=state, name=name, nameservers=[IP]
+        )
+        blade = self._array(_dns(name="dns1"))
+
+        assert _refusal(module, blade) == NAME_BLANK_REFUSAL.format(name)
+
+    def test_white_space_only_with_a_context(self):
+        module = _module(name=" ", nameservers=[IP], context="member-2")
+
+        assert _refusal(module, self._array()) == NAME_BLANK_REFUSAL.format(" ")
+
+    def test_white_space_only_is_refused_whatever_the_rest_version(self):
+        """Decided from the value alone, before the version is known."""
+        module = _module(name=" ", domain="example.com", nameservers=[IP])
+
+        assert _refusal(module, Mock(), api_version="2.14") == (
+            NAME_BLANK_REFUSAL.format(" ")
+        )
+
+    def test_the_name_is_judged_before_the_source(self):
+        module = _module(name=" ", nameservers=[IP], source=" ")
+
+        assert _refusal(module, self._array()) == NAME_BLANK_REFUSAL.format(" ")
+
+    # ---------------- what stays as it was ----------------
+
+    @pytest.mark.parametrize("name", [" dns1,dns2 ", "dns1 , "])
+    def test_a_list_with_blanks_is_still_refused(self, name):
+        module = _module(name=name, nameservers=[IP])
+        blade = self._array(_dns(name="dns1"), _dns(name="dns2"))
+
+        assert _refusal(module, blade) == NAME_REFUSAL.format(name)
+
+    @pytest.mark.parametrize("name", ["dns 1", ""])
+    def test_a_blank_inside_the_name_and_an_empty_name_are_left_to_the_array(
+        self, name
+    ):
+        module = _module(name=name, nameservers=[IP])
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["names"] == [name]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_of_a_name_the_array_does_not_hold_is_no_change(self, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=" dns9 ")
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_the_option_text_states_the_white_space_rule(self):
+        text = _option_text("name")
+        assert "White space around the name is ignored" in text
+        assert "A value of white space only is refused" in text
+
+
+# ---------------- white space around a certificate or certificate group ----------------
+
+CA_OPTIONS = [
+    ("ca_certificate", "cert", "certificate", "Certificate"),
+    ("ca_certificate_group", "group", "certificate group", "Certificate group"),
+]
+CA_BLANKS = [" {0}1", "{0}1 ", "  {0}1  ", "\t{0}1", "{0}1\n", "{0}1\r\n"]
+CA_BLANK_REFUSAL = (
+    "Invalid {0} '{1}': it holds only white space and is not the name of a {2}."
+)
+
+
+class TestPurefbDnsCaWhiteSpace:
+    """White space around a CA reference is no part of the name it holds"""
+
+    def _array(self, *configs):
+        return _lists_array(
+            [_dns(name="management")] + list(configs),
+            interfaces=["realm1::vip1"],
+            certificates=["cert1", "cert2", "realm1::cert1"],
+            groups=["group1", "group2", "realm1::group1"],
+        )
+
+    def _read(self, blade, param):
+        if param == "ca_certificate":
+            return blade.get_certificates
+        return blade.get_certificate_groups
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_the_mocked_reads_ignore_white_space_as_the_array_does(
+        self, param, stem, kind, label
+    ):
+        read = self._read(self._array(), param)
+        for value in CA_BLANKS:
+            assert [i.name for i in read(names=[value.format(stem)]).items] == [
+                stem + "1"
+            ]
+        for value in ONLY_BLANKS:
+            assert _error_message(read(names=[value])) == (
+                "Missing or invalid parameter."
+            )
+        assert _error_message(read(names=[stem + " 1"])) == (
+            "{0} does not exist.".format(label)
+        )
+
+    # ---------------- an existing configuration ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("value", CA_BLANKS + [" {0}1 ".upper()])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_the_stored_reference_with_blanks_is_not_a_change(
+        self, param, stem, kind, label, value, check_mode
+    ):
+        wanted = value.replace("{0}", stem).replace("{0}".upper(), stem.upper())
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: wanted}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH], **{param: stem + "1"}))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        self._read(blade, param).assert_called_once_with(names=[wanted.strip()])
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("value", [" {0}2", "{0}2\n", "\t{1}2 "])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_another_reference_is_sent_under_the_stored_name(
+        self, param, stem, kind, label, value, check_mode
+    ):
+        wanted = value.format(stem, stem.upper())
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: wanted}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH], **{param: stem + "1"}))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        self._read(blade, param).assert_called_once_with(names=[wanted.strip()])
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_dns.assert_called_once_with(
+                names=["dns1"],
+                dns={
+                    "domain": "example.com",
+                    "nameservers": [DOH],
+                    param: {"name": stem + "2"},
+                },
+            )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_another_change_carries_the_reference_without_its_blanks(
+        self, param, stem, kind, label
+    ):
+        module = _module(
+            name="dns1",
+            domain="example.net",
+            nameservers=[DOH],
+            **{param: " {0}1 ".format(stem)}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH], **{param: stem + "1"}))
+
+        _main(module, blade)
+
+        blade.patch_dns.assert_called_once_with(
+            names=["dns1"],
+            dns={
+                "domain": "example.net",
+                "nameservers": [DOH],
+                param: {"name": stem + "1"},
+            },
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "value", [" realm1::{0}1", "realm1::{0}1 ", "\tREALM1::{0}1\n"]
+    )
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_the_stored_realm_reference_with_blanks_is_not_a_change(
+        self, param, stem, kind, label, value, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            name="realm1::dns1",
+            nameservers=[DOH],
+            **{param: value.format(stem)}
+        )
+        blade = self._array(
+            _dns(
+                name="realm1::dns1",
+                source="realm1::vip1",
+                nameservers=[DOH],
+                **{param: "realm1::{0}1".format(stem)}
+            )
+        )
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        _no_write(blade)
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_blanks_do_not_hide_a_reference_of_another_realm(
+        self, param, stem, kind, label, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            name="realm1::dns1",
+            nameservers=[DOH],
+            **{param: " {0}1 ".format(stem)}
+        )
+        blade = self._array(
+            _dns(name="realm1::dns1", source="realm1::vip1", nameservers=[DOH])
+        )
+
+        _main(module, blade)
+
+        _no_write(blade)
+        self._read(blade, param).assert_not_called()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "{0} {1}1 is not in realm realm1.".format(param, stem)
+        )
+
+    # ---------------- create ----------------
+
+    @pytest.mark.parametrize("value", [" {0}1", "{0}1\n", " {1}1 "])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_create_sends_the_stored_name(self, param, stem, kind, label, value):
+        module = _module(
+            name="dns1", nameservers=[DOH], **{param: value.format(stem, stem.upper())}
+        )
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.post_dns.assert_called_once_with(
+            names=["dns1"],
+            dns={
+                "services": ["data"],
+                "domain": "example.com",
+                "nameservers": [DOH],
+                param: {"name": stem + "1"},
+            },
+        )
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_create_with_a_context_sends_the_reference_without_its_blanks(
+        self, param, stem, kind, label
+    ):
+        """With a context the name is the fleet member's, and is still one name."""
+        module = _module(
+            name="dns1",
+            nameservers=[DOH],
+            context="member-2",
+            **{param: " {0}1 ".format(stem.upper())}
+        )
+        blade = self._array()
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_dns.call_args[1]["dns"][param] == {"name": stem.upper() + "1"}
+        assert blade.post_dns.call_args[1]["context_names"] == ["member-2"]
+
+    # ---------------- white space only ----------------
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("value", ONLY_BLANKS)
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_white_space_only_is_refused(
+        self, param, stem, kind, label, value, check_mode, state
+    ):
+        module = _module(
+            check_mode=check_mode,
+            state=state,
+            name="dns1",
+            nameservers=[DOH],
+            **{param: value}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH]))
+
+        assert _refusal(module, blade) == CA_BLANK_REFUSAL.format(param, value, kind)
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_white_space_only_is_refused_whatever_the_rest_version(
+        self, param, stem, kind, label
+    ):
+        """Decided from the value alone, before the version is known."""
+        module = _module(name="management", nameservers=[IP], **{param: " "})
+
+        assert _refusal(module, Mock(), api_version="2.14") == (
+            CA_BLANK_REFUSAL.format(param, " ", kind)
+        )
+
+    # ---------------- what stays as it was ----------------
+
+    @pytest.mark.parametrize("value", [" {0}1,{0}2 ", " {0}* "])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_a_list_or_pattern_with_blanks_is_still_refused(
+        self, param, stem, kind, label, value
+    ):
+        wanted = value.format(stem)
+        module = _module(name="dns1", nameservers=[DOH], **{param: wanted})
+
+        assert _refusal(module, self._array()) == CA_REFUSAL.format(param, wanted, kind)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_a_blank_inside_the_name_is_left_to_the_array(
+        self, param, stem, kind, label, check_mode
+    ):
+        wanted = stem + " 1"
+        module = _module(
+            check_mode=check_mode, name="dns1", nameservers=[DOH], **{param: wanted}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH]))
+
+        _main(module, blade)
+
+        self._read(blade, param).assert_called_once_with(names=[wanted])
+        _no_write(blade)
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "{0} {1} does not exist".format(label, wanted)
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_an_unknown_reference_with_blanks_is_reported_by_its_name(
+        self, param, stem, kind, label, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            name="dns1",
+            nameservers=[DOH],
+            **{param: " {0}9 ".format(stem)}
+        )
+        blade = self._array(_dns(name="dns1", nameservers=[DOH]))
+
+        _main(module, blade)
+
+        _no_write(blade)
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "{0} {1}9 does not exist".format(label, stem)
+        )
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_an_empty_reference_is_no_reference(self, param, stem, kind, label):
+        module = _module(name="dns1", domain="example.net", **{param: ""})
+        blade = self._array(_dns(name="dns1"))
+
+        _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        self._read(blade, param).assert_not_called()
+        blade.patch_dns.assert_called_once_with(
+            names=["dns1"], dns={"domain": "example.net", "nameservers": [IP]}
+        )
+
+    @pytest.mark.parametrize("param, stem, kind, label", CA_OPTIONS)
+    def test_the_option_text_states_the_white_space_rule(
+        self, param, stem, kind, label
+    ):
+        text = _option_text(param)
+        assert "White space around the name is ignored" in text
+        assert "A value of white space only is refused" in text

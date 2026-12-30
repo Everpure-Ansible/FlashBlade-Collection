@@ -76,6 +76,7 @@ from plugins.modules.purefb_proxy import main
 MOD = "plugins.modules.purefb_proxy"
 REFUSED = "Operation not permitted."
 READ_FAILED = "Failed to read the support settings. Error: {0}"
+EMPTY_HOST = "host must not be empty when state is present"
 HOST = "proxy.example.com"
 HTTPS_PROXY = "https://proxy.example.com:8080"
 HTTP_PROXY = "http://proxy.example.com:8080"
@@ -479,3 +480,70 @@ class TestPurefbProxyMain:
         assert _run(module, blade).outcome == "exit"
         assert _result(module) == {"changed": True}
         assert _sent(blade) == ""
+
+
+class TestPurefbProxyEmptyHost:
+    """A host with no name in it makes no proxy address."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("proxy", [None, HTTPS_PROXY])
+    @pytest.mark.parametrize("secure", [True, False])
+    @pytest.mark.parametrize("host", ["", " ", "\t", "   "])
+    def test_present_with_an_empty_host_is_refused(
+        self, host, secure, proxy, check_mode
+    ):
+        """The task alone decides it: the array is not contacted."""
+        module = _module(check_mode=check_mode, host=host, port=8080, secure=secure)
+        blade = _blade(proxy=proxy)
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == EMPTY_HOST
+        run.get_system.assert_not_called()
+        blade.get_support.assert_not_called()
+        blade.patch_support.assert_not_called()
+
+    def test_a_missing_port_is_named_before_an_empty_host(self):
+        module = _module(host="", port=None)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == (
+            "state is present but all of the following are missing: port"
+        )
+        run.get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("host", ["", " "])
+    def test_absent_takes_an_empty_host(self, host, check_mode):
+        """state=absent does not use the host, so an empty one is no reason to refuse."""
+        module = _module(check_mode=check_mode, state="absent", host=host, port=8080)
+        blade = _blade(proxy=HTTPS_PROXY)
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        if check_mode:
+            blade.patch_support.assert_not_called()
+        else:
+            assert _sent(blade) == ""
+
+    @pytest.mark.parametrize("host", ["", " "])
+    def test_absent_with_an_empty_host_and_no_proxy_is_unchanged(self, host):
+        module = _module(state="absent", host=host, port=8080)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        blade.patch_support.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "host, expected",
+        [
+            ("p", "https://p:8080"),
+            ("192.0.2.10", "https://192.0.2.10:8080"),
+            (" proxy.example.com", "https:// proxy.example.com:8080"),
+        ],
+    )
+    def test_a_host_with_a_name_in_it_is_sent_as_given(self, host, expected):
+        module = _module(host=host, port=8080)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        assert _sent(blade) == expected

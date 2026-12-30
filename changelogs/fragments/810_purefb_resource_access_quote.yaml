@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_resource_access - a name or type with a single quote no longer breaks the lookup of an
+    existing resource access or selects the resource access of another realm.

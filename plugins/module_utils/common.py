@@ -186,6 +186,14 @@ def get_filesystem(module, blade):
             reason. Such an answer is no proof that the filesystem is
             absent, so it is reported with the message of the array.
 
+    Note:
+        The array answers the read of a missing name with "File system does
+        not exist.". A refusal worded in any other way is no proof of
+        absence, so the array is asked for a listing filtered by the name:
+        the filesystem is absent only when the array answers that listing
+        and it holds nothing. This is how a name that the array reads as a
+        pattern, and that matches nothing, is found to be absent.
+
     Example:
         >>> fs = get_filesystem(module, blade)
         >>> if fs:
@@ -194,12 +202,11 @@ def get_filesystem(module, blade):
     CONTEXT_API_VERSION = "2.17"
 
     api_version = _get_api_versions(blade, module)
+    name = module.params["name"]
+    context = {}
     if CONTEXT_API_VERSION in api_version and module.params.get("context"):
-        res = blade.get_file_systems(
-            names=[module.params["name"]], context_names=[module.params["context"]]
-        )
-    else:
-        res = blade.get_file_systems(names=[module.params["name"]])
+        context = {"context_names": [module.params["context"]]}
+    res = blade.get_file_systems(names=[name], **context)
 
     if res.status_code == 200:
         items = list(res.items)
@@ -207,12 +214,16 @@ def get_filesystem(module, blade):
             return items[0]
         return None
     error = get_error_message(res)
-    if "does not exist" not in str(error).lower():
-        module.fail_json(
-            msg="Failed to read filesystem {0}. Error: {1}".format(
-                module.params["name"], error
-            )
-        )
+    if "does not exist" in str(error).lower():
+        return None
+    # A quote cannot be written inside the quoted value of a filter.
+    if "'" not in name and "\\" not in name:
+        listing = blade.get_file_systems(filter="name='{0}'".format(name), **context)
+        if listing.status_code == 200 and not list(listing.items):
+            return None
+    module.fail_json(
+        msg="Failed to read filesystem {0}. Error: {1}".format(name, error)
+    )
     return None
 
 

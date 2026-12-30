@@ -7,7 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -64,20 +64,30 @@ class PureError(Exception):
 
 
 class FakeClient:
-    """A client as the SDK returns it, with no module attached to it."""
+    """A client as the SDK returns it, with no module attached to it.
 
-    def __init__(self, versions=None, file_systems=None):
+    ``file_systems`` answers the read by name. ``listing`` answers the read
+    by filter; without it that read is answered like the read by name, as
+    for a refusal that does not depend on the name.
+    """
+
+    def __init__(self, versions=None, file_systems=None, listing=None):
         self.get_versions = Mock(side_effect=self._answer(versions))
-        self.get_file_systems = Mock(side_effect=self._answer(file_systems))
+        self.get_file_systems = Mock(
+            side_effect=self._answer(file_systems, filtered=listing)
+        )
 
     @staticmethod
-    def _answer(answer):
-        def call(**kwargs):
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
+    def _answer(answer, filtered=None):
+        def request(**kwargs):
+            reply = answer
+            if filtered is not None and "filter" in kwargs:
+                reply = filtered
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
 
-        return call
+        return request
 
 
 def refused(status_code, message, context=None):
@@ -98,9 +108,9 @@ def task_module(**params):
     return module
 
 
-def client_of(module, versions=None, file_systems=None):
+def client_of(module, versions=None, file_systems=None, listing=None):
     """A client as get_system() returns it: it carries the module of the task."""
-    client = FakeClient(versions=versions, file_systems=file_systems)
+    client = FakeClient(versions=versions, file_systems=file_systems, listing=listing)
     setattr(client, "_ansible_module", module)
     return client
 
@@ -381,11 +391,12 @@ class TestGetFilesystem:
 
     VERSIONS = ["2.0", "2.16", "2.17", "2.30"]
 
-    def client(self, module, file_systems, versions=None):
+    def client(self, module, file_systems, versions=None, listing=None):
         return client_of(
             module,
             versions=versions or ValidResponse(self.VERSIONS),
             file_systems=file_systems,
+            listing=listing,
         )
 
     def test_filesystem_is_returned(self):
@@ -444,16 +455,24 @@ class TestGetFilesystem:
         assert get_filesystem(module, client) is None
         module.fail_json.assert_not_called()
 
+    def test_missing_filesystem_is_read_once(self):
+        """The answer 'does not exist' is final: no second read follows it."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(
+            module, refused(400, "File system does not exist.", context="fs1")
+        )
+        assert get_filesystem(module, client) is None
+        client.get_file_systems.assert_called_once_with(names=["fs1"])
+
     @pytest.mark.parametrize(
         "status_code, message",
         [
             (400, "Cannot find array in fleet"),
-            (400, "Missing or invalid parameter."),
-            (400, "File system was not found."),
             (403, "Operation not permitted."),
             (500, "Internal server error."),
+            (503, "Services are restarting."),
         ],
-        ids=["context", "parameter", "pattern", "permission", "server"],
+        ids=["context", "permission", "server", "restarting"],
     )
     def test_refused_read_fails_the_task(self, status_code, message):
         """A refusal is no proof of absence: the array's message is reported."""
@@ -464,6 +483,11 @@ class TestGetFilesystem:
         assert failure(module) == (
             "Failed to read filesystem fs1. Error: {0}".format(message)
         )
+        # the listing by filter was refused as well, so nothing proves absence
+        assert client.get_file_systems.call_args_list == [
+            call(names=["fs1"]),
+            call(filter="name='fs1'"),
+        ]
 
     def test_refused_read_without_a_message_fails_the_task(self):
         """A refusal without a message is not taken for an absent filesystem."""
@@ -472,6 +496,100 @@ class TestGetFilesystem:
         with pytest.raises(SystemExit):
             get_filesystem(module, client)
         assert failure(module) == "Failed to read filesystem fs1. Error: Unknown error"
+
+    def test_refused_read_with_a_context_lists_in_that_context(self):
+        """The listing that could prove absence is read in the same context."""
+        module = task_module(name="fs1", context="array9")
+        client = self.client(
+            module, refused(400, "Cannot find array in fleet", context="array9")
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Error: Cannot find array in fleet"
+        )
+        assert client.get_file_systems.call_args_list == [
+            call(names=["fs1"], context_names=["array9"]),
+            call(filter="name='fs1'", context_names=["array9"]),
+        ]
+
+    @pytest.mark.parametrize(
+        "name, message",
+        [
+            ("fs*", "File system was not found."),
+            ("", "Missing or invalid parameter."),
+        ],
+        ids=["pattern_without_a_match", "empty_name"],
+    )
+    def test_refusal_with_an_empty_listing_is_none(self, name, message):
+        """A name the array does not read as one name: the listing decides."""
+        module = task_module(name=name, context=None)
+        client = self.client(
+            module, refused(400, message, context=name), listing=ValidResponse([])
+        )
+        assert get_filesystem(module, client) is None
+        module.fail_json.assert_not_called()
+        assert client.get_file_systems.call_args_list == [
+            call(names=[name]),
+            call(filter="name='{0}'".format(name)),
+        ]
+
+    def test_other_wording_for_a_missing_filesystem_is_none(self):
+        """Absence does not hang on the wording: an empty listing proves it.
+
+        The wording here is made up; it stands for a release that answers a
+        missing name in words of its own.
+        """
+        module = task_module(name="fs1", context=None)
+        client = self.client(
+            module,
+            refused(400, "No such file system.", context="fs1"),
+            listing=ValidResponse(iter([])),
+        )
+        assert get_filesystem(module, client) is None
+        module.fail_json.assert_not_called()
+
+    def test_refusal_is_reported_when_the_listing_holds_the_filesystem(self):
+        """A filesystem that is listed is not absent: the refusal is reported."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(
+            module,
+            refused(400, "Operation failed.", context="fs1"),
+            listing=ValidResponse([Mock()]),
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert (
+            failure(module) == "Failed to read filesystem fs1. Error: Operation failed."
+        )
+
+    def test_refusal_of_the_read_by_name_is_the_one_reported(self):
+        """The message of the task is that of the read by name."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(
+            module,
+            refused(400, "Operation failed.", context="fs1"),
+            listing=refused(500, "Internal server error."),
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert (
+            failure(module) == "Failed to read filesystem fs1. Error: Operation failed."
+        )
+
+    @pytest.mark.parametrize("name", ["fs'1", "fs\\1"], ids=["quote", "backslash"])
+    def test_name_that_no_filter_can_hold_is_not_listed(self, name):
+        """Such a name is read by name only and its refusal is reported."""
+        module = task_module(name=name, context=None)
+        client = self.client(
+            module, refused(400, "Operation failed."), listing=ValidResponse([])
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == (
+            "Failed to read filesystem {0}. Error: Operation failed.".format(name)
+        )
+        client.get_file_systems.assert_called_once_with(names=[name])
 
     def test_refused_versions_read_fails_the_task(self):
         """The versions read before the filesystem is checked too."""

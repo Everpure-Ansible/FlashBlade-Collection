@@ -1361,3 +1361,134 @@ class TestPurefbSamlNamePatterns:
 
         blade.get_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
         blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
+
+
+class TestPurefbSamlSharedProvider:
+    """The delete of a provider is left to the array, which removes the
+    shares of the provider with it: the resource accesses are not read"""
+
+    def test_delete_does_not_read_the_resource_accesses(self):
+        params = _base_params(state="absent")
+        for check_mode in (False, True):
+            module, blade, models = _run(
+                params, current=_current_idp(), check_mode=check_mode
+            )
+
+            blade.get_resource_accesses.assert_not_called()
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            if check_mode:
+                _no_writes(blade)
+            else:
+                blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
+
+
+class TestPurefbSamlEmptyCreate:
+    """A task that only names a provider does not create it"""
+
+    @staticmethod
+    def _assert_refused(module, blade):
+        _no_writes(blade)
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="SAML2 IdP myidp does not exist and the task gives none of the "
+            "options that configure an identity provider, so it is not "
+            "created. Check the name, which the array matches exactly, letter "
+            "case included, or give the settings of the new provider, such as "
+            "array_url and metadata_url."
+        )
+
+    def test_name_only_is_not_a_create(self):
+        params = _base_params()
+        for check_mode in (False, True):
+            module, blade, models = _run(params, check_mode=check_mode)
+
+            self._assert_refused(module, blade)
+
+    def test_enabled_only_is_not_a_create(self):
+        for enabled in (True, False):
+            for check_mode in (False, True):
+                params = _base_params(enabled=enabled)
+                module, blade, models = _run(params, check_mode=check_mode)
+
+                self._assert_refused(module, blade)
+
+    def test_empty_strings_are_not_options(self):
+        params = _base_params(array_url="", url="", metadata_url="", x509_cert="")
+        for check_mode in (False, True):
+            module, blade, models = _run(params, check_mode=check_mode)
+
+            self._assert_refused(module, blade)
+
+    def test_refused_when_the_read_returns_no_items(self):
+        params = _base_params()
+        module, blade, models = _run(params, get_side_effect=[_response(200, [])])
+
+        self._assert_refused(module, blade)
+
+    def test_each_configuring_option_still_creates(self):
+        for option, value in (
+            ("array_url", "https://fb.example.com"),
+            ("url", "https://idp.example.com/sso"),
+            ("entity_id", "https://idp.example.com/idp"),
+            ("metadata_url", "https://idp.example.com/metadata"),
+            ("x509_cert", "idp-cert"),
+            ("signing_credential", "sp-cert"),
+            ("decryption_credential", "sp-cert"),
+            ("encrypt_asserts", False),
+            ("sign_request", False),
+            ("services", ["object"]),
+            ("binding", "none"),
+            ("metadata_url_ca_certificate", "idp-ca"),
+            ("metadata_url_ca_certificate_group", "ca-group"),
+            ("sp_entity_id", "https://sp.example.com"),
+            ("trust_other_saml_sps_in_fleet", False),
+        ):
+            params = _base_params(**{option: value})
+            module, blade, models = _run(params)
+
+            blade.post_sso_saml2_idps.assert_called_once()
+            module.fail_json.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is True
+
+            module, blade, models = _run(params, check_mode=True)
+
+            _no_writes(blade)
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_every_configuring_option_is_covered(self):
+        """Every option but the name, the state and enabled configures a provider"""
+        assert sorted(saml.CREATE_OPTIONS) == sorted(
+            set(_base_params()) - {"name", "state", "enabled"}
+        )
+
+    def test_existing_provider_is_not_refused(self):
+        for params in (_base_params(), _base_params(enabled=False)):
+            for check_mode in (False, True):
+                module, blade, models = _run(
+                    params, current=_current_idp(), check_mode=check_mode
+                )
+
+                _no_writes(blade)
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(
+                    changed=False, prn=PRN, sp_entity_id=AUTO_SP_ENTITY
+                )
+
+    def test_enable_of_an_existing_provider_is_still_sent(self):
+        params = _base_params(enabled=True)
+        module, blade, models = _run(params, current=_current_idp())
+
+        blade.patch_sso_saml2_idps.assert_called_once()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_absent_and_test_keep_their_answers_for_a_missing_provider(self):
+        module, blade, models = _run(_base_params(state="absent"))
+
+        _no_writes(blade)
+        module.exit_json.assert_called_once_with(changed=False)
+
+        module, blade, models = _run(_base_params(state="test"))
+
+        module.fail_json.assert_called_once_with(msg="SAML2 IdP myidp does not exist")

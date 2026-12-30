@@ -59,8 +59,7 @@ options:
   enable:
     description:
     - Whether to enable or disable directory service support.
-    - If not specified an existing service keeps its current state and a
-      new service is created disabled.
+    - If not specified the directory service keeps its current state.
     type: bool
   uri:
     description:
@@ -229,6 +228,42 @@ EXAMPLES = r"""
 """
 
 RETURN = r"""
+test_response:
+    description: Results of the directory service test, one entry per test
+        that a component ran.
+    type: list
+    elements: dict
+    returned: when I(state) is C(test)
+    contains:
+        component_address:
+            description: Address of the component that ran the test.
+            type: str
+        component_name:
+            description: Name of the component that ran the test.
+            type: str
+        description:
+            description: Description of the test.
+            type: str
+        destination:
+            description: Destination the component tried to reach.
+            type: str
+        enabled:
+            description: Whether the directory service is enabled, as the
+                string C(true) or C(false).
+            type: str
+        result_details:
+            description: Additional details about the test result.
+            type: str
+        success:
+            description: Whether the test succeeded, as the string C(true)
+                or C(false).
+            type: str
+        test_type:
+            description: Type of test that was run.
+            type: str
+        resource_name:
+            description: Name of the directory service that was tested.
+            type: str
 """
 
 
@@ -468,75 +503,6 @@ def update_ds(module, blade):
     module.exit_json(changed=changed)
 
 
-def create_ds(module, blade):
-    """Create Directory Service"""
-    changed = True
-    ds_name = module.params["dstype"]
-    # A new service is created disabled unless `enable` says otherwise.
-    enabled = bool(module.params["enable"])
-    if module.params["dstype"] == "nfs":
-        if not module.params["uri"] and not module.params["nis_domain"]:
-            module.fail_json(
-                msg="Incorrect parameters provided for dstype {0}".format(
-                    module.params["dstype"]
-                )
-            )
-    elif not module.params["uri"]:
-        module.fail_json(
-            msg="Incorrect parameters provided for dstype {0}".format(
-                module.params["dstype"]
-            )
-        )
-    if not module.check_mode:
-        dir_service = DirectoryService()  # Initialize for pylint
-        if module.params["dstype"] == "management":
-            dir_service = DirectoryService(
-                uris=module.params["uri"][0:30],
-                base_dn=module.params["base_dn"],
-                bind_user=module.params["bind_user"],
-                bind_password=module.params["bind_password"],
-                enabled=enabled,
-            )
-        elif module.params["dstype"] == "smb":
-            smb_attrs = {"join_ou": module.params["join_ou"]}
-            dir_service = DirectoryService(
-                uris=module.params["uri"][0:30],
-                base_dn=module.params["base_dn"],
-                bind_user=module.params["bind_user"],
-                bind_password=module.params["bind_password"],
-                smb=smb_attrs,
-                enabled=enabled,
-            )
-        elif module.params["dstype"] == "nfs":
-            if module.params["nis_domain"]:
-                nfs_attrs = {
-                    "nis_domains": [module.params["nis_domain"]],
-                    "nis_servers": module.params["nis_servers"][0:30],
-                }
-                dir_service = DirectoryService(nfs=nfs_attrs, enabled=enabled)
-            else:
-                dir_service = DirectoryService(
-                    uris=module.params["uri"][0:30],
-                    base_dn=module.params["base_dn"],
-                    bind_user=module.params["bind_user"],
-                    bind_password=module.params["bind_password"],
-                    enabled=enabled,
-                )
-        if module.params["nfs_server"] and module.params["dstype"] == "nfs":
-            if module.params["nfs_server"] != "_array_server":
-                ds_name = module.params["nfs_server"] + "_nfs"
-        res = blade.patch_directory_services(
-            names=[ds_name], directory_service=dir_service
-        )
-        if res.status_code != 200:
-            module.fail_json(
-                msg="Create Directory Service {0} failed. Error: {1}".format(
-                    ds_name, get_error_message(res)
-                )
-            )
-    module.exit_json(changed=changed)
-
-
 def test_ds(module, blade):
     """Test directory services configuration"""
     test_server = _ds_name(module)
@@ -636,20 +602,13 @@ def main():
         module.exit_json(changed=False)
     ds_name = _ds_name(module)
     dirserv = _get_ds(module, blade, ds_name)
-    ds_configured = False
-    if dirserv is not None:
-        # The built-in service objects always exist, so every state=present
-        # request is a comparison against the current values in update_ds;
-        # an LDAP-based nfs service must not be mistaken for an empty one
-        # just because it has no NIS servers.
-        ds_configured = True
-    elif state == "absent":
+    if dirserv is None and state == "absent":
         # Nothing to clear. The array gives this answer for a server that
         # does not exist and for a service the user is not allowed to see.
         module.exit_json(
             changed=False, msg="Directory Service {0} does not exist".format(ds_name)
         )
-    else:
+    elif dirserv is None:
         # Setting or testing a service that is not there is an error, in
         # check mode as well.
         _fail_missing(module, ds_name)
@@ -669,10 +628,11 @@ def main():
             )
     if state == "absent":
         delete_ds(module, blade)
-    elif ds_configured and state == "present":
+    elif state == "present":
+        # The array creates the directory services, so the service exists
+        # here and every request is a comparison with its current values;
+        # a service nothing was configured on is compared like any other.
         update_ds(module, blade)
-    elif not ds_configured and state == "present":
-        create_ds(module, blade)
     elif state == "test":
         test_ds(module, blade)
     else:

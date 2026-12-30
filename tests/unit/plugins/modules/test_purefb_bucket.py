@@ -94,6 +94,9 @@ NO_ACCOUNT = "Object store account does not exist."
 OTHER_REALM = "Bucket must be created in the same realm as the account."
 NO_REALM = "Realm does not exist."
 QUOTA_RANGE = "The quota_limit for a bucket must be between 1 byte and 9.22 exabytes."
+HARD_NO_QUOTA = (
+    "A bucket cannot have hard_limit_enabled as True while quota_limit is unlimited."
+)
 NOT_PERMITTED = "Operation not permitted."
 ONE_NAME = "Cannot process more than one name at a time."
 NO_PUBLIC_RULE = "You don't have permissions to edit bucket policy."
@@ -251,9 +254,10 @@ class _Array:
     name, or with a 400 when one of them is missing, and a change or an
     eradication of a bucket is refused for more than one name. A read ignores
     the empty and the repeated names of a list. A new bucket takes the limits
-    the request leaves out from the bucket defaults of its account. Every
-    write is recorded in writes as (verb, name, body) and changes the state a
-    later read returns.
+    the request leaves out from the bucket defaults of its account. A request
+    that would leave a bucket with a hard limit and no quota is refused and
+    changes nothing. Every write is recorded in writes as (verb, name, body)
+    and changes the state a later read returns.
 
     refuse maps a client method to the message it answers with instead of
     acting; hidden names are missed by a read although they exist; fleet is
@@ -397,6 +401,8 @@ class _Array:
         hard = body.get(
             "hard_limit_enabled", account.bucket_defaults.hard_limit_enabled
         )
+        if hard and not quota:
+            return _error(HARD_NO_QUOTA)
         bucket = _bucket(name, account, quota=int(quota) if quota else None, hard=hard)
         bucket.bucket_type = body.get("bucket_type") or "multi-site-writable"
         self.buckets[name.lower()] = bucket
@@ -414,6 +420,12 @@ class _Array:
         bucket = self.buckets.get(name.strip().lower())
         if bucket is None:
             return _error(NO_BUCKET)
+        quota = body.get("quota_limit", bucket.quota_limit)
+        hard = body.get("hard_limit_enabled")
+        if hard is None:
+            hard = bucket.hard_limit_enabled
+        if hard and not quota:
+            return _error(HARD_NO_QUOTA)
         for key in ("destroyed", "versioning", "retention_lock", "hard_limit_enabled"):
             if body.get(key) is not None:
                 setattr(bucket, key, body[key])
@@ -1758,6 +1770,347 @@ class TestUpdate:
         _run(module, array)
         failure = _failure(module)
         assert message in failure and failure.endswith("Error: " + NOT_PERMITTED)
+
+
+def _hard_limit_refused(name):
+    return (
+        "Bucket {0} cannot have hard_limit set to true while its quota is "
+        "unlimited. Set quota as well, or set hard_limit to false.".format(name)
+    )
+
+
+class TestHardLimitWithoutQuota:
+    """A hard limit needs a quota: the array refuses it on an unlimited bucket"""
+
+    @staticmethod
+    def _array():
+        """A bucket without a quota at array level and its namesake in a realm"""
+        array_account = _account("bar")
+        realm_account = _account("tenant1::bar")
+        return _Array(
+            accounts=[array_account, realm_account],
+            buckets=[
+                _bucket("foo", array_account),
+                _bucket("tenant1::foo", realm_account),
+            ],
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("quota", [None, ""])
+    @pytest.mark.parametrize(
+        "name,account",
+        [("foo", "bar"), ("tenant1::foo", "tenant1::bar"), ("FOO", "BAR")],
+    )
+    def test_hard_limit_alone_is_refused(self, name, account, quota, check_mode):
+        array = self._array()
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            quota=quota,
+            hard_limit=True,
+        )
+        _run(module, array)
+        assert _failure(module) == _hard_limit_refused(name)
+        assert array.writes == []
+
+    def test_every_run_is_refused_alike(self):
+        array = self._array()
+        for unused_run in range(3):
+            module = _module(hard_limit=True)
+            _run(module, array)
+            assert _failure(module) == _hard_limit_refused("foo")
+        assert array.writes == []
+        assert array.bucket("foo").hard_limit_enabled is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_nothing_else_of_the_task_is_changed(self, check_mode):
+        array = self._array()
+        module = _module(
+            check_mode=check_mode,
+            hard_limit=True,
+            versioning="enabled",
+            block_public_access=False,
+            eradication_mode="retention-based",
+            object_lock_enabled=True,
+            retention_lock="ratcheted",
+        )
+        _run(module, array)
+        assert _failure(module) == _hard_limit_refused("foo")
+        assert array.writes == []
+        assert array.bucket("foo").versioning == "none"
+
+    def test_quota_in_the_same_task(self):
+        array = self._array()
+        module = _module(check_mode=True, quota="3G", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.writes == []
+        module = _module(quota="3G", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("PATCH") == [
+            {"quota_limit": str(3 * GIB), "hard_limit_enabled": True}
+        ]
+        again = _module(quota="3G", hard_limit=True)
+        _run(again, array)
+        assert _changed(again) is False
+        # the bucket has a quota now, so the hard limit alone is enough
+        alone = _module(hard_limit=True)
+        _run(alone, array)
+        assert _changed(alone) is False
+        assert len(array.writes) == 1
+
+    def test_bucket_with_a_quota_takes_the_hard_limit_alone(self):
+        array = self._array()
+        array.bucket("foo").quota_limit = 2 * GIB
+        module = _module(check_mode=True, hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.writes == []
+        module = _module(hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("PATCH") == [
+            {"quota_limit": str(2 * GIB), "hard_limit_enabled": True}
+        ]
+        again = _module(hard_limit=True)
+        _run(again, array)
+        assert _changed(again) is False
+        assert len(array.writes) == 1
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("hard_limit", [None, False])
+    def test_no_hard_limit_asked_for_changes_nothing(self, hard_limit, check_mode):
+        array = self._array()
+        module = _module(check_mode=check_mode, hard_limit=hard_limit)
+        _run(module, array)
+        assert _changed(module) is False
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_quota_zero_switches_the_hard_limit_off(self, check_mode):
+        # an unlimited bucket is asked for, so hard_limit plays no part
+        array = self._array()
+        module = _module(check_mode=check_mode, quota="0", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is False
+        assert array.writes == []
+
+    def test_quota_zero_on_a_bucket_with_a_hard_limit(self):
+        array = self._array()
+        array.bucket("foo").quota_limit = 2 * GIB
+        array.bucket("foo").hard_limit_enabled = True
+        module = _module(quota="0", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("PATCH") == [{"quota_limit": "", "hard_limit_enabled": False}]
+        again = _module(quota="0", hard_limit=True)
+        _run(again, array)
+        assert _changed(again) is False
+
+    @pytest.mark.parametrize("eradicate", [False, True])
+    def test_state_absent_does_not_look_at_the_hard_limit(self, eradicate):
+        array = self._array()
+        module = _module(state="absent", eradicate=eradicate, hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        if eradicate:
+            assert "foo" not in array.buckets
+        else:
+            assert array.bucket("foo").destroyed is True
+
+    def test_destroyed_bucket_is_recovered(self):
+        # a recovery changes no setting of the bucket, so nothing is refused
+        array = self._array()
+        array.bucket("foo").destroyed = True
+        module = _module(hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("PATCH") == [{"destroyed": False}]
+
+    def test_rest_version_without_quotas(self):
+        array = self._array()
+        module = _module(hard_limit=True)
+        _run(module, array, api_version="2.7")
+        assert _changed(module) is False
+        assert array.writes == []
+
+
+def _new_hard_limit_refused(name, account):
+    return (
+        "Bucket {0} cannot be created with hard_limit set to true while its "
+        "quota is unlimited: Object Store Account {1} has no default bucket "
+        "quota. Set quota as well, or set hard_limit to false.".format(name, account)
+    )
+
+
+class TestNewBucketHardLimit:
+    """A new bucket with a hard limit needs a quota: its own or the default"""
+
+    @staticmethod
+    def _array(**defaults):
+        """An account at array level and its namesake in a realm, no buckets"""
+        return _Array(
+            accounts=[_account("bar", **defaults), _account("tenant1::bar", **defaults)]
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("quota", [None, ""])
+    @pytest.mark.parametrize(
+        "name,account",
+        [("foo", "bar"), ("tenant1::foo", "tenant1::bar"), ("FOO", "BAR")],
+    )
+    def test_no_quota_and_no_default_quota_is_refused(
+        self, name, account, quota, check_mode
+    ):
+        array = self._array()
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            quota=quota,
+            hard_limit=True,
+        )
+        _run(module, array)
+        assert _failure(module) == _new_hard_limit_refused(name, account)
+        assert array.writes == []
+        assert array.buckets == {}
+
+    def test_every_run_is_refused_alike(self):
+        array = self._array()
+        for check_mode in (True, False, True, False):
+            module = _module(check_mode=check_mode, hard_limit=True)
+            _run(module, array)
+            assert _failure(module) == _new_hard_limit_refused("foo", "bar")
+        assert array.writes == []
+        assert array.buckets == {}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_nothing_else_of_the_task_is_sent(self, check_mode):
+        array = self._array()
+        module = _module(
+            check_mode=check_mode,
+            hard_limit=True,
+            versioning="enabled",
+            block_public_access=False,
+            eradication_mode="retention-based",
+        )
+        _run(module, array)
+        assert _failure(module) == _new_hard_limit_refused("foo", "bar")
+        assert array.writes == []
+
+    @pytest.mark.parametrize(
+        "name,account", [("foo", "bar"), ("tenant1::foo", "tenant1::bar")]
+    )
+    def test_default_quota_of_the_account_is_enough(self, name, account):
+        array = self._array(default_quota=GIB)
+        module = _module(check_mode=True, name=name, account=account, hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.writes == []
+        module = _module(name=name, account=account, hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.sent("POST") == [
+            {
+                "account": {"name": account},
+                "bucket_type": "multi-site-writable",
+                "hard_limit_enabled": True,
+            }
+        ]
+        assert array.bucket(name).quota_limit == GIB
+        assert array.bucket(name).hard_limit_enabled is True
+        again = _module(name=name, account=account, hard_limit=True)
+        _run(again, array)
+        assert _changed(again) is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_quota_in_the_same_task(self, check_mode):
+        array = self._array()
+        module = _module(check_mode=check_mode, quota="1G", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        if check_mode:
+            assert array.writes == []
+        else:
+            assert array.bucket("foo").quota_limit == GIB
+            assert array.bucket("foo").hard_limit_enabled is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_quota_zero_is_an_unlimited_bucket(self, check_mode):
+        # an unlimited bucket is asked for, so hard_limit plays no part
+        array = self._array()
+        module = _module(check_mode=check_mode, quota="0", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        if check_mode:
+            assert array.writes == []
+        else:
+            assert array.sent("POST")[0] == {
+                "account": {"name": "bar"},
+                "bucket_type": "multi-site-writable",
+                "quota_limit": "",
+                "hard_limit_enabled": False,
+            }
+            assert array.bucket("foo").hard_limit_enabled is False
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("hard_limit", [None, False])
+    def test_no_hard_limit_asked_for(self, hard_limit, check_mode):
+        array = self._array()
+        module = _module(check_mode=check_mode, hard_limit=hard_limit)
+        _run(module, array)
+        assert _changed(module) is True
+        assert ("foo" in array.buckets) is not check_mode
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_state_absent_does_not_look_at_the_hard_limit(self, check_mode):
+        array = self._array()
+        module = _module(check_mode=check_mode, state="absent", hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is False
+        assert array.writes == []
+
+    def test_account_without_bucket_defaults_is_left_to_the_array(self):
+        # nothing says that the new bucket would be unlimited
+        account = _account("bar")
+        del account.bucket_defaults
+        array = _Array(accounts=[account])
+        array.refuse["post_buckets"] = HARD_NO_QUOTA
+        module = _module(check_mode=True, hard_limit=True)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.writes == []
+        module = _module(hard_limit=True)
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Bucket foo creation failed. Error: " + HARD_NO_QUOTA
+        )
+        assert [kind for kind, name, body in array.writes] == ["POST"]
+        assert array.buckets == {}
+
+    def test_refusal_of_the_array_is_reported(self):
+        # the default bucket quota is removed between the read and the create
+        array = self._array(default_quota=GIB)
+        array.refuse["post_buckets"] = HARD_NO_QUOTA
+        module = _module(hard_limit=True)
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Bucket foo creation failed. Error: " + HARD_NO_QUOTA
+        )
+        assert array.buckets == {}
+
+    def test_rest_version_without_quotas(self):
+        # no limits are sent there, so there is nothing to refuse
+        array = self._array()
+        module = _module(hard_limit=True)
+        _run(module, array, api_version="2.7")
+        assert _changed(module) is True
+        assert array.sent("POST") == [
+            {"account": {"name": "bar"}, "bucket_type": "classic"}
+        ]
+        assert array.bucket("foo").hard_limit_enabled is False
 
 
 class TestDeleteRecover:

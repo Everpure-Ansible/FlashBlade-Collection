@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
+import yaml
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -75,7 +76,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
-from plugins.modules.purefb_ra import main
+from plugins.modules.purefb_ra import DOCUMENTATION, RETURN, main
 
 MOD = "plugins.modules.purefb_ra"
 REFUSED = "Operation not permitted."
@@ -84,6 +85,11 @@ NO_SETTINGS = "The array returned no support settings."
 TEST_FAILED = "Testing Remote Assist failed. Error: {0}"
 ENABLE_FAILED = "Enabling Remote Assist failed. Error: {0}"
 DISABLE_FAILED = "Disabling Remote Assist failed. Error: {0}"
+OTHER_DURATION = (
+    "A Remote Assist session is open with a duration of {0} hours. The "
+    "duration is set when a session is opened and cannot be changed to {1} "
+    "hours: close the session with state absent, then open it again."
+)
 HOUR = 3600000
 STATES = ["present", "absent", "test"]
 
@@ -97,8 +103,9 @@ class FailJson(Exception):
 
 
 def _module(check_mode=False, **params):
+    """A task; duration has no default and is unset unless the task gives it."""
     module = Mock()
-    module.params = {"state": "present", "duration": 24}
+    module.params = {"state": "present", "duration": None}
     module.params.update(params)
     module.check_mode = check_mode
     module.exit_json = Mock(side_effect=ExitJson)
@@ -109,9 +116,10 @@ def _module(check_mode=False, **params):
 def _support(active=True):
     """The single support object of an array, with or without a session.
 
-    The module reads remote_assist_active only; the other fields are those
-    of the Support model, with the session fields left unset while no
-    session is open.
+    The module reads remote_assist_active and, for an open session,
+    remote_assist_duration; the other fields are those of the Support
+    model, with the session fields left unset while no session is open. An
+    open session reports the duration it was opened with, in milliseconds.
     """
     support = SimpleNamespace(
         id="10000000-0000-4000-8000-000000000001",
@@ -433,13 +441,12 @@ class TestPurefbRaEnable:
         blade.patch_support.assert_called_once_with(support=body)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("duration", [24, 1])
-    def test_open_session_is_left_alone(self, duration, check_mode):
-        module = _module(check_mode=check_mode, duration=duration)
-        blade = _blade(active=True)
+    def test_check_mode_reports_the_same_for_a_given_duration(self, check_mode):
+        module = _module(check_mode=check_mode, duration=4)
+        blade = _blade(active=False)
         assert _run(module, blade).outcome == "exit"
-        assert _result(module) == {"changed": False}
-        _no_write(blade)
+        assert _result(module) == {"changed": True}
+        assert blade.patch_support.call_count == (0 if check_mode else 1)
 
     def test_check_mode_sends_no_write(self):
         module = _module(check_mode=True)
@@ -451,11 +458,115 @@ class TestPurefbRaEnable:
         run.rest_version.assert_not_called()
 
     def test_refused_write_reports_the_answer_of_the_array(self):
-        module = _module()
+        module = _module(duration=24)
         blade = _blade(active=False, write=_error())
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == ENABLE_FAILED.format(REFUSED)
         blade.patch_support.assert_called_once()
+
+
+class TestPurefbRaOpenSession:
+    """state=present on an open session: the duration cannot be changed."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_task_without_a_duration_accepts_the_open_session(self, check_mode):
+        module = _module(check_mode=check_mode)
+        blade = _blade(active=True)
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_duration_of_the_open_session_is_unchanged(self, check_mode):
+        module = _module(check_mode=check_mode, duration=48)
+        blade = _blade(active=True)
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        _no_write(blade)
+
+    @pytest.mark.parametrize("duration", [None, 24, 4])
+    def test_task_that_opened_the_session_is_unchanged_when_run_again(self, duration):
+        """The session reports the duration the task opened it with."""
+        blade = _blade(active=False)
+        first = _module(duration=duration)
+        assert _run(first, blade).outcome == "exit"
+        assert _result(first) == {"changed": True}
+        opened = _support(active=True)
+        sent = blade.patch_support.call_args[1]["support"]
+        opened.remote_assist_duration = sent["remote_assist_duration"]
+        blade.get_support.return_value = _valid([opened])
+        for check_mode in (True, False):
+            again = _module(check_mode=check_mode, duration=duration)
+            assert _run(again, blade).outcome == "exit"
+            assert _result(again) == {"changed": False}
+        blade.patch_support.assert_called_once()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("duration", [1, 24, 72])
+    def test_another_duration_fails_and_sends_nothing(self, duration, check_mode):
+        module = _module(check_mode=check_mode, duration=duration)
+        blade = _blade(active=True)
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == OTHER_DURATION.format(48, duration)
+        blade.get_support.assert_called_once_with()
+        blade.get_support_test.assert_not_called()
+        _no_write(blade)
+
+    def test_duration_of_the_session_is_named_in_hours(self):
+        """A session of ninety minutes is named as 1.5 hours."""
+        support = _support(active=True)
+        support.remote_assist_duration = 3 * HOUR // 2
+        module = _module(duration=2)
+        blade = _blade(read=_valid([support]))
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == OTHER_DURATION.format("1.5", 2)
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_session_that_reports_no_duration_is_left_alone(self, check_mode):
+        """Before REST 2.14 the array has no duration to compare with."""
+        support = _support(active=True)
+        support.remote_assist_duration = None
+        module = _module(check_mode=check_mode, duration=1)
+        blade = _blade(read=_valid([support]))
+        assert _run(module, blade, api_version="2.13").outcome == "exit"
+        assert _result(module) == {"changed": False}
+        _no_write(blade)
+
+    def test_absent_with_a_duration_closes_the_session(self):
+        """The duration is looked at for state=present only."""
+        module = _module(state="absent", duration=1)
+        blade = _blade(active=True)
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        blade.patch_support.assert_called_once_with(
+            support={"remote_assist_active": False}
+        )
+
+    def test_test_with_a_duration_runs_the_test(self):
+        module = _module(state="test", duration=1)
+        blade = _blade(active=True)
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [_reported("FM1"), _reported("FM2")],
+        }
+        _no_write(blade)
+
+    def test_reopened_session_takes_the_new_duration(self):
+        """Close, then open: the way to a session with a new duration."""
+        blade = _blade(active=True)
+        close = _module(state="absent")
+        assert _run(close, blade).outcome == "exit"
+        assert _result(close) == {"changed": True}
+        blade.get_support.return_value = _valid([_support(active=False)])
+        reopen = _module(duration=4)
+        assert _run(reopen, blade).outcome == "exit"
+        assert _result(reopen) == {"changed": True}
+        assert [call[1]["support"] for call in blade.patch_support.call_args_list] == [
+            {"remote_assist_active": False},
+            {"remote_assist_active": True, "remote_assist_duration": 4 * HOUR},
+        ]
 
 
 class TestPurefbRaDisable:
@@ -507,7 +618,7 @@ class TestPurefbRaMain:
                 "default": "present",
                 "choices": ["present", "absent", "test"],
             },
-            "duration": {"type": "int", "default": 24},
+            "duration": {"type": "int"},
         }
         assert kwargs == {"supports_check_mode": True}
 
@@ -518,3 +629,33 @@ class TestPurefbRaMain:
         assert _failure(module) == "pypureclient SDK is required for this module"
         blade.get_support.assert_not_called()
         _no_write(blade)
+
+
+class TestPurefbRaDocumentation:
+    """The documentation names what the module returns and when it fails."""
+
+    def test_return_documents_the_test_result(self):
+        documented = yaml.safe_load(RETURN)
+        assert list(documented) == ["test_response"]
+        entry = documented["test_response"]
+        assert entry["type"] == "list"
+        assert entry["elements"] == "dict"
+        assert entry["returned"] == "when I(state) is C(test)"
+        module = _module(state="test")
+        assert _run(module, _blade()).outcome == "exit"
+        returned = _result(module)["test_response"]
+        assert returned
+        for component in returned:
+            assert sorted(component) == sorted(entry["contains"])
+            for key, value in component.items():
+                if value is not None:
+                    assert entry["contains"][key]["type"] == "str"
+                    assert isinstance(value, str)
+
+    def test_duration_has_no_default_and_names_the_rule(self):
+        option = yaml.safe_load(DOCUMENTATION)["options"]["duration"]
+        assert "default" not in option
+        text = " ".join(option["description"])
+        assert "If not set, a session is opened for 24 hours" in text
+        assert "already open is left as it is, whatever its duration" in text
+        assert "another duration than the one set here the task fails" in text

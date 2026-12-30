@@ -192,7 +192,8 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
     servers are the server names GET /servers knows: that look-up ignores
     case and white space and splits on commas as well, has no patterns, and
     answers with the stored names. realm_defaults maps a realm name to its
-    default object store server (None for a realm without one).
+    default object store server (None for a realm without one); a realm is
+    found whatever the letter case of its name.
 
     blade.quirks makes the array misbehave for the defence-in-depth tests:
     post_without_servers, hidden (names a GET cannot read), ignore_attach,
@@ -294,8 +295,10 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
         return _response(200, items=_server_refs(found))
 
     def _get_realms_defaults(**kwargs):
-        realm = kwargs["realm_names"][0]
-        if realm not in realm_defaults:
+        # The array finds a realm whatever the letter case of its name.
+        known = dict((realm.lower(), realm) for realm in realm_defaults)
+        realm = known.get(kwargs["realm_names"][0].lower())
+        if realm is None:
             return _response(400, items=[])
         return _response(200, items=[_realm_defaults(realm_defaults[realm])])
 
@@ -3203,6 +3206,67 @@ class TestRenameOfNoHost:
         )
         assert _changed(module) is True
         assert blade.hosts["acme-object"].hostname == "b.acme.com"
+
+    @BOTH_MODES
+    def test_new_name_found_without_a_server_is_not_created_again(self, check_mode):
+        """The new name exists: it is managed under that name, never created
+        a second time, and not modified until a server is attached"""
+        module = _module(
+            check_mode=check_mode,
+            name="acme-old",
+            rename="acme-object",
+            hostname="s3.acme.com",
+        )
+        blade = _blade({"acme-object": _vhost("acme-object", servers=[])})
+        _run(module, blade)
+        msg = _failure(module)
+        assert "Virtual Host acme-object has no attached server" in msg
+        assert "is not modified until one is attached" in msg
+        _no_writes(blade)
+        assert blade.hosts["acme-object"].hostname == "acme-object"
+
+    @BOTH_MODES
+    def test_new_name_found_without_a_server_gets_the_servers_of_the_task(
+        self, check_mode
+    ):
+        """The attach is the only request: nothing is created or deleted"""
+        module = _module(
+            check_mode=check_mode,
+            name="acme-old",
+            rename="acme-object",
+            servers=["tenant_a"],
+        )
+        blade = _blade({"acme-object": _vhost("acme-object", servers=[])})
+        _run(module, blade)
+        assert _changed(module) is True
+        blade.post_object_store_virtual_hosts.assert_not_called()
+        blade.delete_object_store_virtual_hosts.assert_not_called()
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _bodies(blade) == [{"add_attached_servers": [_ref("tenant_a")]}]
+            assert _attached(blade, "acme-object") == ["tenant_a"]
+
+    def test_new_name_with_its_realm_in_another_letter_case(self):
+        """The array reads the realm of a name without regard to case, so the
+        default server of the realm is found for the new name as given"""
+        module = _module(
+            name="tenant1::acme-old",
+            rename="TENANT1::acme-object",
+            hostname="new.acme.com",
+        )
+        blade = _blade(_namesakes(), realm_defaults={"tenant1": "tenant1::s3srv2"})
+        _run(module, blade)
+        blade.get_realms_defaults.assert_called_once_with(realm_names=["TENANT1"])
+        blade.post_object_store_virtual_hosts.assert_called_once_with(
+            names=["TENANT1::acme-object"],
+            object_store_virtual_host={
+                "attached_servers": [_ref("tenant1::s3srv2")],
+                "hostname": "new.acme.com",
+            },
+        )
+        blade.patch_object_store_virtual_hosts.assert_not_called()
+        assert _changed(module) is True
 
 
 class TestNewNameWithALeadingColon:

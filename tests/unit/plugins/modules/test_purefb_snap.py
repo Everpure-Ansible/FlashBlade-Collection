@@ -83,6 +83,7 @@ from plugins.modules.purefb_snap import (
     _get_filesystem,
     _is_copy_of,
     _realm_of,
+    _sdk_sends_keep_for,
     COPY_API_VERSION,
 )
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
@@ -121,6 +122,7 @@ def _module(**overrides):
         "detach_all_policies": False,
         "latest_replica": False,
         "context": "",
+        "keep_for": None,
     }
     params.update(overrides)
     module = Mock()
@@ -243,13 +245,21 @@ def _patched(cls):
 
 
 def _run_main(
-    module, blade, filesystem, api_version="2.30", expect=ExitJson, real_read=False
+    module,
+    blade,
+    filesystem,
+    api_version="2.30",
+    expect=ExitJson,
+    real_read=False,
+    sdk_keep_for=True,
 ):
     """Run main() with its collaborators patched.
 
     main() always ends in exit_json or fail_json, which the mocked module
     turns into ExitJson / FailJson. The source filesystem is the one given
     unless real_read is set, in which case main() reads it from the client.
+    sdk_keep_for is what the installed SDK does with keep_for: sends it or
+    leaves it out.
     Returns the patched AnsibleModule, FileSystemPost, Reference and
     FileSystemSnapshotPost mocks in a dict so tests can check what was sent.
     """
@@ -268,6 +278,9 @@ def _run_main(
         stack.enter_context(patch(MODULE + ".get_error_message", _error_message))
         stack.enter_context(patch(MODULE + ".LooseVersion", RealLooseVersion))
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
+        stack.enter_context(
+            patch(MODULE + "._sdk_sends_keep_for", return_value=sdk_keep_for)
+        )
         fs_post = stack.enter_context(patch(MODULE + ".FileSystemPost"))
         reference = stack.enter_context(patch(MODULE + ".Reference"))
         snap_post = stack.enter_context(patch(MODULE + ".FileSystemSnapshotPost"))
@@ -1221,6 +1234,232 @@ class TestPurefbSnapCreate:
             "Error: " + REFUSED
         )
         blade.post_file_system_snapshots.assert_not_called()
+
+
+RETENTION_OFF = "Snapshot retention edit is not enabled on this cluster."
+SDK_TOO_OLD = (
+    "The installed py-pure-client does not send keep_for. "
+    "py-pure-client 1.100.0 or higher is required."
+)
+
+
+class TestPurefbSnapKeepFor:
+    """keep_for is sent when the task creates the snapshot, from REST 2.31"""
+
+    @pytest.mark.parametrize("name", ["fs", "realm1::fs"])
+    def test_create_sends_keep_for_in_milliseconds(self, name):
+        module = _module(name=name, state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(name=name), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=3600000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=[name], file_system_snapshot=run["snap_post"].return_value
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_target_sends_keep_for(self):
+        module = _module(
+            state="present", target_fs=None, now=True, target="remote1", keep_for=60
+        )
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=60000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=["fs"],
+            send=True,
+            targets=["remote1"],
+            file_system_snapshot=run["snap_post"].return_value,
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_context_sends_keep_for(self):
+        module = _module(state="present", target_fs=None, context="m1", keep_for=60)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=60000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=["fs"],
+            file_system_snapshot=run["snap_post"].return_value,
+            context_names=["m1"],
+        )
+
+    def test_create_without_keep_for_sends_the_suffix_alone(self):
+        module = _module(state="present", target_fs=None)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap")
+
+    def test_create_check_mode_sends_nothing(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = True
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("snapshots", [None, [_snapshot()]])
+    @pytest.mark.parametrize("api_version", ["2.17", "2.30"])
+    def test_needs_rest_2_31(self, api_version, snapshots, check_mode):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=snapshots)
+        _run_main(
+            module, blade, _filesystem(), api_version=api_version, expect=FailJson
+        )
+        assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
+        # Decided from the version alone: nothing is read or sent
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("snapshots", [None, [_snapshot()]])
+    def test_needs_an_sdk_that_sends_keep_for(self, snapshots, check_mode):
+        """An SDK that leaves keep_for out would create a snapshot without it"""
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=snapshots)
+        run = _run_main(
+            module,
+            blade,
+            _filesystem(),
+            api_version="2.31",
+            sdk_keep_for=False,
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == SDK_TOO_OLD
+        assert blade.mock_calls == []
+        run["snap_post"].assert_not_called()
+
+    def test_rest_version_is_reported_before_the_sdk(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        _run_main(
+            module,
+            blade,
+            _filesystem(),
+            api_version="2.30",
+            sdk_keep_for=False,
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
+
+    def test_sdk_is_not_checked_without_keep_for(self):
+        module = _module(state="present", target_fs=None)
+        blade = _blade()
+        run = _run_main(
+            module, blade, _filesystem(), api_version="2.31", sdk_keep_for=False
+        )
+        run["snap_post"].assert_called_once_with(suffix="snap")
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("api_version", ["2.30", "2.31"])
+    @pytest.mark.parametrize("state", ["absent", "restore", "copy"])
+    def test_another_state_does_not_use_keep_for(self, state, api_version):
+        """keep_for is neither sent nor checked when no snapshot is created"""
+        module = _module(state=state, keep_for=3600)
+        blade = _blade(snapshots=[_snapshot()])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        run = _run_main(
+            module, blade, _filesystem(), api_version=api_version, sdk_keep_for=False
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args.kwargs["changed"] is True
+        run["snap_post"].assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        if state == "absent":
+            blade.patch_file_system_snapshots.assert_called_once()
+            blade.post_file_systems.assert_not_called()
+        else:
+            blade.post_file_systems.assert_called_once()
+            blade.patch_file_system_snapshots.assert_not_called()
+
+    def test_version_is_not_checked_for_another_state(self):
+        module = _module(state="absent", target_fs=None, keep_for=3600)
+        blade = _blade()
+        _run_main(module, blade, None, api_version="2.30")
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state", ["present", "absent", "restore", "copy"])
+    @pytest.mark.parametrize("keep_for", [0, -1])
+    def test_must_be_greater_than_zero(self, keep_for, state):
+        module = _module(state=state, keep_for=keep_for)
+        blade = _blade()
+        _run_main(module, blade, _filesystem(), api_version="2.31", expect=FailJson)
+        assert _fail_msg(module) == (
+            "keep_for must be a number of seconds greater than 0, "
+            "not {0}.".format(keep_for)
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_existing_snapshot_is_left_as_it_is(self, check_mode):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, _filesystem(), api_version="2.31")
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_destroyed_snapshot_is_recovered_without_keep_for(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade(snapshots=[_snapshot(destroyed=True)])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        with patch(MODULE + ".FileSystemSnapshot") as snapshot:
+            _run_main(module, blade, _filesystem(), api_version="2.31")
+        snapshot.assert_called_once_with(destroyed=False)
+        blade.patch_file_system_snapshots.assert_called_once_with(
+            names=["fs.snap"], file_system_snapshot=snapshot.return_value
+        )
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refusal_of_the_array_is_reported(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        blade.post_file_system_snapshots.return_value = _response(
+            [], 400, RETENTION_OFF
+        )
+        _run_main(module, blade, _filesystem(), api_version="2.31", expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to create remote snapshot. Error: " + RETENTION_OFF
+        )
+
+
+class _PostWithKeepFor:
+    """FileSystemSnapshotPost of a py-pure-client release that has keep_for"""
+
+    def __init__(self, suffix=None, keep_for=None):
+        self.suffix = suffix
+        self.keep_for = keep_for
+
+
+class _PostWithoutKeepFor:
+    """FileSystemSnapshotPost of a py-pure-client release without keep_for.
+
+    The model takes a field it does not know without an error and leaves it
+    out; reading the field then raises AttributeError.
+    """
+
+    def __init__(self, suffix=None, **_unknown):
+        self.suffix = suffix
+
+
+class TestSdkSendsKeepFor:
+    """_sdk_sends_keep_for tells whether the installed SDK sends keep_for"""
+
+    def test_model_with_keep_for(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", _PostWithKeepFor):
+            assert _sdk_sends_keep_for() is True
+
+    def test_model_that_leaves_keep_for_out(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", _PostWithoutKeepFor):
+            assert _sdk_sends_keep_for() is False
+
+    def test_model_that_refuses_keep_for(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", side_effect=TypeError):
+            assert _sdk_sends_keep_for() is False
 
 
 class TestCheckNames:

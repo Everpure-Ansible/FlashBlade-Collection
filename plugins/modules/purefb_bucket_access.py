@@ -63,12 +63,22 @@ options:
     description:
     - Name of the rule in the Bucket Policy
     - Required if I(state) is C(present)
+    - With I(state=absent) the named rule is deleted. Without I(rule) the
+      whole policy is deleted, with all of its rules.
+    - Blanks around the name are ignored, as the array ignores them.
+    - An empty string, or one that holds only blanks, is not the name of a
+      rule. With I(state=present) it fails the task. With I(state=absent)
+      nothing is deleted and the task reports no change with a warning. To
+      delete the whole policy leave I(rule) out.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the
       63-character limit) before the existing rule is deleted. A rule the
       array refuses, or stores differently from the request, leaves the
       existing rule unchanged.
+    - A bucket without a policy gets one with its first rule. When the array
+      refuses that rule, the policy the task created is removed again. A
+      policy that existed before the task is left as it is.
     type: str
   effect:
     description:
@@ -148,6 +158,11 @@ options:
       policies, which is the default for new buckets and accounts. See the
       I(block_new_public_policies) option of M(everpure.flashblade.purefb_bucket)
       and M(everpure.flashblade.purefb_s3acc).
+    - The FlashBlade REST API currently only supports a rule for all
+      principals. With C(false) the array refuses the rule as an invalid
+      rule for a bucket access policy and the task fails. A rule that exists
+      is left unchanged. In check mode the rule is not sent to the array, so
+      the task reports a change.
     type: bool
     default: true
   context:
@@ -371,6 +386,41 @@ def _check_one_name(module):
         "A pattern or a list of names is not accepted, a task manages the "
         "policy of one bucket.".format(name, reads)
     )
+
+
+def _check_rule_name(module):
+    """Take rule without the blanks around it; settle a rule that has no name.
+
+    The array takes a rule name without the blanks around it and stores it
+    that way, so a name compared as typed would never be found again. The
+    blanks are therefore removed here, for every later lookup, request and
+    message.
+
+    An empty string is not the name of a rule, and is never read as no rule,
+    which would delete the whole policy. No bucket has a rule without a
+    name, so the answer is known before the array is asked. With state
+    absent there is nothing to delete: the task ends with no change and a
+    warning, because the whole policy is deleted by a task without rule.
+    With state present the task fails; the array would refuse the rule only
+    after the policy of the bucket has been created.
+    """
+    if module.params["rule"] is None:
+        return
+    module.params["rule"] = module.params["rule"].strip()
+    if module.params["rule"]:
+        return
+    if module.params["state"] == "absent":
+        kind = (
+            _ACCESS_RULES if module.params["policy_type"] == "access" else _CORS_RULES
+        )
+        msg = (
+            "rule is an empty string, which is not the name of a rule, so "
+            "nothing is deleted. To delete the whole {0} of bucket {1} leave "
+            "rule out.".format(kind["label"], module.params["name"])
+        )
+        module.warn(msg)
+        module.exit_json(changed=False, msg=msg)
+    module.fail_json(msg="rule is an empty string, which is not the name of a rule.")
 
 
 def _named_bucket(name, items):
@@ -756,11 +806,38 @@ def _replace_rule(module, blade, ctx, kind, body, rules):
         )
 
 
+def _remove_created_policy(module, blade, ctx, kind):
+    """Remove the policy this task created; return what to add to the message.
+
+    Called when the array refuses the rule the policy was created for, so
+    that the bucket is not left with a policy it did not have before the
+    task. The second value tells whether the policy is still there.
+    """
+    bucket = module.params["name"]
+    res = getattr(blade, kind["delete_policies"])(bucket_names=[bucket], **ctx)
+    if res.status_code != 200:
+        return (
+            " The {0} that was created for the rule could not be removed and "
+            "is left on the bucket without a rule. Error: {1}".format(
+                kind["label"], get_error_message(res)
+            ),
+            True,
+        )
+    return (
+        " The {0} that was created for the rule has been removed.".format(
+            kind["label"]
+        ),
+        False,
+    )
+
+
 def _create_rule(module, blade, kind, body):
     """Create a policy rule, replacing one whose content differs.
 
     The policy itself may be missing (never created, or removed with its
-    last rule), in which case it is created before the rule is posted.
+    last rule), in which case it is created before the rule is posted. A
+    policy created here is removed again when the array refuses the rule;
+    a policy that was there before the task is never removed.
     """
     api_version = get_rest_api_version(blade)
     ctx = _context_kwargs(module, api_version)
@@ -787,11 +864,17 @@ def _create_rule(module, blade, kind, body):
                 )
         res = _post_rule(blade, ctx, kind, bucket, rule_name, body)
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to create {0} rule {1} in policy {2}. Error: {3}".format(
-                    label, rule_name, bucket, get_error_message(res)
-                )
+            msg = "Failed to create {0} rule {1} in policy {2}. Error: {3}".format(
+                label, rule_name, bucket, get_error_message(res)
             )
+            if policy_exists:
+                module.fail_json(msg=msg)
+            # Only the policy this task created: policy_exists is what the
+            # array answered before anything was written.
+            note, policy_left = _remove_created_policy(module, blade, ctx, kind)
+            if policy_left:
+                module.fail_json(changed=True, msg=msg + note)
+            module.fail_json(msg=msg + note)
         # The array accepts a rule body it cannot honour and stores what it
         # supports instead (an action list with s3:GetObject and more is kept
         # as s3:GetObject alone). Left alone, every later run would see the
@@ -829,7 +912,7 @@ def _delete_policy(module, blade, kind):
     bucket = module.params["name"]
     rule_name = module.params["rule"]
     policy_exists = _policy_exists(module, blade, ctx, kind)
-    if rule_name:
+    if rule_name is not None:
         rules = _get_rules(module, blade, ctx, kind) if policy_exists else []
         if _find_rule(rules, rule_name) is None:
             module.exit_json(changed=False)
@@ -961,6 +1044,9 @@ def main():
         )
     # Decided from the name alone, before the array is asked
     _check_one_name(module)
+    # Likewise decided from the task alone; rule loses the blanks around it.
+    # A delete of a rule without a name ends here, with no change.
+    _check_rule_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

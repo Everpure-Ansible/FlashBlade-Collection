@@ -388,10 +388,14 @@ def _terms(filter_string):
 def _exports_by_filter(exports):
     """Side effect for the export lookup: applies the filter main() sends.
 
-    As the array does: without regard to case, and with * as a pattern.
+    As the array does: without regard to case, and with * as a pattern. A
+    quote ends the quoted text, so a filter with a quote left over is not
+    read.
     """
 
     def _get(**kwargs):
+        if kwargs["filter"].count("'") % 2:
+            return _error("Syntax error in query.")
         wanted = _terms(kwargs["filter"])
         items = [
             export
@@ -1864,6 +1868,7 @@ class TestOneExportOfAProtocolOnAServer:
                 ]
             ),
             _response(),
+            _response(),
         ]
         module, body, login = _run(blade, name="exp2", export_policy="nfs1")
         assert _changed(module) is True
@@ -2110,3 +2115,273 @@ class TestRenameOntoTheNameOfAnotherExport:
         assert _changed(module) is False
         assert blade.get_file_system_exports.call_count == 1
         assert _writes(blade) == []
+
+
+NAME_IN_USE = (
+    "Cannot create {0} export exp2 for file system {1}: file system {2} has "
+    "{0} export exp2 on server {3}."
+)
+
+
+class TestCreateOntoTheNameOfAnotherExport:
+    """The array names an export by its server, protocol and export name: an
+    export is not created with the name that the export of another file
+    system has there."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "other, task, said",
+        [
+            (
+                _export(export_name="exp2", filesystem="fs2"),
+                {"export_policy": "nfs1"},
+                NAME_IN_USE.format("NFS", "fs1", "fs2", "_array_server"),
+            ),
+            (
+                _export(export_name="exp2", filesystem="fs2", **SMB),
+                {"type": "SMB"},
+                NAME_IN_USE.format("SMB", "fs1", "fs2", "_array_server"),
+            ),
+            (
+                _export(export_name="exp2", filesystem="fs2", server="srv1"),
+                {"server": "srv1", "export_policy": "nfs1"},
+                NAME_IN_USE.format("NFS", "fs1", "fs2", "srv1"),
+            ),
+            (
+                _export(
+                    export_name="exp2",
+                    filesystem="tenant1::fs2",
+                    server="tenant1::srv1",
+                    policy="tenant1::nfs1",
+                ),
+                dict(REALM, export_policy="tenant1::nfs1"),
+                NAME_IN_USE.format(
+                    "NFS", "tenant1::fs1", "tenant1::fs2", "tenant1::srv1"
+                ),
+            ),
+        ],
+    )
+    def test_name_of_the_export_of_another_file_system_fails(
+        self, other, task, said, check_mode
+    ):
+        """Check mode reported a create."""
+        blade = _blade([other])
+        module, body, login = _run(blade, check_mode=check_mode, name="exp2", **task)
+        assert _failed(module) == said
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_in_another_case_is_the_same_name(self, check_mode):
+        """The array matches names without regard to case; the message has
+        the spelling it stored."""
+        blade = _blade([_export(export_name="Exp2", filesystem="FS2")])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="EXP2", export_policy="nfs1"
+        )
+        assert _failed(module) == (
+            "Cannot create NFS export EXP2 for file system fs1: file system "
+            "FS2 has NFS export Exp2 on server _array_server."
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_in_use_fails_whatever_else_the_task_lacks(self, check_mode):
+        """An export that cannot be created needs no policy and no lookup
+        of the file system or of a policy."""
+        blade = _blade([_export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, check_mode=check_mode, name="exp2")
+        assert _failed(module) == NAME_IN_USE.format(
+            "NFS", "fs1", "fs2", "_array_server"
+        )
+        blade.get_file_systems.assert_not_called()
+        blade.get_nfs_export_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_the_one_export_of_the_file_system_is_named_first(self, check_mode):
+        """Both rules apply: the name is not looked up any more."""
+        blade = _blade([_export(), _export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="exp2", export_policy="nfs1"
+        )
+        assert _failed(module) == ONE_EXPORT.format(
+            "NFS", "fs1", "exp1", "_array_server"
+        )
+        assert blade.get_file_system_exports.call_count == 2
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "other, task",
+        [
+            # the name on another server
+            (
+                _export(export_name="exp2", filesystem="fs2", server="srv1"),
+                {"export_policy": "nfs1"},
+            ),
+            (
+                _export(export_name="exp2", filesystem="fs2"),
+                {"server": "srv1", "export_policy": "nfs1"},
+            ),
+            # the name for the other protocol
+            (
+                _export(export_name="exp2", filesystem="fs2", **SMB),
+                {"export_policy": "nfs1"},
+            ),
+            (_export(export_name="exp2", filesystem="fs2"), {"type": "SMB"}),
+            # the name on a server of a realm, and outside of the realm
+            (
+                _export(
+                    export_name="exp2",
+                    filesystem="tenant1::fs2",
+                    server="tenant1::srv1",
+                ),
+                {"export_policy": "nfs1"},
+            ),
+            (
+                _export(export_name="exp2", filesystem="fs2"),
+                dict(REALM, export_policy="tenant1::nfs1"),
+            ),
+            # another name of another file system on the same server
+            (
+                _export(export_name="exp3", filesystem="fs2"),
+                {"export_policy": "nfs1"},
+            ),
+        ],
+    )
+    def test_name_on_any_other_export_does_not_stop_a_create(
+        self, other, task, check_mode
+    ):
+        blade = _blade([other])
+        module, body, login = _run(blade, check_mode=check_mode, name="exp2", **task)
+        assert _changed(module) is True
+        assert _writes(blade) == ([] if check_mode else ["post_file_system_exports"])
+
+    def test_only_an_export_that_has_the_name_counts(self):
+        """The array reads * in a filter as a pattern, so its answer holds
+        the exports that fit: none of them has the name of the task."""
+        blade = _blade([_export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, name="exp*", export_policy="nfs1")
+        assert _changed(module) is True
+        assert _writes(blade) == ["post_file_system_exports"]
+        sent = blade.post_file_system_exports.call_args[1]
+        assert sent["file_system_export"]["export_name"] == "exp*"
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_failed_read_of_the_name_is_reported(self, check_mode):
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = [
+            _response(),
+            _response(),
+            _error("Internal error.", 500),
+            _response(),
+        ]
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="exp2", export_policy="nfs1"
+        )
+        assert _failed(module) == (
+            "Failed to read the NFS exports on server _array_server. Error: "
+            "Internal error."
+        )
+        assert _writes(blade) == []
+
+    def test_lookup_of_the_name_carries_the_context(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade, check_mode=True, export_policy="nfs1", context="array2"
+        )
+        assert _changed(module) is True
+        calls = blade.get_file_system_exports.call_args_list
+        assert calls[2][1] == {
+            "filter": (
+                "export_name='exp1' and policy_type='NFS' and "
+                "server.name='_array_server'"
+            ),
+            "context_names": ["array2"],
+        }
+
+    def test_lookup_without_a_context_sends_none(self):
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=True, export_policy="nfs1")
+        assert _changed(module) is True
+        calls = blade.get_file_system_exports.call_args_list
+        assert "context_names" not in calls[2][1]
+
+    def test_existing_export_makes_no_lookup_of_its_name(self):
+        """The export of the task exists: its name is its own."""
+        blade = _blade([_export(), _export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, export_policy="nfs1")
+        assert _changed(module) is False
+        assert blade.get_file_system_exports.call_count == 1
+
+    def test_absent_of_a_name_another_file_system_has_is_unchanged(self):
+        """state=absent creates nothing, and the export of the other file
+        system is not the export of the task."""
+        blade = _blade([_export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, state="absent", name="exp2")
+        assert _changed(module) is False
+        assert blade.get_file_system_exports.call_count == 1
+        assert _writes(blade) == []
+
+
+class TestANewNameThatHoldsAQuote:
+    """A quote ends the quoted text of a filter, and the array does not read
+    a filter with a quote left over ("Syntax error in query."): the lookup
+    of a new name that holds one leaves the name out of the filter."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rename_to_a_name_with_a_quote_is_left_to_the_array(self, check_mode):
+        """What an export name may hold is the rule of the array."""
+        blade = _blade([_export(), _export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp'2")
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.patch_file_system_exports.assert_called_once_with(
+                names=["_array_server::NFS::exp1"],
+                file_system_export={"export_name": "exp'2"},
+            )
+
+    def test_lookup_leaves_a_name_with_a_quote_out_of_the_filter(self):
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=True, rename="exp'2", context="array2"
+        )
+        assert _changed(module) is True
+        calls = blade.get_file_system_exports.call_args_list
+        assert calls[1][1] == {
+            "filter": "policy_type='NFS' and server.name='_array_server'",
+            "context_names": ["array2"],
+        }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_with_a_quote_of_another_export_fails(self, check_mode):
+        """The exports of the protocol on the server are compared by name."""
+        blade = _blade(
+            [
+                _export(),
+                _export(export_name="exp2", filesystem="fs2"),
+                _export(export_name="Exp'2", filesystem="fs3"),
+                _export(export_name="exp'2", filesystem="fs4", server="srv1"),
+            ]
+        )
+        module, body, login = _run(blade, check_mode=check_mode, rename="exp'2")
+        assert _failed(module) == NAME_TAKEN.format(
+            "exp'2", "fs3", "NFS", "Exp'2", "_array_server"
+        )
+        assert _writes(blade) == []
+
+    def test_quotes_that_leave_a_filter_readable_change_nothing(self):
+        """A new name can hold quotes that make a filter the array reads: it
+        is not put into the filter either."""
+        new_name = "zz' or export_name='exp2"
+        blade = _blade([_export(), _export(export_name="exp2", filesystem="fs2")])
+        module, body, login = _run(blade, rename=new_name)
+        assert _changed(module) is True
+        calls = blade.get_file_system_exports.call_args_list
+        assert calls[1][1] == {
+            "filter": "policy_type='NFS' and server.name='_array_server'"
+        }
+        blade.patch_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"],
+            file_system_export={"export_name": new_name},
+        )

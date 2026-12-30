@@ -41,6 +41,9 @@ options:
       - With I(state=present) the module fails, in check mode as well, when
         the file system already has an export of I(type) with another name
         on I(server). Use I(rename) to change the name of that export.
+      - With I(state=present) the module fails, in check mode as well, when
+        the export of another file system has the name for I(type) on
+        I(server).
     required: true
     type: str
   server:
@@ -497,10 +500,12 @@ def _check_create(module, blade):
 
     Decided before the check-mode branch, so check mode fails where a real
     run does: the file system has no other export of the protocol on the
-    server, an NFS export is created with an NFS export policy, and the
-    file system and every policy the task names have to exist.
+    server, no other file system has an export of that name there, an NFS
+    export is created with an NFS export policy, and the file system and
+    every policy the task names have to exist.
     """
     _check_only_export(module, blade)
+    _check_create_name(module, blade)
     nfs = module.params["type"] == "NFS"
     if nfs and not module.params["export_policy"]:
         module.fail_json(
@@ -635,7 +640,8 @@ def _exports_on_server(module, blade, field, value):
 
     As in get_export, the answer to the filter can hold other exports, so
     only the exports that have the value, the protocol and the server asked
-    for are returned.
+    for are returned. A quote ends the quoted text of a filter, so a value
+    that holds one is left out of the filter and compared here only.
     """
     wanted = (
         (field, value),
@@ -643,7 +649,9 @@ def _exports_on_server(module, blade, field, value):
         ("server.name", module.params["server"]),
     )
     res = blade.get_file_system_exports(
-        filter=" and ".join("{0}='{1}'".format(*pair) for pair in wanted),
+        filter=" and ".join(
+            "{0}='{1}'".format(*pair) for pair in wanted if "'" not in pair[1]
+        ),
         **_context_kwargs(module),
     )
     if res.status_code != 200:
@@ -690,34 +698,67 @@ def _check_only_export(module, blade):
         )
 
 
-def _check_rename_target(module, blade, export):
-    """Fail where another export has the new name of the export.
+def _check_name_in_use(module, blade, name, action, export=None):
+    """Fail where another export has the name that an export is to get.
 
     The array names an export by its server, its protocol and its export
-    name, so the new name must not be the name that the export of another
-    file system has for the protocol on the server. Decided before the
-    check-mode branch, so check mode does not report a rename that cannot
-    be made. The export itself, found where the new name is its own name
-    in another letter case, is not another export.
+    name, so a name serves one export of the protocol on the server.
+    I(action) says what the task asks for, I(export) is the export that
+    gets the name, None for an export to create. That export itself, found
+    where the new name is its own name in another letter case, is not
+    another export.
     """
-    for other in _exports_on_server(
-        module, blade, "export_name", module.params["rename"]
-    ):
-        if _same_name(other.name, export.name):
+    for other in _exports_on_server(module, blade, "export_name", name):
+        if export is not None and _same_name(other.name, export.name):
             continue
         module.fail_json(
-            msg=(
-                "Cannot rename export {0} to {1}: file system {2} has {3} "
-                "export {4} on server {5}."
-            ).format(
-                module.params["name"],
-                module.params["rename"],
+            msg="Cannot {0}: file system {1} has {2} export {3} on server {4}.".format(
+                action,
                 other.member.name,
                 module.params["type"],
                 other.export_name,
                 module.params["server"],
             )
         )
+
+
+def _check_create_name(module, blade):
+    """Fail where the export of another file system has the name of the task.
+
+    Called when the file system has no export of that name, so an export
+    found here is the export of another file system. Decided before the
+    check-mode branch, so check mode does not report a create that cannot
+    be made.
+    """
+    _check_name_in_use(
+        module,
+        blade,
+        module.params["name"],
+        "create {0} export {1} for file system {2}".format(
+            module.params["type"],
+            module.params["name"],
+            module.params["filesystem"],
+        ),
+    )
+
+
+def _check_rename_target(module, blade, export):
+    """Fail where another export has the new name of the export.
+
+    The new name must not be the name that the export of another file
+    system has for the protocol on the server. Decided before the
+    check-mode branch, so check mode does not report a rename that cannot
+    be made.
+    """
+    _check_name_in_use(
+        module,
+        blade,
+        module.params["rename"],
+        "rename export {0} to {1}".format(
+            module.params["name"], module.params["rename"]
+        ),
+        export,
+    )
 
 
 def _settle_missing_rename(module, blade):

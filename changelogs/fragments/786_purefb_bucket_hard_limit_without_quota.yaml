@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - purefb_bucket - ``hard_limit`` true without ``quota`` on a bucket that has no quota now fails
+    before anything is changed, instead of reporting changed on every run.
+  - purefb_bucket - a new bucket with ``hard_limit`` true and no ``quota`` in an account without a
+    default bucket quota now fails before the array is asked, in check mode too.

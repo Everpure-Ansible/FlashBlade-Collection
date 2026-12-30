@@ -28,6 +28,10 @@ options:
   name:
     description:
       - Filesystem Name.
+      - The name of one filesystem. A name that holds a comma or C(*) fails
+        the task before anything is read or changed, for every I(state), as
+        the array reads a comma as a separator of names and C(*) as a
+        pattern. Use one task for each filesystem.
       - A filesystem in a realm is named C(realm::name). Give that name, or
         give the short name together with I(realm).
       - Without I(realm) the name is sent to the array as it is given. The
@@ -214,6 +218,8 @@ options:
   policy_state:
     description:
     - Add or delete a policy from a filesystem
+    - With C(absent) a filesystem that does not exist yet is created without
+      I(policy).
     required: false
     default: present
     type: str
@@ -740,6 +746,25 @@ def _resolve_name(module):
     return name
 
 
+def _check_name(module):
+    """Take the resolved name as the name of one filesystem.
+
+    In a look-up of filesystems the array reads a comma in a name as a
+    separator of names and * as a pattern, which it also matches across the
+    realm separator, and answers with every filesystem that matches. The
+    task would go on with the first of them and write under the value as
+    given. Such a name is refused before the array is contacted, for every
+    state and in check mode too. The name is checked after the ``realm``
+    option has been resolved into it, so that option is covered as well.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg="name {0} is not the name of one filesystem: the array reads "
+            "a comma as a separator of names and * as a pattern.".format(name)
+        )
+
+
 def _realm_of(name):
     """Return the realm of a ``realm::name`` name, empty for an array-level name."""
     return name.rpartition("::")[0]
@@ -924,6 +949,19 @@ def _policy_attached(module, blade, fs_name, api_version):
     return bool(_item_count(res))
 
 
+def _policy_on_create(module):
+    """Return the snapshot policy that a create attaches, if any.
+
+    With ``policy_state=absent`` the task asks for a filesystem that is not
+    a member of the policy. A new filesystem is a member of none, so there
+    is nothing to attach and nothing to check about the policy.
+    """
+    policy = module.params["policy"]
+    if policy and module.params["policy_state"] == "absent":
+        return None
+    return policy
+
+
 def _validate_create(module, blade, api_version):
     """Check, before anything is created, what the array would refuse.
 
@@ -958,10 +996,11 @@ def _validate_create(module, blade, api_version):
         )
     _check_realm(module, blade, fs_name, api_version)
     _check_policy_scope(module, fs_name, "worm_policy")
-    _check_policy_scope(module, fs_name, "policy")
+    if _policy_on_create(module):
+        _check_policy_scope(module, fs_name, "policy")
     if module.params.get("worm_policy"):
         _check_worm_policy_exists(module, blade, api_version)
-    if module.params["policy"]:
+    if _policy_on_create(module):
         _check_policy_exists(module, blade, api_version)
 
 
@@ -1101,7 +1140,7 @@ def create_fs(module, blade):
                     fs_name, get_error_message(res)
                 )
             )
-        if module.params["policy"]:
+        if _policy_on_create(module):
             # _validate_create has checked that the policy exists and is in
             # the realm of the filesystem.
             res = blade.post_policies_file_systems(
@@ -1409,6 +1448,31 @@ def _change_policy_membership(module, blade, fs_name, api_version, action):
             )
 
 
+def _read_again(module, blade, fs_name, api_version):
+    """Return the filesystem as the array holds it after the changes of
+    the task so far.
+
+    The remaining attributes are compared with this answer. A read that is
+    refused, or that does not list the filesystem, fails the task: there is
+    then nothing to compare with.
+    """
+    res = blade.get_file_systems(
+        filter="name='" + fs_name + "'", **_context_kwargs(module, api_version)
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to read filesystem {0}. Error: {1}".format(
+                fs_name, get_error_message(res)
+            )
+        )
+    found = list(res.items)
+    if not found:
+        module.fail_json(
+            msg="Filesystem {0} was not found when it was read again.".format(fs_name)
+        )
+    return found[0]
+
+
 def modify_fs(module, blade):
     """Modify Filesystem"""
     changed = False
@@ -1596,20 +1660,7 @@ def modify_fs(module, blade):
         changed = True
         if not module.check_mode:
             _patch_failover(module, blade, fs_name, failover)
-    if (
-        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-        and module.params["context"]
-    ):
-        current_fs = list(
-            blade.get_file_systems(
-                context_names=[module.params["context"]],
-                filter="name='" + fs_name + "'",
-            ).items
-        )[0]
-    else:
-        current_fs = list(
-            blade.get_file_systems(filter="name='" + fs_name + "'").items
-        )[0]
+    current_fs = _read_again(module, blade, fs_name, api_version)
     if (
         LooseVersion(EXPORT_POLICY_API_VERSION) <= LooseVersion(api_version)
         and module.params["export_policy"]
@@ -2061,6 +2112,7 @@ def main():
     # name outside the realm is never read, compared against or changed.
     # Every later read and write uses module.params["name"].
     module.params["name"] = _resolve_name(module)
+    _check_name(module)
     _check_legacy_policy_options(module)
     _check_policy_name(module)
     blade = get_system(module)

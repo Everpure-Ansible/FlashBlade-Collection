@@ -114,6 +114,10 @@ options:
      - Whether the I(quota) value is enforced or not.
      - If not provided when the bucket is created, the default bucket hard
        limit setting of the object store account is used.
+     - The array refuses a hard limit on a bucket whose quota is unlimited.
+       On a bucket that exists without a quota, C(true) needs I(quota) in
+       the same task. Without it the task fails before anything is changed,
+       in check mode too.
     type: bool
     version_added: '1.12.0'
   retention_lock:
@@ -528,6 +532,30 @@ def _check_quota(module):
         )
     if human_to_bytes(quota) > MAX_QUOTA:
         module.fail_json(msg="Quota must not exceed 9.22 exabytes")
+
+
+def _check_hard_limit(module, bucket):
+    """Fail when a hard limit is asked for on a bucket that stays unlimited.
+
+    The array refuses a hard limit while the quota of a bucket is unlimited.
+    A task that gives hard_limit as true and no quota leaves the quota of
+    the bucket as it is, so on a bucket without a quota it asks for what the
+    array refuses. The bucket has been read, so the task is refused before
+    anything is changed, and check mode and a real run agree.
+
+    A quota of 0 asks for an unlimited bucket, which switches the hard limit
+    off whatever hard_limit says, so such a task is not refused here.
+    """
+    if (
+        module.params["hard_limit"]
+        and not module.params["quota"]
+        and not getattr(bucket, "quota_limit", None)
+    ):
+        module.fail_json(
+            msg="Bucket {0} cannot have hard_limit set to true while its quota "
+            "is unlimited. Set quota as well, or set hard_limit to "
+            "false.".format(module.params["name"])
+        )
 
 
 def _same_account(stored, asked, realm):
@@ -1040,6 +1068,10 @@ def update_bucket(module, blade, bucket):
     api_version = get_rest_api_version(blade)
     ctx = _context_kwargs(module, api_version)
     bucket_detail = bucket
+    if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):
+        # decided before the first change, so that a refused task changes
+        # nothing
+        _check_hard_limit(module, bucket_detail)
     if LooseVersion(VSO_VERSION) <= LooseVersion(api_version):
         if module.params["mode"] and bucket_detail.bucket_type != module.params["mode"]:
             module.warn("Changing bucket type is not permitted.")

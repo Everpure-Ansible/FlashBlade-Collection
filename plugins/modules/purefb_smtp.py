@@ -33,6 +33,8 @@ options:
   domain:
     description:
     - Domain name for alert messages
+    - The name is compared with the one the array holds without regard to
+      letter case.
     required: true
     type: str
   encryption:
@@ -112,7 +114,11 @@ def set_smtp(module, blade):
     if module.params["host"] is not None and module.params["host"] != relay_host:
         relay_host = module.params["host"]
         changed = True
-    if module.params["domain"] and module.params["domain"] != domain:
+    # A domain name is the same name in any letter case.
+    if (
+        module.params["domain"]
+        and module.params["domain"].lower() != (domain or "").lower()
+    ):
         domain = module.params["domain"]
         changed = True
     if (

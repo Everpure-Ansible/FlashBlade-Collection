@@ -401,6 +401,87 @@ class TestPurefbSmtpChange:
         assert _sent(blade) == {"sender_domain": OTHER_DOMAIN}
 
 
+# (the sender domain the array holds, the sender domain of the task)
+SAME_DOMAIN = [
+    ("example.com", "EXAMPLE.COM"),
+    ("example.com", "Example.Com"),
+    ("Example.COM", "example.com"),
+    ("EXAMPLE.COM", "eXAMPLE.cOM"),
+]
+
+
+class TestPurefbSmtpDomainCase:
+    """A domain name is the same name in any letter case."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("held, asked", SAME_DOMAIN)
+    def test_other_letter_case_is_no_difference(self, held, asked, check_mode):
+        module = _module(check_mode=check_mode, domain=asked)
+        blade = _blade(smtp=_smtp(sender_domain=held))
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        blade.patch_smtp_servers.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("held, asked", SAME_DOMAIN)
+    def test_other_letter_case_with_what_the_array_holds(self, held, asked, check_mode):
+        module = _module(
+            check_mode=check_mode, domain=asked, host=RELAY, encryption="starttls"
+        )
+        blade = _blade(
+            smtp=_smtp(sender_domain=held, relay_host=RELAY, encryption_mode="starttls")
+        )
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        blade.patch_smtp_servers.assert_not_called()
+
+    @pytest.mark.parametrize("held, asked", SAME_DOMAIN)
+    def test_another_change_sends_the_spelling_of_the_array(self, held, asked):
+        """Only the relay host differs: the sender domain goes out as it is held."""
+        module = _module(domain=asked, host=RELAY)
+        blade = _blade(smtp=_smtp(sender_domain=held))
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        assert _sent(blade) == {"sender_domain": held, "relay_host": RELAY}
+
+    @pytest.mark.parametrize("held, asked", SAME_DOMAIN)
+    def test_another_change_is_predicted_in_check_mode(self, held, asked):
+        module = _module(check_mode=True, domain=asked, encryption="starttls")
+        blade = _blade(smtp=_smtp(sender_domain=held))
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        blade.patch_smtp_servers.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "held, asked",
+        [
+            ("example.com", "EXAMPLE.ORG"),
+            ("EXAMPLE.COM", "Example.Org"),
+            ("example.com", "mail.example.com"),
+            ("example.com", "example.com."),
+            ("example.com", " example.com"),
+        ],
+    )
+    def test_another_domain_is_sent_as_given(self, held, asked):
+        module = _module(domain=asked)
+        blade = _blade(smtp=_smtp(sender_domain=held))
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        assert _sent(blade) == {"sender_domain": asked}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_no_sender_domain_on_the_array(self, check_mode):
+        """A configuration without a sender domain takes the one of the task."""
+        module = _module(check_mode=check_mode, domain="Example.COM")
+        blade = _blade(smtp=_smtp(sender_domain=None))
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        if check_mode:
+            blade.patch_smtp_servers.assert_not_called()
+        else:
+            assert _sent(blade) == {"sender_domain": "Example.COM"}
+
+
 class TestPurefbSmtpWrite:
     """A write the array refuses or fails is reported with its message."""
 

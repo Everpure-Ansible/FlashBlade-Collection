@@ -1,0 +1,8 @@
+bugfixes:
+  - purefb_lifecycle - a duration of ``0d`` now removes the setting from an existing rule once and is left out of a
+    new rule, it was sent to the array on every run.
+  - purefb_lifecycle - a duration without a whole number, such as ``d``, now fails with a message before the array is
+    contacted, it ended in a traceback.
+  - purefb_lifecycle - an empty ``prefix`` now removes the prefix of an existing rule, it was ignored.
+  - purefb_lifecycle - a task that would leave a rule without a duration and without a date now fails in check mode
+    as it does in the run.

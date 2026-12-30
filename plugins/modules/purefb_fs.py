@@ -28,6 +28,10 @@ options:
   name:
     description:
       - Filesystem Name.
+      - The name of one filesystem. A name that holds a comma or C(*) fails
+        the task before anything is read or changed, for every I(state), as
+        the array reads a comma as a separator of names and C(*) as a
+        pattern. Use one task for each filesystem.
       - A filesystem in a realm is named C(realm::name). Give that name, or
         give the short name together with I(realm).
       - Without I(realm) the name is sent to the array as it is given. The
@@ -740,6 +744,25 @@ def _resolve_name(module):
             )
         )
     return name
+
+
+def _check_name(module):
+    """Take the resolved name as the name of one filesystem.
+
+    In a look-up of filesystems the array reads a comma in a name as a
+    separator of names and * as a pattern, which it also matches across the
+    realm separator, and answers with every filesystem that matches. The
+    task would go on with the first of them and write under the value as
+    given. Such a name is refused before the array is contacted, for every
+    state and in check mode too. The name is checked after the ``realm``
+    option has been resolved into it, so that option is covered as well.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg="name {0} is not the name of one filesystem: the array reads "
+            "a comma as a separator of names and * as a pattern.".format(name)
+        )
 
 
 def _realm_of(name):
@@ -2089,6 +2112,7 @@ def main():
     # name outside the realm is never read, compared against or changed.
     # Every later read and write uses module.params["name"].
     module.params["name"] = _resolve_name(module)
+    _check_name(module)
     _check_legacy_policy_options(module)
     _check_policy_name(module)
     blade = get_system(module)

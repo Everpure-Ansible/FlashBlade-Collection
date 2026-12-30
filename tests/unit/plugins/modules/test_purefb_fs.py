@@ -7814,6 +7814,163 @@ class TestPurefbFs:
             assert self._writes(mock_blade) == []
             mock_module.exit_json.assert_not_called()
 
+    # ---- a comma or a * in name ----
+
+    NOT_ONE_FS = (
+        "name {0} is not the name of one filesystem: the array reads a comma "
+        "as a separator of names and * as a pattern."
+    )
+    NAME_STATES = (
+        {"state": "present", "size": "1G"},
+        {"state": "absent"},
+        {"state": "absent", "eradicate": True},
+    )
+
+    def _arrays_for(self, name):
+        """The arrays such a name can meet: one where nothing matches it,
+        and one whose read answers with the filesystems that match, of which
+        the module takes the first, live or destroyed."""
+        return (
+            {},
+            {name: self._existing_fs(name="fs1")},
+            {name: self._existing_fs(name="fs1", destroyed=True)},
+        )
+
+    def _assert_not_one_filesystem(self, options, resolved):
+        """The task fails from the name alone, for every state and in check
+        mode: no filesystem is looked up and the array receives no request."""
+        for state in self.NAME_STATES:
+            for found in self._arrays_for(resolved):
+                for check_mode in (False, True):
+                    params = self._fu_params(**dict(state, **options))
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params, found, check_mode=check_mode
+                    )
+
+                    mock_module.fail_json.assert_called_once_with(
+                        msg=self.NOT_ONE_FS.format(resolved)
+                    )
+                    assert lookups == []
+                    assert mock_blade.mock_calls == []
+                    mock_module.exit_json.assert_not_called()
+
+    def test_main_name_with_a_comma_is_refused(self):
+        """A comma makes the name a list of names: the array answers the
+        read with every filesystem of the list. Blanks next to the comma
+        and an empty entry do not change that."""
+        for name in (
+            "fs1,fs2",
+            "fs1, fs2",
+            "fs1 ,fs2",
+            "fs1,",
+            ",fs1",
+            "realm1::fs1,realm1::fs2",
+            "realm1::fs1,fs2",
+            "fs1,realm1::fs2",
+        ):
+            self._assert_not_one_filesystem({"name": name}, name)
+
+    def test_main_name_with_a_star_is_refused(self):
+        """A * makes the name a pattern, which the array also matches
+        across the realm separator."""
+        for name in (
+            "fs*",
+            "*",
+            "*fs1",
+            "f*1",
+            "realm1::*",
+            "realm1::fs*",
+            "*::fs1",
+            "realm*::fs1",
+        ):
+            self._assert_not_one_filesystem({"name": name}, name)
+
+    def test_main_name_is_checked_with_the_realm_option_resolved(self):
+        """The name every request would use is the one that is checked, so
+        a list or a pattern is refused in a short name and in the realm
+        option alike."""
+        for name, realm, resolved in (
+            ("fs*", "realm1", "realm1::fs*"),
+            ("fs1,fs2", "realm1", "realm1::fs1,fs2"),
+            ("realm1::fs*", "realm1", "realm1::fs*"),
+            ("fs1", "realm*", "realm*::fs1"),
+            ("fs1", "realm1,realm2", "realm1,realm2::fs1"),
+        ):
+            self._assert_not_one_filesystem({"name": name, "realm": realm}, resolved)
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_main_name_is_refused_before_the_array_is_contacted(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """The refusal comes before the login to the array."""
+        for name in ("fs1,fs2", "fs*", "realm1::fs*"):
+            for state in self.NAME_STATES:
+                for check_mode in (False, True):
+                    mock_module = Mock()
+                    mock_module.check_mode = check_mode
+                    mock_module.params = self._fu_params(**dict(state, name=name))
+                    mock_module.fail_json.side_effect = SystemExit(1)
+                    mock_ansible_module.return_value = mock_module
+                    mock_get_system.reset_mock()
+
+                    with pytest.raises(SystemExit):
+                        main()
+
+                    mock_module.fail_json.assert_called_once_with(
+                        msg=self.NOT_ONE_FS.format(name)
+                    )
+                    mock_get_system.assert_not_called()
+
+    def test_main_name_of_one_filesystem_is_not_refused(self):
+        """Unchanged: a single name is looked up and written as it is given,
+        in any letter case, in a realm or outside, and with blanks around
+        it, which the array ignores. ? and brackets are not patterns to the
+        array."""
+        for name in (
+            "fs1",
+            "FS1",
+            "fs-1_a",
+            "realm1::fs1",
+            " fs1",
+            "fs1 ",
+            "fs?",
+            "fs[12]",
+        ):
+            for check_mode in (False, True):
+                params = self._fu_params(name=name, size="1G", group_ownership=None)
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, {}, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert lookups == [name]
+                assert self._written_names(mock_blade) == ([] if check_mode else [name])
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+                params = self._fu_params(name=name, state="absent")
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, {name: self._existing_fs(name=name)}, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert lookups == [name]
+                assert self._written_names(mock_blade) == ([] if check_mode else [name])
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_main_short_name_with_realm_is_not_refused(self):
+        """Unchanged: a short name with the realm option is looked up under
+        its realm-qualified name."""
+        params = self._fu_params(name="fs1", realm="realm1", state="absent")
+        mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+            params, {"realm1::fs1": self._existing_fs(name="realm1::fs1")}
+        )
+
+        mock_module.fail_json.assert_not_called()
+        assert lookups == ["realm1::fs1"]
+        assert self._written_names(mock_blade) == ["realm1::fs1"]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
     # ---- create with policy_state=absent ----
 
     NEW_SCOPES = (("realm1::fs1", "realm1::snap"), ("fs1", "snap"))

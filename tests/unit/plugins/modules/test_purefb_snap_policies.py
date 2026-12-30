@@ -106,6 +106,7 @@ def _module(**overrides):
         "context": "",
         "detach_policies": ["pol1"],
         "detach_all_policies": False,
+        "keep_for": None,
     }
     params.update(overrides)
     module = Mock()
@@ -183,6 +184,7 @@ def _run_main(module, blade, filesystem=None, api_version="2.30", expect=ExitJso
         )
         stack.enter_context(patch(MODULE + ".LooseVersion", RealLooseVersion))
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
+        stack.enter_context(patch(MODULE + "._sdk_sends_keep_for", return_value=True))
         with pytest.raises(expect):
             main()
     return ansible_module
@@ -358,6 +360,95 @@ class TestPurefbSnapDetach:
             member_names=["fs.snap"], policy_names=["realm1::pol1"]
         )
         module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "given, attached",
+        [
+            ("POL1", "pol1"),
+            ("pol1", "Pol1"),
+            ("Pol1", "POL1"),
+            ("REALM1::pol1", "realm1::Pol1"),
+        ],
+    )
+    def test_detach_policies_matches_whatever_the_letter_case(
+        self, given, attached, check_mode
+    ):
+        """The array finds a policy whatever the letter case of its name;
+        the name is sent as the snapshot reports it"""
+        module = _module(detach_policies=[given])
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(policies=(attached,))])
+        _run_main(module, blade)
+        if check_mode:
+            blade.delete_file_system_snapshots_policies.assert_not_called()
+        else:
+            blade.delete_file_system_snapshots_policies.assert_called_once_with(
+                member_names=["fs.snap"], policy_names=[attached]
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_detach_policies_in_another_letter_case_keeps_the_request_order(self):
+        module = _module(detach_policies=["POL2", "other", "Pol1"])
+        blade = _blade(snapshots=[_snapshot(policies=("pol1", "Pol2", "pol3"))])
+        _run_main(module, blade)
+        assert blade.delete_file_system_snapshots_policies.call_args_list == [
+            call(member_names=["fs.snap"], policy_names=["Pol2"]),
+            call(member_names=["fs.snap"], policy_names=["pol1"]),
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "given", [["pol1", "POL1"], ["POL1", "pol1"], ["Pol1", "POL1", "pol1"]]
+    )
+    def test_detach_policies_sends_one_policy_once_however_it_is_written(self, given):
+        module = _module(detach_policies=given)
+        blade = _blade(snapshots=[_snapshot(policies=("pol1", "pol2"))])
+        _run_main(module, blade)
+        blade.delete_file_system_snapshots_policies.assert_called_once_with(
+            member_names=["fs.snap"], policy_names=["pol1"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("given", ["POL1", "REALM2::POL1", "realm1::pol"])
+    def test_detach_policies_in_another_letter_case_still_needs_the_full_name(
+        self, given
+    ):
+        """The letter case is all that is ignored: another realm, no realm
+        or part of a name is another policy"""
+        module = _module(detach_policies=[given])
+        blade = _blade(snapshots=[_snapshot(policies=("realm1::pol1",))])
+        _run_main(module, blade)
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_detach_policies_in_another_letter_case_is_unchanged_on_a_rerun(self):
+        module = _module(detach_policies=["POL1"])
+        blade = _blade(snapshots=[_snapshot(policies=())])
+        _run_main(module, blade)
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_detach_policies_in_another_letter_case_before_rest_2_12(self):
+        """Older arrays report only policy; the stored name is sent"""
+        module = _module(detach_policies=["POL1"])
+        snap = _snapshot()
+        del snap.policies
+        snap.policy = _ref("Pol1")
+        blade = _blade(snapshots=[snap])
+        _run_main(module, blade, api_version="2.10")
+        blade.delete_file_system_snapshots_policies.assert_called_once_with(
+            member_names=["fs.snap"], policy_names=["Pol1"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_detach_names_the_stored_policy_when_the_array_refuses_it(self):
+        module = _module(detach_policies=["POL1"])
+        blade = _blade(snapshots=[_snapshot(policies=("Pol1",))], delete_status=400)
+        _run_main(module, blade, expect=FailJson)
+        assert _fail_msg(module).startswith(
+            "Failed to detach policy Pol1 from snapshot fs.snap."
+        )
 
     def test_detach_all_policies_sends_every_attached_policy(self):
         module = _module(detach_policies=None, detach_all_policies=True)
@@ -579,3 +670,31 @@ class TestPurefbSnapDetach:
         blade.post_file_system_snapshots.assert_called_once()
         blade.delete_file_system_snapshots_policies.assert_not_called()
         module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestPurefbSnapDetachKeepFor:
+    """keep_for next to a detach is not used: a detach creates no snapshot"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_detach_does_not_send_keep_for(self, check_mode):
+        module = _module(keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, api_version="2.31")
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_detach_does_not_create_a_missing_snapshot(self):
+        module = _module(detach_policies=None, detach_all_policies=True, keep_for=3600)
+        blade = _blade(snapshots=[])
+        _run_main(module, blade, api_version="2.31", expect=FailJson)
+        assert "Snapshot fs.snap does not exist" in _fail_msg(module)
+        blade.post_file_system_snapshots.assert_not_called()
+
+    def test_keep_for_needs_rest_2_31_with_a_detach_too(self):
+        module = _module(keep_for=3600)
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, api_version="2.30", expect=FailJson)
+        assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
+        assert blade.mock_calls == []

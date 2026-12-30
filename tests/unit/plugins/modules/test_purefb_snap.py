@@ -11,7 +11,7 @@ import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import DEFAULT, Mock, call, patch, MagicMock
 
 import pytest
 
@@ -81,8 +81,10 @@ from plugins.modules.purefb_snap import (
     _check_names,
     _first_item,
     _get_filesystem,
+    get_copy_of,
     _is_copy_of,
     _realm_of,
+    _sdk_sends_keep_for,
     COPY_API_VERSION,
 )
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
@@ -98,6 +100,8 @@ COPY_ID = "10000000-0000-4000-8000-000000000003"
 FS_MISSING = "File system does not exist."
 SNAP_MISSING = "Snapshot does not exist."
 REFUSED = "Operation not permitted."
+# The read of the copies of the source filesystem
+COPIES_OF_FS = "source.id='{0}'".format(FS_ID)
 
 
 class ExitJson(Exception):
@@ -121,6 +125,7 @@ def _module(**overrides):
         "detach_all_policies": False,
         "latest_replica": False,
         "context": "",
+        "keep_for": None,
     }
     params.update(overrides)
     module = Mock()
@@ -203,11 +208,13 @@ def _connection(name="remote1", status="connected"):
     return connection
 
 
-def _blade(snapshots=None, target=None, post_status=200):
+def _blade(snapshots=None, target=None, post_status=200, copies=None):
     """A client whose reads answer as the array does.
 
     A filesystem or snapshot that does not exist is a 400 with the array's
-    message, not an empty listing.
+    message, not an empty listing. A read of filesystems with a filter
+    lists the filesystems that match, here the copies of the source, and
+    is an empty listing when there are none.
     """
     blade = Mock()
     blade.get_fleets.return_value = _response([])
@@ -219,6 +226,14 @@ def _blade(snapshots=None, target=None, post_status=200):
         blade.get_file_systems.return_value = _response([target])
     else:
         blade.get_file_systems.return_value = _response([], 400, FS_MISSING)
+
+    def file_systems(**kwargs):
+        # A read by name answers with return_value, which a test may replace
+        if "filter" in kwargs:
+            return _response(list(copies or []))
+        return DEFAULT
+
+    blade.get_file_systems.side_effect = file_systems
     blade.post_file_systems.return_value = _response(
         [_copy(promotion_status="promoting")], post_status
     )
@@ -243,13 +258,21 @@ def _patched(cls):
 
 
 def _run_main(
-    module, blade, filesystem, api_version="2.30", expect=ExitJson, real_read=False
+    module,
+    blade,
+    filesystem,
+    api_version="2.30",
+    expect=ExitJson,
+    real_read=False,
+    sdk_keep_for=True,
 ):
     """Run main() with its collaborators patched.
 
     main() always ends in exit_json or fail_json, which the mocked module
     turns into ExitJson / FailJson. The source filesystem is the one given
     unless real_read is set, in which case main() reads it from the client.
+    sdk_keep_for is what the installed SDK does with keep_for: sends it or
+    leaves it out.
     Returns the patched AnsibleModule, FileSystemPost, Reference and
     FileSystemSnapshotPost mocks in a dict so tests can check what was sent.
     """
@@ -268,6 +291,9 @@ def _run_main(
         stack.enter_context(patch(MODULE + ".get_error_message", _error_message))
         stack.enter_context(patch(MODULE + ".LooseVersion", RealLooseVersion))
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
+        stack.enter_context(
+            patch(MODULE + "._sdk_sends_keep_for", return_value=sdk_keep_for)
+        )
         fs_post = stack.enter_context(patch(MODULE + ".FileSystemPost"))
         reference = stack.enter_context(patch(MODULE + ".Reference"))
         snap_post = stack.enter_context(patch(MODULE + ".FileSystemSnapshotPost"))
@@ -441,6 +467,51 @@ class TestGetTargetFilesystem:
         blade.get_file_systems.assert_called_once_with(
             names=["fs-copy"], context_names=["member1"]
         )
+
+
+@_patched
+class TestGetCopyOf:
+    """get_copy_of reads the filesystems whose source is the filesystem"""
+
+    def test_returns_none_when_the_filesystem_has_no_copy(self):
+        module = _module()
+        blade = _blade()
+        assert get_copy_of(module, blade, _filesystem()) is None
+        blade.get_file_systems.assert_called_once_with(filter=COPIES_OF_FS)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("destroyed", [False, True])
+    def test_returns_the_copy(self, destroyed):
+        """A destroyed copy is listed until it is eradicated"""
+        module = _module()
+        other = _copy(name="fs-old", destroyed=destroyed)
+        blade = _blade(copies=[other])
+        assert get_copy_of(module, blade, _filesystem()) is other
+
+    def test_passes_context(self):
+        module = _module(context="member1")
+        blade = _blade()
+        get_copy_of(module, blade, _filesystem())
+        blade.get_file_systems.assert_called_once_with(
+            filter=COPIES_OF_FS, context_names=["member1"]
+        )
+
+    def test_fails_when_the_read_is_refused(self):
+        module = _module(name="realm1::fs")
+        blade = _blade()
+        blade.get_file_systems.side_effect = None
+        blade.get_file_systems.return_value = _response([], 403, REFUSED)
+        with pytest.raises(FailJson):
+            get_copy_of(module, blade, _filesystem(name="realm1::fs"))
+        assert _fail_msg(module) == (
+            "Failed to get the copies of filesystem realm1::fs. Error: " + REFUSED
+        )
+
+    def test_reads_nothing_for_a_filesystem_without_an_id(self):
+        module = _module()
+        blade = _blade(copies=[_copy(name="fs-old")])
+        assert get_copy_of(module, blade, _filesystem(fs_id=None)) is None
+        blade.get_file_systems.assert_not_called()
 
 
 class TestIsCopyOf:
@@ -753,7 +824,10 @@ class TestPurefbSnapCopy:
         blade.get_file_system_snapshots.assert_called_once_with(
             names_or_owner_names=["realm1::fs.snap"]
         )
-        blade.get_file_systems.assert_called_once_with(names=["realm1::fs-copy"])
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["realm1::fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
         if check_mode:
             blade.post_file_systems.assert_not_called()
             module.exit_json.assert_called_once_with(
@@ -862,9 +936,10 @@ class TestPurefbSnapCopy:
         )
         blade = _blade(snapshots=[_snapshot(name="realm1::fs.snap")])
         run = _run_main(module, blade, _filesystem(name="realm1::fs"))
-        blade.get_file_systems.assert_called_once_with(
-            names=["realm1::fs-copy"], context_names=["member1"]
-        )
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["realm1::fs-copy"], context_names=["member1"]),
+            call(filter=COPIES_OF_FS, context_names=["member1"]),
+        ]
         blade.post_file_systems.assert_called_once_with(
             names=["realm1::fs-copy"],
             include_snapshot=True,
@@ -875,6 +950,164 @@ class TestPurefbSnapCopy:
         module.exit_json.assert_called_once_with(
             changed=True, promotion_status="promoting"
         )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_reads_the_copies_of_the_source_before_it_creates_one(
+        self, check_mode
+    ):
+        """The source has no copy, so the new one is created"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, _filesystem())
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
+        assert blade.post_file_systems.call_count == (0 if check_mode else 1)
+        module.exit_json.assert_called_once_with(
+            changed=True, promotion_status=None if check_mode else "promoting"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, target_fs, other",
+        [
+            ("fs", "fs-copy", "fs-old"),
+            ("realm1::fs", "realm1::fs-copy", "realm1::fs-old"),
+        ],
+    )
+    def test_copy_fails_when_the_source_already_has_a_copy(
+        self, name, target_fs, other, check_mode
+    ):
+        """The array creates one copy of a filesystem. Check mode does not
+        report a change that the array then refuses"""
+        module = _module(name=name, target_fs=target_fs)
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot(name=name + ".snap")],
+            copies=[_copy(name=other, of=name)],
+        )
+        _run_main(module, blade, _filesystem(name=name), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem {0} already has the copy {1} and the array allows one "
+            "copy of a filesystem. Destroy and eradicate {1} before copying to "
+            "{2}.".format(name, other, target_fs)
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_fails_when_the_source_has_a_destroyed_copy(self, check_mode):
+        """A destroyed copy counts until it is eradicated"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot()], copies=[_copy(name="fs-old", destroyed=True)]
+        )
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem fs already has the copy fs-old, which is destroyed but "
+            "not eradicated, and the array allows one copy of a filesystem. "
+            "Eradicate fs-old before copying to fs-copy."
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_names_the_source_as_the_array_has_it(self, check_mode):
+        """The array finds FS for the name fs; its ID finds the copies"""
+        module = _module(name="FS")
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        blade.get_file_systems.side_effect = [
+            _response([_filesystem()]),
+            _response([], 400, FS_MISSING),
+            _response([_copy(name="fs-old")]),
+        ]
+        _run_main(module, blade, None, expect=FailJson, real_read=True)
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["FS"]),
+            call(names=["fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
+        assert _fail_msg(module).startswith(
+            "Filesystem fs already has the copy fs-old and the array allows"
+        )
+        blade.post_file_systems.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_fails_when_the_read_of_the_copies_is_refused(self, check_mode):
+        """A refused read is not taken to mean the source has no copy"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        blade.get_file_systems.side_effect = [
+            _response([], 400, FS_MISSING),
+            _response([], 403, REFUSED),
+        ]
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to get the copies of filesystem fs. Error: " + REFUSED
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_to_the_existing_copy_does_not_read_the_copies(self, check_mode):
+        """The copy the source has is the target: nothing to create"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()], target=_copy(), copies=[_copy()])
+        _run_main(module, blade, _filesystem())
+        blade.get_file_systems.assert_called_once_with(names=["fs-copy"])
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, promotion_status="promoted"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_to_an_existing_filesystem_is_still_refused_for_the_target(
+        self, check_mode
+    ):
+        """An existing target that is not a copy is reported as before,
+        whether or not the source has a copy elsewhere"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot()],
+            target=_filesystem(name="fs-copy", fs_id=COPY_ID),
+            copies=[_copy(name="fs-old")],
+        )
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem fs-copy already exists and is not a copy of fs. "
+            "Existing filesystems are not overwritten."
+        )
+        blade.get_file_systems.assert_called_once_with(names=["fs-copy"])
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            (
+                {"suffix": "none"},
+                "Snapshot fs.none does not exist, cannot copy from it.",
+            ),
+            (
+                {"target_fs": "realm1::fs-copy"},
+                "target_fs realm1::fs-copy must be in the same realm as the "
+                "source filesystem fs.",
+            ),
+        ],
+    )
+    def test_copy_refusals_of_the_task_come_before_the_copies_are_read(
+        self, kwargs, message
+    ):
+        module = _module(**kwargs)
+        blade = _blade(copies=[_copy(name="fs-old")])
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module).startswith(message)
+        blade.get_file_systems.assert_not_called()
 
 
 class TestPurefbSnapMissingFilesystem:
@@ -1221,6 +1454,232 @@ class TestPurefbSnapCreate:
             "Error: " + REFUSED
         )
         blade.post_file_system_snapshots.assert_not_called()
+
+
+RETENTION_OFF = "Snapshot retention edit is not enabled on this cluster."
+SDK_TOO_OLD = (
+    "The installed py-pure-client does not send keep_for. "
+    "py-pure-client 1.100.0 or higher is required."
+)
+
+
+class TestPurefbSnapKeepFor:
+    """keep_for is sent when the task creates the snapshot, from REST 2.31"""
+
+    @pytest.mark.parametrize("name", ["fs", "realm1::fs"])
+    def test_create_sends_keep_for_in_milliseconds(self, name):
+        module = _module(name=name, state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(name=name), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=3600000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=[name], file_system_snapshot=run["snap_post"].return_value
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_target_sends_keep_for(self):
+        module = _module(
+            state="present", target_fs=None, now=True, target="remote1", keep_for=60
+        )
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=60000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=["fs"],
+            send=True,
+            targets=["remote1"],
+            file_system_snapshot=run["snap_post"].return_value,
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_context_sends_keep_for(self):
+        module = _module(state="present", target_fs=None, context="m1", keep_for=60)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap", keep_for=60000)
+        blade.post_file_system_snapshots.assert_called_once_with(
+            source_names=["fs"],
+            file_system_snapshot=run["snap_post"].return_value,
+            context_names=["m1"],
+        )
+
+    def test_create_without_keep_for_sends_the_suffix_alone(self):
+        module = _module(state="present", target_fs=None)
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_called_once_with(suffix="snap")
+
+    def test_create_check_mode_sends_nothing(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = True
+        blade = _blade()
+        run = _run_main(module, blade, _filesystem(), api_version="2.31")
+        run["snap_post"].assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("snapshots", [None, [_snapshot()]])
+    @pytest.mark.parametrize("api_version", ["2.17", "2.30"])
+    def test_needs_rest_2_31(self, api_version, snapshots, check_mode):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=snapshots)
+        _run_main(
+            module, blade, _filesystem(), api_version=api_version, expect=FailJson
+        )
+        assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
+        # Decided from the version alone: nothing is read or sent
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("snapshots", [None, [_snapshot()]])
+    def test_needs_an_sdk_that_sends_keep_for(self, snapshots, check_mode):
+        """An SDK that leaves keep_for out would create a snapshot without it"""
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=snapshots)
+        run = _run_main(
+            module,
+            blade,
+            _filesystem(),
+            api_version="2.31",
+            sdk_keep_for=False,
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == SDK_TOO_OLD
+        assert blade.mock_calls == []
+        run["snap_post"].assert_not_called()
+
+    def test_rest_version_is_reported_before_the_sdk(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        _run_main(
+            module,
+            blade,
+            _filesystem(),
+            api_version="2.30",
+            sdk_keep_for=False,
+            expect=FailJson,
+        )
+        assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
+
+    def test_sdk_is_not_checked_without_keep_for(self):
+        module = _module(state="present", target_fs=None)
+        blade = _blade()
+        run = _run_main(
+            module, blade, _filesystem(), api_version="2.31", sdk_keep_for=False
+        )
+        run["snap_post"].assert_called_once_with(suffix="snap")
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("api_version", ["2.30", "2.31"])
+    @pytest.mark.parametrize("state", ["absent", "restore", "copy"])
+    def test_another_state_does_not_use_keep_for(self, state, api_version):
+        """keep_for is neither sent nor checked when no snapshot is created"""
+        module = _module(state=state, keep_for=3600)
+        blade = _blade(snapshots=[_snapshot()])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        run = _run_main(
+            module, blade, _filesystem(), api_version=api_version, sdk_keep_for=False
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args.kwargs["changed"] is True
+        run["snap_post"].assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        if state == "absent":
+            blade.patch_file_system_snapshots.assert_called_once()
+            blade.post_file_systems.assert_not_called()
+        else:
+            blade.post_file_systems.assert_called_once()
+            blade.patch_file_system_snapshots.assert_not_called()
+
+    def test_version_is_not_checked_for_another_state(self):
+        module = _module(state="absent", target_fs=None, keep_for=3600)
+        blade = _blade()
+        _run_main(module, blade, None, api_version="2.30")
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state", ["present", "absent", "restore", "copy"])
+    @pytest.mark.parametrize("keep_for", [0, -1])
+    def test_must_be_greater_than_zero(self, keep_for, state):
+        module = _module(state=state, keep_for=keep_for)
+        blade = _blade()
+        _run_main(module, blade, _filesystem(), api_version="2.31", expect=FailJson)
+        assert _fail_msg(module) == (
+            "keep_for must be a number of seconds greater than 0, "
+            "not {0}.".format(keep_for)
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_existing_snapshot_is_left_as_it_is(self, check_mode):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, _filesystem(), api_version="2.31")
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_destroyed_snapshot_is_recovered_without_keep_for(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade(snapshots=[_snapshot(destroyed=True)])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        with patch(MODULE + ".FileSystemSnapshot") as snapshot:
+            _run_main(module, blade, _filesystem(), api_version="2.31")
+        snapshot.assert_called_once_with(destroyed=False)
+        blade.patch_file_system_snapshots.assert_called_once_with(
+            names=["fs.snap"], file_system_snapshot=snapshot.return_value
+        )
+        blade.post_file_system_snapshots.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refusal_of_the_array_is_reported(self):
+        module = _module(state="present", target_fs=None, keep_for=3600)
+        blade = _blade()
+        blade.post_file_system_snapshots.return_value = _response(
+            [], 400, RETENTION_OFF
+        )
+        _run_main(module, blade, _filesystem(), api_version="2.31", expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to create remote snapshot. Error: " + RETENTION_OFF
+        )
+
+
+class _PostWithKeepFor:
+    """FileSystemSnapshotPost of a py-pure-client release that has keep_for"""
+
+    def __init__(self, suffix=None, keep_for=None):
+        self.suffix = suffix
+        self.keep_for = keep_for
+
+
+class _PostWithoutKeepFor:
+    """FileSystemSnapshotPost of a py-pure-client release without keep_for.
+
+    The model takes a field it does not know without an error and leaves it
+    out; reading the field then raises AttributeError.
+    """
+
+    def __init__(self, suffix=None, **_unknown):
+        self.suffix = suffix
+
+
+class TestSdkSendsKeepFor:
+    """_sdk_sends_keep_for tells whether the installed SDK sends keep_for"""
+
+    def test_model_with_keep_for(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", _PostWithKeepFor):
+            assert _sdk_sends_keep_for() is True
+
+    def test_model_that_leaves_keep_for_out(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", _PostWithoutKeepFor):
+            assert _sdk_sends_keep_for() is False
+
+    def test_model_that_refuses_keep_for(self):
+        with patch(MODULE + ".FileSystemSnapshotPost", side_effect=TypeError):
+            assert _sdk_sends_keep_for() is False
 
 
 class TestCheckNames:

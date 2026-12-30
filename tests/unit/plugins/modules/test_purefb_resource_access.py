@@ -10,6 +10,7 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
+import re
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -1158,20 +1159,22 @@ class TestResourceAccessCheckModePredictions:
         module.exit_json.assert_called_once_with(changed=True)
         module.fail_json.assert_not_called()
 
-    def test_realm_name_that_is_read_as_a_pattern(self):
-        # the array reads a * in the name of a realm as a pattern and answers
-        # with the realms it matches: none of them is the realm asked for
-        params = _params(resource_type="dns", resource_name="dns1", scope_name="realm*")
+    def test_resource_name_that_is_read_as_a_pattern(self):
+        # the array reads a * in the name of a SAML2 identity provider as a
+        # pattern and answers with the providers it matches: none of them is
+        # the provider asked for
+        params = _params(resource_type=SAML, resource_name="Saml*")
         blade, module = _check(
             params,
-            {"dns": ["dns1"]},
-            get_realms=_listing([_named("realm1", destroyed=False)]),
+            {"realms": ["realm1"]},
+            get_sso_saml2_idps=_listing([_named("Saml1")]),
         )
 
-        blade.get_realms.assert_called_once_with(names=["realm*"])
+        blade.get_sso_saml2_idps.assert_called_once_with(names=["Saml*"])
         module.warn.assert_called_once_with(
             NOT_VERIFIED.format(
-                "realms realm* and dns dns1", "the array returned no realms realm*."
+                "realms realm1 and sso/saml2/idps Saml*",
+                "the array returned no sso/saml2/idps Saml*.",
             )
         )
         module.exit_json.assert_called_once_with(changed=True)
@@ -1252,6 +1255,8 @@ EVERY_MODE = [
     ("absent", False),
     ("absent", True),
 ]
+# A resource access that is to exist, in a real run and in check mode
+TO_EXIST = [("present", False), ("present", True)]
 
 
 def _not_contacted(blade, connect):
@@ -1262,15 +1267,74 @@ def _not_contacted(blade, connect):
     _nothing_sent(blade)
 
 
+def _only_looked_up(blade, module, sent):
+    """A revoke that found no resource access: one look-up, no change"""
+    blade.get_resource_accesses.assert_called_once_with(filter=sent)
+    for method, _missing in NAME_READS.values():
+        getattr(blade, method).assert_not_called()
+    _nothing_sent(blade)
+    module.exit_json.assert_called_once_with(changed=False)
+    module.fail_json.assert_not_called()
+    module.warn.assert_not_called()
+
+
 class TestResourceAccessOneName:
-    """A name with a comma is refused before the array is contacted
+    """A new resource access under a name with a comma is refused
 
     The array reads a comma as a separator of names: a read of name1,name2
     answers with the objects name1 and name2, so such a name is not the
-    name of one realm or of one resource that is shared with a realm.
+    name of one realm or of one resource that is shared with a realm. It is
+    refused before the array is contacted when the resource access is to
+    exist. No resource access is held under such a name, so a revoke finds
+    none and reports no change.
     """
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("resource_type", [row[0] for row in SHAREABLE])
+    def test_revoke_under_a_resource_name_with_a_comma(self, resource_type, check_mode):
+        params = _params(
+            resource_type=resource_type, resource_name="name1,name2", state="absent"
+        )
+        # the array holds both names and a resource access of each
+        blade = _blade(
+            accesses=[
+                _access(ACCESS_ID, "name1", resource_type=resource_type),
+                _access(ACCESS_ID_2, "name2", resource_type=resource_type),
+            ],
+            held={"realms": ["realm1"], resource_type: ["name1", "name2"]},
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _filter(resource_type, "realm1"))
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("resource_type", ["dns", "telemetry-targets"])
+    def test_revoke_under_a_realm_name_with_a_comma(self, resource_type, check_mode):
+        params = _params(
+            resource_type=resource_type,
+            resource_name="name1",
+            scope_name="realm1,realm2",
+            state="absent",
+        )
+        # both realms hold a resource access of the resource, and the array
+        # answers the look-up with both, whatever it makes of the comma
+        blade = _blade(
+            accesses=[
+                _access(ACCESS_ID, "name1", resource_type=resource_type),
+                _access(
+                    ACCESS_ID_2,
+                    "name1",
+                    resource_type=resource_type,
+                    scope_name="realm2",
+                ),
+            ],
+            held={"realms": ["realm1", "realm2"], "dns": ["name1"]},
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _filter(resource_type, "realm1,realm2"))
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("resource_type", [row[0] for row in SHAREABLE])
     def test_resource_name_with_a_comma(self, resource_type, state, check_mode):
         params = _params(
@@ -1295,7 +1359,7 @@ class TestResourceAccessOneName:
         module.warn.assert_not_called()
         _not_contacted(blade, connect)
 
-    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
     @pytest.mark.parametrize("resource_type", ["dns", "telemetry-targets"])
     def test_realm_name_with_a_comma(self, resource_type, state, check_mode):
         params = _params(
@@ -1493,3 +1557,670 @@ class TestResourceAccessDocumentation:
         assert "a name with a comma, which the array reads as a separator" in text
         assert "A realm name with a comma, which the array reads" in text
         assert "as for a name with a comma in it" not in text
+
+    def test_a_realm_name_with_a_pattern_is_documented_as_refused(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert "a realm name with a C(*), which the array reads as a pattern" in text
+        assert "refused whatever the letter case of I(scope_type)" in text
+
+    def test_a_revoke_under_such_a_name_is_documented_as_no_change(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert (
+            "of names, is refused with I(state=present). With I(state=absent)" in text
+        )
+        assert "These names are refused with I(state=present)." in text
+        assert "the task reports no change and revokes nothing" in text
+
+
+ERR_SYNTAX = "Syntax error in query."
+ERR_NO_REALM = "Realm does not exist."
+# A realm name that ends the quoted text of a filter and adds a term to it
+WIDENING = "realm2' or scope.name='realm1"
+ERR_INVALID_VALUE = "{0} is an invalid value for the specified attribute."
+FILTER_TERM = r"(resource\.resource_type|scope\.name|scope\.resource_type)='([^']*)'"
+FILTER_TEXT = re.compile("^{0}( (and|or) {0})*$".format(FILTER_TERM))
+FILTER_PART = re.compile("(?:^| (and|or) ){0}".format(FILTER_TERM))
+ERR_PATTERN_IN_A_LIST = (
+    "Operator CONTAINS/LIKE can only be applied to string attributes"
+)
+# ("value1","value2"): a value the array reads as a list of values
+VALUE_LIST = re.compile(r'^\(\s*"[^"]*"(\s*,\s*"[^"]*")*\s*\)$')
+IN_PARENTHESES = re.compile(r"^\([^()]*\)$")
+DNS_OF_REALMS = "resource.resource_type='dns' and scope.resource_type='realms'"
+
+
+def _value_matches(held, value):
+    """Compare what a resource access holds with the value of a filter term
+
+    As a Purity//FB 4.8 array does: whatever the case, a * stands for any
+    text, and a value in parentheses is a list of double-quoted values.
+    """
+    if VALUE_LIST.match(value):
+        values = re.findall(r'"([^"]*)"', value)
+        return held.lower() in [entry.lower() for entry in values]
+    pattern = ".*".join(re.escape(part) for part in value.lower().split("*"))
+    return bool(re.fullmatch(pattern, held.lower()))
+
+
+def _served(accesses):
+    """The read of the resource accesses as a Purity//FB 4.8 array serves it
+
+    A filter is a list of terms joined with and, and of such lists joined
+    with or. A value is quoted and compared as _value_matches says. Text
+    that does not read as such a filter, as the text after a quote inside a
+    value, is answered with an error response, and so are a value in
+    parentheses that is not a list of double-quoted values and a list with
+    a * in it.
+    """
+
+    def text(access, attribute):
+        for part in attribute.split("."):
+            access = getattr(access, part)
+        return access
+
+    def read(**kwargs):
+        if "filter" not in kwargs:
+            return _listing(list(accesses))
+        if not FILTER_TEXT.match(kwargs["filter"]):
+            return _error(ERR_SYNTAX)
+        groups = [[]]
+        for joined, key, value in FILTER_PART.findall(kwargs["filter"]):
+            if VALUE_LIST.match(value) and "*" in value:
+                return _error(ERR_PATTERN_IN_A_LIST)
+            if IN_PARENTHESES.match(value) and not VALUE_LIST.match(value):
+                return _error(ERR_INVALID_VALUE.format(value))
+            if joined == "or":
+                groups.append([])
+            groups[-1].append((key, value))
+        found = [
+            access
+            for access in accesses
+            if any(
+                all(_value_matches(text(access, key), value) for key, value in group)
+                for group in groups
+            )
+        ]
+        return _listing(found)
+
+    return Mock(side_effect=read)
+
+
+def _dns_params(**overrides):
+    params = _params(resource_type="dns", resource_name="dns1")
+    params.update(overrides)
+    return params
+
+
+def _dns_blade(accesses=None, post=None):
+    """An array that holds realm1, realm2 and the DNS configuration dns1"""
+    blade = _blade(post=post, held={"realms": ["realm1", "realm2"], "dns": ["dns1"]})
+    blade.get_resource_accesses = _served(accesses or [])
+    return blade
+
+
+def _dns_share(access_id=ACCESS_ID, scope_name="realm1"):
+    return _access(access_id, "dns1", resource_type="dns", scope_name=scope_name)
+
+
+class TestResourceAccessQuoteInAValue:
+    """A value with a single quote does not reach the filter of the look-up
+
+    The filter quotes each value and Purity//FB 4.8 has no escape for a
+    quote inside one. It answers "Syntax error in query." to a value such as
+    it's, and it reads the text after the quote as part of the query, so a
+    value can add a term that selects the resource accesses of another
+    realm.
+    """
+
+    def test_what_the_array_does_with_a_quote_in_the_filter(self):
+        blade = _dns_blade(accesses=[_dns_share()])
+
+        broken = blade.get_resource_accesses(filter=_filter("dns", "it's"))
+        assert broken.status_code == 400
+        widened = blade.get_resource_accesses(filter=_filter("dns", WIDENING))
+        assert [item.scope.name for item in widened.items] == ["realm1"]
+        other = blade.get_resource_accesses(filter=_filter("dns", "realm2"))
+        assert other.total_item_count == 0
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_revoke_leaves_the_share_of_another_realm_alone(self, check_mode):
+        blade = _dns_blade(accesses=[_dns_share()])
+        params = _dns_params(scope_name=WIDENING, state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(filter=DNS_OF_REALMS)
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    def test_share_of_another_realm_is_not_taken_for_the_one_asked_for(self):
+        blade = _dns_blade(accesses=[_dns_share()], post=_error(ERR_NO_REALM))
+        module = _run(_dns_params(scope_name=WIDENING), blade)
+
+        blade.post_resource_accesses_batch.assert_called_once_with(
+            items=[
+                {
+                    "resource": {"name": "dns1", "resource_type": "dns"},
+                    "scope": {"name": WIDENING, "resource_type": "realms"},
+                }
+            ]
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Create resource access between realms {0} and dns dns1 failed."
+            " Error: {1}".format(WIDENING, ERR_NO_REALM)
+        )
+        module.exit_json.assert_not_called()
+
+    def test_share_of_another_realm_is_not_taken_in_check_mode(self):
+        blade = _dns_blade(accesses=[_dns_share()])
+        module = _run(_dns_params(scope_name=WIDENING), blade, check_mode=True)
+
+        module.fail_json.assert_called_once_with(
+            msg=WOULD_FAIL.format(
+                "realms {0} and dns dns1".format(WIDENING), "Error: " + ERR_NO_REALM
+            )
+        )
+        module.exit_json.assert_not_called()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "option, value, sent",
+        [
+            ("scope_name", "it's", DNS_OF_REALMS),
+            (
+                "resource_type",
+                "d'ns",
+                "scope.name='realm1' and scope.resource_type='realms'",
+            ),
+            (
+                "scope_type",
+                "real'ms",
+                "resource.resource_type='dns' and scope.name='realm1'",
+            ),
+        ],
+    )
+    def test_revoke_is_unchanged_instead_of_a_syntax_error(
+        self, option, value, sent, check_mode
+    ):
+        # the terms that are left select the share of realm1, which is not
+        # the resource access the task names
+        blade = _dns_blade(accesses=[_dns_share()])
+        params = _dns_params(state="absent", **{option: value})
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(filter=sent)
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    def test_no_filter_when_every_value_holds_a_quote(self):
+        blade = _dns_blade(accesses=[_dns_share()])
+        params = _dns_params(
+            resource_type="d'ns", scope_type="real'ms", scope_name="it's"
+        )
+        params["state"] = "absent"
+        module = _run(params, blade)
+
+        blade.get_resource_accesses.assert_called_once_with()
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    def test_share_check_mode_fails_as_the_create_would(self):
+        blade = _dns_blade(accesses=[_dns_share()])
+        module = _run(_dns_params(scope_name="it's"), blade, check_mode=True)
+
+        blade.get_realms.assert_called_once_with(names=["it's"])
+        module.fail_json.assert_called_once_with(
+            msg=WOULD_FAIL.format("realms it's and dns dns1", "Error: " + ERR_NO_REALM)
+        )
+        module.exit_json.assert_not_called()
+        _nothing_sent(blade)
+
+    def test_share_is_sent_and_the_array_decides(self):
+        blade = _dns_blade(accesses=[_dns_share()], post=_error(ERR_NO_REALM))
+        module = _run(_dns_params(scope_name="it's"), blade)
+
+        blade.get_resource_accesses.assert_called_once_with(filter=DNS_OF_REALMS)
+        blade.post_resource_accesses_batch.assert_called_once()
+        module.fail_json.assert_called_once_with(
+            msg="Create resource access between realms it's and dns dns1 failed."
+            " Error: " + ERR_NO_REALM
+        )
+        module.exit_json.assert_not_called()
+
+    def test_share_of_a_resource_type_with_a_quote_check_mode(self):
+        blade = _dns_blade(accesses=[_dns_share()])
+        module = _run(_dns_params(resource_type="d'ns"), blade, check_mode=True)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once()
+        assert "can only check a resource of type" in module.warn.call_args[0][0]
+        module.exit_json.assert_called_once_with(changed=True)
+        _nothing_sent(blade)
+
+    def test_a_value_with_a_quote_is_compared_whatever_its_case(self):
+        # the scope types are defined by the array: one whose names can hold
+        # a quote is found by the comparison in the module
+        held = _access(ACCESS_ID, "okta")
+        held.scope = _reference("o'brien", "other-scope", REALM_ID)
+        other = _access(ACCESS_ID_2, "okta")
+        other.scope = _reference("obrien", "other-scope", REALM_ID)
+        blade = _dns_blade(accesses=[other, held])
+
+        params = _params(scope_type="other-scope", scope_name="O'Brien")
+        assert get_resource_access(_module(params), blade) == (True, ACCESS_ID)
+        blade.get_resource_accesses.assert_called_once_with(
+            filter="resource.resource_type='sso/oidc/idps'"
+            " and scope.resource_type='other-scope'"
+        )
+        params = _params(scope_type="other-scope", scope_name="o'bri")
+        assert get_resource_access(_module(params), blade) == (False, False)
+
+    @pytest.mark.parametrize("scope_name", ["realm1", "REALM1", 'realm"1', "realm\\1"])
+    def test_a_value_without_a_quote_stays_in_the_filter(self, scope_name):
+        blade = _dns_blade(accesses=[_dns_share()])
+
+        get_resource_access(_module(_dns_params(scope_name=scope_name)), blade)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_filter("dns", scope_name)
+        )
+
+    def test_a_read_the_array_refuses_still_fails_the_revoke(self):
+        blade = _dns_blade()
+        blade.get_resource_accesses = Mock(return_value=_error(ERR_NOT_PERMITTED))
+        module = _run(_dns_params(scope_name="it's", state="absent"), blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Get resource access between realms it's and dns dns1 failed."
+            " Error: " + ERR_NOT_PERMITTED
+        )
+        module.exit_json.assert_not_called()
+        blade.delete_resource_accesses.assert_not_called()
+
+    def test_attribute_text(self):
+        access = _dns_share(scope_name="Realm1")
+
+        assert resource_access._attribute_text(access, "scope.name") == "realm1"
+        assert resource_access._attribute_text(access, "resource.resource_type") == (
+            "dns"
+        )
+        # an attribute the array did not return compares with no value
+        assert resource_access._attribute_text(access, "scope.realm.name") == ""
+        access.scope = None
+        assert resource_access._attribute_text(access, "scope.name") == ""
+
+
+ONE_REALM = (
+    "scope_name must be the name of one realm: in {0} the array reads * as a"
+    " pattern."
+)
+ERR_NO_DNS = "DNS does not exist."
+ERR_NOT_A_TYPE = (
+    "Cannot deserialize value of type `ResourceType` from String: not one of"
+    " the values accepted for Enum class"
+)
+# Values without a single quote that the filter does not read as one value,
+# each with the option that holds it. The array holds the DNS configuration
+# dns1 and its shares with realm1 and realm2.
+NOT_ONE_VALUE = [
+    {"scope_name": '("realm1")'},
+    {"scope_name": '("realm9","realm1")', "scope_type": "Realms"},
+    {"scope_name": "realm*", "scope_type": "realm*"},
+    {"scope_name": "*", "scope_type": "*"},
+    {"resource_type": "d*"},
+    {"resource_type": "*"},
+    {"resource_type": '("subnets","dns")'},
+    {"scope_type": "realm*"},
+    {"scope_type": "*"},
+    {"scope_type": '("other-scope","realms")'},
+    {"resource_type": "*", "scope_type": "*", "scope_name": '("realm1")'},
+]
+
+
+def _both_shares():
+    return [_dns_share(), _dns_share(ACCESS_ID_2, "realm2")]
+
+
+def _scopes(response):
+    return sorted(item.scope.name for item in response.items)
+
+
+def _as_sent_before(params):
+    """The filter of the look-up for values without a single quote"""
+    return (
+        "resource.resource_type='{resource_type}' and scope.name='{scope_name}'"
+        " and scope.resource_type='{scope_type}'".format(**params)
+    )
+
+
+class TestResourceAccessOnlyTheOneOfTheTask:
+    """The look-up returns the resource access the task names and no other
+
+    Purity//FB 4.8 reads a * in a value of the filter as a pattern and a
+    value such as ("realm2","realm1") as a list of values, so the answer to
+    the look-up can hold the resource accesses of other realms, or of other
+    types, than the ones of the task. A new resource access under a realm
+    name with a * is refused before the array is contacted; a revoke under
+    it, and any other such value, selects nothing.
+    """
+
+    def test_what_the_array_does_with_a_pattern_and_a_list(self):
+        read = _dns_blade(accesses=_both_shares()).get_resource_accesses
+
+        assert _scopes(read(filter=_filter("dns", "realm*"))) == ["realm1", "realm2"]
+        assert _scopes(read(filter=_filter("d*", "REALM2"))) == ["realm2"]
+        assert _scopes(read(filter=_filter("dns", '("realm1")'))) == ["realm1"]
+        listed = read(filter=_filter("dns", '("realm9", "REALM2")'))
+        assert _scopes(listed) == ["realm2"]
+        # nothing else in a value is read as more than the text it is
+        for literal in ("realm?", "realm[12]", "realm1,realm2", "realm9 or realm1"):
+            assert read(filter=_filter("dns", literal)).total_item_count == 0
+        invalid = read(filter=_filter("dns", "(realm1)"))
+        assert invalid.status_code == 400
+        assert invalid.errors[0].message == ERR_INVALID_VALUE.format("(realm1)")
+        invalid = read(filter=_filter("dns", '("realm*")'))
+        assert invalid.status_code == 400
+        assert invalid.errors[0].message == ERR_PATTERN_IN_A_LIST
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("scope_type", ["realms", "Realms", "REALMS"])
+    @pytest.mark.parametrize("scope_name", ["realm*", "*", "re*1", "realm1*"])
+    def test_revoke_under_a_realm_name_with_a_pattern_revokes_nothing(
+        self, scope_name, scope_type, check_mode
+    ):
+        # no realm name holds a *, so no resource access is held under it:
+        # the shares of the realms the pattern matches are not the task's
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(
+            scope_type=scope_type, scope_name=scope_name, state="absent"
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        sent = _as_sent_before(params)
+        answer = blade.get_resource_accesses.side_effect(filter=sent)
+        assert answer.total_item_count > 0
+        _only_looked_up(blade, module, sent)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_name": "realm*"},
+            {"scope_name": "*", "scope_type": "Realms"},
+            {"scope_name": "realm1,realm2"},
+            {"resource_name": "dns1,dns2"},
+            {"resource_name": "dns1,dns2", "scope_name": "realm1,realm*"},
+        ],
+    )
+    def test_revoke_under_such_a_name_whatever_the_array_answers(
+        self, values, check_mode
+    ):
+        # an array that answers the look-up with every resource access it
+        # holds: none of them has the names of the task
+        blade = _blade(
+            accesses=_both_shares(), held={"realms": ["realm1"], "dns": ["dns1"]}
+        )
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        _only_looked_up(blade, module, _as_sent_before(params))
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
+    @pytest.mark.parametrize("scope_name", ["realm*", "*", "re*1", "realm1*"])
+    def test_realm_name_with_a_pattern_is_refused(self, scope_name, state, check_mode):
+        blade = _dns_blade(accesses=_both_shares())
+        connect = Mock()
+        params = _dns_params(scope_name=scope_name, state=state)
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        module.fail_json.assert_called_once_with(msg=ONE_REALM.format(scope_name))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _not_contacted(blade, connect)
+
+    def test_a_comma_is_reported_before_a_pattern(self):
+        blade = _dns_blade(accesses=_both_shares())
+        connect = Mock()
+        module = _run(_dns_params(scope_name="realm1,realm*"), blade, connect=connect)
+
+        module.fail_json.assert_called_once_with(
+            msg=ONE_NAME.format("scope_name", "realm", "realm1,realm*")
+        )
+        _not_contacted(blade, connect)
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
+    @pytest.mark.parametrize("scope_type", ["Realms", "REALMS", "rEaLmS"])
+    @pytest.mark.parametrize("scope_name", ["realm*", "*"])
+    def test_pattern_is_refused_whatever_the_case_of_the_scope_type(
+        self, scope_name, scope_type, state, check_mode
+    ):
+        # the look-up finds a realm scope under any letter case of its type,
+        # so a pattern for its name is no more the name of one realm there
+        blade = _dns_blade(accesses=_both_shares())
+        connect = Mock()
+        params = _dns_params(scope_type=scope_type, scope_name=scope_name, state=state)
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        module.fail_json.assert_called_once_with(msg=ONE_REALM.format(scope_name))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _not_contacted(blade, connect)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("scope_type", ["realm", " realms", "realms ", "realm*"])
+    def test_pattern_under_a_scope_type_that_is_not_realms_reaches_the_array(
+        self, scope_type, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(scope_type=scope_type, scope_name="realm*", state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    def test_comma_under_another_case_of_the_scope_type_reaches_the_array(
+        self, state, check_mode
+    ):
+        # the array takes a comma in a value of the filter as it is, so no
+        # resource access is found; the create is left to the array, which
+        # knows the scope type only as realms
+        blade = _dns_blade(accesses=_both_shares(), post=_error(ERR_NOT_A_TYPE))
+        params = _dns_params(
+            scope_type="Realms", scope_name="realm1,realm2", state=state
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.delete_resource_accesses.assert_not_called()
+        if state == "absent":
+            module.exit_json.assert_called_once_with(changed=False)
+            module.fail_json.assert_not_called()
+        elif check_mode:
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_called_once()
+            blade.post_resource_accesses_batch.assert_not_called()
+        else:
+            blade.post_resource_accesses_batch.assert_called_once()
+            module.fail_json.assert_called_once()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("values", NOT_ONE_VALUE)
+    def test_revoke_selects_nothing_for_a_pattern_or_a_list(self, values, check_mode):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        # the request is the one that was always sent, and the array answers
+        # it with the shares of realm1 and realm2 or with one of them
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        answer = blade.get_resource_accesses.side_effect(filter=_as_sent_before(params))
+        assert answer.total_item_count > 0
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("values", NOT_ONE_VALUE)
+    def test_share_is_not_taken_as_made_for_a_pattern_or_a_list(self, values):
+        params = _dns_params(**values)
+        # the array knows no such realm, or no such type
+        refusal = ERR_NO_REALM if list(values) == ["scope_name"] else ERR_NOT_A_TYPE
+        blade = _dns_blade(accesses=_both_shares(), post=_error(refusal))
+        module = _run(params, blade)
+
+        # the values go to the array as they are and the array decides
+        blade.post_resource_accesses_batch.assert_called_once_with(
+            items=[
+                {
+                    "resource": {
+                        "name": "dns1",
+                        "resource_type": params["resource_type"],
+                    },
+                    "scope": {
+                        "name": params["scope_name"],
+                        "resource_type": params["scope_type"],
+                    },
+                }
+            ]
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Create resource access between {0} failed. Error: {1}".format(
+                resource_access._access_text(module), refusal
+            )
+        )
+        module.exit_json.assert_not_called()
+
+    def test_share_with_a_list_for_a_realm_fails_in_check_mode_too(self):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(scope_name='("realm1")')
+        module = _run(params, blade, check_mode=True)
+
+        blade.get_realms.assert_called_once_with(names=['("realm1")'])
+        module.fail_json.assert_called_once_with(
+            msg=WOULD_FAIL.format(
+                'realms ("realm1") and dns dns1', "Error: " + ERR_NO_REALM
+            )
+        )
+        module.exit_json.assert_not_called()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_pattern_in_a_scope_the_module_does_not_read(self, check_mode):
+        # the scope types are defined by the array: a * in the name of
+        # another scope is left to the array, and selects nothing here
+        held = _access(ACCESS_ID, "okta")
+        held.scope = _reference("scope1", "other-scope", REALM_ID)
+        blade = _dns_blade(accesses=[held])
+        params = _params(scope_type="other-scope", scope_name="scope*", state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    def test_access_of_another_type_under_the_same_names_is_left_alone(self):
+        subnet = _access(ACCESS_ID, "shared1", resource_type="subnets")
+        blade = _dns_blade(accesses=[subnet])
+        params = _dns_params(resource_name="shared1", resource_type="*", state="absent")
+        module = _run(params, blade)
+
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_pattern_in_a_resource_name_is_left_to_the_array(self, check_mode):
+        blade = _dns_blade(accesses=_both_shares(), post=_error(ERR_NO_DNS))
+        module = _run(_dns_params(resource_name="dns*"), blade, check_mode=check_mode)
+
+        if check_mode:
+            blade.get_dns.assert_called_once_with(names=["dns*"])
+            expected = WOULD_FAIL.format(
+                "realms realm1 and dns dns*", "Error: " + ERR_NO_DNS
+            )
+            _nothing_sent(blade)
+        else:
+            blade.post_resource_accesses_batch.assert_called_once()
+            expected = (
+                "Create resource access between realms realm1 and dns dns* failed."
+                " Error: " + ERR_NO_DNS
+            )
+        module.fail_json.assert_called_once_with(msg=expected)
+        module.exit_json.assert_not_called()
+
+    def test_revoke_with_a_pattern_in_the_resource_name_is_unchanged(self):
+        blade = _dns_blade(accesses=_both_shares())
+        module = _run(_dns_params(resource_name="dns*", state="absent"), blade)
+
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    def test_access_is_found_whatever_the_case_of_names_and_types(
+        self, state, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(
+            resource_type="DNS",
+            resource_name="DNS1",
+            scope_type="Realms",
+            scope_name="REALM2",
+            state=state,
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.post_resource_accesses_batch.assert_not_called()
+        if state == "absent" and not check_mode:
+            blade.delete_resource_accesses.assert_called_once_with(ids=[ACCESS_ID_2])
+        else:
+            blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=state == "absent")
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_a_value_the_array_does_not_take_fails_the_revoke(self, check_mode):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(scope_name="(realm1)", state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_called_once_with(
+            msg="Get resource access between realms (realm1) and dns dns1 failed."
+            " Error: " + ERR_INVALID_VALUE.format("(realm1)")
+        )
+        module.exit_json.assert_not_called()
+        blade.delete_resource_accesses.assert_not_called()
+
+    def test_every_value_of_the_task_is_compared(self):
+        # an answer that holds more than the filter asks for, whatever the
+        # reason: only the resource access of the task is returned
+        accesses = [
+            _access(ACCESS_ID, "dns1", resource_type="subnets"),
+            _dns_share(ACCESS_ID_2, "realm2"),
+        ]
+        other_scope = _dns_share("10314f42-020d-7080-8013-000000000003")
+        other_scope.scope = _reference("realm1", "other-scope", REALM_ID)
+        accesses.append(other_scope)
+        blade = _blade(accesses=accesses)
+
+        assert get_resource_access(_module(_dns_params()), blade) == (False, False)
+        accesses.append(_dns_share("10314f42-020d-7080-8013-000000000004"))
+        assert get_resource_access(_module(_dns_params()), blade) == (
+            True,
+            "10314f42-020d-7080-8013-000000000004",
+        )

@@ -27,6 +27,8 @@ description:
   M(everpure.flashblade.purefb_resource_access) with
   I(resource_type=sso/saml2/idps) and I(scope_type=realms). A shared provider
   keeps its unqualified name.
+- I(state=absent) deletes a provider that is shared with a realm as well.
+  The array removes the shares of a provider together with the provider.
 - The certificates and the certificate group a provider refers to must be
   array-level objects as well. The array refuses one that belongs to a realm,
   so the module refuses a realm-qualified reference.
@@ -50,6 +52,10 @@ options:
     description:
     - Define whether the identity provider should exist or not, or test its
       configuration.
+    - C(present) creates the identity provider when it does not exist. That
+      needs at least one of the options that configure a provider. A task
+      that gives only I(name), or only I(name) and I(enabled), fails when the
+      provider does not exist.
     - C(test) fails when the identity provider does not exist.
     default: present
     choices: [ absent, present, test ]
@@ -311,6 +317,30 @@ REFERENCE_OPTIONS = (
     "metadata_url_ca_certificate",
     "metadata_url_ca_certificate_group",
 )
+# options that configure a provider: a new provider needs at least one
+CREATE_OPTIONS = (
+    "array_url",
+    "url",
+    "entity_id",
+    "metadata_url",
+    "x509_cert",
+    "signing_credential",
+    "decryption_credential",
+    "encrypt_asserts",
+    "sign_request",
+    "services",
+    "binding",
+    "metadata_url_ca_certificate",
+    "metadata_url_ca_certificate_group",
+    "sp_entity_id",
+    "trust_other_saml_sps_in_fleet",
+)
+EMPTY_CREATE_MSG = (
+    "SAML2 IdP {0} does not exist and the task gives none of the options "
+    "that configure an identity provider, so it is not created. Check the "
+    "name, which the array matches exactly, letter case included, or give "
+    "the settings of the new provider, such as array_url and metadata_url."
+)
 NAME_PATTERN_MSG = (
     "Invalid name '{0}': a task manages one SAML2 identity provider. The "
     "array reads * in a name as a pattern and a comma as a separator of "
@@ -393,6 +423,22 @@ def _get_idp(module, blade, name):
     if "does not exist" in str(error).lower():
         return None
     module.fail_json(msg="Failed to read SAML2 IdP {0}. Error: {1}".format(name, error))
+
+
+def _refuse_empty_create(module):
+    """Refuse to create a provider from a task that only names it
+
+    Called when the provider does not exist. A task with none of the options
+    that configure a provider, such as one that only sets enabled, is written
+    for a provider that exists. The array refuses the empty create such a
+    task would send, while check mode would predict a change for a mistyped
+    name.
+    """
+    params = module.params
+    for option in CREATE_OPTIONS:
+        if params[option] not in (None, ""):
+            return
+    module.fail_json(msg=EMPTY_CREATE_MSG.format(params["name"]))
 
 
 def _ref_name(obj, attr):
@@ -774,6 +820,7 @@ def main():
         )
 
     if not exists and state == "present":
+        _refuse_empty_create(module)
         create_saml(module, blade)
     elif exists and state == "present":
         update_saml(module, blade, current_idp)

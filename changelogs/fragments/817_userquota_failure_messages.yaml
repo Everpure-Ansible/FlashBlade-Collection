@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_userquota - a quota of 0 is refused before the array is contacted, in check mode as in a real run.
+  - purefb_userquota - corrected the failure messages of a refused create (``quote`` for quota) and of a refused
+    update by user name (the name was labelled ``UID``).

@@ -3,3 +3,7 @@ bugfixes:
     mode as well, with a message that names the existing export, where check mode reported a create.
   - purefb_export - a rename onto the name that the export of another file system has on the server
     now fails, where check mode reported a rename.
+  - purefb_export - a new export with the name that the export of another file system has on the
+    server now fails, where check mode reported a create.
+  - purefb_export - a rename of an export to its own name in another letter case now fails in check
+    mode as well, where check mode reported a rename.

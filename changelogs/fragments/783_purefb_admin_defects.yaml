@@ -1,0 +1,6 @@
+bugfixes:
+  - purefb_admin - ``max_login`` outside 0 to 100 fails with a clear message before the array is
+    contacted instead of a traceback.
+  - purefb_admin - ``max_login`` of 0 no longer reports a change when the array has no limit of
+    login attempts.
+  - purefb_admin - ``lockout`` accepts 0, which removes the lockout duration.

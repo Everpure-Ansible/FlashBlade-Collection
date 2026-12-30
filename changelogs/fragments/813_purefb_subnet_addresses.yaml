@@ -1,3 +1,3 @@
 bugfixes:
-  - purefb_subnet - a ``prefix`` or ``gateway`` that is not an IPv4 or IPv6 network or address is
-    refused before the array is contacted, where the module ended in a ``netaddr`` traceback.
+  - purefb_subnet - an invalid ``prefix`` or ``gateway`` is refused with a clear message instead of
+    a ``netaddr`` traceback.

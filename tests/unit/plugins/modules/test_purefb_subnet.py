@@ -106,7 +106,8 @@ NAME = "prod-net"
 PREFIX = "192.168.10.0/24"
 GATEWAY = "192.168.10.1"
 VLAN = 310
-# Text that netaddr does not read as a network or as an address
+# Text that the stand-in below does not read as a network or as an address.
+# netaddr agrees, except that its older releases read some of these values.
 NOT_A_PREFIX = [
     "bogus",
     "",
@@ -756,19 +757,43 @@ class TestPurefbSubnetAddresses:
         assert blade.post_subnets.call_args[1]["subnet"]["prefix"] == prefix
 
     def test_netaddr_library_gives_the_same_answers(self):
-        """The refusals with netaddr itself in place of the stand-in."""
+        """The refusals with netaddr itself in place of the stand-in.
+
+        What netaddr reads differs between its releases: older ones complete
+        a short IPv4 address and ignore white space around one. So each
+        value is given to the library first. The module refuses what the
+        library does not read and leaves the rest as it was.
+        """
         netaddr = pytest.importorskip("netaddr")
+
+        def _reads(parse, text):
+            try:
+                parse(text)
+            except (netaddr.AddrFormatError, ValueError):
+                return False
+            return True
+
+        assert not _reads(netaddr.IPNetwork, "bogus")
+        assert not _reads(netaddr.IPAddress, "bogus")
         for prefix in NOT_A_PREFIX:
+            refusal = BAD_PREFIX.format(prefix)
             module = _module(prefix=prefix, vlan=VLAN)
             blade = _blade()
             _run(module, blade, netaddr_lib=netaddr)
-            assert _failure(module) == BAD_PREFIX.format(prefix)
+            if _reads(netaddr.IPNetwork, prefix):
+                assert call(msg=refusal) not in module.fail_json.call_args_list
+                continue
+            assert _failure(module) == refusal
             assert blade.mock_calls == []
         for gateway in NOT_A_GATEWAY:
+            refusal = BAD_GATEWAY.format(gateway)
             module = _module(prefix=PREFIX, gateway=gateway, vlan=VLAN)
             blade = _blade()
             _run(module, blade, netaddr_lib=netaddr)
-            assert _failure(module) == BAD_GATEWAY.format(gateway)
+            if _reads(netaddr.IPAddress, gateway):
+                assert call(msg=refusal) not in module.fail_json.call_args_list
+                continue
+            assert _failure(module) == refusal
             assert blade.mock_calls == []
         module = _module(prefix=PREFIX, gateway=GATEWAY, vlan=VLAN)
         blade = _blade()

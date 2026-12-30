@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_groupquota - a refused delete of a quota by group id now reports the message of the array.
+  - purefb_groupquota - corrected the failure messages of refused writes (``quote`` for quota, a group id or a
+    group name labelled ``UID``).

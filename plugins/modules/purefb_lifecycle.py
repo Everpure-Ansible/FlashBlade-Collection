@@ -83,9 +83,8 @@ options:
     - Enter as days (d) or weeks (w). Range is 1 - 2147483647 days.
     - On an existing rule this takes the place of a date set with
       I(keep_current_until).
-    - C(0d) removes the setting from an existing rule, which is then left
-      with neither a duration nor a date for current versions. A new rule is
-      created without it.
+    - C(0d) removes the setting from an existing rule, and with it a date
+      set with I(keep_current_until). A new rule is created without it.
     version_added: "1.8.0"
     type: str
   keep_current_until:
@@ -94,6 +93,9 @@ options:
     - Enter as date in form YYYY-MM-DD.
     - On an existing rule this takes the place of a duration set with
       I(keep_current_for).
+    - An empty string removes the date from an existing rule and leaves a
+      duration set with I(keep_current_for) alone. A new rule is created
+      without a date.
     - B(Note:) setting a date in the past will delete ALL objects with
       the value of I(prefix) as they are created.
     version_added: "1.8.0"
@@ -415,7 +417,8 @@ def create_rule(module, blade):
             bucket=ReferenceWritable(name=module.params["bucket"]),
             rule_id=module.params["name"],
             keep_previous_version_for=_duration(module, "keep_previous_for"),
-            keep_current_version_until=module.params["keep_current_until"],
+            # An empty date is a date the new rule does not have
+            keep_current_version_until=module.params["keep_current_until"] or None,
             keep_current_version_for=_duration(module, "keep_current_for"),
             abort_incomplete_multipart_uploads_after=_duration(
                 module, "abort_uploads_after"
@@ -507,10 +510,17 @@ def update_rule(module, blade, rule):
         "abort_uploads_after",
         current_rule["abort_incomplete_multipart_uploads_after"],
     )
-    if not module.params["keep_current_until"]:
-        keep_current_until = current_rule["keep_current_version_until"]
-    else:
+    if module.params["keep_current_until"]:
         keep_current_until = module.params["keep_current_until"]
+    elif (
+        module.params["keep_current_until"] == ""
+        and current_rule["keep_current_version_until"]
+    ):
+        # An empty date removes the date of the rule and asks nothing of a
+        # rule that has none
+        keep_current_until = 0
+    else:
+        keep_current_until = current_rule["keep_current_version_until"]
     # The array holds a duration or a date for current versions, never both,
     # so the one the task sets removes the one the rule has
     if module.params["keep_current_until"] and keep_current_for:

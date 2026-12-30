@@ -1136,6 +1136,18 @@ class TestRemoveSetting:
                 {"abort_uploads_after": "0d"},
             ),
             ({"keep_current_version_until": DATE_2031}, {"keep_current_for": "0d"}),
+            ({"keep_current_version_until": DATE_2031}, {"keep_current_until": ""}),
+            (
+                {"keep_current_version_until": DATE_2031, "prefix": "logs/"},
+                {"keep_current_until": "", "prefix": ""},
+            ),
+            (
+                {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_until": DATE_2031,
+                },
+                {"keep_previous_for": "0d", "keep_current_until": ""},
+            ),
             (
                 {
                     "keep_previous_version_for": 2 * DAY,
@@ -1245,6 +1257,179 @@ class TestRemoveSetting:
         assert rule.keep_previous_version_for == 2 * DAY
         assert _changed(_run(array, **params)) is False
         assert array.writes() == 2
+
+
+class TestRemoveDate:
+    """An empty keep_current_until removes the date from a rule"""
+
+    @staticmethod
+    def _array():
+        return _Array(
+            rules={
+                "bkt/rule1": {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_until": DATE_2031,
+                    "prefix": "logs/",
+                },
+                "bkt/rule2": {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_for": 7 * DAY,
+                },
+                "bkt/rule3": {"keep_current_version_until": DATE_2031},
+            },
+        )
+
+    def test_empty_date_removes_the_date_once(self):
+        array = self._array()
+        params = {"keep_current_until": ""}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.patch_lifecycle_rules.call_args[1]
+        assert call["names"] == ["bkt/rule1"]
+        assert "confirm_date" not in call
+        assert _sent(call["lifecycle"]) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_until": 0,
+            "prefix": "logs/",
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_current_version_until is None
+        assert rule.keep_current_version_for is None
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert rule.prefix == "logs/"
+        assert _changed(_run(array, check_mode=True, **params)) is False
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_empty_date_leaves_a_duration_for_current_versions(self):
+        """A rule without a date is asked nothing, its duration is kept"""
+        array = self._array()
+        params = {"name": "rule2", "keep_current_until": ""}
+        assert _changed(_run(array, check_mode=True, **params)) is False
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 0
+        assert array.rules["bkt/rule2"].keep_current_version_for == 7 * DAY
+
+    def test_empty_date_is_not_sent_with_another_change(self):
+        array = self._array()
+        params = {"name": "rule2", "keep_current_until": "", "keep_previous_for": "3d"}
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.patch_lifecycle_rules.call_args[1]
+        assert "confirm_date" not in call
+        assert _sent(call["lifecycle"]) == {
+            "keep_previous_version_for": 3 * DAY,
+            "keep_current_version_for": 7 * DAY,
+            "enabled": True,
+        }
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_date_not_named_is_kept(self):
+        array = self._array()
+        params = {"keep_previous_for": "3d"}
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.patch_lifecycle_rules.call_args[1]
+        assert call["confirm_date"] is True
+        assert _sent(call["lifecycle"])["keep_current_version_until"] == DATE_2031
+        assert array.rules["bkt/rule1"].keep_current_version_until == DATE_2031
+        assert _changed(_run(array, **params)) is False
+
+    def test_only_an_empty_string_removes_the_date(self):
+        """The first day of the epoch is sent as 0 and is not an empty date"""
+        array = self._array()
+        module = _run(array, keep_current_until="1970-01-01")
+        assert _changed(module) is False
+        assert array.writes() == 0
+        assert array.rules["bkt/rule1"].keep_current_version_until == DATE_2031
+
+    def test_date_and_prefix_removed_by_one_task(self):
+        array = self._array()
+        params = {"keep_current_until": "", "prefix": ""}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_until": 0,
+            "prefix": "",
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_current_version_until is None
+        assert rule.prefix is None
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_last_date_can_be_exchanged_for_a_duration(self):
+        """A rule keeps one setting when a task removes the date and sets another"""
+        array = self._array()
+        params = {"name": "rule3", "keep_current_until": "", "keep_previous_for": "2d"}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_until": 0,
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule3"]
+        assert rule.keep_current_version_until is None
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_removed_date_can_be_set_again(self):
+        array = self._array()
+        assert _changed(_run(array, keep_current_until="")) is True
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_current_version_until is None
+        params = {"keep_current_until": "2031-01-01"}
+        assert _changed(_run(array, **params)) is True
+        assert array.blade.patch_lifecycle_rules.call_args[1]["confirm_date"] is True
+        assert rule.keep_current_version_until == DATE_2031
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 2
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"keep_current_until": ""},
+            {"keep_current_until": "", "prefix": "logs/"},
+            {"keep_current_until": "", "keep_previous_for": "0d"},
+        ],
+    )
+    def test_new_rule_with_nothing_but_an_empty_date_is_refused(
+        self, params, check_mode
+    ):
+        array = _Array()
+        module = _run(array, check_mode=check_mode, **params)
+        assert _failure(module) == (
+            "At least one parameter is required to create a new lifecycle rule"
+        )
+        assert array.writes() == 0
+        assert not array.rules
+
+    def test_empty_date_is_left_out_of_a_new_rule(self):
+        """The request holds no date, the SDK refuses one that is no number"""
+        array = _Array()
+        params = {"keep_current_until": "", "keep_previous_for": "2d"}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.post_lifecycle_rules.call_args[1]
+        assert "confirm_date" not in call
+        assert call["rule"]["keep_current_version_until"] is None
+        assert _post_body(array) == {
+            "bucket": {"name": "bkt"},
+            "rule_id": "rule1",
+            "keep_previous_version_for": 2 * DAY,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_current_version_until is None
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
 
 
 class TestCreateWithZero:

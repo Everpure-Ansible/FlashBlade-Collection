@@ -695,6 +695,164 @@ class TestPurefbLagUpdate:
         assert _failure(module) == "Failed to update LAG lag2. Error: " + REFUSED
 
 
+# The ports LAG uplink holds, with white space around a name.
+HELD_PORTS_WITH_WHITE_SPACE = [
+    [" CH1.ETH1", "CH1.ETH2 ", "\tch1.eth3", " CH1.ETH4 "],
+    ["CH1.ETH1\n", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"],
+    check_type_list("CH1.ETH1, CH1.ETH2, CH1.ETH3, CH1.ETH4"),
+    check_type_list(", ".join(_expand(UPLINK_PORTS))),
+]
+# The ports LAG uplink holds, with a port given more than once.
+HELD_PORTS_GIVEN_TWICE = [
+    ["CH1.ETH1", "ch1.eth1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"],
+    ["CH1.ETH1", "CH1.FM1.ETH1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"],
+    ["ch1.fm2.eth1", "CH1.ETH1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"],
+    _expand(UPLINK_PORTS) + [port.lower() for port in _expand(UPLINK_PORTS)],
+    ["CH1.ETH1", " CH1.ETH1", "CH1.ETH2", "CH1.ETH3", "CH1.ETH4"],
+]
+# Ports given with white space or more than once, and the names sent for them.
+PORTS_AND_NAMES_SENT = [
+    ([" ch1.eth5 ", "CH1.ETH7\t"], _expand(["CH1.ETH5"]) + _expand(["CH1.ETH7"])),
+    (
+        check_type_list("CH1.ETH5, CH1.ETH7"),
+        _expand(["CH1.ETH5"]) + _expand(["CH1.ETH7"]),
+    ),
+    (
+        ["CH1.ETH5", "ch1.eth5", "CH1.ETH7"],
+        _expand(["CH1.ETH5"]) + _expand(["CH1.ETH7"]),
+    ),
+    (
+        ["CH1.ETH5", "CH1.FM2.ETH5", "CH1.ETH7", "ch1.fm1.eth7"],
+        _expand(["CH1.ETH5"]) + _expand(["CH1.ETH7"]),
+    ),
+    (["CH1.FM2.ETH5", "ch1.eth5"], ["CH1.FM2.ETH5", "CH1.FM1.ETH5"]),
+    (["ch1.fm1.eth7", "CH1.FM1.ETH7", " CH1.FM1.ETH7"], ["CH1.FM1.ETH7"]),
+    (["xfm1.eth1", " XFM1.ETH1"], ["XFM1.ETH1"]),
+]
+
+
+class TestPurefbLagPortNames:
+    """White space around a port name is not part of it; a port counts once."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports", HELD_PORTS_WITH_WHITE_SPACE + HELD_PORTS_GIVEN_TWICE
+    )
+    def test_ports_the_lag_holds_are_unchanged(self, ports, check_mode):
+        module = _module(check_mode=check_mode, ports=list(ports))
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False, "lag": []}
+        _no_write(blade)
+
+    @pytest.mark.parametrize("ports, names", PORTS_AND_NAMES_SENT)
+    def test_update_sends_each_port_once(self, ports, names):
+        module = _module(name="lag2", ports=list(ports))
+        blade = _blade(
+            lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5", "CH1.ETH6"])]
+        )
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_link_aggregation_groups.assert_called_once_with(
+            names=["lag2"],
+            link_aggregation_group={"ports": [{"name": name} for name in names]},
+        )
+        assert _result(module)["changed"] is True
+
+    @pytest.mark.parametrize("ports, names", PORTS_AND_NAMES_SENT)
+    def test_create_sends_each_port_once(self, ports, names):
+        module = _module(name="lag2", ports=list(ports))
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.post_link_aggregation_groups.assert_called_once_with(
+            names=["lag2"],
+            link_aggregation_group={"ports": [{"name": name} for name in names]},
+        )
+        assert _result(module)["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports, named",
+        [
+            ([" ch1.eth1"], "CH1.ETH1"),
+            (["CH1.ETH1\t"], "CH1.ETH1"),
+            (check_type_list("CH1.ETH5, CH1.FM2.ETH4"), "CH1.FM2.ETH4"),
+        ],
+    )
+    def test_create_with_white_space_at_a_port_of_another_lag_is_refused(
+        self, ports, named, check_mode
+    ):
+        module = _module(check_mode=check_mode, name="lag2", ports=list(ports))
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == IN_USE.format(named)
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports, named",
+        [
+            ([" CH1.ETH4"], "CH1.ETH4"),
+            (check_type_list("CH1.ETH5, ch1.eth4"), "CH1.ETH4"),
+        ],
+    )
+    def test_update_with_white_space_at_a_port_of_another_lag_is_refused(
+        self, ports, named, check_mode
+    ):
+        module = _module(check_mode=check_mode, name="lag2", ports=list(ports))
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == IN_USE.format(named)
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["lag2", "lag3"])
+    @pytest.mark.parametrize("ports", [["eth5 "], [" eth5"], ["CH1.ETH9", "\teth5"]])
+    def test_invalid_port_name_is_reported_without_its_white_space(self, ports, name):
+        """lag2 exists and lag3 does not: update and create answer alike."""
+        module = _module(name=name, ports=list(ports))
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == "Invalid port name ETH5. Format must be CHx.ETHy"
+        _no_write(blade)
+
+    def test_white_space_inside_a_port_name_is_left_to_the_array(self):
+        module = _module(name="lag2", ports=["CH1. ETH5"])
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.post_link_aggregation_groups.assert_called_once_with(
+            names=["lag2"],
+            link_aggregation_group={
+                "ports": [{"name": "CH1.FM1. ETH5"}, {"name": "CH1.FM2. ETH5"}]
+            },
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_port_of_another_lag_given_twice_is_still_refused(self, check_mode):
+        module = _module(
+            check_mode=check_mode, name="lag2", ports=["ch1.eth1", "CH1.ETH1"]
+        )
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == IN_USE.format("CH1.ETH1")
+        _no_write(blade)
+
+    def test_different_ports_stay_different(self):
+        """Ports that differ in more than letter case and white space."""
+        module = _module(name="lag2", ports=["CH1.ETH5", "CH1.ETH55", "CH2.ETH5"])
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        body = blade.post_link_aggregation_groups.call_args[1]
+        assert body["link_aggregation_group"] == {
+            "ports": _refs(["CH1.ETH5", "CH1.ETH55", "CH2.ETH5"])
+        }
+
+    def test_absent_does_not_read_the_ports(self):
+        module = _module(name="lag2", state="absent", ports=[" CH1.ETH5 ", "ch1.eth5"])
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
+        assert _run(module, blade).outcome == "exit"
+        blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
+        assert _result(module) == {"changed": True}
+
+
 class TestPurefbLagDelete:
     """state=absent."""
 

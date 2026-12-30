@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_local_ds - a lookup of the local directory service that the array refuses now fails the
+    task with the message of the array instead of being read as a service that does not exist.

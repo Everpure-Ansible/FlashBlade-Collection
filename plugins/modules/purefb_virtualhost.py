@@ -100,13 +100,17 @@ options:
       name in that realm. The new name of an array-scoped virtual host is
       given without a realm. A new name in another realm, or a realm on
       the new name of an array-scoped virtual host, is refused before
-      anything is changed.
+      anything is changed. So is a bare new name that starts with a colon
+      for a virtual host in a realm.
     - Names are not case sensitive, so a new name that differs from
       I(name) only in letter case is not a rename. The array refuses a new
       name that contains dots.
     - When no virtual host called I(name) exists but one called I(rename)
       does, the rename is treated as already done and the host is managed
       under its new name, so a rename task can be re-run.
+    - When neither exists the virtual host is created with the new name.
+      An array-scoped virtual host created this way without I(hostname)
+      gets I(name) as its hostname.
     - When both exist the task fails before anything is changed.
     - Requires Purity//FB 4.6.3 or higher (REST 2.20).
     type: str
@@ -302,14 +306,22 @@ def _check_scope(module):
     for a virtual host in a realm is a name in that realm: it is completed
     with the realm of name here, so every later step works with the
     qualified name. Nothing else is completed with a realm: not name, not
-    a server, and not a new name that is blank. The wildcard is not a
-    server object and is left to the array, an empty name to
-    _validate_servers.
+    a server, and not a new name that is blank. A bare new name that starts
+    with a colon is refused as it was given: completed with the realm it
+    would read as a name in another realm. The wildcard is not a server
+    object and is left to the array, an empty name to _validate_servers.
     """
     name = module.params["name"]
     realm = _realm_of(name)
     rename = module.params["rename"]
     if rename and realm.strip() and "::" not in rename and rename.strip():
+        if rename.strip().startswith(":"):
+            module.fail_json(
+                msg="Cannot rename Object Store Virtual Host {0} to {1}: a new "
+                "name given without a realm cannot start with a colon.".format(
+                    name, rename
+                )
+            )
         rename = "{0}::{1}".format(realm.strip(), rename.strip())
         module.params["rename"] = rename
     if rename and not _same_realm(name, rename):
@@ -1002,6 +1014,18 @@ def main():
     if vhost and state == "absent":
         delete_host(module, blade, ctx)
     elif not vhost and state == "present":
+        if managed and rename and not _same_name(rename, name):
+            # Neither name exists, so there is nothing to rename: the
+            # virtual host is created with its new name, where the next run
+            # finds it. A new array-scoped virtual host without a hostname
+            # gets its own name as hostname from the array. Here that would
+            # be the new name, so name is sent as the hostname: a virtual
+            # host that is created as name and then renamed keeps name as
+            # its hostname as well.
+            if module.params["hostname"] is None and not _realm_of(name):
+                module.params["hostname"] = name.strip()
+            module.params["name"] = rename
+            module.params["rename"] = None
         # The array decides how many virtual hosts it holds; its refusal is
         # reported by add_host.
         add_host(module, blade, api_version, ctx)

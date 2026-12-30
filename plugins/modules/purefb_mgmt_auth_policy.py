@@ -112,6 +112,9 @@ options:
         - An admin is named without a realm prefix, whatever the scope of
           its management access policies. Admins are array-level objects,
           so a realm-qualified name (C(realm::name)) matches no admin.
+        - A service account cannot be a member. The array attaches no
+          management authentication policy to it, so the task fails, in
+          check mode too, and no member is attached or detached.
         - Member names are compared without regard to letter case, as the
           array does, so a member written in another letter case than the
           array stores is the same member.
@@ -231,6 +234,9 @@ CONTEXT_API_VERSION = "2.17"
 # Product design exempts these users from authentication-policy membership;
 # the module must never attach or detach them.
 PROTECTED_ADMINS = frozenset(["ir", "pureeng"])
+# admin_type of an account that is REST-only. The array refuses to attach a
+# management authentication policy to it.
+SERVICE_ACCOUNT = "service-account"
 # Module member type -> REST member_types value.
 MEMBER_TYPE_API = {"admin": "admins", "array": "arrays"}
 MEMBER_TYPE_MODULE = {"admins": "admin", "arrays": "array"}
@@ -425,12 +431,17 @@ def _warn_if_live(module, blade, ctx_kwargs):
 
 
 def _validate_members_exist(module, blade, members, ctx_kwargs):
-    """Fail when a desired member does not exist.
+    """Fail when a desired member does not exist or cannot be a member.
 
     The members relationship GET returns 200 with no items for a
     nonexistent member - indistinguishable from "no policy attached" - so
     existence has to come from the admins/arrays endpoints. Runs in check
     mode too, so check mode catches a mistyped member name.
+
+    The same read tells a service account from a user. The array attaches
+    no management authentication policy to a service account, so such a
+    member is refused here, before a policy is created or a member is
+    attached or detached.
     """
     for member_type, member_name in sorted(members):
         if member_type == "admin":
@@ -445,6 +456,15 @@ def _validate_members_exist(module, blade, members, ctx_kwargs):
                         "verified. Error: {1}"
                     ).format(member_name, get_error_message(res))
                 )
+            for admin in res.items:
+                if getattr(admin, "admin_type", None) == SERVICE_ACCOUNT:
+                    module.fail_json(
+                        msg=(
+                            "Admin {0} is a service account. A management "
+                            "authentication policy cannot be attached to a "
+                            "service account."
+                        ).format(member_name)
+                    )
         else:
             res = blade.get_arrays(**ctx_kwargs)
             if res.status_code != 200:

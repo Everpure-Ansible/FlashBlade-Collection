@@ -105,6 +105,11 @@ NAME_RULE = (
 )
 NO_ADMIN = "Admin does not exist."
 NOT_PERMITTED = "Operation not permitted."
+NO_SERVICE_ACCOUNT = (
+    "Cannot attach a management authentication policy to service-account users."
+)
+# admin_type the array reports for a REST-only account
+SERVICE_ACCOUNT = "service-account"
 WRITES = (
     "post_management_authentication_policies",
     "patch_management_authentication_policies",
@@ -161,6 +166,16 @@ def _member_item(policy_name, resource_type, member_name):
     item.member.resource_type = resource_type
     item.member.name = member_name
     return item
+
+
+def _admin(name, admin_type):
+    """An admin as GET /admins returns it. admin_type is local-user,
+    remote-user or service-account; an array that does not report the field
+    answers None."""
+    admin = Mock()
+    admin.name = name
+    admin.admin_type = admin_type
+    return admin
 
 
 def _ok_response(items=None):
@@ -1796,3 +1811,152 @@ class TestPurefbMgmtAuthPolicy:
         blade.get_arrays.assert_not_called()
         for write in WRITES:
             getattr(blade, write).assert_not_called()
+
+    # ==== a service account cannot be a member ====
+
+    def test_documentation_says_a_service_account_is_no_member(self):
+        """The member name says that a service account is refused"""
+        doc = yaml.safe_load(DOCUMENTATION)
+        member = doc["options"]["members"]["suboptions"]["name"]
+        text = " ".join(member["description"])
+        assert "A service account cannot be a member" in text
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_service_account_member_is_refused_on_an_existing_policy(self, check_mode):
+        """The array attaches no policy to a service account, so the task
+        fails on the read of the admin, in check mode as in a real run, and
+        nothing is sent"""
+        module = _mock_module(members=[{"name": "svc-backup", "type": "admin"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.get_admins.return_value = _ok_response(
+            [_admin("svc-backup", SERVICE_ACCOUNT)]
+        )
+        # What the array answers when the attach is sent all the same.
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _refused(NO_SERVICE_ACCOUNT)
+        with patch(MOD + ".get_error_message", side_effect=_first_message):
+            with pytest.raises(SystemExit):
+                reconcile_members(module, blade, {})
+        blade.get_admins.assert_called_once_with(names=["svc-backup"])
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Admin svc-backup is a service account. A management "
+                "authentication policy cannot be attached to a service account."
+            )
+        )
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_service_account_member_is_refused_before_the_policy_is_created(
+        self, check_mode
+    ):
+        """A new policy with a service account as a member is not created:
+        the refusal comes before the policy is posted"""
+        module = _mock_module(
+            ssh_allowed_methods=["key"],
+            members=[{"name": "svc-backup", "type": "admin"}],
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies.return_value = _refused(NO_POLICY)
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.get_admins.return_value = _ok_response(
+            [_admin("svc-backup", SERVICE_ACCOUNT)]
+        )
+        blade.post_management_authentication_policies.return_value = _ok_response()
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _refused(NO_SERVICE_ACCOUNT)
+        _run_main(module, blade)
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Admin svc-backup is a service account.")
+        module.exit_json.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_service_account_in_another_letter_case_is_refused(self, check_mode):
+        """The array finds the service account under any letter case, and
+        the message names it as the task does"""
+        module = _mock_module(members=[{"name": "SVC-Backup", "type": "admin"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.get_admins.return_value = _ok_response(
+            [_admin("svc-backup", SERVICE_ACCOUNT)]
+        )
+        with pytest.raises(SystemExit):
+            reconcile_members(module, blade, {})
+        blade.get_admins.assert_called_once_with(names=["SVC-Backup"])
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Admin SVC-Backup is a service account.")
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_service_account_beside_a_user_attaches_and_detaches_nothing(
+        self, check_mode
+    ):
+        """The members are read before the first write, so a service account
+        on the list leaves the other members as they are"""
+        module = _mock_module(
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": "svc-backup", "type": "admin"},
+            ]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "bob")])
+        )
+        types = {"alice": "local-user", "svc-backup": SERVICE_ACCOUNT}
+        blade.get_admins.side_effect = lambda names: _ok_response(
+            [_admin(names[0], types[names[0]])]
+        )
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _ok_response()
+        delete = blade.delete_management_authentication_policies_members
+        delete.return_value = _ok_response()
+        with pytest.raises(SystemExit):
+            reconcile_members(module, blade, {})
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Admin svc-backup is a service account.")
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("admin_type", ["local-user", "remote-user", None])
+    def test_admin_that_is_no_service_account_is_attached(self, admin_type, check_mode):
+        """Regression: a local user, a remote user and an admin of an array
+        that reports no type are attached as before"""
+        module = _mock_module(members=[{"name": "alice", "type": "admin"}])
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.get_admins.return_value = _ok_response([_admin("alice", admin_type)])
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _ok_response()
+        assert reconcile_members(module, blade, {}) is True
+        module.fail_json.assert_not_called()
+        if check_mode:
+            post.assert_not_called()
+        else:
+            post.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["alice"],
+                member_types=["admins"],
+            )

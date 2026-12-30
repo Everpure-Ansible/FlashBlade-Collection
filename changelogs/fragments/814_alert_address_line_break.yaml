@@ -1,0 +1,2 @@
+bugfixes:
+  - purefb_alert - an address that ends in a line break is refused instead of being read as an unknown alert watcher.

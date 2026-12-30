@@ -30,6 +30,8 @@ options:
   state:
     description:
     - Create or delete lifecycle rule
+    - C(absent) deletes the rule whatever the options for its durations,
+      date and prefix hold. They are not used and not checked.
     - C(absent) reports no change, with a message, when the array says that
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read
@@ -636,10 +638,13 @@ def main():
     # A task is about one rule of one bucket
     _check_one_name(module, "bucket", "bucket")
     _check_one_name(module, "name", "lifecycle rule")
-    for option in DURATIONS:
-        _check_duration(module, option)
-
     state = module.params["state"]
+    if state == "present":
+        # A rule is deleted whatever the options of its settings hold, so
+        # they are checked only for a rule that is created or changed
+        for option in DURATIONS:
+            _check_duration(module, option)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -682,7 +687,7 @@ def main():
                 module.params["bucket"]
             )
         )
-    if module.params["keep_current_until"]:
+    if state == "present" and module.params["keep_current_until"]:
         module.params["keep_current_until"] = _convert_date_to_epoch(module)
     rule = _get_rule(module, blade, api_version)
 

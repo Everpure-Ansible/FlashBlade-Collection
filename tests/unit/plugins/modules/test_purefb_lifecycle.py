@@ -1558,6 +1558,123 @@ class TestDelete:
         )
 
 
+class TestAbsentIgnoresSettings:
+    """state=absent does not use and does not check the settings of a rule"""
+
+    SETTINGS = [
+        {"keep_current_for": "d"},
+        {"keep_previous_for": "w"},
+        {"abort_uploads_after": "xd"},
+        {"keep_previous_for": "-2d"},
+        {"keep_current_for": "1.5d"},
+        {"keep_previous_for": "3h"},
+        {"abort_uploads_after": "30"},
+        {"keep_current_until": "01/01/2031"},
+        {"keep_current_until": "tomorrow"},
+        {"keep_current_until": ""},
+        {"keep_previous_for": "0d", "prefix": ""},
+        {
+            "keep_previous_for": "2d",
+            "keep_current_until": "2031-01-01",
+            "prefix": "logs/",
+        },
+        {
+            "keep_previous_for": "d",
+            "keep_current_for": "3h",
+            "abort_uploads_after": "x",
+            "keep_current_until": "x",
+            "enabled": False,
+        },
+    ]
+
+    @staticmethod
+    def _array():
+        return _Array(
+            rules={
+                "bkt/rule1": {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_until": DATE_2031,
+                    "prefix": "logs/",
+                },
+                "bkt/rule2": {"keep_previous_version_for": 5 * DAY},
+            },
+        )
+
+    @pytest.mark.parametrize("settings", SETTINGS)
+    def test_rule_is_deleted_once(self, settings):
+        array = self._array()
+        params = dict(settings, state="absent")
+        module = _run(array, check_mode=True, **params)
+        assert _changed(module) is True
+        assert array.writes() == 0
+        assert sorted(array.rules) == ["bkt/rule1", "bkt/rule2"]
+        module = _run(array, **params)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        array.blade.delete_lifecycle_rules.assert_called_once_with(names=["bkt/rule1"])
+        assert sorted(array.rules) == ["bkt/rule2"]
+        assert _unchanged_message(_run(array, check_mode=True, **params)) is None
+        assert _unchanged_message(_run(array, **params)) is None
+        assert array.writes() == 1
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("settings", SETTINGS)
+    def test_rule_that_does_not_exist_changes_nothing(self, settings, check_mode):
+        array = self._array()
+        module = _run(
+            array, check_mode=check_mode, state="absent", name="rule9", **settings
+        )
+        assert _unchanged_message(module) is None
+        assert array.writes() == 0
+        assert sorted(array.rules) == ["bkt/rule1", "bkt/rule2"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("settings", SETTINGS)
+    def test_bucket_that_does_not_exist_changes_nothing(self, settings, check_mode):
+        array = self._array()
+        module = _run(
+            array, check_mode=check_mode, state="absent", bucket="bkt9", **settings
+        )
+        assert _unchanged_message(module) == (
+            "The array reports that bucket bkt9 does not exist, so lifecycle "
+            "rule rule1 is taken as absent."
+        )
+        assert array.writes() == 0
+
+    def test_date_in_the_past_gives_no_warning(self):
+        """The warning is about a rule that is created or changed"""
+        array = self._array()
+        module = _run(array, state="absent", keep_current_until="2020-01-01")
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        assert sorted(array.rules) == ["bkt/rule2"]
+
+    @pytest.mark.parametrize(
+        "settings, message",
+        [
+            (
+                {"keep_current_for": "d"},
+                "'keep_current_for' format incorrect - specify a whole number of "
+                "days or weeks, for example 30d or 2w",
+            ),
+            (
+                {"keep_previous_for": "3h"},
+                "'keep_previous_for' format incorrect - specify as 'd' or 'w'",
+            ),
+            (
+                {"keep_current_until": "01/01/2031"},
+                "Incorrect data format, should be YYYY-MM-DD",
+            ),
+        ],
+    )
+    def test_same_settings_are_still_checked_for_state_present(self, settings, message):
+        array = self._array()
+        module = _run(array, **settings)
+        assert _failure(module) == message
+        assert array.writes() == 0
+        assert sorted(array.rules) == ["bkt/rule1", "bkt/rule2"]
+
+
 class TestNames:
     """A task is about one rule of one bucket"""
 
@@ -2307,9 +2424,8 @@ class TestOptions:
         assert array.writes() == 0
 
     @pytest.mark.parametrize("value", ["d", "3h"])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_duration_is_checked_before_the_array_is_contacted(self, value, state):
-        module = _module(state=state, keep_current_for=value)
+    def test_duration_is_checked_before_the_array_is_contacted(self, value):
+        module = _module(keep_current_for=value)
         get_system = Mock()
         with _helpers(), patch(MOD + ".AnsibleModule", return_value=module), patch(
             MOD + ".get_system", get_system

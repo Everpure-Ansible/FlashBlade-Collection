@@ -1,0 +1,6 @@
+bugfixes:
+  - purefb_dns - white space around ``source`` is ignored, so the stored source written with blanks
+    around it is no longer reported as a change and sent with them.
+  - purefb_dns - a ``source`` of white space only is refused before the array is contacted.
+  - purefb_dns - the documentation of ``source`` now says that an array-level configuration also takes
+    an ``egress-only`` network interface.

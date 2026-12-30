@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_connect - an invalid ``window_start`` or ``window_end`` is refused with a message, before any array is contacted, instead of an unhandled error.
+  - purefb_connect - ``default_limit`` 0 on an existing connection is sent to the array instead of being left out of the request.
+  - purefb_connect - a ``default_limit`` or ``window_limit`` of 0 on a connection that has no such limit is no change.
+  - purefb_connect - a connection with status ``incompatible`` is found, so ``state=absent`` removes it and ``state=present`` does not try to connect again.

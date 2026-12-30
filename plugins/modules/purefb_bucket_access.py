@@ -63,6 +63,10 @@ options:
     description:
     - Name of the rule in the Bucket Policy
     - Required if I(state) is C(present)
+    - With I(state=absent) the named rule is deleted. Without I(rule) the
+      whole policy is deleted, with all of its rules.
+    - An empty string is not the name of a rule and fails the task. To
+      delete the whole policy leave I(rule) out.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the
@@ -148,6 +152,11 @@ options:
       policies, which is the default for new buckets and accounts. See the
       I(block_new_public_policies) option of M(everpure.flashblade.purefb_bucket)
       and M(everpure.flashblade.purefb_s3acc).
+    - The FlashBlade REST API currently only supports a rule for all
+      principals. With C(false) the array refuses the rule as an invalid
+      rule for a bucket access policy and the task fails. A rule that exists
+      is left unchanged. In check mode the rule is not sent to the array, so
+      the task reports a change.
     type: bool
     default: true
   context:
@@ -371,6 +380,27 @@ def _check_one_name(module):
         "A pattern or a list of names is not accepted, a task manages the "
         "policy of one bucket.".format(name, reads)
     )
+
+
+def _check_rule_name(module):
+    """Fail when rule is given as an empty string.
+
+    An empty string is not the name of a rule. Read as no rule it would
+    delete the whole policy with state absent, and with state present the
+    array refuses it only after the policy of the bucket has been created.
+    It is therefore refused before the array is asked, in both states.
+    """
+    if module.params["rule"] != "":
+        return
+    msg = "rule is an empty string, which is not the name of a rule."
+    if module.params["state"] == "absent":
+        kind = (
+            _ACCESS_RULES if module.params["policy_type"] == "access" else _CORS_RULES
+        )
+        msg += " To delete the whole {0} of bucket {1} leave rule out.".format(
+            kind["label"], module.params["name"]
+        )
+    module.fail_json(msg=msg)
 
 
 def _named_bucket(name, items):
@@ -829,7 +859,7 @@ def _delete_policy(module, blade, kind):
     bucket = module.params["name"]
     rule_name = module.params["rule"]
     policy_exists = _policy_exists(module, blade, ctx, kind)
-    if rule_name:
+    if rule_name is not None:
         rules = _get_rules(module, blade, ctx, kind) if policy_exists else []
         if _find_rule(rules, rule_name) is None:
             module.exit_json(changed=False)
@@ -961,6 +991,8 @@ def main():
         )
     # Decided from the name alone, before the array is asked
     _check_one_name(module)
+    # Likewise decided from the task alone
+    _check_rule_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

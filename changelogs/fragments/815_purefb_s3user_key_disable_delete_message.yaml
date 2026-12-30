@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_s3user - a new access key that the array refuses to disable is no longer reported as
+    disabled; the task fails and removes the key, or the user it has just created.
+  - purefb_s3user - the failure of a user delete now carries the message of the array.

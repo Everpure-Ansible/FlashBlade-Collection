@@ -1960,3 +1960,186 @@ class TestPurefbMgmtAuthPolicy:
                 member_names=["alice"],
                 member_types=["admins"],
             )
+
+    # ==== a task refused on its members leaves an existing policy as it was ====
+
+    def test_documentation_says_members_are_checked_before_a_write(self):
+        """The members option says that a refused task changes nothing"""
+        doc = yaml.safe_load(DOCUMENTATION)
+        text = " ".join(doc["options"]["members"]["description"])
+        assert "The members are checked before anything is written" in text
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_service_account_leaves_an_existing_policy_unpatched(self, check_mode):
+        """A change of enabled in the task of a refused service account is
+        not sent: the member is read before the policy is patched"""
+        module = _mock_module(
+            enabled=False, members=[{"name": "svc-backup", "type": "admin"}]
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.get_admins.return_value = _ok_response(
+            [_admin("svc-backup", SERVICE_ACCOUNT)]
+        )
+        blade.patch_management_authentication_policies.return_value = _ok_response()
+        existing = _mock_policy(enabled=True, allowed=["password"])
+        with pytest.raises(SystemExit):
+            update_policy(module, blade, {}, existing)
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Admin svc-backup is a service account.")
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    def test_missing_member_leaves_an_existing_policy_unpatched(self):
+        """A change of the SSH methods in the task of a member that does not
+        exist is not sent"""
+        module = _mock_module(
+            ssh_required_methods=["password", "key"],
+            members=[{"name": "nobody", "type": "admin"}],
+        )
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice")])
+        )
+        blade.get_admins.return_value = _refused(NO_ADMIN)
+        blade.patch_management_authentication_policies.return_value = _ok_response()
+        existing = _mock_policy(allowed=["password"])
+        with patch(MOD + ".get_error_message", side_effect=_first_message):
+            with pytest.raises(SystemExit):
+                update_policy(module, blade, {}, existing)
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Member admin nobody does not exist or could not be verified. "
+                "Error: Admin does not exist."
+            )
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    def test_member_of_another_policy_leaves_an_existing_policy_unpatched(self):
+        """A change of enabled in the task of a member that another policy
+        holds is not sent unless the member may be moved"""
+        module = _mock_module(
+            enabled=False, members=[{"name": "alice", "type": "admin"}]
+        )
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([], elsewhere={("admins", "alice"): "other-policy"})
+        )
+        blade.get_admins.return_value = _ok_response([_admin("alice", "local-user")])
+        blade.patch_management_authentication_policies.return_value = _ok_response()
+        existing = _mock_policy(enabled=True, allowed=["password"])
+        with pytest.raises(SystemExit):
+            update_policy(module, blade, {}, existing)
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "admin alice (attached to other-policy)" in msg
+        module.exit_json.assert_not_called()
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    def test_members_are_read_before_the_policy_is_patched(self):
+        """A task that is not refused reads its members, patches the policy
+        and then attaches"""
+        module = _mock_module(
+            enabled=False, members=[{"name": "alice", "type": "admin"}]
+        )
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        calls = []
+
+        def _read_admin(**kwargs):
+            calls.append("read admin")
+            return _ok_response([_admin("alice", "local-user")])
+
+        def _patch_policy(**kwargs):
+            calls.append("patch policy")
+            return _ok_response()
+
+        def _attach(**kwargs):
+            calls.append("attach member")
+            return _ok_response()
+
+        blade.get_admins.side_effect = _read_admin
+        blade.patch_management_authentication_policies.side_effect = _patch_policy
+        blade.post_management_authentication_policies_members.side_effect = _attach
+        existing = _mock_policy(enabled=True, allowed=["password"])
+        with pytest.raises(SystemExit):
+            update_policy(module, blade, {}, existing)
+        assert calls == ["read admin", "patch policy", "attach member"]
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_and_members_change_in_one_task(self, check_mode):
+        """Regression: a change of the policy and of its members in one task
+        is reported in check mode and sent in a real run, with the warning
+        for the members the policy holds"""
+        module = _mock_module(
+            ssh_required_methods=["key"],
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": "carol", "type": "admin"},
+            ],
+        )
+        module.check_mode = check_mode
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([("admins", "alice"), ("admins", "bob")])
+        )
+        blade.get_admins.return_value = _ok_response([_admin("carol", "local-user")])
+        blade.patch_management_authentication_policies.return_value = _ok_response()
+        post = blade.post_management_authentication_policies_members
+        post.return_value = _ok_response()
+        delete = blade.delete_management_authentication_policies_members
+        delete.return_value = _ok_response()
+        existing = _mock_policy(allowed=["password"])
+        with pytest.raises(SystemExit):
+            update_policy(module, blade, {}, existing)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once()
+        blade.get_admins.assert_called_once_with(names=["carol"])
+        if check_mode:
+            for write in WRITES:
+                getattr(blade, write).assert_not_called()
+        else:
+            blade.patch_management_authentication_policies.assert_called_once()
+            delete.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["bob"],
+                member_types=["admins"],
+            )
+            post.assert_called_once_with(
+                policy_names=["ssh-mfa"],
+                member_names=["carol"],
+                member_types=["admins"],
+            )
+
+    def test_members_omitted_reads_no_member_for_an_update(self):
+        """Regression: without members the update reads no admin and sends
+        only the patch"""
+        module = _mock_module(enabled=False)
+        blade = Mock()
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([])
+        )
+        blade.patch_management_authentication_policies.return_value = _ok_response()
+        existing = _mock_policy(enabled=True, allowed=["password"])
+        with pytest.raises(SystemExit):
+            update_policy(module, blade, {}, existing)
+        blade.get_admins.assert_not_called()
+        blade.patch_management_authentication_policies.assert_called_once()
+        blade.post_management_authentication_policies_members.assert_not_called()
+        blade.delete_management_authentication_policies_members.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)

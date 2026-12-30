@@ -102,6 +102,9 @@ options:
     - Provide an empty list to detach every member from the policy.
     - Attaching a member that is attached to a different policy fails
       unless I(replace_existing=true).
+    - The members are checked before anything is written. A task that fails
+      on a member that does not exist, on a service account or on a member
+      of a different policy changes neither the policy nor its members.
     type: list
     elements: dict
     suboptions:
@@ -114,7 +117,7 @@ options:
           so a realm-qualified name (C(realm::name)) matches no admin.
         - A service account cannot be a member. The array attaches no
           management authentication policy to it, so the task fails, in
-          check mode too, and no member is attached or detached.
+          check mode too.
         - Member names are compared without regard to letter case, as the
           array does, so a member written in another letter case than the
           array stores is the same member.
@@ -514,14 +517,17 @@ def _fail_on_member_conflicts(module, conflicts):
         )
 
 
-def reconcile_members(module, blade, ctx_kwargs):
-    """Diff desired members against actual; attach/detach to converge.
+def _plan_members(module, blade, ctx_kwargs):
+    """Diff desired members against actual and check the members to attach.
 
-    Returns True if any change was made (or would be made in check-mode).
+    Reads only. Returns None when I(members) is omitted, otherwise
+    (to_add, to_remove, conflicts). A member that cannot be attached fails
+    the task here, so the caller can plan the members before it writes
+    anything.
     """
     desired_list = module.params["members"]
     if desired_list is None:
-        return False
+        return None
 
     # Compared by _member_key: a member is attached under the spelling of
     # the task and detached under the spelling the array stores.
@@ -548,6 +554,17 @@ def reconcile_members(module, blade, ctx_kwargs):
     _validate_members_exist(module, blade, to_add, ctx_kwargs)
     conflicts = _find_member_conflicts(module, blade, to_add, ctx_kwargs)
     _fail_on_member_conflicts(module, conflicts)
+    return (to_add, to_remove, conflicts)
+
+
+def _apply_members(module, blade, ctx_kwargs, plan):
+    """Detach and attach the members of a plan of _plan_members.
+
+    Returns True if any change was made (or would be made in check-mode).
+    """
+    if plan is None:
+        return False
+    to_add, to_remove, conflicts = plan
 
     if not to_add and not to_remove:
         return False
@@ -620,6 +637,16 @@ def reconcile_members(module, blade, ctx_kwargs):
             )
 
     return True
+
+
+def reconcile_members(module, blade, ctx_kwargs):
+    """Diff desired members against actual; attach/detach to converge.
+
+    Returns True if any change was made (or would be made in check-mode).
+    """
+    return _apply_members(
+        module, blade, ctx_kwargs, _plan_members(module, blade, ctx_kwargs)
+    )
 
 
 def delete_policy(module, blade, ctx_kwargs):
@@ -698,6 +725,10 @@ def create_policy(module, blade, ctx_kwargs):
 def update_policy(module, blade, ctx_kwargs, existing):
     changed = False
 
+    # The members are read and checked before the policy is patched, so a
+    # task that is refused on its members leaves the policy as it was.
+    member_plan = _plan_members(module, blade, ctx_kwargs)
+
     patch_kwargs = {}
     if (
         module.params["enabled"] is not None
@@ -725,7 +756,7 @@ def update_policy(module, blade, ctx_kwargs, existing):
                     )
                 )
 
-    if reconcile_members(module, blade, ctx_kwargs):
+    if _apply_members(module, blade, ctx_kwargs, member_plan):
         changed = True
 
     module.exit_json(changed=changed)

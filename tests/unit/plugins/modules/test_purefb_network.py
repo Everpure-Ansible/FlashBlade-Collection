@@ -2418,9 +2418,11 @@ def _unserved_realm_iface(services=None, address="10.0.0.10"):
 class TestRealmDataInterfaceFoundWithoutAServer:
     """An interface in a realm has no default server, so the module cannot
     repair a data interface there that has none. A task that states the
-    data service or an empty server is refused, a task that states neither
-    goes on with a warning, and a task that names a server or another
-    service is sent."""
+    data service or an empty server, or that changes the address or RDMA
+    and names no server, is refused, so that no request is sent for an
+    interface that stays without a server. A task that has nothing to
+    change goes on with a warning, and a task that names a server or
+    another service is sent."""
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
@@ -2482,33 +2484,133 @@ class TestRealmDataInterfaceFoundWithoutAServer:
         module.exit_json.assert_called_once_with(changed=False)
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_address_change_alone_is_sent_with_a_warning(
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"address": "10.0.0.10"},
+            {"rdma_enabled": True},
+            {"address": "10.0.0.10", "rdma_enabled": True},
+        ],
+    )
+    def test_change_of_address_or_rdma_alone_is_refused(
+        self, mock_get, mock_patch, params, check_mode
+    ):
+        """Nothing is sent for an interface that would stay without a
+        server, although the task states neither the service nor a server."""
+        mock_get.return_value = _unserved_realm_iface(address="10.0.0.9")
+        module = _module(name="realm1::vip1", **dict({"address": "10.0.0.9"}, **params))
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=FOUND_WITHOUT_SERVER)
+        module.warn.assert_not_called()
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rdma_stated_as_it_is_gives_a_warning(
         self, mock_get, mock_patch, check_mode
     ):
-        mock_get.return_value = _unserved_realm_iface(address="10.0.0.9")
-        module = _module(name="realm1::vip1", address="10.0.0.10")
+        """A task that has nothing to send is not refused."""
+        mock_get.return_value = _unserved_realm_iface()
+        module = _module(name="realm1::vip1", rdma_enabled=False)
         module.check_mode = check_mode
         blade = _blade()
         _modify(module, blade)
         module.fail_json.assert_not_called()
         module.warn.assert_called_once_with(FOUND_WITHOUT_SERVER)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params, sent",
+        [
+            (
+                {"attached_server": "srv1", "rdma_enabled": True},
+                {
+                    "address": "10.0.0.10",
+                    "rdma_enabled": True,
+                    "attached_servers": [{"name": "realm1::srv1"}],
+                },
+            ),
+            (
+                {"services": "egress-only"},
+                {"address": "10.0.0.10", "services": ["egress-only"]},
+            ),
+        ],
+    )
+    def test_change_of_address_goes_out_with_the_repair(
+        self, mock_get, mock_patch, params, sent, check_mode
+    ):
+        """The address and RDMA can be changed in the task that gives the
+        interface a server or moves it off the data service."""
+        mock_get.return_value = _unserved_realm_iface(address="10.0.0.9")
+        module = _module(name="realm1::vip1", address="10.0.0.10", **params)
+        module.check_mode = check_mode
+        blade = _server_blade("realm1::srv1")
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
         if check_mode:
             blade.patch_network_interfaces.assert_not_called()
         else:
-            mock_patch.assert_called_once_with(address="10.0.0.10")
+            mock_patch.assert_called_once_with(**sent)
             blade.patch_network_interfaces.assert_called_once_with(
                 names=["realm1::vip1"], network_interface=mock_patch.return_value
             )
         module.exit_json.assert_called_once_with(changed=True)
 
-    def test_rdma_change_alone_is_sent_with_a_warning(self, mock_get, mock_patch):
-        mock_get.return_value = _unserved_realm_iface()
-        module = _module(name="realm1::vip1", rdma_enabled=True)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params, sent",
+        [
+            ({"address": "10.0.0.10"}, {"address": "10.0.0.10"}),
+            ({"rdma_enabled": True}, {"rdma_enabled": True}),
+            (
+                {"address": "10.0.0.10", "services": "data"},
+                {"address": "10.0.0.10"},
+            ),
+        ],
+    )
+    def test_interface_that_has_its_server_is_changed_as_before(
+        self, mock_get, mock_patch, params, sent, check_mode
+    ):
+        """The refusal is for an interface without a server only."""
+        mock_get.return_value = _realm_iface(
+            name="realm1::vip1", address="10.0.0.9", attached="realm1::srv1"
+        )
+        module = _module(name="realm1::vip1", **dict({"address": "10.0.0.9"}, **params))
+        module.check_mode = check_mode
+        blade = _server_blade("realm1::srv1")
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if check_mode:
+            blade.patch_network_interfaces.assert_not_called()
+        else:
+            mock_patch.assert_called_once_with(**sent)
+            blade.patch_network_interfaces.assert_called_once_with(
+                names=["realm1::vip1"], network_interface=mock_patch.return_value
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("params", [{}, {"services": "data"}])
+    def test_answer_without_the_servers_field_is_changed_as_before(
+        self, mock_get, mock_patch, params
+    ):
+        """An answer that does not hold the field says nothing about the
+        server, so a change of the address is sent."""
+        iface = _unreported_iface(["data"], address="10.0.0.9")
+        iface.name = "realm1::vip1"
+        mock_get.return_value = iface
+        module = _module(name="realm1::vip1", address="10.0.0.10", **params)
         blade = _blade()
         _modify(module, blade)
         module.fail_json.assert_not_called()
-        module.warn.assert_called_once_with(FOUND_WITHOUT_SERVER)
-        mock_patch.assert_called_once_with(rdma_enabled=True)
+        module.warn.assert_not_called()
+        mock_patch.assert_called_once_with(address="10.0.0.10")
         module.exit_json.assert_called_once_with(changed=True)
 
     @pytest.mark.parametrize("check_mode", [True, False])
@@ -2691,6 +2793,21 @@ class TestMainRealmDataInterfaceFoundWithoutAServer:
         module.warn.assert_called_once_with(FOUND_WITHOUT_SERVER)
         blade.patch_network_interfaces.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_of_address_alone_is_refused(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _unserved_realm_iface(address="10.0.0.9"),
+            check_mode=check_mode,
+            address="10.0.0.10",
+        )
+        module.fail_json.assert_called_once_with(msg=FOUND_WITHOUT_SERVER)
+        module.warn.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
 
     def test_named_server_is_attached(
         self, mock_am, mock_gs, mock_ver, mock_get, mock_patch

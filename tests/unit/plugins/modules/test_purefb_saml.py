@@ -88,10 +88,6 @@ PRN = "prn::iam:array-id/local::saml-provider/myidp"
 # shared with the realm of an administrator limited to a realm
 ABSENT = "SsoSaml2 configuration does not exist."
 REFUSED = "Operation not permitted."
-# the resource type of a provider in a resource access, and the only filter
-# on the shared resource the array takes
-SHARE_TYPE = "sso/saml2/idps"
-SHARE_FILTER = "resource.resource_type='sso/saml2/idps'"
 
 
 class _Version:
@@ -261,8 +257,6 @@ def _run(
     test_items=None,
     test_response=None,
     patch_error=None,
-    accesses=None,
-    accesses_response=None,
 ):
     """Run main() against a mocked module and blade; return (module, blade, models)"""
     module = Mock()
@@ -284,10 +278,6 @@ def _run(
     blade.post_sso_saml2_idps.return_value = _response(post_status)
     blade.patch_sso_saml2_idps.return_value = _response(patch_status, error=patch_error)
     blade.delete_sso_saml2_idps.return_value = _response(delete_status)
-    # the resource accesses of providers; none unless the test shares one
-    blade.get_resource_accesses.return_value = accesses_response or _response(
-        200, accesses
-    )
 
     models = {}
     patchers = [
@@ -317,22 +307,6 @@ def _run(
         for p in reversed(patchers):
             p.stop()
     return module, blade, models
-
-
-def _access(resource_name=IDP_NAME, scope_name="realm1", resource_type=SHARE_TYPE):
-    """A resource access shaped like the array's: it has no name of its own"""
-    access = Mock(spec=["id", "name", "resource", "scope"])
-    access.id = "10314f42-020d-7080-8013-000000000001"
-    access.name = None
-    access.resource = Mock(spec=["id", "name", "resource_type"])
-    access.resource.id = "10314f42-020d-7080-8013-000000000002"
-    access.resource.name = resource_name
-    access.resource.resource_type = resource_type
-    access.scope = Mock(spec=["id", "name", "resource_type"])
-    access.scope.id = "10314f42-020d-7080-8013-000000000003"
-    access.scope.name = scope_name
-    access.scope.resource_type = "realms"
-    return access
 
 
 def _no_writes(blade):
@@ -1389,165 +1363,24 @@ class TestPurefbSamlNamePatterns:
         blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
 
 
-class TestPurefbSamlSharedDelete:
-    """A provider that is still shared with a realm is not deleted"""
+class TestPurefbSamlSharedProvider:
+    """The delete of a provider is left to the array, which removes the
+    shares of the provider with it: the resource accesses are not read"""
 
-    def test_shared_provider_is_not_deleted(self):
+    def test_delete_does_not_read_the_resource_accesses(self):
         params = _base_params(state="absent")
         for check_mode in (False, True):
             module, blade, models = _run(
-                params,
-                current=_current_idp(),
-                check_mode=check_mode,
-                accesses=[_access()],
+                params, current=_current_idp(), check_mode=check_mode
             )
 
-            _no_writes(blade)
-            module.exit_json.assert_not_called()
-            module.fail_json.assert_called_once_with(
-                msg="SAML2 IdP myidp is not deleted while it is shared with a "
-                "realm (shared with: realm1). Revoke each share first, using "
-                "the purefb_resource_access module (resource_type "
-                "sso/saml2/idps, scope_type realms, state absent)."
-            )
-
-    def test_every_realm_is_named(self):
-        params = _base_params(state="absent")
-        module, blade, models = _run(
-            params,
-            current=_current_idp(),
-            accesses=[
-                _access(scope_name="realm2"),
-                _access(resource_name="otheridp", scope_name="realm3"),
-                _access(scope_name="realm1"),
-            ],
-        )
-
-        _no_writes(blade)
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "(shared with: realm1, realm2)" in msg
-        assert "realm3" not in msg
-
-    def test_accesses_are_read_by_type_only(self):
-        """The array refuses a filter on the name of the shared resource
-        (Unknown attribute.), so the name is matched in the module"""
-        params = _base_params(state="absent")
-        module, blade, models = _run(
-            params, current=_current_idp(), accesses=[_access()]
-        )
-
-        blade.get_resource_accesses.assert_called_once_with(filter=SHARE_FILTER)
-
-    def test_provider_that_is_not_shared_is_deleted(self):
-        params = _base_params(state="absent")
-        module, blade, models = _run(params, current=_current_idp(), accesses=[])
-
-        blade.get_resource_accesses.assert_called_once_with(filter=SHARE_FILTER)
-        blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
-        module.fail_json.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=True)
-
-    def test_check_mode_reads_the_accesses_and_predicts_the_delete(self):
-        params = _base_params(state="absent")
-        module, blade, models = _run(
-            params, current=_current_idp(), check_mode=True, accesses=[]
-        )
-
-        blade.get_resource_accesses.assert_called_once_with(filter=SHARE_FILTER)
-        _no_writes(blade)
-        module.exit_json.assert_called_once_with(changed=True)
-
-    def test_shares_of_other_resources_do_not_block(self):
-        """Another provider, a provider whose name differs in letter case (the
-        array matches provider names exactly) and another resource type"""
-        params = _base_params(state="absent")
-        for other in (
-            _access(resource_name="otheridp"),
-            _access(resource_name="MyIdP"),
-            _access(resource_type="sso/oidc/idps"),
-        ):
-            module, blade, models = _run(
-                params, current=_current_idp(), accesses=[other]
-            )
-
-            blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
+            blade.get_resource_accesses.assert_not_called()
             module.fail_json.assert_not_called()
-            assert module.exit_json.call_args[1]["changed"] is True
-
-    def test_refused_read_of_the_accesses_is_reported(self):
-        """What an administrator limited to a realm gets for the resource
-        accesses: the shares are not known, so nothing is deleted"""
-        params = _base_params(state="absent")
-        for check_mode in (False, True):
-            for status, message in ((400, REFUSED), (500, "Internal error")):
-                module, blade, models = _run(
-                    params,
-                    current=_current_idp(),
-                    check_mode=check_mode,
-                    accesses_response=_response(status, error=message),
-                )
-
+            module.exit_json.assert_called_once_with(changed=True)
+            if check_mode:
                 _no_writes(blade)
-                module.exit_json.assert_not_called()
-                module.fail_json.assert_called_once_with(
-                    msg="Failed to read the resource accesses of SAML2 IdP "
-                    "myidp. Error: " + message
-                )
-
-    def test_accesses_are_not_read_for_a_provider_that_does_not_exist(self):
-        params = _base_params(state="absent")
-        for check_mode in (False, True):
-            module, blade, models = _run(
-                params, check_mode=check_mode, accesses=[_access()]
-            )
-
-            blade.get_resource_accesses.assert_not_called()
-            _no_writes(blade)
-            module.exit_json.assert_called_once_with(changed=False)
-
-    def test_accesses_are_read_from_the_version_that_has_them(self):
-        """Resource accesses and realms come with REST 2.19"""
-        params = _base_params(state="absent")
-        module, blade, models = _run(
-            params, api_version="2.18", current=_current_idp(), accesses=[_access()]
-        )
-
-        blade.get_resource_accesses.assert_not_called()
-        blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
-        assert module.exit_json.call_args[1]["changed"] is True
-
-        module, blade, models = _run(
-            params, api_version="2.19", current=_current_idp(), accesses=[_access()]
-        )
-
-        blade.get_resource_accesses.assert_called_once_with(filter=SHARE_FILTER)
-        _no_writes(blade)
-        assert "shared with: realm1" in module.fail_json.call_args[1]["msg"]
-
-    def test_accesses_are_not_read_for_present_or_test(self):
-        for params in (
-            _base_params(),
-            _base_params(entity_id="https://idp.example.com/other"),
-            _base_params(state="test"),
-        ):
-            module, blade, models = _run(
-                params, current=_current_idp(), accesses=[_access()]
-            )
-
-            blade.get_resource_accesses.assert_not_called()
-            module.fail_json.assert_not_called()
-
-    def test_shared_with_returns_sorted_scope_names(self):
-        module = Mock()
-        module.fail_json = Mock(side_effect=SystemExit)
-        blade = Mock()
-        blade.get_resource_accesses.return_value = _response(
-            200, [_access(scope_name="realm2"), _access(scope_name="realm1")]
-        )
-
-        assert saml._shared_with(module, blade, IDP_NAME) == ["realm1", "realm2"]
-        assert saml._shared_with(module, blade, "otheridp") == []
-        module.fail_json.assert_not_called()
+            else:
+                blade.delete_sso_saml2_idps.assert_called_once_with(names=[IDP_NAME])
 
 
 class TestPurefbSamlEmptyCreate:

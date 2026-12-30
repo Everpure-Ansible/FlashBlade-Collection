@@ -860,17 +860,82 @@ class TestUsers:
         assert _changed(module) is True
         _no_writes(array.blade)
 
-    def test_failed_removal_of_a_new_user_reports_the_array_message(self):
+    def test_failed_removal_of_a_new_user_reports_both_refusals(self):
         """The removal of a new user whose access key the array refused"""
+        for account in ("acc1", "realm1::acc1"):
+            array = _Array(accounts=[account])
+            array.refuse["post_object_store_access_keys"] = REFUSED
+            array.refuse["delete_object_store_users"] = "User is in use."
+            module = _module(account=account, access_key=True)
+            _run(module, array)
+            assert _failure(module) == (
+                "Object Store User {0}/user1 creation failed. Error: Operation not "
+                "permitted. Object store user {0}/user1 was created by this task "
+                "and could not be removed again, so it is left on the array "
+                "without an access key. Error of the removal: User is in "
+                "use.".format(account)
+            )
+            assert array.users == [account + "/user1"]
+            assert array.keys == {}
+
+    def test_failed_removal_of_a_new_user_after_a_refused_import(self):
+        array = _Array()
+        # the array ends this message without a period
+        array.refuse["post_object_store_access_keys"] = (
+            "The access key/secret key combination provided is invalid or "
+            "unable to be imported"
+        )
+        array.refuse["delete_object_store_users"] = "User is in use."
+        module = _module(imported_key=KEY_A, imported_secret=SECRET)
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store User acc1/user1 creation failed with imported access "
+            "key. Error: The access key/secret key combination provided is "
+            "invalid or unable to be imported. Object store user acc1/user1 was "
+            "created by this task and could not be removed again, so it is left "
+            "on the array without an access key. Error of the removal: User is "
+            "in use."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == ["acc1/user1"]
+
+    def test_failed_removal_of_a_new_user_in_a_fleet_context(self):
         array = _Array()
         array.refuse["post_object_store_access_keys"] = REFUSED
         array.refuse["delete_object_store_users"] = "User is in use."
-        module = _module(access_key=True)
+        module = _module(access_key=True, context="fb2")
+        _run(module, array)
+        assert _failure(module).endswith(
+            "is left on the array without an access key. Error of the removal: "
+            "User is in use."
+        )
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["acc1/user1"], context_names=["fb2"]
+        )
+
+    def test_refused_access_key_of_a_new_user_keeps_its_message(self):
+        """The user is removed and the task fails with the refusal of the key"""
+        array = _Array(users=["acc1/user2"], keys=[_key(KEY_B, "acc1/user2")])
+        array.refuse["post_object_store_access_keys"] = REFUSED
+        module = _module(access_key=True, enable_key=False)
         _run(module, array)
         assert _failure(module) == (
-            "Object Store Account user1: Deletion failed. Error: User is in use."
+            "Object Store User acc1/user1 creation failed. Error: Operation not "
+            "permitted."
         )
-        assert array.users == ["acc1/user1"]
+        assert array.users == ["acc1/user2"]
+        assert list(array.keys) == [KEY_B]
+
+    def test_refused_import_of_a_new_user_keeps_its_message(self):
+        array = _Array()
+        array.refuse["post_object_store_access_keys"] = REFUSED
+        module = _module(imported_key=KEY_A, imported_secret=SECRET)
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store User acc1/user1 creation failed with imported access "
+            "key. Error: Operation not permitted."
+        )
+        assert array.users == []
 
     def test_fleet_context_is_passed_to_every_call(self):
         array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
@@ -1094,6 +1159,30 @@ class TestDisabledNewKey:
         assert REFUSED in _failure(module)
         assert array.keys_of("acc1/user1") == [KEY_A]
         assert array.enabled(KEY_A) is True
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED]
+        )
+
+    def test_existing_user_named_in_another_letter_case_keeps_user_and_key(self):
+        """The array matches names without regard to case: the user exists"""
+        array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(
+            name="USER1",
+            account="ACC1",
+            access_key=True,
+            multiple_keys=True,
+            enable_key=False,
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/USER1", REFUSED)
+            + " The access key was created by this task and has been removed "
+            "again."
+        )
+        assert array.users == ["acc1/user1"]
+        assert array.keys_of("acc1/user1") == [KEY_A]
+        array.blade.delete_object_store_users.assert_not_called()
         array.blade.delete_object_store_access_keys.assert_called_once_with(
             names=[GENERATED]
         )

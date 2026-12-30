@@ -926,12 +926,11 @@ def create_s3user(module, blade, policies=None):
                     )
                 s3user_facts["fb_s3user"] = _key_facts(module, user, result)
             else:
-                delete_s3user(module, blade, True)
-                module.fail_json(
-                    msg="Object Store User {0} creation failed. Error: {1}".format(
-                        user, get_error_message(res)
-                    )
+                reason = "Object Store User {0} creation failed. Error: {1}".format(
+                    user, get_error_message(res)
                 )
+                delete_s3user(module, blade, True, reason)
+                module.fail_json(msg=reason)
         else:
             if module.params["imported_key"]:
                 if (
@@ -971,11 +970,12 @@ def create_s3user(module, blade, policies=None):
                     # otherwise exit_json(changed=True) here and hide the
                     # array's error, so a rejected import looked like a
                     # successful create on every run.
-                    delete_s3user(module, blade, True)
-                    module.fail_json(
-                        msg="Object Store User {0} creation failed with imported access key. "
+                    reason = (
+                        "Object Store User {0} creation failed with imported access key. "
                         "Error: {1}".format(user, get_error_message(res))
                     )
+                    delete_s3user(module, blade, True, reason)
+                    module.fail_json(msg=reason)
         if policies:
             # main() has read every policy and refused the ones that cannot be
             # attached before the user was created. A failure from here on
@@ -1127,8 +1127,14 @@ def change_key(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_s3user(module, blade, internal=False):
-    """Delete Object Store Account"""
+def delete_s3user(module, blade, internal=False, reason=None):
+    """Delete Object Store Account
+
+    With internal the user is the one this task has just created and whose
+    access key the array refused, for the reason given. The caller fails the
+    task with that reason. A removal the array refuses as well fails here
+    and says both, and that the user is left on the array.
+    """
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
@@ -1143,6 +1149,14 @@ def delete_s3user(module, blade, internal=False):
         else:
             res = blade.delete_object_store_users(names=[user])
         if res.status_code != 200:
+            if reason:
+                module.fail_json(
+                    msg="{0}. Object store user {1} was created by this task and "
+                    "could not be removed again, so it is left on the array "
+                    "without an access key. Error of the removal: {2}".format(
+                        str(reason).rstrip("."), user, get_error_message(res)
+                    )
+                )
             module.fail_json(
                 msg="Object Store Account {0}: Deletion failed. Error: {1}".format(
                     module.params["name"], get_error_message(res)

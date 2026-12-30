@@ -67,7 +67,9 @@ options:
       whole policy is deleted, with all of its rules.
     - Blanks around the name are ignored, as the array ignores them.
     - An empty string, or one that holds only blanks, is not the name of a
-      rule and fails the task. To delete the whole policy leave I(rule) out.
+      rule. With I(state=present) it fails the task. With I(state=absent)
+      nothing is deleted and the task reports no change with a warning. To
+      delete the whole policy leave I(rule) out.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the
@@ -387,32 +389,38 @@ def _check_one_name(module):
 
 
 def _check_rule_name(module):
-    """Take rule without the blanks around it; fail when nothing is left.
+    """Take rule without the blanks around it; settle a rule that has no name.
 
     The array takes a rule name without the blanks around it and stores it
     that way, so a name compared as typed would never be found again. The
     blanks are therefore removed here, for every later lookup, request and
     message.
 
-    An empty string is not the name of a rule. Read as no rule it would
-    delete the whole policy with state absent, and with state present the
-    array refuses it only after the policy of the bucket has been created.
-    It is therefore refused before the array is asked, in both states.
+    An empty string is not the name of a rule, and is never read as no rule,
+    which would delete the whole policy. No bucket has a rule without a
+    name, so the answer is known before the array is asked. With state
+    absent there is nothing to delete: the task ends with no change and a
+    warning, because the whole policy is deleted by a task without rule.
+    With state present the task fails; the array would refuse the rule only
+    after the policy of the bucket has been created.
     """
     if module.params["rule"] is None:
         return
     module.params["rule"] = module.params["rule"].strip()
     if module.params["rule"]:
         return
-    msg = "rule is an empty string, which is not the name of a rule."
     if module.params["state"] == "absent":
         kind = (
             _ACCESS_RULES if module.params["policy_type"] == "access" else _CORS_RULES
         )
-        msg += " To delete the whole {0} of bucket {1} leave rule out.".format(
-            kind["label"], module.params["name"]
+        msg = (
+            "rule is an empty string, which is not the name of a rule, so "
+            "nothing is deleted. To delete the whole {0} of bucket {1} leave "
+            "rule out.".format(kind["label"], module.params["name"])
         )
-    module.fail_json(msg=msg)
+        module.warn(msg)
+        module.exit_json(changed=False, msg=msg)
+    module.fail_json(msg="rule is an empty string, which is not the name of a rule.")
 
 
 def _named_bucket(name, items):
@@ -1036,7 +1044,8 @@ def main():
         )
     # Decided from the name alone, before the array is asked
     _check_one_name(module)
-    # Likewise decided from the task alone; rule loses the blanks around it
+    # Likewise decided from the task alone; rule loses the blanks around it.
+    # A delete of a rule without a name ends here, with no change.
     _check_rule_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

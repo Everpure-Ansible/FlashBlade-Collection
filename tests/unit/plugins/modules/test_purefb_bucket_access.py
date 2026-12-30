@@ -1829,6 +1829,11 @@ class TestOneNamedBucket:
 
 
 _EMPTY_RULE = "rule is an empty string, which is not the name of a rule."
+# What a delete of such a rule reports, as its message and as a warning.
+_NOTHING_DELETED = (
+    "rule is an empty string, which is not the name of a rule, so nothing is "
+    "deleted. To delete the whole {0} of bucket bkt leave rule out."
+)
 # An empty string, and what is one once the blanks around it are taken off.
 _NO_RULE_NAMES = ["", " ", "  \t "]
 _NO_RULE_IDS = ["empty", "blank", "blanks_and_tab"]
@@ -1844,8 +1849,10 @@ class TestEmptyRule:
     """rule given as an empty string is not read as no rule.
 
     Only a task without rule deletes the whole policy. An empty string, and
-    a rule that holds only blanks, is refused before the array is contacted,
-    in both states and in check mode.
+    a rule that holds only blanks, is the name of no rule: the answer is
+    known before the array is contacted. A delete has nothing to delete and
+    reports no change with a warning; a create is refused. Check mode gives
+    the same answer.
     """
 
     @pytest.mark.parametrize(
@@ -1857,7 +1864,7 @@ class TestEmptyRule:
     )
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("rule", _NO_RULE_NAMES, ids=_NO_RULE_IDS)
-    def test_empty_rule_does_not_delete_the_policy(
+    def test_delete_of_an_empty_rule_is_no_change_with_a_warning(
         self,
         mock_ansible_module,
         mock_get_system,
@@ -1873,15 +1880,51 @@ class TestEmptyRule:
         blade = _blade(rule_exists=True)
         _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
 
-        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
 
-        assert module.fail_json.call_args[1]["msg"] == (
-            _EMPTY_RULE
-            + " To delete the whole {0} of bucket bkt leave rule out.".format(label)
-        )
+        text = _NOTHING_DELETED.format(label)
+        module.exit_json.assert_called_once_with(changed=False, msg=text)
+        module.warn.assert_called_once_with(text)
+        module.fail_json.assert_not_called()
         mock_get_system.assert_not_called()
-        blade.get_buckets.assert_not_called()
-        _assert_no_policy_call(blade)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("task", [{}, {"policy_type": "cors"}])
+    @pytest.mark.parametrize("rule", _NO_RULE_NAMES, ids=_NO_RULE_IDS)
+    def test_delete_of_an_empty_rule_does_not_need_the_array(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version, rule, task
+    ):
+        """No bucket has a rule without a name, whatever the array would answer."""
+        module = _module(state="absent", rule=rule, **task)
+        mock_get_system.side_effect = SystemExit("fail_json called")
+
+        _run(mock_ansible_module, mock_get_system, module, Mock(), "exit_json")
+
+        assert module.exit_json.call_args[1]["changed"] is False
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("task", [{}, {"policy_type": "cors"}])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("rule", [None, RULE, " " + RULE + " ", "rule2"])
+    def test_other_deletes_give_no_warning(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        rule,
+        check_mode,
+        task,
+    ):
+        module = _module(state="absent", rule=rule, **task)
+        module.check_mode = check_mode
+        blade = _blade(rule_exists=True)
+        _wire_policy(blade, _CORS_RULES, rules=[_stored_cors_rule()])
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=rule != "rule2")
 
     @pytest.mark.parametrize("task", [{}, {"policy_type": "cors"}])
     @pytest.mark.parametrize("check_mode", [False, True])
@@ -1906,6 +1949,7 @@ class TestEmptyRule:
         _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
 
         assert module.fail_json.call_args[1]["msg"] == _EMPTY_RULE
+        module.warn.assert_not_called()
         mock_get_system.assert_not_called()
         blade.get_buckets.assert_not_called()
         _assert_no_policy_call(blade)
@@ -1993,7 +2037,22 @@ class TestEmptyRule:
         assert module.fail_json.call_args[1]["msg"].startswith(
             "bk* is not the name of one bucket"
         )
+        module.warn.assert_not_called()
         mock_get_system.assert_not_called()
+
+    def test_missing_sdk_is_still_reported_first(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(state="absent", rule="")
+        blade = _blade()
+
+        with patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", False):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "py-pure-client sdk is required for this module"
+        )
+        module.warn.assert_not_called()
 
 
 # A rule name with blanks around it, and per policy kind: the task, the
@@ -2471,6 +2530,129 @@ class TestRefusedNewRule:
         assert kwargs["changed"] is True
         assert "was not stored as requested" in kwargs["msg"]
         assert _policy_calls(blade, _ACCESS_RULES) == ["post policy", "post rule"]
+        assert sorted(blade.rule_store) == [RULE]
+
+
+# Every way a delete can give rule, with the rule it names: None for the
+# whole policy, an empty string for no rule at all.
+_ABSENT_RULES = [
+    (None, None),
+    ("", ""),
+    ("   ", ""),
+    (RULE, RULE),
+    (_PADDED, RULE),
+    ("rule3", "rule3"),
+]
+_ABSENT_RULE_IDS = ["no_rule", "empty", "blanks", "named", "padded", "missing"]
+_OTHER_RULE = "rule2"
+
+
+@patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
+@patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", True)
+@patch("plugins.modules.purefb_bucket_access.get_rest_api_version", return_value="2.30")
+@patch("plugins.modules.purefb_bucket_access.purefb_argument_spec", return_value={})
+@patch("plugins.modules.purefb_bucket_access.get_system")
+@patch("plugins.modules.purefb_bucket_access.AnsibleModule")
+class TestAbsentIsNotAFailure:
+    """state absent ends without a failure and deletes only what it names.
+
+    Whatever the task gives as rule, and whether the bucket has the policy
+    or the rule or not, a delete reports a change or no change. It sends a
+    delete only for the rule it names, or for the whole policy when it
+    names none, and never in check mode.
+    """
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("policy", ["no_policy", "no_rules", "rules"])
+    @pytest.mark.parametrize("rule, named", _ABSENT_RULES, ids=_ABSENT_RULE_IDS)
+    def test_delete_of_what_the_task_names(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        rule,
+        named,
+        policy,
+        check_mode,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(state="absent", rule=rule, **task)
+        module.check_mode = check_mode
+        blade = make_blade(
+            rule_exists=policy == "rules", policy_exists=policy != "no_policy"
+        )
+        if policy == "rules":
+            blade.rule_store[_OTHER_RULE] = _copy_rule(
+                blade.rule_store[RULE], _OTHER_RULE
+            )
+        before = sorted(blade.rule_store)
+        if named is None:
+            changed = policy != "no_policy"
+            sent = ["delete policy"]
+        else:
+            changed = named == RULE and policy == "rules"
+            sent = ["delete rule"]
+        if check_mode or not changed:
+            sent = []
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is changed
+        assert _policy_calls(blade, kind) == sent
+        if sent == ["delete policy"]:
+            assert blade.rule_store == {}
+            assert blade.policy_state["policy"] is False
+        elif sent == ["delete rule"]:
+            assert _write_sequence(blade, kind) == [("delete", RULE)]
+            assert sorted(blade.rule_store) == [_OTHER_RULE]
+        else:
+            assert sorted(blade.rule_store) == before
+            assert blade.policy_state["policy"] is (policy != "no_policy")
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "knob", [{"policy_status": 400}, {"rules_status": 400}], ids=["policy", "rules"]
+    )
+    def test_refused_read_is_still_a_failure(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        knob,
+        check_mode,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        """What the array holds is not known, so the delete cannot say absent."""
+        module = _module(state="absent", **task)
+        module.check_mode = check_mode
+        blade = make_blade(rule_exists=True, **knob)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value="Internal error.",
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Failed to read the {0}".format(kind["label"])
+        )
+        assert module.fail_json.call_args[1]["msg"].endswith("Error: Internal error.")
+        assert _policy_calls(blade, kind) == []
         assert sorted(blade.rule_store) == [RULE]
 
 

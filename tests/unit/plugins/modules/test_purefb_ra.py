@@ -484,6 +484,23 @@ class TestPurefbRaOpenSession:
         assert _result(module) == {"changed": False}
         _no_write(blade)
 
+    @pytest.mark.parametrize("duration", [None, 24, 4])
+    def test_task_that_opened_the_session_is_unchanged_when_run_again(self, duration):
+        """The session reports the duration the task opened it with."""
+        blade = _blade(active=False)
+        first = _module(duration=duration)
+        assert _run(first, blade).outcome == "exit"
+        assert _result(first) == {"changed": True}
+        opened = _support(active=True)
+        sent = blade.patch_support.call_args[1]["support"]
+        opened.remote_assist_duration = sent["remote_assist_duration"]
+        blade.get_support.return_value = _valid([opened])
+        for check_mode in (True, False):
+            again = _module(check_mode=check_mode, duration=duration)
+            assert _run(again, blade).outcome == "exit"
+            assert _result(again) == {"changed": False}
+        blade.patch_support.assert_called_once()
+
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("duration", [1, 24, 72])
     def test_another_duration_fails_and_sends_nothing(self, duration, check_mode):
@@ -639,5 +656,6 @@ class TestPurefbRaDocumentation:
         option = yaml.safe_load(DOCUMENTATION)["options"]["duration"]
         assert "default" not in option
         text = " ".join(option["description"])
-        assert "a session is opened for 24 hours" in text
-        assert "already open with another duration the task fails" in text
+        assert "If not set, a session is opened for 24 hours" in text
+        assert "already open is left as it is, whatever its duration" in text
+        assert "another duration than the one set here the task fails" in text

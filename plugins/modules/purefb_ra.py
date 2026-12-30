@@ -36,11 +36,13 @@ options:
     description:
     - Specifies the duration of the remote-assist session in hours
     - It determines the length of time the session will remain active after
-      it's initiated. If not set, a session is opened for 24 hours.
+      it's initiated.
+    - If not set, a session is opened for 24 hours and a session that is
+      already open is left as it is, whatever its duration.
     - The array takes the duration only when a session is opened. If a
-      session is already open with another duration the task fails; close
-      the session with I(state) set to C(absent) before opening one with a
-      new duration.
+      session is already open with another duration than the one set here
+      the task fails; close the session with I(state) set to C(absent)
+      before opening one with a new duration.
     type: int
     version_added: '1.18.0'
 extends_documentation_fragment:

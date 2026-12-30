@@ -1,0 +1,2 @@
+minor_changes:
+  - collection - py-pure-client 1.101.0 or later is now required.

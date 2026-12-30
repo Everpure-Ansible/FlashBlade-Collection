@@ -63,10 +63,11 @@ options:
     - Default maximum bandwidth threshold for outbound traffic in bytes.
     - B, K, M, or G units. See examples.
     - Must be 0 or between 5MB and 28GB
-    - The module reads 0 as no limit. A 0 changes nothing on a connection
-      that has no default limit. On a connection that has one, and on a new
-      connection, the 0 is sent to the array as it is. The REST API does not
-      say that a 0 removes a limit.
+    - A 0 means no default limit. It removes the default limit of an
+      existing connection, also a limit that the array stores as 0, and a
+      new connection gets none. A 0 is never sent to the array as a limit.
+    - The array refuses a change of the limits of a connection while bucket
+      replica links exist.
     - Once exceeded, bandwidth throttling occurs
     type: str
     version_added: "1.9.0"
@@ -76,10 +77,13 @@ options:
       time range in bytes.
     - B, K, M, or G units. See examples.
     - Must be 0 or between 5MB and 28GB
-    - The module reads 0 as no limit. A 0 changes nothing on a connection
-      that has no window limit. On a connection that has one, and on a new
-      connection, the 0 is sent to the array as it is. The REST API does not
-      say that a 0 removes a limit.
+    - A 0 means no window limit. It removes the window limit of an existing
+      connection together with its window, also a limit that the array
+      stores as 0, and a new connection gets none. I(window_start) and
+      I(window_end) are not used then. A 0 is never sent to the array as a
+      limit.
+    - The array refuses a change of the limits of a connection while bucket
+      replica links exist.
     - Once exceeded, bandwidth throttling occurs
     type: str
     version_added: "1.9.0"
@@ -243,9 +247,41 @@ def _check_connected(module, blade):
     return None
 
 
-def _sets_limit(value):
-    """Return True when a bandwidth option asks for a limit: 0 asks for none"""
-    return bool(value) and human_to_bytes(value) != 0
+def _limit(value):
+    """Return a bandwidth option in bytes, or None for no limit
+
+    An option that is not given, or is 0, asks for no limit. The array keeps
+    a 0 it is sent as a limit of 0, so a 0 is never sent"""
+    if not value:
+        return None
+    return human_to_bytes(value) or None
+
+
+def _removal_body(current, new):
+    """Return the body of an update that removes a limit
+
+    The array removes a limit only for an explicit null. The SDK models leave
+    a field that is None out of a request, while a plain dict is sent as it
+    is: so the body is a dict of what changes, with a null for what is
+    removed. The array takes a window limit and its window only together, so
+    they are sent, and removed, together"""
+    body = dict(
+        (field, new[field])
+        for field in ("replication_addresses", "encrypted")
+        if new[field] != current[field]
+    )
+    stored = current["throttle"]
+    wanted = new["throttle"]
+    throttle = {}
+    if wanted["default_limit"] != stored["default_limit"]:
+        throttle["default_limit"] = wanted["default_limit"]
+    if [wanted[field] for field in ("window_limit", "start", "end")] != [
+        stored[field] for field in ("window_limit", "start", "end")
+    ]:
+        throttle["window_limit"] = wanted["window_limit"]
+        throttle["window"] = {"start": wanted["start"], "end": wanted["end"]}
+    body["throttle"] = throttle
+    return body
 
 
 def break_connection(module, blade, target_blade):
@@ -320,9 +356,13 @@ def create_connection(module, blade):
             )
         )
 
+    # A limit of 0 asks for no limit: a new connection has none, so nothing
+    # is sent for it
+    default_limit = _limit(module.params["default_limit"])
+    window_limit = _limit(module.params["window_limit"])
     throttle = None
-    if module.params["default_limit"] or module.params["window_limit"]:
-        if module.params["window_limit"]:
+    if default_limit or window_limit:
+        if window_limit:
             if not module.params["window_start"]:
                 module.params["window_start"] = "12AM"
             if not module.params["window_end"]:
@@ -331,20 +371,20 @@ def create_connection(module, blade):
                 start=time_to_milliseconds(module.params["window_start"]),
                 end=time_to_milliseconds(module.params["window_end"]),
             )
-        if module.params["window_limit"] and module.params["default_limit"]:
+        if window_limit and default_limit:
             throttle = Throttle(
-                default_limit=human_to_bytes(module.params["default_limit"]),
-                window_limit=human_to_bytes(module.params["window_limit"]),
+                default_limit=default_limit,
+                window_limit=window_limit,
                 window=window,
             )
-        elif module.params["window_limit"] and not module.params["default_limit"]:
+        elif window_limit and not default_limit:
             throttle = Throttle(
-                window_limit=human_to_bytes(module.params["window_limit"]),
+                window_limit=window_limit,
                 window=window,
             )
         else:
             throttle = Throttle(
-                default_limit=human_to_bytes(module.params["default_limit"]),
+                default_limit=default_limit,
             )
     if not module.check_mode:
         # The connection key is created on the remote array, so it is
@@ -425,27 +465,6 @@ def update_connection(module, blade):
         "replication_addresses": sorted(remote_connection.replication_addresses),
         "throttle": [],
     }
-    if (
-        not remote_connection.throttle.default_limit
-        and not remote_connection.throttle.window_limit
-    ):
-        if (
-            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-            and module.params["context"]
-        ):
-            res = blade.get_bucket_replica_links(
-                context_names=[module.params["context"]]
-            )
-        else:
-            res = blade.get_bucket_replica_links()
-        if _sets_limit(module.params["default_limit"]) or _sets_limit(
-            module.params["window_limit"]
-        ):
-            res = _checked(module, res, "the bucket replica links")
-            if res.total_item_count != 0:
-                module.fail_json(
-                    msg="Cannot set throttle when bucket replica links already exist"
-                )
     current_connection["throttle"] = {
         "default_limit": remote_connection.throttle.default_limit,
         "window_limit": remote_connection.throttle.window_limit,
@@ -460,29 +479,30 @@ def update_connection(module, blade):
         target_repl = sorted(module.params["target_repl"])
     else:
         target_repl = sorted(remote_connection.replication_addresses)
-    # A limit of 0 asks for no limit. It is no change for a connection that
-    # has none; where a limit is set the 0 is sent as it is, because a limit
-    # that is left out of the request stays
+    # A limit of 0 asks for no limit, which the array lists as an unset
+    # value. A limit the array stores as 0 is a limit like any other, so it
+    # is removed too
     if module.params["default_limit"]:
-        default_limit = human_to_bytes(module.params["default_limit"])
-        if default_limit == 0 and not remote_connection.throttle.default_limit:
-            default_limit = remote_connection.throttle.default_limit
+        default_limit = _limit(module.params["default_limit"])
     else:
         default_limit = remote_connection.throttle.default_limit
     if module.params["window_limit"]:
-        window_limit = human_to_bytes(module.params["window_limit"])
-        if window_limit == 0 and not remote_connection.throttle.window_limit:
-            window_limit = remote_connection.throttle.window_limit
+        window_limit = _limit(module.params["window_limit"])
     else:
         window_limit = remote_connection.throttle.window_limit
-    if module.params["window_start"]:
-        start = time_to_milliseconds(module.params["window_start"])
+    if module.params["window_limit"] and window_limit is None:
+        # The window belongs to its limit and goes with it
+        start = None
+        end = None
     else:
-        start = remote_connection.throttle.window.start
-    if module.params["window_end"]:
-        end = time_to_milliseconds(module.params["window_end"])
-    else:
-        end = remote_connection.throttle.window.end
+        if module.params["window_start"]:
+            start = time_to_milliseconds(module.params["window_start"])
+        else:
+            start = remote_connection.throttle.window.start
+        if module.params["window_end"]:
+            end = time_to_milliseconds(module.params["window_end"])
+        else:
+            end = remote_connection.throttle.window.end
 
     new_connection = {
         "encrypted": encryption,
@@ -497,21 +517,48 @@ def update_connection(module, blade):
     }
     if new_connection != current_connection:
         changed = True
+        if new_connection["throttle"] != current_connection["throttle"]:
+            # The array refuses every change of the throttle, the removal of
+            # a limit included, while bucket replica links exist
+            if (
+                LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
+                and module.params["context"]
+            ):
+                res = blade.get_bucket_replica_links(
+                    context_names=[module.params["context"]]
+                )
+            else:
+                res = blade.get_bucket_replica_links()
+            res = _checked(module, res, "the bucket replica links")
+            if res.total_item_count != 0:
+                module.fail_json(
+                    msg="Cannot set throttling on an array connection if "
+                    "bucket replica links exist"
+                )
+        # A limit the array holds and the task asks to be without
+        removal = any(
+            new_connection["throttle"][field] is None
+            and current_connection["throttle"][field] is not None
+            for field in ("default_limit", "window_limit", "start", "end")
+        )
         if not module.check_mode:
-            window = TimeWindow(
-                start=new_connection["throttle"]["start"],
-                end=new_connection["throttle"]["end"],
-            )
-            throttle = Throttle(
-                default_limit=new_connection["throttle"]["default_limit"],
-                window_limit=new_connection["throttle"]["window_limit"],
-                window=window,
-            )
-            connection_info = ArrayConnectionPost(
-                replication_addresses=new_connection["replication_addresses"],
-                encrypted=new_connection["encrypted"],
-                throttle=throttle,
-            )
+            if removal:
+                connection_info = _removal_body(current_connection, new_connection)
+            else:
+                window = TimeWindow(
+                    start=new_connection["throttle"]["start"],
+                    end=new_connection["throttle"]["end"],
+                )
+                throttle = Throttle(
+                    default_limit=new_connection["throttle"]["default_limit"],
+                    window_limit=new_connection["throttle"]["window_limit"],
+                    window=window,
+                )
+                connection_info = ArrayConnectionPost(
+                    replication_addresses=new_connection["replication_addresses"],
+                    encrypted=new_connection["encrypted"],
+                    throttle=throttle,
+                )
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
                 and module.params["context"]

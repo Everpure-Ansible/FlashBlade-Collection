@@ -84,6 +84,13 @@ from plugins.modules.purefb_connect import (
     update_connection,
 )
 
+# The window times are checked with the collection's own conversion and the
+# error it raises, not with the module_utils mocks.
+from plugins.module_utils.time_utils import (
+    TimeConversionError as RealTimeConversionError,
+    time_to_milliseconds as real_time_to_milliseconds,
+)
+
 MOD = "plugins.modules.purefb_connect"
 LOCAL_NAME = "local-array"
 REMOTE_NAME = "peer-array"
@@ -235,6 +242,15 @@ def client():
         yield factory
 
 
+@pytest.fixture
+def clock():
+    """The real conversion of the window times, with the error it raises."""
+    with patch(MOD + ".time_to_milliseconds", real_time_to_milliseconds), patch(
+        MOD + ".TimeConversionError", RealTimeConversionError, create=True
+    ):
+        yield
+
+
 class TestBreakConnection:
     @patch("plugins.modules.purefb_connect.LooseVersion", LooseVersion)
     @patch("plugins.modules.purefb_connect.get_rest_api_version", return_value="2.21")
@@ -368,10 +384,34 @@ class TestCheckConnected:
         assert _check_connected(_module(), _blade([target])) is target
         client.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "status", ["connected", "connecting", "partially_connected"]
+    )
+    def test_connection_that_is_not_fully_up_is_found(self, client, status):
+        target = _target(status=status)
+
+        assert _check_connected(_module(), _blade([target])) is target
+        client.assert_not_called()
+
+    def test_incompatible_connection_is_found(self, client):
+        """A connection exists whatever its status: one the array reports as
+        incompatible is still the connection to that address."""
+        target = _target(status="incompatible")
+
+        assert _check_connected(_module(), _blade([target])) is target
+        client.assert_not_called()
+
     def test_another_address_is_not_connected(self, client):
         module = _module(state="absent", target_url="192.0.2.1", target_api=None)
 
         assert _check_connected(module, _blade([_target()])) is None
+        client.assert_not_called()
+
+    def test_another_address_is_not_connected_whatever_the_status(self, client):
+        module = _module(state="absent", target_url="192.0.2.1", target_api=None)
+        blade = _blade([_target(status="incompatible")])
+
+        assert _check_connected(module, blade) is None
         client.assert_not_called()
 
     def test_context_is_sent_with_the_read(self, client):
@@ -865,13 +905,174 @@ class TestUpdateConnection:
             context_names=["fleet-member"],
         )
 
+    def test_default_limit_of_zero_is_sent_to_remove_the_limit(self, client):
+        """A limit that is left out of the request stays as it is, so the 0
+        itself is sent."""
+        target = _target()
+        target.throttle.default_limit = 5242880
+        module = _module(default_limit="0")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.patch_array_connections.assert_called_once_with(
+            remote_names=["peer-array"],
+            array_connection={
+                "replication_addresses": ["10.0.1.2"],
+                "encrypted": False,
+                "throttle": {
+                    "default_limit": 0,
+                    "window_limit": None,
+                    "window": {"start": None, "end": None},
+                },
+            },
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_default_limit_of_zero_keeps_the_window_limit(self, client):
+        target = _target()
+        target.throttle.default_limit = 5242880
+        target.throttle.window_limit = 10485760
+        target.throttle.window.start = 3600000
+        target.throttle.window.end = 25200000
+        module = _module(default_limit="0")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert blade.patch_array_connections.call_args[1]["array_connection"][
+            "throttle"
+        ] == {
+            "default_limit": 0,
+            "window_limit": 10485760,
+            "window": {"start": 3600000, "end": 25200000},
+        }
+
+    def test_default_limit_of_zero_in_check_mode_sends_nothing(self, client):
+        target = _target()
+        target.throttle.default_limit = 5242880
+        module = _module(check_mode=True, default_limit="0")
+        blade = _blade([target])
+        remote = client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _writes(blade) == []
+        assert _writes(remote) == []
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_window_limit_of_zero_is_sent_to_remove_the_limit(self, client):
+        target = _target()
+        target.throttle.window_limit = 10485760
+        target.throttle.window.start = 3600000
+        target.throttle.window.end = 25200000
+        module = _module(window_limit="0")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert blade.patch_array_connections.call_args[1]["array_connection"][
+            "throttle"
+        ] == {
+            "default_limit": None,
+            "window_limit": 0,
+            "window": {"start": 3600000, "end": 25200000},
+        }
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_limit_of_zero_without_a_stored_limit_is_no_change(self, client, option):
+        """The array lists no limit for a connection that has none: asking for
+        none is then no change, on every run."""
+        module = _module(**{option: "0"})
+        blade = _blade([_target()])
+        remote = client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _writes(blade) == []
+        assert _writes(remote) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_limit_of_zero_is_not_stopped_by_bucket_links(self, client, option):
+        """Bucket replica links stop a limit from being set. A 0 sets none."""
+        module = _module(**{option: "0"})
+        blade = _blade([_target()])
+        blade.get_bucket_replica_links.side_effect = lambda **kwargs: _ok(total=1)
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_bucket_links_stop_a_first_limit(self, client, option):
+        module = _module(**{option: "5M"})
+        blade = _blade([_target()])
+        blade.get_bucket_replica_links.side_effect = lambda **kwargs: _ok(total=1)
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _failure(module) == (
+            "Cannot set throttle when bucket replica links already exist"
+        )
+        assert _writes(blade) == []
+
+    def test_stored_default_limit_is_no_change(self, client):
+        target = _target()
+        target.throttle.default_limit = 5242880
+        module = _module(default_limit="5M")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_another_default_limit_is_sent(self, client):
+        target = _target()
+        target.throttle.default_limit = 5242880
+        module = _module(default_limit="10M")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert blade.patch_array_connections.call_args[1]["array_connection"][
+            "throttle"
+        ] == {
+            "default_limit": 10485760,
+            "window_limit": None,
+            "window": {"start": None, "end": None},
+        }
+        module.exit_json.assert_called_once_with(changed=True)
+
 
 def _run_main(module, blade):
+    """Run main() and return the mock of the login to the local array."""
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ):
+    ) as login:
         with pytest.raises(SystemExit):
             main()
+    return login
 
 
 class TestMain:
@@ -952,3 +1153,113 @@ class TestMain:
         assert _failure(module) == (
             "Failed to read the array connections. Error: Operation not permitted."
         )
+
+    @pytest.mark.parametrize(
+        "option, value, reason",
+        [
+            ("window_start", "25AM", "Hour must be 1-12, got 25"),
+            ("window_start", "13PM", "Hour must be 1-12, got 13"),
+            ("window_start", "noon", "Invalid time format: noon"),
+            ("window_start", "1:30AM", "Invalid clock format: 1:30AM"),
+            ("window_end", "0AM", "Hour must be 1-12, got 0"),
+            ("window_end", "7", "Invalid time format: 7"),
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_invalid_window_time_is_refused_before_any_request(
+        self, client, clock, state, check_mode, option, value, reason
+    ):
+        """The task alone decides it, so no array is contacted, and check
+        mode and the real run agree."""
+        module = _module(
+            check_mode=check_mode, state=state, window_limit="28G", **{option: value}
+        )
+        blade = _blade([_target()])
+
+        login = _run_main(module, blade)
+
+        assert _failure(module) == (
+            "{0} {1} is not a valid time: {2}. Give the hour, "
+            "for example 1AM or 11PM".format(option, value, reason)
+        )
+        module.exit_json.assert_not_called()
+        login.assert_not_called()
+        client.assert_not_called()
+        assert blade.method_calls == []
+
+    def test_valid_window_times_are_sent_with_a_new_connection(self, client, clock):
+        module = _module(window_limit="28G", window_start="11PM", window_end="12PM")
+        blade = _blade()
+        client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.post_array_connections.call_args[1]["array_connection"][
+            "throttle"
+        ] == {
+            "window_limit": 30064771072,
+            "window": {"start": 82800000, "end": 43200000},
+        }
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_valid_window_times_are_sent_with_an_update(self, client, clock):
+        target = _target()
+        target.throttle.window_limit = 10485760
+        target.throttle.window.start = 3600000
+        target.throttle.window.end = 25200000
+        module = _module(window_start="2AM", window_end="08AM")
+        blade = _blade([target])
+        client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert blade.patch_array_connections.call_args[1]["array_connection"][
+            "throttle"
+        ] == {
+            "default_limit": None,
+            "window_limit": 10485760,
+            "window": {"start": 7200000, "end": 28800000},
+        }
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_absent_disconnects_an_incompatible_connection(self, client):
+        module = _module(state="absent", target_api=None)
+        blade = _blade([_target(status="incompatible")])
+
+        _run_main(module, blade)
+
+        client.assert_not_called()
+        blade.delete_array_connections.assert_called_once_with(
+            remote_names=["peer-array"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_does_not_connect_again_to_an_incompatible_connection(
+        self, client, check_mode
+    ):
+        """The connection is there, so it is compared with the task like any
+        other: no connection key is asked for and no second connection made."""
+        module = _module(check_mode=check_mode)
+        blade = _blade([_target(status="incompatible")])
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        assert _writes(remote) == []
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_present_updates_an_incompatible_connection(self, client):
+        module = _module(target_repl=["10.0.1.3"])
+        blade = _blade([_target(status="incompatible")])
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        assert _writes(remote) == []
+        assert _writes(blade) == ["patch_array_connections"]
+        module.exit_json.assert_called_once_with(changed=True)

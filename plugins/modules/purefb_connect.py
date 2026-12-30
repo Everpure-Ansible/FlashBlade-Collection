@@ -145,6 +145,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils import (
+    TimeConversionError,
     time_to_milliseconds,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
@@ -227,15 +228,16 @@ def _check_connected(module, blade):
             remote_array = _remote_array_name(module, _remote_client(module))
             if target.remote.name == remote_array:
                 return target
-        if target.management_address == module.params[
-            "target_url"
-        ] and target.status in [
-            "connected",
-            "connecting",
-            "partially_connected",
-        ]:
+        # A connection exists whatever its status: one that is incompatible
+        # is still the connection to that address
+        if target.management_address == module.params["target_url"]:
             return target
     return None
+
+
+def _sets_limit(value):
+    """Return True when a bandwidth option asks for a limit: 0 asks for none"""
+    return bool(value) and human_to_bytes(value) != 0
 
 
 def break_connection(module, blade, target_blade):
@@ -428,7 +430,9 @@ def update_connection(module, blade):
             )
         else:
             res = blade.get_bucket_replica_links()
-        if module.params["default_limit"] or module.params["window_limit"]:
+        if _sets_limit(module.params["default_limit"]) or _sets_limit(
+            module.params["window_limit"]
+        ):
             res = _checked(module, res, "the bucket replica links")
             if res.total_item_count != 0:
                 module.fail_json(
@@ -448,14 +452,18 @@ def update_connection(module, blade):
         target_repl = sorted(module.params["target_repl"])
     else:
         target_repl = sorted(remote_connection.replication_addresses)
+    # A limit of 0 asks for no limit. It is sent to remove a limit that is
+    # set, and is no change for a connection that has none
     if module.params["default_limit"]:
         default_limit = human_to_bytes(module.params["default_limit"])
-        if default_limit == 0:
-            default_limit = None
+        if default_limit == 0 and not remote_connection.throttle.default_limit:
+            default_limit = remote_connection.throttle.default_limit
     else:
         default_limit = remote_connection.throttle.default_limit
     if module.params["window_limit"]:
         window_limit = human_to_bytes(module.params["window_limit"])
+        if window_limit == 0 and not remote_connection.throttle.window_limit:
+            window_limit = remote_connection.throttle.window_limit
     else:
         window_limit = remote_connection.throttle.window_limit
     if module.params["window_start"]:
@@ -542,6 +550,16 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+
+    for option in ("window_start", "window_end"):
+        if module.params[option]:
+            try:
+                time_to_milliseconds(module.params[option])
+            except TimeConversionError as exc:
+                module.fail_json(
+                    msg="{0} {1} is not a valid time: {2}. Give the hour, "
+                    "for example 1AM or 11PM".format(option, module.params[option], exc)
+                )
 
     state = module.params["state"]
     blade = get_system(module)

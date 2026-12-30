@@ -7,5 +7,7 @@ bugfixes:
     of the array instead of being taken for a filesystem that does not exist.
   - purefb_groupquota - a read of the filesystem that the array refuses fails the task with the
     message of the array instead of the message that the filesystem does not exist.
+  - purefb_realm_connection - a failed read of the REST API versions of the remote FlashBlade
+    fails the task with the reason instead of a traceback.
   - purefb_userquota - a read of the filesystem that the array refuses fails the task with the
     message of the array instead of the message that the filesystem does not exist.

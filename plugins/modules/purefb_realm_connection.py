@@ -396,7 +396,13 @@ def _remote_client(module):
                 module.params["target_url"]
             )
         )
-    remote_version = get_rest_api_version(remote_system)
+    try:
+        remote_version = get_rest_api_version(remote_system)
+    except Exception as exc:
+        module.fail_json(
+            msg="Failed to read the REST API version of remote FlashBlade {0}. "
+            "Error: {1}".format(module.params["target_url"], exc)
+        )
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(remote_version):
         module.fail_json(
             msg=(

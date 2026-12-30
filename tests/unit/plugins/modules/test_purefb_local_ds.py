@@ -142,19 +142,6 @@ class TestPurefbLocalDs:
 
         assert _get_lds(module, blade) is None
 
-    def test_get_lds_returns_none_on_error(self):
-        """_get_lds returns None when status is non-200"""
-        module = Mock()
-        module.params = {"name": "myserver_local", "context": ""}
-
-        blade = Mock()
-        response = Mock()
-        response.status_code = 400
-        response.items = []
-        blade.get_directory_services_local_directory_services.return_value = response
-
-        assert _get_lds(module, blade) is None
-
     def test_find_attached_server_returns_name(self):
         """_find_attached_server returns server name when one is attached"""
         module = Mock()
@@ -893,6 +880,7 @@ def _run_main(
     existing=None,
     servers=None,
     check_mode=False,
+    lookup=None,
 ):
     """Run main() against a mocked array; return module, client and models"""
     mock_loose_version.return_value.__gt__ = Mock(return_value=False)
@@ -907,8 +895,8 @@ def _run_main(
     blade.get_versions.return_value.items = ["2.24"]
     if not isinstance(existing, list):
         existing = [existing] if existing else []
-    blade.get_directory_services_local_directory_services.return_value = _response(
-        existing
+    blade.get_directory_services_local_directory_services.return_value = (
+        lookup if lookup is not None else _response(existing)
     )
     blade.get_servers.return_value = _response(servers or [])
     blade.post_directory_services_local_directory_services.return_value = _response()
@@ -1174,3 +1162,300 @@ class TestPurefbLocalDsOneName:
         assert REALM_LDS in text and REALM_SERVER in text
         assert "only permitted when detached" not in text
         assert "may reject" in text
+
+
+# ---------------- a lookup the array does not answer ----------------
+
+# What the array answers for a name it does not have, for a fleet context
+# that is no member of its fleet and for a blank name. All come with
+# status 400.
+MISSING = "Local directory service does not exist."
+NOT_IN_FLEET = "Cannot find array in fleet"
+BLANK_NAME = "Missing or invalid parameter."
+# What the module says when the array named in context is not in the fleet.
+NOT_IN_FLEET_MSG = (
+    "Array array2 named in context is not in the fleet. "
+    "Error: Cannot find array in fleet"
+)
+# Names the array answers with BLANK_NAME: empty, or blanks only.
+BLANK_NAMES = ("", " ", "   ", "\t", " \n\t\r ", "\u00a0", "\u3000")
+
+
+def _refused(message=None, status_code=400):
+    """An error answer: a status and a list of errors, no items"""
+    res = Mock(spec=["status_code", "errors"])
+    res.status_code = status_code
+    res.errors = [Mock(message=message)] if message else []
+    return res
+
+
+def _error_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for an answer"""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+def _assert_nothing_written(blade):
+    blade.get_servers.assert_not_called()
+    blade.post_directory_services_local_directory_services.assert_not_called()
+    blade.patch_directory_services_local_directory_services.assert_not_called()
+    blade.delete_directory_services_local_directory_services.assert_not_called()
+
+
+@patch("plugins.modules.purefb_local_ds.get_error_message", side_effect=_error_message)
+class TestPurefbLocalDsLookup:
+    """Only the answer that the name does not exist reads as absent"""
+
+    def _module(self, name="lds1", context=""):
+        module = Mock()
+        module.params = {"name": name, "context": context}
+        module.fail_json = Mock(side_effect=SystemExit)
+        return module
+
+    def _blade(self, lookup):
+        blade = Mock()
+        blade.get_directory_services_local_directory_services.return_value = lookup
+        return blade
+
+    def test_get_lds_missing_name_is_none(self, _mock_err):
+        module = self._module()
+
+        assert _get_lds(module, self._blade(_refused(MISSING))) is None
+        module.fail_json.assert_not_called()
+
+    def test_get_lds_missing_realm_name_is_none(self, _mock_err):
+        # the array gives the same answer for a name in a realm
+        module = self._module(name=REALM_LDS)
+        blade = self._blade(_refused(MISSING))
+
+        assert _get_lds(module, blade) is None
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=[REALM_LDS]
+        )
+        module.fail_json.assert_not_called()
+
+    def test_get_lds_missing_name_is_matched_without_regard_to_case(self, _mock_err):
+        module = self._module()
+        blade = self._blade(_refused("Local directory service DOES NOT EXIST."))
+
+        assert _get_lds(module, blade) is None
+        module.fail_json.assert_not_called()
+
+    def test_get_lds_existing_and_empty_answers_are_unchanged(self, _mock_err):
+        module = self._module()
+        lds = _lds("lds1", "lds1")
+
+        assert _get_lds(module, self._blade(_response([lds]))) is lds
+        assert _get_lds(module, self._blade(_response([]))) is None
+        module.fail_json.assert_not_called()
+
+    def test_get_lds_context_that_is_not_in_the_fleet_names_the_array(self, _mock_err):
+        # the array is named as the task gave it
+        for context in ("array2", "Array2"):
+            module = self._module(context=context)
+            blade = self._blade(_refused(NOT_IN_FLEET))
+
+            try:
+                _get_lds(module, blade)
+            except SystemExit:
+                pass
+
+            lookup = blade.get_directory_services_local_directory_services
+            lookup.assert_called_once_with(names=["lds1"], context_names=[context])
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == (
+                "Array {0} named in context is not in the fleet. "
+                "Error: Cannot find array in fleet".format(context)
+            )
+
+    def test_get_lds_read_refused_for_another_reason_keeps_its_message(self, _mock_err):
+        # with a context too: only the answer about the fleet names the array
+        for status_code in (400, 403, 500):
+            module = self._module(context="array2")
+
+            try:
+                _get_lds(module, self._blade(_refused(status_code=status_code)))
+            except SystemExit:
+                pass
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == (
+                "Failed to read local directory service lds1. Error: Unknown error"
+            )
+
+    def test_get_lds_any_other_status_fails(self, _mock_err):
+        for status_code in (400, 401, 403, 404, 500, 503):
+            module = self._module()
+
+            try:
+                _get_lds(module, self._blade(_refused(status_code=status_code)))
+            except SystemExit:
+                pass
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert "Failed to read local directory service lds1" in msg
+            assert "Unknown error" in msg
+
+    def test_absent_of_a_missing_name_is_unchanged(self, _mock_err):
+        for check_mode in (False, True):
+            module, blade, _post_model, _patch_model = _run_main(
+                lookup=_refused(MISSING),
+                params=_base_params(name="lds1", state="absent"),
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            _assert_nothing_written(blade)
+
+    def test_present_of_a_missing_name_creates(self, _mock_err):
+        module, blade, post_model, _patch_model = _run_main(
+            lookup=_refused(MISSING), params=_base_params(name="lds1", domain="corp")
+        )
+
+        module.fail_json.assert_not_called()
+        post = blade.post_directory_services_local_directory_services
+        post.assert_called_once()
+        assert post.call_args[1]["names"] == ["lds1"]
+        post_model.assert_called_once_with(domain="corp")
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_present_of_a_missing_name_check_mode_sends_nothing(self, _mock_err):
+        module, blade, _post_model, _patch_model = _run_main(
+            lookup=_refused(MISSING),
+            params=_base_params(name="lds1", domain="corp"),
+            check_mode=True,
+        )
+
+        module.fail_json.assert_not_called()
+        _assert_nothing_written(blade)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_absent_fails_when_the_read_is_refused(self, _mock_err):
+        # a refused read is no proof that there is nothing to delete
+        for check_mode in (False, True):
+            module, blade, _post_model, _patch_model = _run_main(
+                lookup=_refused(NOT_IN_FLEET),
+                params=_base_params(name="lds1", state="absent", context="array2"),
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == NOT_IN_FLEET_MSG
+            module.exit_json.assert_not_called()
+            _assert_nothing_written(blade)
+
+    def test_present_fails_when_the_read_is_refused(self, _mock_err):
+        # no create is attempted for an LDS that may be there
+        for check_mode in (False, True):
+            module, blade, post_model, _patch_model = _run_main(
+                lookup=_refused(NOT_IN_FLEET),
+                params=_base_params(name="lds1", domain="corp", context="array2"),
+                check_mode=check_mode,
+            )
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == NOT_IN_FLEET_MSG
+            module.exit_json.assert_not_called()
+            post_model.assert_not_called()
+            _assert_nothing_written(blade)
+
+    def test_refused_read_of_a_realm_name_reports_the_full_name(self, _mock_err):
+        for state in ("present", "absent"):
+            module, blade, _post_model, _patch_model = _run_main(
+                lookup=_refused(status_code=403),
+                params=_base_params(name=REALM_LDS, state=state, domain="tenant1"),
+            )
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == (
+                "Failed to read local directory service realm1::tenant_local. "
+                "Error: Unknown error"
+            )
+            module.exit_json.assert_not_called()
+            _assert_nothing_written(blade)
+
+    def test_present_of_a_blank_name_fails_with_the_answer_of_the_array(
+        self, _mock_err
+    ):
+        # the array refuses a blank name; that is no answer about an LDS
+        for name in BLANK_NAMES:
+            for check_mode in (False, True):
+                module, blade, post_model, _patch_model = _run_main(
+                    lookup=_refused(BLANK_NAME),
+                    params=_base_params(name=name, state="present"),
+                    check_mode=check_mode,
+                )
+
+                module.fail_json.assert_called_once()
+                msg = module.fail_json.call_args[1]["msg"]
+                assert msg == (
+                    "Failed to read local directory service {0}. "
+                    "Error: Missing or invalid parameter.".format(name)
+                )
+                module.exit_json.assert_not_called()
+                post_model.assert_not_called()
+                _assert_nothing_written(blade)
+
+    def test_absent_of_a_blank_name_is_unchanged_without_a_request(self, _mock_err):
+        # no LDS can have a blank name: nothing to look up, nothing to delete
+        for name in BLANK_NAMES:
+            for check_mode in (False, True):
+                module, blade, _post_model, _patch_model = _run_main(
+                    lookup=_refused(BLANK_NAME),
+                    params=_base_params(name=name, state="absent"),
+                    check_mode=check_mode,
+                )
+
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+                lookup = blade.get_directory_services_local_directory_services
+                lookup.assert_not_called()
+                blade.get_fleets.assert_not_called()
+                _assert_nothing_written(blade)
+
+    def test_absent_of_a_name_with_blanks_around_it_is_looked_up(self, _mock_err):
+        # only a name of nothing but blanks is decided without the array
+        for name in (" lds1", "lds1 ", " realm1::lds1 ", " :: "):
+            module, blade, _post_model, _patch_model = _run_main(
+                lookup=_refused(MISSING),
+                params=_base_params(name=name, state="absent"),
+            )
+
+            lookup = blade.get_directory_services_local_directory_services
+            lookup.assert_called_once_with(names=[name])
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            _assert_nothing_written(blade)
+
+    @patch("plugins.modules.purefb_local_ds.LooseVersion")
+    @patch("plugins.modules.purefb_local_ds.get_system")
+    @patch("plugins.modules.purefb_local_ds.AnsibleModule")
+    @patch("plugins.modules.purefb_local_ds.HAS_PYPURECLIENT", True)
+    def test_absent_of_a_blank_name_still_needs_a_supported_array(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, _mock_err
+    ):
+        mock_loose_version.return_value.__gt__ = Mock(return_value=True)
+        module = Mock()
+        module.exit_json = Mock(side_effect=SystemExit)
+        module.fail_json = Mock(side_effect=SystemExit)
+        module.params = _base_params(name=" ", state="absent")
+        module.check_mode = False
+        mock_ansible_module.return_value = module
+        mock_get_system.return_value = Mock()
+
+        try:
+            main()
+        except SystemExit:
+            pass
+
+        mock_get_system.assert_called_once_with(module)
+        module.fail_json.assert_called_once()
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()

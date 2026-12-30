@@ -114,6 +114,13 @@ options:
           switching one to C(data) or detaching one without a server is
           refused. Use C(egress-only) for an interface in a realm that has
           no server.
+        - A C(data) interface in a realm that the array reports without a
+          server is not changed as it is. A task for it fails when it
+          states the C(data) service or an empty I(attached_server), or
+          when it changes the address or I(rdma_enabled) and names no
+          server, and gives a warning when it has nothing to change. Set
+          I(attached_server) to a server of the realm, or I(services) to
+          C(egress-only), to repair such an interface.
         - A server that does not exist fails the task before anything is
           changed, in check mode as well.
         - Requires REST 2.16.
@@ -477,6 +484,27 @@ def _refuse_data_without_server(module, iface_name):
     )
 
 
+def _data_without_server_found(module, iface_name, refused):
+    """Report a data interface in a realm that the array holds without a server.
+
+    The module cannot repair it, as an interface in a realm has no default
+    server. A task that states the data service or an empty server asks for
+    the interface as it is, which is not supported, and a task that changes
+    something else would send a request for an interface that stays without
+    a server, so both are refused, in check mode as well. A task that has
+    nothing to send goes on with a warning.
+    """
+    msg = (
+        "Interface {0} is a data interface without a server, which is not "
+        "supported for an interface in a realm: set attached_server to a "
+        "server of realm {1}, or services to egress-only for an interface "
+        "without a server.".format(iface_name, _realm_of(iface_name))
+    )
+    if refused:
+        module.fail_json(msg=msg)
+    module.warn(msg)
+
+
 def create_iface(module, blade):
     """Create Network Interface"""
     changed = True
@@ -607,6 +635,18 @@ def modify_iface(module, blade, api_version=None):
         unserved = "services" in patch and not wanted_server and not current_server
         if detached or unserved:
             _refuse_data_without_server(module, iface.name)
+        # A data interface that the array already reports without a server
+        # is not passed over as unchanged, and no request is sent that
+        # leaves it as it is: the task is refused when it states the
+        # service or an empty server, or when it holds a change of the
+        # address or of RDMA, and warned about when it has nothing to send.
+        # A task that names a server repairs it.
+        if "data" in current_services and not wanted_server and _without_server(iface):
+            _data_without_server_found(
+                module,
+                iface.name,
+                bool(module.params["services"]) or wanted_server == "" or bool(patch),
+            )
     note = ""
     if patch.get("attached_servers"):
         _require_server(module, blade, wanted_server)

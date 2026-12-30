@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_ds - the returned ``test_response`` is now documented.
+  - purefb_ds - removed unreachable code for creating a directory service; the array creates them and the
+    module configures them.

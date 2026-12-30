@@ -45,6 +45,8 @@ options:
     - The array matches names without regard to case, and so does the module.
     - A task manages one configuration. A name with a comma, which the array
       reads as a list of names, is refused.
+    - White space around the name is ignored, as the array ignores it. A
+      value of white space only is refused.
     default: management
     type: str
   state:
@@ -81,6 +83,8 @@ options:
     - The value is the name of one certificate. A value with a comma or a
       C(*), which the array reads as a list of names or as a pattern, is
       refused.
+    - White space around the name is ignored, as the array ignores it when
+      it reads a certificate. A value of white space only is refused.
     - Requires REST API 2.25 (Purity//FB 4.8.0) or higher.
     type: str
     version_added: '1.30.0'
@@ -97,14 +101,16 @@ options:
     - The value is the name of one certificate group. A value with a comma or
       a C(*), which the array reads as a list of names or as a pattern, is
       refused.
+    - White space around the name is ignored, as the array ignores it when
+      it reads a certificate group. A value of white space only is refused.
     - Requires REST API 2.25 (Purity//FB 4.8.0) or higher.
     type: str
     version_added: '1.30.0'
   source:
     description:
     - A virtual network interface (vip)
-    - The network interface of an array-level configuration must have a
-      I(service) value of I(data).
+    - The network interface of an array-level configuration has the
+      C(data) or the C(egress-only) service.
     - A configuration and its source must be in the same realm, or both at
       array level. A configuration in a realm takes a network interface of
       that realm, named C(realm::name), normally the C(egress-only) interface
@@ -114,6 +120,8 @@ options:
     - The value is the name of one network interface. A value with a comma
       or a C(*), which the array reads as a list of names or as a pattern, is
       refused.
+    - White space around the name is ignored, as the array ignores it when
+      it reads a network interface. A value of white space only is refused.
     type: str
   service:
     description:
@@ -354,6 +362,34 @@ def _check_one_name(module):
                 "separator of names and * as a pattern, so this is not the "
                 "name of one {2}.".format(param, value, label)
             )
+
+
+def _strip_names(module):
+    """Take each name without the white space around it.
+
+    The array ignores white space around a name in a names query: it reads,
+    changes and deletes a configuration under its name written with blanks
+    around it, creates one under the name without them, and reads a network
+    interface, certificate or certificate group the same way. In the body of
+    a request it takes a reference only under the name itself, and it
+    returns every name without white space. A name written with blanks
+    around it is therefore the same name: it is compared, read and sent
+    without them. A value of white space only names nothing, and as a source
+    it is not the empty string, which clears the source, so it is refused.
+    The values decide this, so it is settled before the array is contacted
+    and check mode agrees with a real run.
+    """
+    for param, label in (("name", "DNS configuration"),) + ONE_NAME_PARAMS:
+        value = module.params[param]
+        if not value:
+            continue
+        stripped = value.strip()
+        if not stripped:
+            module.fail_json(
+                msg="Invalid {0} '{1}': it holds only white space and is not "
+                "the name of a {2}.".format(param, value, label)
+            )
+        module.params[param] = stripped
 
 
 def _find_config(configs, name):
@@ -693,6 +729,7 @@ def main():
 
     state = module.params["state"]
     _check_one_name(module)
+    _strip_names(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if module.params["context"] and LooseVersion(CONTEXT_API_VERSION) > LooseVersion(

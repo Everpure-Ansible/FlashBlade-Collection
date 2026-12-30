@@ -34,7 +34,7 @@ options:
     description:
     - Domain name for alert messages
     - The name is compared with the one the array holds without regard to
-      letter case.
+      letter case, so a change of letter case alone is not made.
     required: true
     type: str
   encryption:

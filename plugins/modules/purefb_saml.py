@@ -27,6 +27,9 @@ description:
   M(everpure.flashblade.purefb_resource_access) with
   I(resource_type=sso/saml2/idps) and I(scope_type=realms). A shared provider
   keeps its unqualified name.
+- A provider that is shared with a realm is not deleted. I(state=absent)
+  fails and names the realms until every share is revoked with
+  M(everpure.flashblade.purefb_resource_access).
 - The certificates and the certificate group a provider refers to must be
   array-level objects as well. The array refuses one that belongs to a realm,
   so the module refuses a realm-qualified reference.
@@ -50,6 +53,12 @@ options:
     description:
     - Define whether the identity provider should exist or not, or test its
       configuration.
+    - C(present) creates the identity provider when it does not exist. That
+      needs at least one of the options that configure a provider. A task
+      that gives only I(name), or only I(name) and I(enabled), fails when the
+      provider does not exist.
+    - C(absent) fails for an identity provider that is still shared with a
+      realm.
     - C(test) fails when the identity provider does not exist.
     default: present
     choices: [ absent, present, test ]
@@ -236,6 +245,16 @@ EXAMPLES = r"""
     fb_url: 10.10.10.2
     api_token: T-9f276a18-50ab-446e-8a0c-666a3529a1b6
 
+- name: Revoke the share of the object service identity provider before it is deleted
+  everpure.flashblade.purefb_resource_access:
+    resource_type: sso/saml2/idps
+    resource_name: myObjectIDP
+    scope_type: realms
+    scope_name: realm1
+    state: absent
+    fb_url: 10.10.10.2
+    api_token: T-9f276a18-50ab-446e-8a0c-666a3529a1b6
+
 - name: Delete SAML2 SSO
   everpure.flashblade.purefb_saml:
     state: absent
@@ -292,8 +311,12 @@ MIN_REQUIRED_API_VERSION = "2.15"
 TEST_API_VERSION = "2.16"
 # services, binding and the metadata URL CA references
 SERVICES_API_VERSION = "2.17"
+# resource accesses, which share a provider with a realm
+RESOURCE_ACCESS_API_VERSION = "2.19"
 # writable service provider entity ID and the fleet trust flag
 FLEET_API_VERSION = "2.24"
+# the type of a provider in a resource access
+RESOURCE_TYPE = "sso/saml2/idps"
 
 GATED_OPTIONS = (
     ("services", SERVICES_API_VERSION),
@@ -310,6 +333,35 @@ REFERENCE_OPTIONS = (
     "decryption_credential",
     "metadata_url_ca_certificate",
     "metadata_url_ca_certificate_group",
+)
+# options that configure a provider: a new provider needs at least one
+CREATE_OPTIONS = (
+    "array_url",
+    "url",
+    "entity_id",
+    "metadata_url",
+    "x509_cert",
+    "signing_credential",
+    "decryption_credential",
+    "encrypt_asserts",
+    "sign_request",
+    "services",
+    "binding",
+    "metadata_url_ca_certificate",
+    "metadata_url_ca_certificate_group",
+    "sp_entity_id",
+    "trust_other_saml_sps_in_fleet",
+)
+EMPTY_CREATE_MSG = (
+    "SAML2 IdP {0} does not exist and the task gives none of the options "
+    "that configure an identity provider, so it is not created. Check the "
+    "name, which the array matches exactly, letter case included, or give "
+    "the settings of the new provider, such as array_url and metadata_url."
+)
+SHARED_DELETE_MSG = (
+    "SAML2 IdP {0} is not deleted while it is shared with a realm (shared "
+    "with: {1}). Revoke each share first, using the purefb_resource_access "
+    "module (resource_type sso/saml2/idps, scope_type realms, state absent)."
 )
 NAME_PATTERN_MSG = (
     "Invalid name '{0}': a task manages one SAML2 identity provider. The "
@@ -393,6 +445,64 @@ def _get_idp(module, blade, name):
     if "does not exist" in str(error).lower():
         return None
     module.fail_json(msg="Failed to read SAML2 IdP {0}. Error: {1}".format(name, error))
+
+
+def _shared_with(module, blade, name):
+    """Return the names of the realms the provider called name is shared with
+
+    The array has no filter on the name of the shared resource, so the
+    resource accesses of all providers are read and matched here. A provider
+    name is matched exactly, as the array does. A read the array refuses is
+    reported with the array's message: without it the shares are not known.
+    """
+    res = blade.get_resource_accesses(
+        filter="resource.resource_type='{0}'".format(RESOURCE_TYPE)
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to read the resource accesses of SAML2 IdP {0}. "
+            "Error: {1}".format(name, get_error_message(res))
+        )
+    scopes = []
+    for access in list(res.items):
+        resource = getattr(access, "resource", None)
+        if (
+            getattr(resource, "resource_type", None) == RESOURCE_TYPE
+            and getattr(resource, "name", None) == name
+        ):
+            scope = getattr(getattr(access, "scope", None), "name", None)
+            if scope:
+                scopes.append(scope)
+    return sorted(scopes)
+
+
+def _refuse_shared_delete(module, blade, api_version, name):
+    """Refuse to delete a provider that is still shared with a realm
+
+    Decided before the check-mode branch, so check mode and the real run
+    agree. Arrays below the REST version of resource accesses have no realms
+    and no shares.
+    """
+    if LooseVersion(RESOURCE_ACCESS_API_VERSION) > LooseVersion(api_version):
+        return
+    scopes = _shared_with(module, blade, name)
+    if scopes:
+        module.fail_json(msg=SHARED_DELETE_MSG.format(name, ", ".join(scopes)))
+
+
+def _refuse_empty_create(module):
+    """Refuse to create a provider from a task that only names it
+
+    Called when the provider does not exist. A task with none of the options
+    that configure a provider, such as one that only sets enabled, is written
+    for a provider that exists. A provider created from it would be empty, and
+    check mode would predict a change for a mistyped name.
+    """
+    params = module.params
+    for option in CREATE_OPTIONS:
+        if params[option] not in (None, ""):
+            return
+    module.fail_json(msg=EMPTY_CREATE_MSG.format(params["name"]))
 
 
 def _ref_name(obj, attr):
@@ -774,10 +884,17 @@ def main():
         )
 
     if not exists and state == "present":
+        _refuse_empty_create(module)
         create_saml(module, blade)
     elif exists and state == "present":
         update_saml(module, blade, current_idp)
     elif exists and state == "absent":
+        _refuse_shared_delete(
+            module,
+            blade,
+            api_version,
+            getattr(current_idp, "name", None) or module.params["name"],
+        )
         delete_saml(module, blade)
     elif state == "test":
         if not exists:

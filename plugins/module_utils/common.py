@@ -172,25 +172,27 @@ def context_not_in_fleet(response, context):
     why the array refused a request.
 
     The array answers a request whose context names no array of the fleet
-    with status 400 and the message "Cannot find array in fleet", whatever
-    is read or written. An array that is in no fleet answers the same for
-    every name but its own.
+    with the message "Cannot find array in fleet", whatever is read or
+    written. An array that is in no fleet answers the same for every name
+    but its own.
 
     Args:
         response: Answer of the array to a request sent with a context
-        context: Name of the array that was given as context
+        context: Name of the array that the task names in context
 
     Returns:
-        str: "Array <context> given as context is not in the fleet.", to be
-        put in front of the message of the array, or an empty string for
-        any other answer and for a request without a context
+        str: "Array <context> named in context is not in the fleet. Error:
+        <message of the array>", the message to fail the task with, or an
+        empty string for any other answer and for a task without a context
     """
-    if not context or getattr(response, "status_code", None) != 400:
+    if not context:
         return ""
     for error in getattr(response, "errors", None) or []:
         message = getattr(error, "message", None)
         if "cannot find array in fleet" in str(message).lower():
-            return "Array {0} given as context is not in the fleet.".format(context)
+            return "Array {0} named in context is not in the fleet. Error: {1}".format(
+                context, message
+            )
     return ""
 
 
@@ -248,11 +250,7 @@ def get_filesystem(module, blade):
     if context:
         not_in_fleet = context_not_in_fleet(res, module.params["context"])
     if not_in_fleet:
-        module.fail_json(
-            msg="Failed to read filesystem {0}. {1} Error: {2}".format(
-                name, not_in_fleet, error
-            )
-        )
+        module.fail_json(msg=not_in_fleet)
         return None
     # A quote cannot be written inside the quoted value of a filter.
     if "'" not in name and "\\" not in name:

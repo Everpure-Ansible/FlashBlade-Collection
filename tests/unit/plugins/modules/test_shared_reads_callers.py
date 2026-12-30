@@ -283,8 +283,8 @@ class TestFilesystemRead:
             caller, client, check_mode=check_mode, state=state, context="array9"
         )
         assert failure(module) == (
-            "Failed to read filesystem fs1. Array array9 given as context is not "
-            "in the fleet. Error: Cannot find array in fleet"
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
         )
         assert client.file_system_reads() == [
             {"names": ["fs1"], "context_names": ["array9"]}

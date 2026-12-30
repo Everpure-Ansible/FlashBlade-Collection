@@ -127,8 +127,8 @@ options:
     - Name of the local admin whose policy list should be reconciled.
     - Required for I(object=admin_attach).
     - Admins are array-level objects, named without a realm prefix.
-    - This is the name of one admin. A comma-separated list of names is
-      refused.
+    - This is the name of one admin. A name that holds a comma or a C(*),
+      which the array reads as a list of names or as a pattern, is refused.
     - The array refuses policy changes on built-in users (such as
       C(pureuser)); use a local admin created by
       M(everpure.flashblade.purefb_user).
@@ -147,6 +147,9 @@ options:
     - List of management access policy names to attach (with I(state=present))
       or detach (with I(state=absent)) from the subject.
     - Names are matched against the attached policies case-insensitively.
+    - An entry is read as the array reads it. A comma separates names, so
+      an entry that holds one names several policies, and blanks around a
+      name are ignored.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - Required for I(object=admin_attach) and I(object=ds_attach).
@@ -622,6 +625,24 @@ def _subject_exists(module, blade, kind, ctx_kwargs):
     return bool(_read_named(module, res, "{0} {1}".format(kind, subject)))
 
 
+def _policy_names(module):
+    """Return the policies of the task, one name each, as the array reads them.
+
+    The array reads a comma in a policy name as a separator of names,
+    ignores blanks around a name and skips an empty name. An entry sent as
+    it is written would be attached under the names the array reads in it
+    and then never match the policies the subject holds: a second attach is
+    refused by the array and a detach finds nothing to do. So an entry is
+    read here as the array reads it.
+    """
+    names = []
+    for entry in module.params["policies"] or []:
+        for name in entry.split(","):
+            if name.strip():
+                names.append(name.strip())
+    return names
+
+
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     if LooseVersion(MIN_ATTACH_API_VERSION) > LooseVersion(api_version):
         module.fail_json(
@@ -651,8 +672,25 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
                 "as a separator of names."
             ).format(kind, subject, "admin" if kind == "admin" else "role mapping")
         )
+    if kind == "admin" and subject and "*" in subject:
+        # The array reads * in an admin name as a pattern and answers the
+        # lookup with every admin that matches, while the policies of a
+        # pattern cannot be read. No admin name holds the character.
+        module.fail_json(
+            msg=(
+                "admin {0} must be the name of one admin: the array reads * "
+                "as a pattern."
+            ).format(subject)
+        )
 
     state = module.params["state"]
+    policies = _policy_names(module)
+    if state == "present" and module.params["policies"] and not policies:
+        # The array answers a request that names no policy with "Missing or
+        # invalid parameter."
+        module.fail_json(
+            msg="policies names no management access policy: every entry is empty."
+        )
     if not _subject_exists(module, blade, kind, ctx_kwargs):
         # A missing subject trivially satisfies state=absent: nothing can
         # be attached to it, so detaching is an idempotent no-op.
@@ -667,7 +705,7 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     # diff on a lowercased key. Detach uses the array's canonical spelling.
     current_by_key = {name.lower(): name for name in current}
     requested_by_key = {}
-    for name in module.params["policies"]:
+    for name in policies:
         requested_by_key.setdefault(name.lower(), name)
 
     if state == "present":

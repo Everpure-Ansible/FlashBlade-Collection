@@ -48,6 +48,11 @@ options:
   state:
     description:
     - Whether the policy should exist.
+    - A policy that still has members is not deleted. Detach it from its
+      admins and directory service roles with
+      M(everpure.flashblade.purefb_mgmt_role) first. An API client keeps
+      its policies until it is deleted with
+      M(everpure.flashblade.purefb_apiclient).
     default: present
     choices: [ absent, present ]
     type: str
@@ -110,6 +115,8 @@ options:
             - Name of the target (the FlashBlade array name for
               I(resource_type=arrays), or the realm name for
               I(resource_type=realms)).
+            - The array may be named in any letter case. The rule is sent
+              with the name as the array holds it.
             - A realm is named by its bare name, in any letter case, and
               must exist. A rule to add that names a realm the array does
               not know fails the task before anything is changed, in check
@@ -239,6 +246,8 @@ CONTEXT_API_VERSION = "2.17"
 BUILTIN_POLICIES = frozenset(
     ["array_admin", "management", "ops_admin", "readonly", "storage_admin"]
 )
+# resource_type of a policy member that is an API client.
+API_CLIENT_MEMBER = "api-clients"
 
 
 def _ctx(module, api_version):
@@ -379,8 +388,9 @@ def _get_current_rules(module, blade, ctx_kwargs):
 
 
 def _members_attached(module, blade, ctx_kwargs):
-    """Whether the policy has members. A failed read fails the task, so
-    that the delete guard never takes it for "no members"."""
+    """The members the policy is attached to, an empty list when it has
+    none. A failed read fails the task, so that the delete guard never
+    takes it for "no members"."""
     res = blade.get_management_access_policies_members(
         policy_names=[module.params["name"]], **ctx_kwargs
     )
@@ -390,7 +400,34 @@ def _members_attached(module, blade, ctx_kwargs):
                 module.params["name"], get_error_message(res)
             )
         )
-    return bool(list(res.items))
+    return list(res.items)
+
+
+def _api_client_names(members):
+    """Names of the API clients among the members of a policy."""
+    names = []
+    for item in members:
+        member = getattr(item, "member", None)
+        if getattr(member, "resource_type", None) == API_CLIENT_MEMBER:
+            names.append(str(getattr(member, "name", None) or "(unnamed)"))
+    return names
+
+
+def _find_array(blade, ctx_kwargs, name):
+    """The name of the array as the array holds it, for the scope of a rule.
+
+    Returns ``name`` unchanged when the array reports no array of that
+    name in any letter case, or when the read fails: neither says that the
+    scope is wrong, so the decision stays with the array.
+    """
+    res = blade.get_arrays(**ctx_kwargs)
+    if res.status_code == 200:
+        wanted = name.lower()
+        for item in list(res.items):
+            stored = getattr(item, "name", None)
+            if stored and str(stored).lower() == wanted:
+                return stored
+    return name
 
 
 def _find_realm(blade, ctx_kwargs, name):
@@ -463,14 +500,51 @@ def _resolve_realm_scopes(module, blade, ctx_kwargs, current_rules):
         scope["name"] = stored[key]
 
 
+def _resolve_array_scopes(module, blade, ctx_kwargs, current_rules):
+    """Give the arrays scopes of the desired rules the spelling of the array.
+
+    Rules are matched without regard to letter case, but the array accepts
+    the scope of a new rule only with the array name as it holds it: a rule
+    that names the array in another case would be reported as a change in
+    check mode and refused in the real run. The scope name of a desired
+    rule is therefore replaced by the spelling on a rule the policy already
+    has at that scope, or else by the name the array reports for itself.
+
+    A name that is not the name of the array in any case is left as it is,
+    for the array to decide.
+    """
+    stored = {}
+    for rule in current_rules:
+        scope_name = getattr(getattr(rule, "scope", None), "name", None)
+        if scope_name:
+            stored[_current_rule_key(rule)[1:]] = scope_name
+    for rule in module.params["rules"] or []:
+        scope = rule["scope"]
+        if scope["resource_type"] != "arrays":
+            continue
+        key = _rule_key(rule["role"], scope["resource_type"], scope["name"])[1:]
+        if key not in stored:
+            stored[key] = _find_array(blade, ctx_kwargs, scope["name"])
+        scope["name"] = stored[key]
+
+
 def delete_policy(module, blade, ctx_kwargs):
-    if _members_attached(module, blade, ctx_kwargs):
-        module.fail_json(
-            msg=(
-                "Policy {0} is attached to one or more members. "
-                "Detach it first (see purefb_mgmt_role)."
-            ).format(module.params["name"])
+    members = _members_attached(module, blade, ctx_kwargs)
+    if members:
+        # Only an admin or a directory service role can be detached. An API
+        # client holds its policies for as long as it exists.
+        api_clients = _api_client_names(members)
+        msg = "Policy {0} is attached to one or more members.".format(
+            module.params["name"]
         )
+        if len(api_clients) < len(members):
+            msg += " Detach it first (see purefb_mgmt_role)."
+        if api_clients:
+            msg += (
+                " An API client keeps its policies until it is deleted: "
+                "delete API client {0} first (see purefb_apiclient)."
+            ).format(", ".join(sorted(api_clients)))
+        module.fail_json(msg=msg)
     if not module.check_mode:
         res = blade.delete_management_access_policies(
             names=[module.params["name"]], **ctx_kwargs
@@ -672,6 +746,7 @@ def create_policy(module, blade, ctx_kwargs):
         enabled = True
 
     _resolve_realm_scopes(module, blade, ctx_kwargs, [])
+    _resolve_array_scopes(module, blade, ctx_kwargs, [])
 
     if module.check_mode:
         module.exit_json(changed=True)
@@ -713,6 +788,7 @@ def update_policy(module, blade, ctx_kwargs, existing, api_version=None):
         else:
             current_rules = _get_current_rules(module, blade, ctx_kwargs)
         _resolve_realm_scopes(module, blade, ctx_kwargs, current_rules)
+        _resolve_array_scopes(module, blade, ctx_kwargs, current_rules)
 
     patch_kwargs = {}
     if (

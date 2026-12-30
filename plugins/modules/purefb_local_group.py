@@ -66,8 +66,8 @@ options:
   new_name:
     description:
     - New name for the group. Uses the C(LocalGroupPatch.name) field.
-    - Applies to an existing group. A group that does not exist yet is
-      created as I(name).
+    - When neither I(name) nor I(new_name) exists in the LDS the group is
+      created as I(new_name).
     - Idempotent when no group is called I(name) and a group called
       I(new_name) exists in the same LDS. The task then carries on with that
       group and applies its other options to it. The module cannot tell that
@@ -342,14 +342,15 @@ def _resolve_rename(module, blade, local_ds_name, group):
     """Return the group the task works on, the name it is renamed to and the
     name the task asked for when the group was found under new_name instead.
 
-    The second value is None when there is nothing to rename. When no group
-    is called name and one called new_name exists in the LDS, an earlier run
-    of the task has renamed it: the task carries on with that group instead
-    of creating the old name again. The module cannot tell that group from
-    one that never had the old name, so the third value lets the task warn
-    when it changes that group; it is None in every other case. Refusals are
-    decided here, before any other option is applied and in check mode as
-    well.
+    The second value is None when there is nothing to rename. When neither
+    name exists in the LDS the first value is None and the second is the
+    name the group is created with. When no group is called name and one
+    called new_name exists in the LDS, an earlier run of the task has renamed
+    it: the task carries on with that group instead of creating the old name
+    again. The module cannot tell that group from one that never had the old
+    name, so the third value lets the task warn when it changes that group;
+    it is None in every other case. Refusals are decided here, before any
+    other option is applied and in check mode as well.
     """
     name = module.params["name"]
     new_name = module.params["new_name"]
@@ -360,8 +361,8 @@ def _resolve_rename(module, blade, local_ds_name, group):
     target = _get_group(module, blade, local_ds_name, new_name)
     if group is None:
         if target is None:
-            # nothing to rename: the group is created as name
-            return None, None, None
+            # neither name exists: the group is created with its new name
+            return None, new_name, None
         if getattr(target, "built_in", False):
             module.fail_json(
                 msg=(
@@ -394,10 +395,15 @@ def _resolve_rename(module, blade, local_ds_name, group):
 
 
 def _get_current_user_members(module, blade, local_ds_name, group_name=None):
-    """Return the set of user-member names currently attached to this group."""
+    """Return the set of user-member names currently attached to this group.
+
+    group_name is the name the group has now, which is not the name of the
+    task once the group was created under, or renamed to, its new name.
+    """
+    group_name = group_name or module.params["name"]
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_groups_members(
-        group_names=[group_name or module.params["name"]],
+        group_names=[group_name],
         filter=_lds_filter(local_ds_name),
         member_types=["User"],
         **ctx,
@@ -405,7 +411,7 @@ def _get_current_user_members(module, blade, local_ds_name, group_name=None):
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to fetch memberships for group {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                group_name, get_error_message(res)
             )
         )
     result = set()
@@ -435,7 +441,32 @@ def _get_all_current_members(module, blade, local_ds_name):
     return list(res.items)
 
 
-def _add_user_members(module, blade, local_ds_name, users, group_name):
+def _taken_warning(module, local_ds_name, taken_for):
+    """Return a function that warns, once, that the task changed the group
+    it found under new_name.
+
+    taken_for is the name the task asked for; without it the function does
+    nothing. It is called after every write the array accepted, so that a
+    run that fails on a later write carries the warning as well, and a run
+    whose first write is refused does not.
+    """
+    given = []
+
+    def warn():
+        if taken_for and not given:
+            given.append(taken_for)
+            module.warn(
+                "Local group {0} does not exist in local directory service {1}. "
+                "Local group {2} was taken for the group that an earlier run "
+                "renamed, and the other options of the task apply to it.".format(
+                    taken_for, local_ds_name, module.params["name"]
+                )
+            )
+
+    return warn
+
+
+def _add_user_members(module, blade, local_ds_name, users, group_name, written=None):
     ctx = _context_kwargs(module)
     body = LocalGroupMembershipPost(
         members=[
@@ -455,9 +486,11 @@ def _add_user_members(module, blade, local_ds_name, users, group_name):
                 sorted(users), group_name, get_error_message(res)
             )
         )
+    if written:
+        written()
 
 
-def _remove_user_members(module, blade, local_ds_name, users, group_name):
+def _remove_user_members(module, blade, local_ds_name, users, group_name, written=None):
     ctx = _context_kwargs(module)
     for u in users:
         res = blade.delete_directory_services_local_groups_members(
@@ -473,15 +506,18 @@ def _remove_user_members(module, blade, local_ds_name, users, group_name):
                     u, group_name, get_error_message(res)
                 )
             )
+        if written:
+            written()
 
 
-def _reconcile_user_members(module, blade, local_ds_name, group_name):
+def _reconcile_user_members(module, blade, local_ds_name, group_name, written=None):
     """Reconcile user members against module.params['local_users'].
 
     The array matches user names without regard to case and returns the
     stored spelling, so the two lists are compared in lower case: a member
     named in another case is left as it is, and a name given twice counts
-    once.
+    once. written, when given, is called after every write the array
+    accepted.
     """
     desired = {}
     for user in module.params["local_users"] or []:
@@ -496,9 +532,11 @@ def _reconcile_user_members(module, blade, local_ds_name, group_name):
     changed = bool(add or remove)
     if changed and not module.check_mode:
         if add:
-            _add_user_members(module, blade, local_ds_name, add, group_name)
+            _add_user_members(module, blade, local_ds_name, add, group_name, written)
         if remove:
-            _remove_user_members(module, blade, local_ds_name, remove, group_name)
+            _remove_user_members(
+                module, blade, local_ds_name, remove, group_name, written
+            )
     return changed
 
 
@@ -567,7 +605,9 @@ def delete_group(module, blade, local_ds_name, group):
     module.exit_json(changed=changed)
 
 
-def create_group(module, blade, local_ds_name):
+def create_group(module, blade, local_ds_name, name=None):
+    """Create the group as name, which defaults to the name of the task."""
+    name = name or module.params["name"]
     changed = True
     if not module.check_mode:
         body_kwargs = {}
@@ -578,7 +618,7 @@ def create_group(module, blade, local_ds_name):
 
         ctx = _context_kwargs(module)
         res = blade.post_directory_services_local_groups(
-            names=[module.params["name"]],
+            names=[name],
             local_directory_service_names=[local_ds_name],
             local_group=LocalGroupPost(**body_kwargs),
             **ctx,
@@ -586,12 +626,12 @@ def create_group(module, blade, local_ds_name):
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to create local group {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    name, get_error_message(res)
                 )
             )
 
         if module.params["local_users"]:
-            _reconcile_user_members(module, blade, local_ds_name, module.params["name"])
+            _reconcile_user_members(module, blade, local_ds_name, name)
     module.exit_json(changed=changed)
 
 
@@ -599,9 +639,11 @@ def update_group(module, blade, local_ds_name, group, rename_to=None, taken_for=
     """Rename and update the group.
 
     taken_for is the name the task asked for when the group was found under
-    new_name instead: a change to that group is reported with a warning.
+    new_name instead: a change to that group is reported with a warning, also
+    when a later write of the run fails.
     """
     ctx = _context_kwargs(module)
+    warn_taken = _taken_warning(module, local_ds_name, taken_for)
     built_in = bool(getattr(group, "built_in", False))
     patch_kwargs = {}
     identity_changes = []
@@ -643,6 +685,7 @@ def update_group(module, blade, local_ds_name, group, rename_to=None, taken_for=
                     module.params["name"], get_error_message(res)
                 )
             )
+        warn_taken()
 
     membership_changed = False
     if module.params["local_users"] is not None:
@@ -653,18 +696,12 @@ def update_group(module, blade, local_ds_name, group, rename_to=None, taken_for=
         else:
             effective_name = patch_kwargs.get("name") or module.params["name"]
         membership_changed = _reconcile_user_members(
-            module, blade, local_ds_name, effective_name
+            module, blade, local_ds_name, effective_name, warn_taken
         )
 
     changed = patch_changed or membership_changed
-    if taken_for and changed:
-        module.warn(
-            "Local group {0} does not exist in local directory service {1}. "
-            "Local group {2} was taken for the group that an earlier run "
-            "renamed, and the other options of the task apply to it.".format(
-                taken_for, local_ds_name, module.params["name"]
-            )
-        )
+    if changed:
+        warn_taken()
     module.exit_json(changed=changed)
 
 
@@ -739,7 +776,7 @@ def main():
     elif state == "absent":
         module.exit_json(changed=False)
     elif state == "present" and not group:
-        create_group(module, blade, local_ds_name)
+        create_group(module, blade, local_ds_name, rename_to)
     else:
         update_group(module, blade, local_ds_name, group, rename_to, taken_for)
 

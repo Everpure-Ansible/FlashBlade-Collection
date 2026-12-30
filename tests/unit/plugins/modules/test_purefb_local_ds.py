@@ -1172,6 +1172,11 @@ class TestPurefbLocalDsOneName:
 MISSING = "Local directory service does not exist."
 NOT_IN_FLEET = "Cannot find array in fleet"
 BLANK_NAME = "Missing or invalid parameter."
+# What the module says when the array named in context is not in the fleet.
+NOT_IN_FLEET_MSG = (
+    "Array array2 named in context is not in the fleet. "
+    "Error: Cannot find array in fleet"
+)
 # Names the array answers with BLANK_NAME: empty, or blanks only.
 BLANK_NAMES = ("", " ", "   ", "\t", " \n\t\r ", "\u00a0", "\u3000")
 
@@ -1244,24 +1249,41 @@ class TestPurefbLocalDsLookup:
         assert _get_lds(module, self._blade(_response([]))) is None
         module.fail_json.assert_not_called()
 
-    def test_get_lds_refused_read_fails_with_the_message_of_the_array(self, _mock_err):
-        module = self._module(context="array2")
-        blade = self._blade(_refused(NOT_IN_FLEET))
+    def test_get_lds_context_that_is_not_in_the_fleet_names_the_array(self, _mock_err):
+        # the array is named as the task gave it
+        for context in ("array2", "Array2"):
+            module = self._module(context=context)
+            blade = self._blade(_refused(NOT_IN_FLEET))
 
-        try:
-            _get_lds(module, blade)
-        except SystemExit:
-            pass
+            try:
+                _get_lds(module, blade)
+            except SystemExit:
+                pass
 
-        blade.get_directory_services_local_directory_services.assert_called_once_with(
-            names=["lds1"], context_names=["array2"]
-        )
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert msg == (
-            "Failed to read local directory service lds1. "
-            "Error: Cannot find array in fleet"
-        )
+            lookup = blade.get_directory_services_local_directory_services
+            lookup.assert_called_once_with(names=["lds1"], context_names=[context])
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == (
+                "Array {0} named in context is not in the fleet. "
+                "Error: Cannot find array in fleet".format(context)
+            )
+
+    def test_get_lds_read_refused_for_another_reason_keeps_its_message(self, _mock_err):
+        # with a context too: only the answer about the fleet names the array
+        for status_code in (400, 403, 500):
+            module = self._module(context="array2")
+
+            try:
+                _get_lds(module, self._blade(_refused(status_code=status_code)))
+            except SystemExit:
+                pass
+
+            module.fail_json.assert_called_once()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg == (
+                "Failed to read local directory service lds1. Error: Unknown error"
+            )
 
     def test_get_lds_any_other_status_fails(self, _mock_err):
         for status_code in (400, 401, 403, 404, 500, 503):
@@ -1323,8 +1345,7 @@ class TestPurefbLocalDsLookup:
 
             module.fail_json.assert_called_once()
             msg = module.fail_json.call_args[1]["msg"]
-            assert "Failed to read local directory service lds1" in msg
-            assert NOT_IN_FLEET in msg
+            assert msg == NOT_IN_FLEET_MSG
             module.exit_json.assert_not_called()
             _assert_nothing_written(blade)
 
@@ -1339,8 +1360,7 @@ class TestPurefbLocalDsLookup:
 
             module.fail_json.assert_called_once()
             msg = module.fail_json.call_args[1]["msg"]
-            assert "Failed to read local directory service lds1" in msg
-            assert NOT_IN_FLEET in msg
+            assert msg == NOT_IN_FLEET_MSG
             module.exit_json.assert_not_called()
             post_model.assert_not_called()
             _assert_nothing_written(blade)

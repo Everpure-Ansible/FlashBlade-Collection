@@ -1,3 +1,5 @@
 bugfixes:
   - purefb_local_ds - a lookup of the local directory service that the array refuses now fails the
     task with the message of the array instead of being read as a service that does not exist.
+  - purefb_local_ds - a task whose ``context`` names an array that is not in the fleet now fails and
+    names that array.

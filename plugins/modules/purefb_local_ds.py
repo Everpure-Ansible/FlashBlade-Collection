@@ -76,6 +76,7 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -175,6 +176,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 
 MIN_REQUIRED_API_VERSION = "2.24"
+# What the array answers when the array named in context is not in its fleet
+NOT_IN_FLEET = "cannot find array in fleet"
 
 
 def _context_kwargs(module):
@@ -224,7 +227,9 @@ def _get_lds(module, blade):
     directory service does not exist."), so only that answer reads as
     absent. Any other failed read fails the task with the array's message
     instead of passing for a missing LDS, which would let state=absent
-    report ok and state=present attempt a create.
+    report ok and state=present attempt a create. When the array answers
+    that the array named in context is not in its fleet, the failure names
+    that array.
     """
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_directory_services(
@@ -236,11 +241,15 @@ def _get_lds(module, blade):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
-    module.fail_json(
-        msg="Failed to read local directory service {0}. Error: {1}".format(
+    if module.params["context"] and NOT_IN_FLEET in str(error).lower():
+        msg = "Array {0} named in context is not in the fleet. Error: {1}".format(
+            module.params["context"], error
+        )
+    else:
+        msg = "Failed to read local directory service {0}. Error: {1}".format(
             module.params["name"], error
         )
-    )
+    module.fail_json(msg=msg)
     return None
 
 

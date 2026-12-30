@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_pingtrace - a ping result whose statistics count errors is now returned in ``pingfact``
+    instead of only raising a warning.
+  - purefb_pingtrace - the returned ``pingfact`` and ``tracefact`` are now documented.

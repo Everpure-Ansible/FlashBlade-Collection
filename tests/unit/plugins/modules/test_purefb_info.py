@@ -8125,7 +8125,8 @@ class TestPurefbInfoRealmReadBack:
 
     def test_keytab_failure_is_not_hidden_from_an_array_admin(self):
         """The same server error on an identity the array serves its
-        hardware to is left as the failure it is today."""
+        hardware to is left as the failure it is today: the answer is
+        passed on, the gather ends on it and nothing is warned about."""
         failure = _SdkError(500, "Unexpected error.")
         client = _fake_client(
             {
@@ -8135,9 +8136,23 @@ class TestPurefbInfoRealmReadBack:
         )
         unserved = purefb_info_module._guard_reads(client)
         assert client.get_keytabs() is failure
-        assert unserved.warning() is None
+        assert unserved.sections == set()
         with pytest.raises(AttributeError):
             purefb_info_module.generate_kerb_dict(client)
+
+        module = Mock()
+        module.params = {"gather_subset": ["kerberos"]}
+        with patch.multiple(
+            purefb_info_module,
+            AnsibleModule=Mock(return_value=module),
+            get_system=Mock(return_value=_array_admin_client(get_keytabs=failure)),
+            get_rest_api_version=Mock(return_value="2.30"),
+            LooseVersion=_Version,
+        ):
+            with pytest.raises(AttributeError):
+                main()
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
 
     def test_guard_only_replaces_refused_reads(self):
         served = _listing([_Row(name="dns1")])
@@ -10663,11 +10678,15 @@ class TestPurefbInfoUnservedWarning:
     @pytest.mark.parametrize(
         "listing, section, named",
         [
-            ("get_file_systems", "filesystems", ["file systems performance"]),
+            (
+                "get_file_systems",
+                "filesystems",
+                ["file systems", "file systems performance"],
+            ),
             (
                 "get_buckets",
                 "buckets",
-                ["buckets performance", "buckets s3 specific performance"],
+                ["buckets", "buckets performance", "buckets s3 specific performance"],
             ),
         ],
     )
@@ -10676,7 +10695,8 @@ class TestPurefbInfoUnservedWarning:
     ):
         """Above ten file systems or buckets the samples are read by name:
         when the array fails the listing of the names there are none, and
-        the read of the samples is named with the message of the array."""
+        the read of the samples is named with the message of the array,
+        next to the listing itself."""
         above_ten = TestPurefbInfoPerformanceAboveTen()
         client = above_ten._client(**{listing: _server_error()})
 
@@ -10826,13 +10846,18 @@ class TestPurefbInfoUnservedWarning:
 
         unserved = purefb_info_module._guard_reads(client)
 
-        # passed on untouched, and recorded only when it is a performance read
+        # passed on untouched; recorded once, unless the answer is one the
+        # gather reads again or leaves out on purpose
         assert client.get_arrays_performance() is failure
         assert client.get_arrays_performance(protocol="nfs") is failure
         assert client.get_file_systems_performance() is too_wide
         assert client.get_buckets_performance(names=["bkt1"]).status_code == 400
-        assert client.get_dns() is failure
         assert unserved.failed == {"get_arrays_performance": "Unexpected error."}
+        assert client.get_dns() is failure
+        assert unserved.failed == {
+            "get_arrays_performance": "Unexpected error.",
+            "get_dns": "Unexpected error.",
+        }
         assert unserved.refused is False
         # answered as an empty listing and recorded
         assert client.get_keytabs().items == []
@@ -10840,10 +10865,932 @@ class TestPurefbInfoUnservedWarning:
         assert unserved.refused is True
         assert unserved.failed == {
             "get_arrays_performance": "Unexpected error.",
+            "get_dns": "Unexpected error.",
             "get_keytabs": "Unexpected error.",
         }
         unserved.settle("capacity")
         assert unserved.warning() == _warning(
             ["capacity"],
-            ["arrays performance (Unexpected error.)", KEYTABS_FAILED],
+            [
+                "arrays performance (Unexpected error.)",
+                "dns (Unexpected error.)",
+                KEYTABS_FAILED,
+            ],
         )
+
+
+# ---------------------------------------------------------------------------
+# Reads the array fails and the gather reports empty, and the entries added
+# for access keys, remote credentials and the QoS policy of a realm. The
+# answers are shaped as Purity//FB 4.8.8 gives them.
+# ---------------------------------------------------------------------------
+
+QOS_ID = "99999999-9999-4999-8999-999999999999"
+KEY_ID = "PSFBSAZRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+REALM_KEY_ID = "PSFBSAZRBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+# What the array answers for what is destroyed or not set up
+REALM_DESTROYED = "Realm has been destroyed."
+FS_DESTROYED = "Quotas cannot be managed for destroyed file systems."
+BUCKET_DESTROYED = "The specified bucket does not exist."
+CONGESTION_NOT_SUPPORTED = (
+    "Congestion control is not supported on component CH1.FM1 with board "
+    "family australia."
+)
+
+
+def _failing(read, **others):
+    """The reads of an array that fails ``read`` with a server error"""
+    reads = {read: _server_error()}
+    reads.update(others)
+    return reads
+
+
+def _realm_row(name, destroyed=False):
+    return _Row(name=name, id=REALM_ID, created=1735689600000, destroyed=destroyed)
+
+
+def _one_realm():
+    return _listing([_realm_row("realm1")])
+
+
+def _one_bucket():
+    return _listing([_Row(name="bkt1", destroyed=False)])
+
+
+def _one_file_system(destroyed=False):
+    row = _file_system_row("fs1")
+    row.destroyed = destroyed
+    return _listing([row])
+
+
+FLEET_OF_ONE = {
+    "fleet1": {"members": {"fb1": {"status": "joined", "status_details": None}}}
+}
+
+# (subset, the reads of the array, the name the warning gives the failed
+# read, what the gather reports for it)
+READS_REPORTED_EMPTY = [
+    # link aggregation groups
+    (
+        "lags",
+        _failing("get_link_aggregation_groups"),
+        "link aggregation groups",
+        lambda info: info["lag"] == {},
+    ),
+    # connectors and what is read with them
+    (
+        "network",
+        _failing("get_network_interfaces_connectors"),
+        "network interfaces connectors",
+        lambda info: info["network_connectors"] == {},
+    ),
+    (
+        "network",
+        _failing("get_network_interfaces_connectors_settings"),
+        "network interfaces connectors settings",
+        lambda info: info["network_connector_settings"] == {},
+    ),
+    (
+        "network",
+        _failing("get_network_interfaces_neighbors"),
+        "network interfaces neighbors",
+        lambda info: info["lldp_neighbors"] == {},
+    ),
+    (
+        "connections",
+        _failing("get_network_interfaces_network_connection_statistics"),
+        "network interfaces network connection statistics",
+        lambda info: info["connections"] == [],
+    ),
+    # locks
+    (
+        "locks",
+        _failing("get_file_systems_locks"),
+        "file systems locks",
+        lambda info: info["file_locks"] == {},
+    ),
+    (
+        "locks",
+        _failing("get_file_systems_locks_clients"),
+        "file systems locks clients",
+        lambda info: info["file_lock_clients"] == [],
+    ),
+    (
+        "locks",
+        _failing("get_file_systems_sessions"),
+        "file systems sessions",
+        lambda info: info["file_sessions"] == {},
+    ),
+    (
+        "locks",
+        _failing("get_file_systems_open_files"),
+        "file systems open files",
+        lambda info: info["open_files"] == {},
+    ),
+    # support
+    (
+        "support",
+        _failing("get_support_diagnostics"),
+        "support diagnostics",
+        lambda info: info["support"]["diagnostics"] == {},
+    ),
+    (
+        "support",
+        _failing("get_support_diagnostics_settings"),
+        "support diagnostics settings",
+        lambda info: info["support"]["diagnostics_settings"] == {},
+    ),
+    (
+        "support",
+        _failing("get_support_system_manifest"),
+        "support system manifest",
+        lambda info: info["support"]["manifest"] == {},
+    ),
+    # software
+    (
+        "software",
+        _failing("get_software_check"),
+        "software check",
+        lambda info: info["software"]["checks"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software_bundle"),
+        "software bundle",
+        lambda info: info["software"]["bundles"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software_patches"),
+        "software patches",
+        lambda info: info["software"]["patches"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software_versions"),
+        "software versions",
+        lambda info: info["software"]["versions"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software"),
+        "software",
+        lambda info: info["software"]["packages"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software_installations"),
+        "software installations",
+        lambda info: info["software"]["installations"] == {},
+    ),
+    (
+        "software",
+        _failing("get_software_installation_steps"),
+        "software installation steps",
+        lambda info: info["software"]["installation_steps"] == {},
+    ),
+    # the fleet and what is read with it
+    (
+        "fleet",
+        _failing("get_fleets"),
+        "fleets",
+        lambda info: info["fleet"] == {},
+    ),
+    (
+        "fleet",
+        _fleet_reads(get_fleets_members=_server_error()),
+        "fleets members",
+        lambda info: info["fleet"] == {"fleet1": {"members": {}}},
+    ),
+    (
+        "fleet",
+        _fleet_reads(get_remote_arrays=_server_error()),
+        "remote arrays",
+        lambda info: info["fleet"] == FLEET_OF_ONE,
+    ),
+    (
+        "fleet",
+        _failing("get_presets_workload"),
+        "presets workload",
+        lambda info: info["presets"] == {},
+    ),
+    (
+        "fleet",
+        _failing("get_workloads"),
+        "workloads",
+        lambda info: info["workloads"] == {},
+    ),
+    (
+        "fleet",
+        _failing(
+            "get_workloads_tags",
+            get_workloads=_listing([_Row(name="wl1", destroyed=True)]),
+        ),
+        "workloads tags",
+        lambda info: info["workloads"]["wl1"]["tags"] == [],
+    ),
+    (
+        "fleet",
+        _failing("get_topology_groups"),
+        "topology groups",
+        lambda info: info["tgroups"] == {},
+    ),
+    (
+        "fleet",
+        _failing(
+            "get_topology_groups_members",
+            get_topology_groups=_listing([_Row(name="tg1")]),
+        ),
+        "topology groups members",
+        lambda info: info["tgroups"]["tg1"]["arrays"] == [],
+    ),
+    (
+        "fleet",
+        _failing("get_storage_classes_members"),
+        "storage classes members",
+        lambda info: info["storage_class_members"] == {},
+    ),
+    # every other read the gather reports empty when the array fails it
+    (
+        "minimum",
+        _failing("get_maintenance_windows"),
+        "maintenance windows",
+        lambda info: info["default"]["maintenance_window"] == [],
+    ),
+    (
+        "config",
+        _failing("get_quotas_settings"),
+        "quotas settings",
+        lambda info: info["config"]["quota_settings"] == {},
+    ),
+    (
+        "config",
+        _failing("get_certificates_uses"),
+        "certificates uses",
+        lambda info: info["config"]["certificate_uses"] == {},
+    ),
+    (
+        "config",
+        _failing("get_rapid_data_locking"),
+        "rapid data locking",
+        lambda info: info["config"]["rapid_data_locking"] == {},
+    ),
+    (
+        "admins",
+        _failing("get_public_keys"),
+        "public keys",
+        lambda info: info["public_keys"] == {},
+    ),
+    (
+        "admins",
+        _failing("get_public_keys_uses", get_public_keys=_listing([_Row(name="key1")])),
+        "public keys uses",
+        lambda info: info["public_keys"]["key1"]["uses"] == [],
+    ),
+    (
+        "admins",
+        _failing("get_admins_cache"),
+        "admins cache",
+        lambda info: info["admin_cache"] == {},
+    ),
+    (
+        "replication",
+        _failing("get_file_system_replica_links_transfer"),
+        "file system replica links transfer",
+        lambda info: info["fs_replica_transfers"] == {},
+    ),
+    (
+        "filesystems",
+        _failing("get_file_system_junctions"),
+        "file system junctions",
+        lambda info: info["junctions"] == {},
+    ),
+    (
+        "filesystems",
+        _failing(
+            "get_file_systems_user_group_quota_policies",
+            get_file_systems=_one_file_system(),
+        ),
+        "file systems user group quota policies",
+        lambda info: info["filesystems"]["fs1"]["quota_policy"] is None,
+    ),
+    (
+        "filesystems",
+        _failing("get_file_systems_users", get_file_systems=_one_file_system()),
+        "file systems users",
+        lambda info: info["filesystems"]["fs1"]["policy_quotas"]["users"] == [],
+    ),
+    (
+        "filesystems",
+        _failing("get_file_systems_groups", get_file_systems=_one_file_system()),
+        "file systems groups",
+        lambda info: info["filesystems"]["fs1"]["policy_quotas"]["groups"] == [],
+    ),
+    (
+        "accounts",
+        _failing("get_object_store_roles"),
+        "object store roles",
+        lambda info: info["object_store_roles"] == {},
+    ),
+    (
+        "accounts",
+        _failing(
+            "get_object_store_roles_object_store_access_policies",
+            get_object_store_roles=_listing([_Row(name="acct1/role1")]),
+        ),
+        "object store roles object store access policies",
+        lambda info: info["object_store_roles"]["acct1/role1"]["access_policies"] == [],
+    ),
+    (
+        "policies",
+        _failing("get_buckets_bucket_access_policies", get_buckets=_one_bucket()),
+        "buckets bucket access policies",
+        lambda info: info["bucket_access_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing(
+            "get_buckets_cross_origin_resource_sharing_policies",
+            get_buckets=_one_bucket(),
+        ),
+        "buckets cross origin resource sharing policies",
+        lambda info: info["bucket_cross_origin_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing(
+            "get_buckets_cross_origin_resource_sharing_policies_rules",
+            get_buckets=_one_bucket(),
+            get_buckets_cross_origin_resource_sharing_policies=_listing(
+                [_Row(name="bkt1/cors-policy", enabled=True, is_local=True)]
+            ),
+        ),
+        "buckets cross origin resource sharing policies rules",
+        lambda info: info["bucket_cross_origin_policies"]["bkt1/cors-policy"]["rules"]
+        == [],
+    ),
+    (
+        "policies",
+        _failing("get_data_eviction_policies"),
+        "data eviction policies",
+        lambda info: info["eviction_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_data_eviction_policies_file_systems"),
+        "data eviction policies file systems",
+        lambda info: info["eviction_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_management_access_policies"),
+        "management access policies",
+        lambda info: info["management_access_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_management_access_policies_members"),
+        "management access policies members",
+        lambda info: info["management_access_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_management_access_policies_roles"),
+        "management access policies roles",
+        lambda info: info["management_access_roles"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_management_authentication_policies"),
+        "management authentication policies",
+        lambda info: info["management_authentication_policies"] == {},
+    ),
+    (
+        "policies",
+        _failing("get_management_authentication_policies_members"),
+        "management authentication policies members",
+        lambda info: info["management_authentication_policies"] == {},
+    ),
+    (
+        "realms",
+        _failing("get_realms_defaults", get_realms=_one_realm()),
+        "realms defaults",
+        lambda info: info["realms"]["realm1"]["default_object_server"] is None,
+    ),
+    (
+        "realms",
+        _failing("get_qos_policies_members", get_realms=_one_realm()),
+        "qos policies members",
+        lambda info: info["realms"]["realm1"]["qos_policy"] is None,
+    ),
+    (
+        "realms",
+        _failing("get_realm_connections"),
+        "realm connections",
+        lambda info: info["realm_connections"] == {},
+    ),
+    (
+        "realms",
+        _failing("get_remote_realms"),
+        "remote realms",
+        lambda info: info["remote_realms"] == {},
+    ),
+    (
+        "realms",
+        _failing("get_realm_connections_connection_key", get_realms=_one_realm()),
+        "realm connections connection key",
+        lambda info: info["realm_connection_keys"] == {},
+    ),
+]
+
+# (subset, the reads of the array, what the gather reports): answers of an
+# array that serves every read, for what is destroyed or not set up
+READS_LEFT_OUT_ON_PURPOSE = [
+    (
+        "network",
+        dict(
+            get_network_interfaces_connectors_settings=_SdkError(
+                400, CONGESTION_NOT_SUPPORTED
+            )
+        ),
+        lambda info: info["network_connector_settings"] == {},
+    ),
+    (
+        "realms",
+        dict(
+            get_realms=_listing([_realm_row("realm1", destroyed=True)]),
+            get_realm_connections_connection_key=_SdkError(400, REALM_DESTROYED),
+        ),
+        lambda info: info["realm_connection_keys"] == {},
+    ),
+    (
+        "filesystems",
+        dict(
+            get_file_systems=_one_file_system(destroyed=True),
+            get_file_systems_users=_SdkError(400, FS_DESTROYED),
+            get_file_systems_groups=_SdkError(400, FS_DESTROYED),
+        ),
+        lambda info: info["filesystems"]["fs1"]["policy_quotas"]
+        == {"users": [], "groups": []},
+    ),
+    (
+        "policies",
+        dict(
+            get_buckets=_listing([_Row(name="bkt1", destroyed=True)]),
+            get_buckets_bucket_access_policies=_SdkError(400, BUCKET_DESTROYED),
+        ),
+        lambda info: info["bucket_access_policies"] == {},
+    ),
+]
+
+
+class TestPurefbInfoFailedReads:
+    """A read the array fails, and the gather reports empty, is named in the
+    warning of the run with the message of the array"""
+
+    @pytest.mark.parametrize(
+        "subset, reads, named, reported_empty",
+        READS_REPORTED_EMPTY,
+        ids=[case[2].replace(" ", "_") for case in READS_REPORTED_EMPTY],
+    )
+    def test_failed_read_is_named_and_its_entries_are_empty(
+        self, subset, reads, named, reported_empty
+    ):
+        """The gather ends without a failure, the entries of the read are
+        empty as before, and one warning names the read."""
+        module, info = _run_main(_array_admin_client(**reads), subset)
+
+        module.warn.assert_called_once_with(
+            _warning(failed=[named + " (Unexpected error.)"])
+        )
+        assert reported_empty(info)
+
+    @pytest.mark.parametrize(
+        "subset, reads, reported_empty",
+        READS_LEFT_OUT_ON_PURPOSE,
+        ids=[
+            "congestion_control",
+            "destroyed_realm",
+            "destroyed_fs",
+            "destroyed_bucket",
+        ],
+    )
+    def test_answer_for_what_is_destroyed_or_not_set_up_is_not_named(
+        self, subset, reads, reported_empty
+    ):
+        """Regression: these answers come from an array that serves every
+        read, so its administrator is not warned."""
+        module, info = _run_main(_array_admin_client(**reads), subset)
+
+        module.warn.assert_not_called()
+        assert reported_empty(info)
+
+    def test_failed_reads_of_a_gather_of_everything_are_one_warning(self):
+        client = _array_admin_client(
+            get_software_check=_server_error(),
+            get_link_aggregation_groups=_server_error(),
+            get_fleets=_server_error(),
+        )
+
+        module, info = _run_main(client, "all")
+
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=[
+                    "fleets (Unexpected error.)",
+                    "link aggregation groups (Unexpected error.)",
+                    "software check (Unexpected error.)",
+                ]
+            )
+        )
+        assert info["lag"] == {}
+        assert info["fleet"] == {}
+        assert info["software"]["checks"] == {}
+
+    def test_failed_read_without_a_message_is_named_by_its_status_code(self):
+        client = _array_admin_client(get_fleets=_SdkError(429, None))
+
+        module, info = _run_main(client, "fleet")
+
+        module.warn.assert_called_once_with(_warning(failed=["fleets (429)"]))
+        assert info["fleet"] == {}
+
+    def test_client_error_for_the_link_aggregation_groups_is_not_named(self):
+        """Regression: an array in Layer 3 (BGP) mode has no link
+        aggregation groups and answers their read with an error. Its
+        message was not measured, so the answer carries none here."""
+        client = _array_admin_client(get_link_aggregation_groups=_SdkError(400, None))
+
+        module, info = _run_main(client, "all")
+
+        module.warn.assert_not_called()
+        assert info["lag"] == {}
+
+    def test_refused_and_failed_reads_of_one_section_are_one_warning(self):
+        """A realm administrator of an array that also fails a read."""
+        client = _realm_admin_client(get_support_system_manifest=_server_error())
+
+        module, info = _run_main(client, "support")
+
+        module.warn.assert_called_once_with(
+            _warning(["support"], ["support system manifest (Unexpected error.)"])
+        )
+        assert info["support"] == {
+            "diagnostics": {},
+            "diagnostics_settings": {},
+            "manifest": {},
+        }
+
+    def test_read_served_again_gives_no_warning(self):
+        """The record is per run: a run that is served is not warned."""
+        failed = _run_main(
+            _array_admin_client(get_link_aggregation_groups=_server_error()), "lags"
+        )[0]
+        served = _run_main(_array_admin_client(), "lags")[0]
+
+        failed.warn.assert_called_once()
+        served.warn.assert_not_called()
+
+    def test_feature_not_set_up_is_told_from_a_failure(self):
+        not_set_up = purefb_info_module._feature_not_set_up
+        settings = "get_network_interfaces_connectors_settings"
+        groups = "get_link_aggregation_groups"
+
+        assert not_set_up(
+            settings, _SdkError(400, "Congestion control is not enabled.")
+        )
+        assert not_set_up(settings, _SdkError(400, CONGESTION_NOT_SUPPORTED))
+        assert not not_set_up(settings, _server_error())
+        assert not not_set_up(settings, _SdkError(429, None))
+        assert not not_set_up(settings, _refused())
+        assert not not_set_up(settings, _listing())
+        # any client error for the link aggregation groups, no server error
+        assert not_set_up(groups, _SdkError(400, None))
+        assert not not_set_up(groups, _server_error())
+        assert not not_set_up(groups, _listing())
+
+    def test_performance_read_is_recorded_whatever_it_answers(self):
+        """The guard keeps naming every failed performance read. The answer
+        used here is the one of the congestion control settings; the array
+        was not seen to give it to a performance read."""
+        not_enabled = _SdkError(400, "Congestion control is not enabled.")
+        client = _fake_client(
+            {
+                "get_hardware": _listing([_Row(name="CH1")]),
+                "get_network_interfaces_connectors_performance": not_enabled,
+                "get_network_interfaces_connectors_settings": not_enabled,
+            }
+        )
+
+        unserved = purefb_info_module._guard_reads(client)
+
+        assert client.get_network_interfaces_connectors_settings() is not_enabled
+        assert unserved.failed == {}
+        assert client.get_network_interfaces_connectors_performance() is not_enabled
+        assert unserved.failed == {
+            "get_network_interfaces_connectors_performance": (
+                "Congestion control is not enabled."
+            )
+        }
+
+
+def _access_key_row(name, user, access_key_id=None, enabled=True):
+    """GET object-store-access-keys: the array masks the secret, which is
+    only part of the answer to the request that creates the key"""
+    row = _Row(
+        name=name,
+        context=_ref("fb1", ARRAY_ID, "remote-arrays"),
+        created=1735689600000,
+        enabled=enabled,
+        secret_access_key="****",
+        user=_ref(user, OTHER_ID, "object-store-users"),
+    )
+    if access_key_id is not None:
+        row.access_key_id = access_key_id
+    return row
+
+
+def _accounts_client(keys):
+    """An array-level account and one in realm realm1, each with user1;
+    ``keys`` maps the full name of a user to its access key rows"""
+
+    def users(**kwargs):
+        account = kwargs["filter"].split('"')[1].rsplit("/", 1)[0]
+        return _listing([_Row(name=account + "/user1")])
+
+    def access_keys(**kwargs):
+        return _listing(keys.get(kwargs["filter"].split('"')[1], []))
+
+    return _array_admin_client(
+        get_object_store_accounts=_listing(
+            [
+                _Row(name="acct1", object_count=0, realms=[]),
+                _Row(
+                    name="realm1::acct1", object_count=0, realms=_realm_refs("realm1")
+                ),
+            ]
+        ),
+        get_object_store_users=users,
+        get_object_store_access_keys=access_keys,
+    )
+
+
+class TestPurefbInfoAccessKeyId:
+    """accounts[].users[].keys[] reports the access key ID next to the name"""
+
+    def test_access_key_id_is_reported_without_the_realm_prefix(self):
+        client = _accounts_client(
+            {
+                "acct1/user1": [_access_key_row(KEY_ID, "acct1/user1", KEY_ID)],
+                "realm1::acct1/user1": [
+                    _access_key_row(
+                        "realm1::" + REALM_KEY_ID, "realm1::acct1/user1", REALM_KEY_ID
+                    )
+                ],
+            }
+        )
+
+        module, info = _run_main(client, "accounts")
+
+        assert info["accounts"]["acct1"]["users"]["user1"]["keys"] == [
+            {"name": KEY_ID, "enabled": True, "access_key_id": KEY_ID}
+        ]
+        assert info["accounts"]["realm1::acct1"]["users"]["user1"]["keys"] == [
+            {
+                "name": "realm1::" + REALM_KEY_ID,
+                "enabled": True,
+                "access_key_id": REALM_KEY_ID,
+            }
+        ]
+        assert _reads_of(client, "get_object_store_access_keys") == [
+            {"filter": 'user.name="acct1/user1"'},
+            {"filter": 'user.name="realm1::acct1/user1"'},
+        ]
+        module.warn.assert_not_called()
+
+    def test_access_key_id_before_the_array_reports_it(self):
+        """Before REST 2.20 a key has a name only: the ID is its name
+        without the realm prefix."""
+        client = _accounts_client(
+            {
+                "acct1/user1": [_access_key_row(KEY_ID, "acct1/user1")],
+                "realm1::acct1/user1": [
+                    _access_key_row("realm1::" + REALM_KEY_ID, "realm1::acct1/user1")
+                ],
+            }
+        )
+
+        info = _run_main(client, "accounts", version="2.19")[1]
+
+        array_key = info["accounts"]["acct1"]["users"]["user1"]["keys"][0]
+        realm_key = info["accounts"]["realm1::acct1"]["users"]["user1"]["keys"][0]
+        assert array_key == {"name": KEY_ID, "enabled": True, "access_key_id": KEY_ID}
+        assert realm_key["name"] == "realm1::" + REALM_KEY_ID
+        assert realm_key["access_key_id"] == REALM_KEY_ID
+
+    def test_every_key_of_a_user_has_its_id_and_no_secret(self):
+        """A disabled key keeps its state, and a secret is never passed on,
+        whatever the row holds."""
+        second = _access_key_row(REALM_KEY_ID, "acct1/user1", REALM_KEY_ID, False)
+        second.secret_access_key = "not-returned"
+        client = _accounts_client(
+            {"acct1/user1": [_access_key_row(KEY_ID, "acct1/user1", KEY_ID), second]}
+        )
+
+        info = _run_main(client, "accounts")[1]
+
+        keys = info["accounts"]["acct1"]["users"]["user1"]["keys"]
+        assert keys == [
+            {"name": KEY_ID, "enabled": True, "access_key_id": KEY_ID},
+            {"name": REALM_KEY_ID, "enabled": False, "access_key_id": REALM_KEY_ID},
+        ]
+        assert info["accounts"]["realm1::acct1"]["users"]["user1"]["keys"] == []
+        assert "not-returned" not in str(info)
+        assert "****" not in str(info)
+
+
+class TestPurefbInfoRemoteCredentialRealms:
+    """remote_credentials reports the realms of each credential"""
+
+    @staticmethod
+    def _credential(name, remote, **fields):
+        """A credential with its secret masked, as the array reports the
+        secret of an access key on a read"""
+        return _Row(
+            name=name,
+            id=OTHER_ID,
+            access_key_id=KEY_ID,
+            secret_access_key="****",
+            remote=_ref(remote, ARRAY_ID, "targets"),
+            **fields
+        )
+
+    def test_realms_of_array_level_and_realm_credentials(self):
+        client = _array_admin_client(
+            get_object_store_remote_credentials=_listing(
+                [
+                    self._credential("target1/cred1", "target1", realms=[]),
+                    self._credential(
+                        "target1/realm1::cred1", "target1", realms=_realm_refs("realm1")
+                    ),
+                ]
+            )
+        )
+
+        module, info = _run_main(client, "replication")
+
+        assert info["remote_credentials"] == {
+            "target1/cred1": {
+                "access_key": KEY_ID,
+                "remote_array": "target1",
+                "secret_access_key": "****",
+                "realms": [],
+            },
+            "target1/realm1::cred1": {
+                "access_key": KEY_ID,
+                "remote_array": "target1",
+                "secret_access_key": "****",
+                "realms": ["realm1"],
+            },
+        }
+        module.warn.assert_not_called()
+
+    def test_realms_before_the_array_reports_them(self):
+        """Before REST 2.20 a credential carries no realms: an empty list."""
+        client = _array_admin_client(
+            get_object_store_remote_credentials=_listing(
+                [self._credential("target1/cred1", "target1")]
+            )
+        )
+
+        info = _run_main(client, "replication", version="2.19")[1]
+
+        assert info["remote_credentials"]["target1/cred1"]["realms"] == []
+        assert info["remote_credentials"]["target1/cred1"]["access_key"] == KEY_ID
+
+    @pytest.mark.parametrize("version", ["2.30", "2.19"])
+    def test_realm_of_a_credential_listed_without_its_realm(self, version):
+        """The name of a credential in a realm is remote/realm::name. It
+        gives the realm of a credential whose row carries none, be the
+        list empty or missing; the realm is never read from the name of
+        the remote."""
+        client = _array_admin_client(
+            get_object_store_remote_credentials=_listing(
+                [
+                    self._credential("target1/realm1::cred1", "target1", realms=[]),
+                    self._credential("target1/realm2::cred1", "target1"),
+                    self._credential("target1/cred1", "target1", realms=[]),
+                ]
+            )
+        )
+
+        module, info = _run_main(client, "replication", version=version)
+
+        assert {
+            name: entry["realms"] for name, entry in info["remote_credentials"].items()
+        } == {
+            "target1/realm1::cred1": ["realm1"],
+            "target1/realm2::cred1": ["realm2"],
+            "target1/cred1": [],
+        }
+        module.warn.assert_not_called()
+
+    def test_realms_the_array_reports_come_before_the_name(self):
+        credential = self._credential(
+            "target1/realm1::cred1", "target1", realms=_realm_refs("realm1")
+        )
+
+        assert purefb_info_module._credential_realms(credential) == ["realm1"]
+        assert purefb_info_module._credential_realms(_Row(name=None)) == []
+        assert purefb_info_module._credential_realms(_Row()) == []
+
+
+def _qos_membership(realm, policy):
+    return _Row(
+        context=_ref("fb1", ARRAY_ID, "remote-arrays"),
+        member=_ref(realm, REALM_ID, "realms"),
+        policy=_ref(policy, QOS_ID, "qos-policies"),
+    )
+
+
+class TestPurefbInfoRealmQosPolicy:
+    """The realms subset reports the QoS policy each realm is a member of"""
+
+    @staticmethod
+    def _client(**overrides):
+        reads = dict(
+            get_realms=_listing(
+                [_realm_row("realm1"), _realm_row("realm2"), _realm_row("old", True)]
+            ),
+            get_qos_policies_members=_listing([_qos_membership("realm1", "qos1")]),
+        )
+        reads.update(overrides)
+        return _array_admin_client(**reads)
+
+    @pytest.mark.parametrize("subset", ["realms", "all"])
+    def test_qos_policy_of_each_realm(self, subset):
+        """One listing of the realm members of every QoS policy; a realm
+        without a policy reports null."""
+        client = self._client()
+
+        module, info = _run_main(client, subset)
+
+        assert info["realms"]["realm1"]["qos_policy"] == "qos1"
+        assert info["realms"]["realm2"]["qos_policy"] is None
+        assert info["realms"]["old"]["qos_policy"] is None
+        assert _reads_of(client, "get_qos_policies_members") == [
+            {"member_types": ["realms"]}
+        ]
+        module.warn.assert_not_called()
+
+    def test_no_qos_read_before_its_rest_version(self):
+        """REST 2.19 has realms and no realm members of a QoS policy."""
+        client = self._client()
+
+        module, info = _run_main(client, "realms", version="2.19")
+
+        assert info["realms"]["realm1"]["qos_policy"] is None
+        assert _reads_of(client, "get_qos_policies_members") == []
+        assert _reads_of(client, "get_realms_defaults") == []
+        module.warn.assert_not_called()
+
+    def test_realm_administrator_is_shown_no_qos_policy(self):
+        """The array answers such an administrator with an empty listing,
+        which is no refusal: null, and the realms section is not named."""
+        module, info = _run_main(_realm_admin_client(), "realms")
+
+        assert info["realms"]["realm1"]["qos_policy"] is None
+        module.warn.assert_called_once_with(_warning(["resource_accesses"]))
+
+    def test_refused_qos_read_names_the_realms_section(self):
+        """A role that may not read the members of the QoS policies."""
+        client = self._client(get_qos_policies_members=_refused())
+
+        module, info = _run_main(client, "realms")
+
+        assert info["realms"]["realm1"]["qos_policy"] is None
+        module.warn.assert_called_once_with(_warning(["realms"]))
+
+    def test_generate_realms_dict_reads_the_first_policy_of_a_realm(self):
+        """The helper on its own, with a client that was not guarded."""
+        blade = _fake_client(
+            dict(
+                get_realms=_listing([_realm_row("realm1")]),
+                get_realms_defaults=_listing(),
+                get_qos_policies_members=_listing(
+                    [
+                        _qos_membership("realm1", "qos1"),
+                        _qos_membership("realm1", "qos2"),
+                    ]
+                ),
+            )
+        )
+        with patch.multiple(
+            purefb_info_module,
+            get_rest_api_version=Mock(return_value="2.30"),
+            LooseVersion=_Version,
+        ):
+            realms = generate_realms_dict(blade)
+
+        assert realms["realm1"]["qos_policy"] == "qos1"
+        assert realms["realm1"]["default_object_server"] is None

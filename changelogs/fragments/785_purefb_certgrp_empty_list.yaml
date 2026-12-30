@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - purefb_certgrp - ``state=absent`` with an empty ``certificates`` list no longer deletes the
+    certificate group; the group is deleted only when ``certificates`` is not given.

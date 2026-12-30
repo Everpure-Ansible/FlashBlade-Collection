@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - purefb_bucket_replica - a task that names a ``target`` now manages the replica link to that
+    target instead of the first replica link of the bucket.
+  - purefb_bucket_replica - a task without ``target`` now fails for a bucket with replica links to
+    more than one target instead of acting on the first one.

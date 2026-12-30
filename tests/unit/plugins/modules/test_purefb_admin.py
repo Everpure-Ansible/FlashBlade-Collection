@@ -470,9 +470,13 @@ class TestPurefbAdminMaxLoginRange:
 
 
 class TestPurefbAdminRemoval:
-    """0 removes the lockout duration or the limit of login attempts."""
+    """0 removes the lockout duration or the limit of login attempts.
 
-    def test_lockout_zero_removes_the_lockout(self):
+    The array decides whether one rule may be removed while the other stays
+    set: the tests of a single rule state what the module sends.
+    """
+
+    def test_lockout_zero_is_sent_with_the_other_settings(self):
         module = _module(lockout=0)
         blade = _blade()
         assert _run(module, blade).outcome == "exit"
@@ -500,7 +504,7 @@ class TestPurefbAdminRemoval:
         blade.patch_admins_settings.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
 
-    def test_max_login_zero_removes_the_limit(self):
+    def test_max_login_zero_is_sent_with_the_other_settings(self):
         module = _module(max_login=0)
         blade = _blade()
         assert _run(module, blade).outcome == "exit"

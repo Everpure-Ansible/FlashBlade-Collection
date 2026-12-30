@@ -24,6 +24,11 @@ description:
 - Options that are omitted leave the corresponding setting unchanged.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
+notes:
+- The array only allows I(max_login) and I(lockout) to change between set
+  and removed (0) together, so supply both in the same task when removing
+  these rules or setting them again. Once both are set, each can be changed
+  on its own.
 options:
   max_login:
     description:
@@ -55,7 +60,7 @@ EXAMPLES = r"""
     fb_url: 10.10.10.2
     api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
 
-- name: Remove the account lockout
+- name: Remove the limit of login attempts and the lockout
   everpure.flashblade.purefb_admin:
     max_login: 0
     lockout: 0

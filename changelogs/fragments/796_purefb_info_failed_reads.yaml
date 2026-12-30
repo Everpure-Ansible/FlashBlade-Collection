@@ -1,0 +1,8 @@
+bugfixes:
+  - purefb_info - a read that the array fails, and whose entries are returned empty, is now named in the warning
+    of the run with the message of the array.
+minor_changes:
+  - purefb_info - the access keys of an object store user report ``access_key_id``, the access key ID without
+    the realm prefix.
+  - purefb_info - object store remote credentials report ``realms``.
+  - purefb_info - the ``realms`` subset reports ``qos_policy``, the QoS policy of each realm.

@@ -96,11 +96,44 @@ ONE_NAME = (
     "name must be the name of one subnet: in {0} the array reads a comma as "
     "a separator of names."
 )
+BAD_PREFIX = (
+    "prefix '{0}' is not a valid IPv4 or IPv6 network. Give the network "
+    "address and the prefix length, for example 192.0.2.0/24."
+)
+BAD_GATEWAY = "gateway '{0}' is not a valid IPv4 or IPv6 address."
 
 NAME = "prod-net"
 PREFIX = "192.168.10.0/24"
 GATEWAY = "192.168.10.1"
 VLAN = 310
+# Text that the stand-in below does not read as a network or as an address.
+# netaddr agrees, except that its older releases read some of these values.
+NOT_A_PREFIX = [
+    "bogus",
+    "",
+    " ",
+    "192.168.10.0/33",
+    "192.168.10.0/abc",
+    "192.168.10/24",
+    "300.168.10.0/24",
+    " 192.168.10.0/24",
+    "fd00:10::/129",
+    "fd00:10::zz/64",
+    "192.168.10.0/24,192.168.11.0/24",
+    "192.168.10.0/24/25",
+]
+NOT_A_GATEWAY = [
+    "bogus",
+    " ",
+    "192.168.10",
+    "192.168.10.1.1",
+    "300.168.10.1",
+    "192.168.10.1 ",
+    "192.168.10.1/24",
+    "fd00:10::zz",
+    "fd00:10::1/64",
+    "192.168.10.1,192.168.10.2",
+]
 
 
 class ExitJson(Exception):
@@ -115,22 +148,39 @@ class FakeNetaddr:
     """The netaddr calls of the module, answered with the standard library.
 
     The unit test environment does not install netaddr, so the module is
-    given this stand-in whether netaddr is installed or not.
+    given this stand-in whether netaddr is installed or not. Text that is
+    no address or network is answered as netaddr does: AddrFormatError,
+    which is not a ValueError, and ValueError where a second "/" follows.
     """
+
+    class AddrFormatError(Exception):
+        """What netaddr raises for text that is no address or network."""
 
     @staticmethod
     def IPAddress(address):
-        return ipaddress.ip_address(address)
+        if "/" in address:
+            raise ValueError("IPAddress() does not support netmasks or prefixes")
+        try:
+            return ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise FakeNetaddr.AddrFormatError(
+                "failed to detect a valid IP address from {0!r}".format(address)
+            ) from exc
 
     @staticmethod
     def IPNetwork(prefix):
-        return ipaddress.ip_network(prefix, strict=False)
+        if prefix.count("/") > 1:
+            raise ValueError("IPAddress() does not support netmasks or prefixes")
+        try:
+            return ipaddress.ip_network(prefix, strict=False)
+        except ValueError as exc:
+            raise FakeNetaddr.AddrFormatError(
+                "invalid IPNetwork {0}".format(prefix)
+            ) from exc
 
     class IPSet:
         def __init__(self, prefixes):
-            self.networks = [
-                ipaddress.ip_network(prefix, strict=False) for prefix in prefixes
-            ]
+            self.networks = [FakeNetaddr.IPNetwork(prefix) for prefix in prefixes]
 
         def __and__(self, other):
             return [
@@ -297,7 +347,7 @@ def _blade(
     return blade
 
 
-def _run(module, blade, sdk=True, has_netaddr=True):
+def _run(module, blade, sdk=True, has_netaddr=True, netaddr_lib=FakeNetaddr):
     """Run main() against the stand-ins and return how the module ended.
 
     Subnet and Reference are replaced by functions that return their keyword
@@ -313,7 +363,7 @@ def _run(module, blade, sdk=True, has_netaddr=True):
         )
         stack.enter_context(patch(MOD + ".HAS_PYPURECLIENT", sdk))
         stack.enter_context(patch(MOD + ".HAS_NETADDR", has_netaddr))
-        stack.enter_context(patch(MOD + ".netaddr", FakeNetaddr, create=True))
+        stack.enter_context(patch(MOD + ".netaddr", netaddr_lib, create=True))
         stack.enter_context(patch(MOD + ".Subnet", side_effect=lambda **kwargs: kwargs))
         stack.enter_context(
             patch(MOD + ".Reference", side_effect=lambda **kwargs: kwargs)
@@ -588,6 +638,168 @@ class TestPurefbSubnetName:
         _run(module, blade)
         assert _result(module) == {"changed": False}
         _no_write(blade)
+
+
+class TestPurefbSubnetAddresses:
+    """A prefix or gateway that is no address is refused before any request."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("prefix", NOT_A_PREFIX)
+    def test_prefix_that_is_no_network(self, prefix, existing, check_mode):
+        module = _module(check_mode=check_mode, prefix=prefix, vlan=VLAN)
+        blade = _blade(subnets=_others() + ([_own()] if existing else []))
+        run = _run(module, blade)
+        assert _failure(module) == BAD_PREFIX.format(prefix)
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("gateway", NOT_A_GATEWAY)
+    def test_gateway_that_is_no_address(self, gateway, existing, check_mode):
+        module = _module(
+            check_mode=check_mode, prefix=PREFIX, gateway=gateway, vlan=VLAN
+        )
+        blade = _blade(subnets=_others() + ([_own()] if existing else []))
+        run = _run(module, blade)
+        assert _failure(module) == BAD_GATEWAY.format(gateway)
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_prefix_is_looked_at_before_the_gateway(self):
+        module = _module(prefix="bogus", gateway="192.168.10.1/24", vlan=VLAN)
+        blade = _blade()
+        _run(module, blade)
+        assert _failure(module) == BAD_PREFIX.format("bogus")
+        assert blade.mock_calls == []
+
+    def test_name_is_refused_first(self):
+        name = "realm1::prod-net"
+        module = _module(name=name, prefix="bogus", gateway="bogus")
+        blade = _blade()
+        _run(module, blade)
+        assert _failure(module) == REALM_NAME.format(name)
+
+    def test_netaddr_is_required_first(self):
+        module = _module(prefix="bogus", gateway="bogus")
+        blade = _blade()
+        run = _run(module, blade, has_netaddr=False)
+        assert _failure(module) == "netaddr module is required"
+        run.get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_absent_does_not_look_at_prefix_or_gateway(self, existing, check_mode):
+        """Only present uses the two values, so absent accepts any text."""
+        module = _module(
+            check_mode=check_mode, state="absent", prefix="bogus", gateway="bogus"
+        )
+        blade = _blade(subnets=_others() + ([_own()] if existing else []))
+        _run(module, blade)
+        assert _result(module) == {"changed": existing}
+        if existing and not check_mode:
+            blade.delete_subnets.assert_called_once_with(names=[NAME])
+        else:
+            _no_write(blade)
+
+    def test_empty_gateway_is_no_gateway(self):
+        module = _module(prefix=PREFIX, gateway="", vlan=VLAN)
+        blade = _blade()
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        blade.post_subnets.assert_called_once_with(
+            names=[NAME],
+            subnet={
+                "prefix": PREFIX,
+                "vlan": VLAN,
+                "mtu": 1500,
+                "link_aggregation_group": {"name": "uplink"},
+            },
+        )
+
+    def test_ipv6_prefix_and_gateway(self):
+        module = _module(prefix="fd00:10::/64", gateway="fd00:10::1", vlan=VLAN)
+        blade = _blade()
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        blade.post_subnets.assert_called_once_with(
+            names=[NAME],
+            subnet={
+                "prefix": "fd00:10::/64",
+                "vlan": VLAN,
+                "mtu": 1500,
+                "gateway": "fd00:10::1",
+                "link_aggregation_group": {"name": "uplink"},
+            },
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_gateway_of_the_other_address_family(self, check_mode):
+        module = _module(
+            check_mode=check_mode, prefix=PREFIX, gateway="fd00:10::1", vlan=VLAN
+        )
+        blade = _blade()
+        _run(module, blade)
+        assert _failure(module) == "Gateway and subnet are not compatible."
+        _no_write(blade)
+
+    @pytest.mark.parametrize("prefix", ["192.168.10.3/24", "192.168.10.0"])
+    def test_prefix_that_is_a_network_is_left_to_the_array(self, prefix):
+        """Host bits or a missing prefix length are for the array to refuse."""
+        refusal = "Invalid prefix {0}.".format(prefix)
+        module = _module(prefix=prefix, vlan=VLAN)
+        blade = _blade(write=_error(refusal))
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to create subnet prod-net. Error: " + refusal
+        )
+        assert blade.post_subnets.call_args[1]["subnet"]["prefix"] == prefix
+
+    def test_netaddr_library_gives_the_same_answers(self):
+        """The refusals with netaddr itself in place of the stand-in.
+
+        What netaddr reads differs between its releases: older ones complete
+        a short IPv4 address and ignore white space around one. So each
+        value is given to the library first. The module refuses what the
+        library does not read and leaves the rest as it was.
+        """
+        netaddr = pytest.importorskip("netaddr")
+
+        def _reads(parse, text):
+            try:
+                parse(text)
+            except (netaddr.AddrFormatError, ValueError):
+                return False
+            return True
+
+        assert not _reads(netaddr.IPNetwork, "bogus")
+        assert not _reads(netaddr.IPAddress, "bogus")
+        for prefix in NOT_A_PREFIX:
+            refusal = BAD_PREFIX.format(prefix)
+            module = _module(prefix=prefix, vlan=VLAN)
+            blade = _blade()
+            _run(module, blade, netaddr_lib=netaddr)
+            if _reads(netaddr.IPNetwork, prefix):
+                assert call(msg=refusal) not in module.fail_json.call_args_list
+                continue
+            assert _failure(module) == refusal
+            assert blade.mock_calls == []
+        for gateway in NOT_A_GATEWAY:
+            refusal = BAD_GATEWAY.format(gateway)
+            module = _module(prefix=PREFIX, gateway=gateway, vlan=VLAN)
+            blade = _blade()
+            _run(module, blade, netaddr_lib=netaddr)
+            if _reads(netaddr.IPAddress, gateway):
+                assert call(msg=refusal) not in module.fail_json.call_args_list
+                continue
+            assert _failure(module) == refusal
+            assert blade.mock_calls == []
+        module = _module(prefix=PREFIX, gateway=GATEWAY, vlan=VLAN)
+        blade = _blade()
+        _run(module, blade, netaddr_lib=netaddr)
+        assert _result(module) == {"changed": True}
+        blade.post_subnets.assert_called_once()
 
 
 class TestPurefbSubnetCreate:

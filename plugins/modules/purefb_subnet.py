@@ -62,6 +62,8 @@ options:
   gateway:
     description:
       - IPv4 or IPv6 address of subnet gateway.
+      - A value that is not an IPv4 or IPv6 address is refused before the
+        array is contacted.
     required: false
     type: str
   mtu:
@@ -78,6 +80,8 @@ options:
       - Give the network address of the subnet, for example
         C(10.21.200.0/24). Purity//FB 4.8 refuses a prefix that has host
         bits set, such as C(10.21.200.3/24).
+      - A value that is not an IPv4 or IPv6 network is refused before the
+        array is contacted.
       - Required for subnet creation.
     required: false
     type: str
@@ -166,6 +170,30 @@ ONE_NAME_MSG = (
     "name must be the name of one subnet: in {0} the array reads a comma as "
     "a separator of names."
 )
+BAD_PREFIX_MSG = (
+    "prefix '{0}' is not a valid IPv4 or IPv6 network. Give the network "
+    "address and the prefix length, for example 192.0.2.0/24."
+)
+BAD_GATEWAY_MSG = "gateway '{0}' is not a valid IPv4 or IPv6 address."
+
+
+def _refuse_addresses(module):
+    """Refuse a prefix or gateway that is not an address, before any request
+
+    Both values are parsed to compare them with each other and with the
+    subnets of the array, so text that is no network or no address would
+    end the module in an exception of the netaddr library. Whether the
+    array accepts a value that can be parsed is left to the array.
+    """
+    try:
+        netaddr.IPNetwork(module.params["prefix"])
+    except (netaddr.AddrFormatError, ValueError):
+        module.fail_json(msg=BAD_PREFIX_MSG.format(module.params["prefix"]))
+    if module.params["gateway"]:
+        try:
+            netaddr.IPAddress(module.params["gateway"])
+        except (netaddr.AddrFormatError, ValueError):
+            module.fail_json(msg=BAD_GATEWAY_MSG.format(module.params["gateway"]))
 
 
 def _refuse_name(module):
@@ -387,6 +415,9 @@ def main():
 
     _refuse_name(module)
     state = module.params["state"]
+    if state == "present":
+        # Only present uses the prefix and the gateway
+        _refuse_addresses(module)
     blade = get_system(module)
     subnet = get_subnet(module, blade)
 

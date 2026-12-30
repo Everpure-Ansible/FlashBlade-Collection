@@ -114,6 +114,10 @@ options:
         export exists.
       - The module fails, in check mode as well, when the export of another
         file system has the new name for I(type) on I(server).
+      - With I(state=present) the module fails, in check mode as well, when
+        the new name is I(name) in another letter case. The array matches
+        export names without regard to case and does not rename an export
+        to the name it has.
     type: str
   context:
     description:
@@ -344,6 +348,28 @@ def _check_names(module):
             "default server is not in a realm."
         ).format(fs_realm)
     module.fail_json(msg=msg)
+
+
+def _check_rename(module):
+    """Fail on a new name that is the name of the export in another letter case.
+
+    The array matches export names without regard to case, so such a new
+    name is the name the export has, and the array refuses the rename
+    ("Export Name already exists"). Called for state=present only, before
+    any request, so check mode does not report a rename the array refuses.
+    A new name spelled as the name is no rename.
+    """
+    name = module.params["name"]
+    rename = module.params["rename"]
+    if rename and rename != name and _same_name(rename, name):
+        module.fail_json(
+            msg=(
+                "rename {0} is not valid: it is the name of the export, {1}, "
+                "in another letter case. The array matches export names "
+                "without regard to case and does not rename an export to "
+                "the name it has."
+            ).format(rename, name)
+        )
 
 
 def _usable_policies(module):
@@ -698,25 +724,23 @@ def _check_only_export(module, blade):
         )
 
 
-def _check_name_in_use(module, blade, name, action, export=None):
-    """Fail where another export has the name that an export is to get.
+def _check_name_in_use(module, blade, name, action):
+    """Fail where an export has the name that the export of the task is to get.
 
     The array names an export by its server, its protocol and its export
     name, so a name serves one export of the protocol on the server.
-    I(action) says what the task asks for, I(export) is the export that
-    gets the name, None for an export to create. That export itself, found
-    where the new name is its own name in another letter case, is not
-    another export.
+    I(action) says what the task asks for. The export of the task does not
+    have the name: a create has no export yet, and a new name that is the
+    name of the export in another letter case is refused before.
     """
-    for other in _exports_on_server(module, blade, "export_name", name):
-        if export is not None and _same_name(other.name, export.name):
-            continue
+    exports = _exports_on_server(module, blade, "export_name", name)
+    if exports:
         module.fail_json(
             msg="Cannot {0}: file system {1} has {2} export {3} on server {4}.".format(
                 action,
-                other.member.name,
+                exports[0].member.name,
                 module.params["type"],
-                other.export_name,
+                exports[0].export_name,
                 module.params["server"],
             )
         )
@@ -742,7 +766,7 @@ def _check_create_name(module, blade):
     )
 
 
-def _check_rename_target(module, blade, export):
+def _check_rename_target(module, blade):
     """Fail where another export has the new name of the export.
 
     The new name must not be the name that the export of another file
@@ -757,7 +781,6 @@ def _check_rename_target(module, blade, export):
         "rename export {0} to {1}".format(
             module.params["name"], module.params["rename"]
         ),
-        export,
     )
 
 
@@ -875,7 +898,7 @@ def modify_export(module, blade, export):
     changed_export = False
     changed_policy = False
     if module.params["rename"] and module.params["rename"] != module.params["name"]:
-        _check_rename_target(module, blade, export)
+        _check_rename_target(module, blade)
         export_name = module.params["rename"]
         changed_export = True
     else:
@@ -997,6 +1020,7 @@ def main():
     state = module.params["state"]
     _check_names(module)
     if state == "present":
+        _check_rename(module)
         _check_policies(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

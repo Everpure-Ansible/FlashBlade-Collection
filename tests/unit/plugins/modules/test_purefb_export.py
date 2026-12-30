@@ -2053,21 +2053,6 @@ class TestRenameOntoTheNameOfAnotherExport:
                 file_system_export={"export_name": "exp2"},
             )
 
-    @pytest.mark.parametrize("check_mode", [True, False])
-    def test_own_name_in_another_case_is_not_another_export(self, check_mode):
-        """The lookup of the new name finds the export itself."""
-        blade = _blade([_export(), _export(export_name="exp2", filesystem="fs2")])
-        module, body, login = _run(blade, check_mode=check_mode, rename="EXP1")
-        assert _changed(module) is True
-        assert blade.get_file_system_exports.call_count == 2
-        if check_mode:
-            assert _writes(blade) == []
-        else:
-            blade.patch_file_system_exports.assert_called_once_with(
-                names=["_array_server::NFS::exp1"],
-                file_system_export={"export_name": "EXP1"},
-            )
-
     def test_only_an_export_that_has_the_new_name_counts(self):
         """The array reads * in a filter as a pattern, so its answer holds
         the exports that fit: none of them has the new name."""
@@ -2385,3 +2370,81 @@ class TestANewNameThatHoldsAQuote:
             names=["_array_server::NFS::exp1"],
             file_system_export={"export_name": new_name},
         )
+
+
+OWN_NAME = (
+    "rename {0} is not valid: it is the name of the export, {1}, in another "
+    "letter case. The array matches export names without regard to case and "
+    "does not rename an export to the name it has."
+)
+
+
+class TestRenameToTheOwnNameInAnotherCase:
+    """The array matches export names without regard to case and answers
+    the rename of an export to its own name in another letter case with
+    "Export Name already exists for type NFS within Server _array_server.":
+    the task is refused before the array is contacted."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {},
+            {"export_policy": "nfs2"},
+            {"type": "SMB"},
+            {"server": "srv1"},
+            REALM,
+        ],
+    )
+    def test_own_name_in_another_case_fails(self, task, check_mode):
+        """Check mode reported a rename."""
+        blade = _blade([_export()])
+        module, body, login = _run(blade, check_mode=check_mode, rename="EXP1", **task)
+        assert _failed(module) == OWN_NAME.format("EXP1", "exp1")
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_of_the_task_in_another_case_than_the_stored_one(self, check_mode):
+        """The export is found under any spelling of its name, so the new
+        name is compared with the name of the task."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="Exp1", rename="exp1"
+        )
+        assert _failed(module) == OWN_NAME.format("exp1", "Exp1")
+        login.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_another_name_in_another_case_is_a_rename(self, check_mode):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, check_mode=check_mode, rename="EXP2")
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.patch_file_system_exports.assert_called_once_with(
+                names=["_array_server::NFS::exp1"],
+                file_system_export={"export_name": "EXP2"},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_does_not_use_the_new_name(self, check_mode):
+        """state=absent renames nothing: the export is removed as before."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", rename="EXP1"
+        )
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(
+                names=["_array_server::NFS::exp1"]
+            )
+
+    def test_new_name_spelled_as_the_name_is_no_rename(self):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, rename="exp1")
+        assert _changed(module) is False
+        assert _writes(blade) == []

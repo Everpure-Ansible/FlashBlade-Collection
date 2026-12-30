@@ -184,15 +184,26 @@ options:
         roles and access policies C(realm::account/name), its export
         C(realm::server::realm::account), and servers, policies,
         certificates, legal holds and local directory services likewise.
-        The users of an account are listed inside its entry. A snapshot
-        of a file system in a realm reports the realm as its C(source)
-        and C(source_location), and the rules of a bucket access policy
-        name their bucket without the realm.
+        The users of an account are listed inside its entry, each with
+        its access keys. A key reports C(name), the name of the key on
+        the array, which carries the realm prefix for a user of an
+        account in a realm, and C(access_key_id), the access key ID,
+        which never does. The secret access key is never returned. A
+        snapshot of a file system in a realm reports the realm as its
+        C(source) and C(source_location), and the rules of a bucket
+        access policy name their bucket without the realm.
       - File systems, object store accounts, account exports, virtual
-        hosts, certificates, DNS configurations and Active Directory
-        accounts report C(realms), the names of the realms the object
-        belongs to, as servers, legal holds and policies do. The list is
-        empty for an array-level object.
+        hosts, certificates, DNS configurations, Active Directory
+        accounts and object store remote credentials report C(realms),
+        the names of the realms the object belongs to, as servers, legal
+        holds and policies do. The list is empty for an array-level
+        object.
+      - Every realm of the C(realms) subset reports C(qos_policy), the
+        name of the QoS policy the realm is a member of, on Purity//FB
+        4.6.3 / REST API 2.20 or later. It is C(null) for a realm
+        without a QoS policy, on an older array, and for an
+        administrator limited to a realm, to whom the array shows no
+        QoS policy.
       - The counters of the C(minimum) subset count what the credentials
         in use can see. For an administrator of the array that includes
         the objects in every realm; an administrator limited to a realm
@@ -223,10 +234,18 @@ options:
         module, and one warning names the sections of C(purefb_info)
         that hold such entries. The same warning names, with the message
         of the array, the keytabs, which the array fails to list for an
-        administrator limited to a realm, and a performance read that
-        the array fails; their data is empty or, for the samples of file
-        systems and buckets, incomplete. A run in which the array serves
-        every read gives no warning.
+        administrator limited to a realm, and every other read that the
+        array fails and whose entries are returned empty instead of
+        failing the module, such as the link aggregation groups, the
+        network connectors, the file locks, the support and software
+        reads, the fleet reads and the performance reads; their data is
+        empty or, for the samples of file systems and buckets,
+        incomplete. The read of a feature that is not set up is not
+        named. That holds for the RoCE congestion control settings, and
+        for the link aggregation groups when the array answers their
+        read with a client error, as an array in Layer 3 (BGP) mode
+        does. A run in which the array serves every read gives no
+        warning.
     required: false
     type: list
     elements: str
@@ -423,6 +442,7 @@ ADMIN_TYPE_API_VERSION = "2.24"
 # the autocommit configuration.
 WORM_AUTOCOMMIT_API_VERSION = "2.29"
 REALM_DEFAULTS_API_VERSION = "2.20"
+REALM_QOS_API_VERSION = "2.20"
 SUPPORT_DIAGNOSTICS_API_VERSION = "2.16"
 SUPPORT_DIAGNOSTICS_SETTINGS_API_VERSION = "2.24"
 EVICTION_API_VERSION = "2.21"
@@ -704,12 +724,16 @@ def _guard_reads(blade):
     array gets the results, and the failures, of the unguarded client.
 
     Returns the record of what was not served: the refused reads, the
-    read failed for such an identity and the performance reads the array
-    failed, which the performance entries leave out without a failure. A
-    query the array finds too wide, or that names what was removed or
-    destroyed since it was listed, is not one of them: it is read again
-    or left out on purpose. Every guarded read carries ``note_failed``,
-    which records it as failed with the answer it is given.
+    read failed for such an identity and every other read the array
+    failed. A gather that ends without a failure has reported the entries
+    of such a read empty, or has left them out. A query the array finds
+    too wide, or that names what was removed or destroyed since it was
+    listed, is not one of them: it is read again or left out on purpose.
+    Neither is the read of a feature that is not set up, except for a
+    performance read, nor a client error for the link aggregation groups,
+    which an array in Layer 3 (BGP) mode does not have. Every guarded read
+    carries ``note_failed``, which records it as failed with the answer it
+    is given.
     """
     probe = getattr(blade, "get_hardware", None)
     restricted = []
@@ -738,9 +762,9 @@ def _guard_reads(blade):
             if name in READS_FAILING_WHEN_RESTRICTED and is_restricted():
                 failed(name, response)
                 return _RefusedRead(response)
-            if "performance" in name and not (
-                _query_too_wide(response) or _named_object_gone(response, "destroyed")
-            ):
+            if _query_too_wide(response) or _named_object_gone(response, "destroyed"):
+                return response
+            if "performance" in name or not _feature_not_set_up(name, response):
                 failed(name, response)
             return response
 
@@ -786,6 +810,30 @@ def _named_object_gone(response, *also):
     messages = _error_messages(response)
     return bool(messages) and all(
         any(text in message.lower() for text in ("does not exist",) + also)
+        for message in messages
+    )
+
+
+# What the array answers to the read of a feature that is not set up, or
+# that its hardware does not have: "Congestion control is not enabled.",
+# "Congestion control is not supported on component ...".
+FEATURE_NOT_SET_UP_MESSAGES = ("not enabled", "not supported")
+# Reads the array answers with a client error, whatever its message, where
+# it does not have what they list: an array in Layer 3 (BGP) mode has no
+# link aggregation groups.
+READS_OF_AN_ABSENT_FEATURE = ("get_link_aggregation_groups",)
+
+
+def _feature_not_set_up(name, response):
+    """True when read ``name`` failed because the array does not run the
+    feature it reads"""
+    if not _read_failed(response):
+        return False
+    if name in READS_OF_AN_ABSENT_FEATURE and response.status_code < 500:
+        return True
+    messages = _error_messages(response)
+    return bool(messages) and all(
+        any(text in message.lower() for text in FEATURE_NOT_SET_UP_MESSAGES)
         for message in messages
     )
 
@@ -1937,6 +1985,7 @@ def generate_remote_creds_dict(blade):
             "access_key": remote_cred.access_key_id,
             "remote_array": remote_cred.remote.name,
             "secret_access_key": remote_cred.secret_access_key,
+            "realms": _realm_names(remote_cred),
         }
     return remote_creds_info
 
@@ -3241,6 +3290,18 @@ def generate_realms_dict(blade):
                     )
                 default_servers[realm_name] = server
 
+    # QoS policy each realm is a member of (REST 2.20+). An administrator
+    # limited to a realm is shown no QoS policy.
+    qos_policies = {}
+    if LooseVersion(REALM_QOS_API_VERSION) <= LooseVersion(api_version):
+        res = blade.get_qos_policies_members(member_types=["realms"])
+        if res.status_code == 200:
+            for membership in res.items:
+                qos_policies.setdefault(
+                    getattr(getattr(membership, "member", None), "name", None),
+                    getattr(getattr(membership, "policy", None), "name", None),
+                )
+
     for realm in blade.get_realms().items:
         space = getattr(realm, "space", None)
         created = getattr(realm, "created", None)
@@ -3256,6 +3317,7 @@ def generate_realms_dict(blade):
                 getattr(realm, "default_inbound_tls_policy", None), "name", None
             ),
             "default_object_server": default_servers.get(realm.name),
+            "qos_policy": qos_policies.get(realm.name),
             "space": {
                 "data_reduction": getattr(space, "data_reduction", None),
                 "snapshots": getattr(space, "snapshots", None),
@@ -3400,10 +3462,17 @@ def generate_object_store_accounts_dict(blade, api_version):
             )
             if keys_res.total_item_count != 0:
                 for key in keys_res.items:
+                    # The name of the key of a user in a realm carries the
+                    # realm prefix; the access key ID never does. The array
+                    # reports the ID from REST 2.20.
+                    access_key_id = getattr(key, "access_key_id", None)
+                    if not isinstance(access_key_id, str) or not access_key_id:
+                        access_key_id = key.name.rpartition("::")[2]
                     account_info[acc_name]["users"][user_name]["keys"].append(
                         {
                             "name": key.name,
                             "enabled": bool(key.enabled),
+                            "access_key_id": access_key_id,
                         }
                     )
 

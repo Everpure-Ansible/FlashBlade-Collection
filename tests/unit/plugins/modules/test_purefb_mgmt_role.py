@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -3306,16 +3308,26 @@ class TestPurefbMgmtRoleOneName:
         )
         mock_blade.post_management_access_policies_directory_services_roles.assert_not_called()
 
-    # ---------------- an entry of policies with a comma ----------------
+    # ---------------- an entry of policies as the array reads it ----------------
 
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "tenant-a-ops,tenant-a-readonly",
+            "tenant-a-ops, tenant-a-readonly",
+            " tenant-a-ops ,tenant-a-readonly ",
+            "tenant-a-ops,,tenant-a-readonly",
+            "tenant-a-ops,tenant-a-readonly,",
+        ],
+    )
     @patch(LOOSE)
-    def test_handle_attach_policy_list_entry_is_not_attached(self, mock_loose_version):
-        """Test an entry with a comma is refused, not sent as two policies"""
+    def test_handle_attach_reads_an_entry_as_the_array_does(
+        self, mock_loose_version, entry
+    ):
+        """Test a comma separates names, blanks and empty names are dropped"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
-            object="admin_attach",
-            admin="svc-automation",
-            policies=["tenant-a-ops,tenant-a-readonly"],
+            object="admin_attach", admin="svc-automation", policies=[entry]
         )
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
@@ -3324,29 +3336,73 @@ class TestPurefbMgmtRoleOneName:
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
 
-        mock_module.fail_json.assert_called_once_with(
-            msg=(
-                "policies entry tenant-a-ops,tenant-a-readonly must be the "
-                "name of one management access policy: the array reads a "
-                "comma as a separator of names. Give each policy as its own "
-                "entry."
-            )
+        mock_blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["svc-automation"],
+            policy_names=["tenant-a-ops", "tenant-a-readonly"],
         )
-        mock_module.exit_json.assert_not_called()
-        mock_blade.get_admins.assert_not_called()
-        mock_blade.post_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
 
     @patch(LOOSE)
-    def test_handle_attach_policy_list_entry_check_mode_when_attached(
+    def test_handle_attach_plain_entries_are_the_names_they_were(
         self, mock_loose_version
     ):
-        """Test check mode refuses the entry instead of predicting a change"""
+        """Test entries without a comma or a blank go out as they are written"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
-            check_mode=True,
             object="admin_attach",
             admin="svc-automation",
-            policies=["tenant-a-ops,tenant-a-readonly"],
+            policies=["tenant-b", "Tenant-A", "tenant_c.1"],
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok([])
+        mock_blade.post_management_access_policies_admins.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["svc-automation"],
+            policy_names=["Tenant-A", "tenant-b", "tenant_c.1"],
+        )
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    @patch(LOOSE)
+    def test_handle_attach_policy_list_entry_attaches_each_policy(
+        self, mock_loose_version
+    ):
+        """Test an entry with a comma goes out as the policies it names"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            object="admin_attach",
+            admin="svc-automation",
+            policies=["tenant-a-readonly,tenant-a-ops"],
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok([])
+        mock_blade.post_management_access_policies_admins.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["svc-automation"],
+            policy_names=["tenant-a-ops", "tenant-a-readonly"],
+        )
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @patch(LOOSE)
+    def test_handle_attach_policy_list_entry_is_unchanged_when_attached(
+        self, mock_loose_version, check_mode
+    ):
+        """Test a second run of an entry with a comma sends nothing"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            check_mode=check_mode,
+            object="admin_attach",
+            admin="svc-automation",
+            policies=["Tenant-A-Ops, tenant-a-readonly"],
         )
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
@@ -3354,51 +3410,91 @@ class TestPurefbMgmtRoleOneName:
         mock_blade.get_management_access_policies_admins.return_value = _ok(
             [_attached("tenant-a-ops"), _attached("tenant-a-readonly")]
         )
+        # What the array answers when the attach is sent all the same.
+        mock_blade.post_management_access_policies_admins.return_value = _err()
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert msg.startswith("policies entry tenant-a-ops,tenant-a-readonly must be")
-        mock_module.exit_json.assert_not_called()
+        mock_module.fail_json.assert_not_called()
         mock_blade.post_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
 
+    @pytest.mark.parametrize("check_mode", [True, False])
     @patch(LOOSE)
-    def test_handle_attach_policy_list_entry_detach_is_not_a_no_op(
-        self, mock_loose_version
+    def test_handle_attach_policy_list_entry_attaches_only_what_is_missing(
+        self, mock_loose_version, check_mode
     ):
-        """Test a detach of an entry with a comma fails instead of reporting ok"""
+        """Test the policy of the entry that the admin holds is not sent again"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
+            check_mode=check_mode,
             object="admin_attach",
-            state="absent",
             admin="svc-automation",
             policies=["tenant-a-ops,tenant-a-readonly"],
         )
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
         mock_blade.get_management_access_policies_admins.return_value = _ok(
-            [_attached("tenant-a-ops"), _attached("tenant-a-readonly")]
+            [_attached("tenant-a-ops")]
+        )
+        mock_blade.post_management_access_policies_admins.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            mock_blade.post_management_access_policies_admins.assert_not_called()
+        else:
+            mock_blade.post_management_access_policies_admins.assert_called_once_with(
+                member_names=["svc-automation"], policy_names=["tenant-a-readonly"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @patch(LOOSE)
+    def test_handle_attach_policy_list_entry_detaches_each_policy(
+        self, mock_loose_version, check_mode
+    ):
+        """Test a detach of an entry with a comma is no silent no-op"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            check_mode=check_mode,
+            object="admin_attach",
+            state="absent",
+            admin="svc-automation",
+            policies=["tenant-a-ops,TENANT-A-READONLY"],
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok(
+            [
+                _attached("tenant-a-ops"),
+                _attached("tenant-a-readonly"),
+                _attached("readonly"),
+            ]
         )
         mock_blade.delete_management_access_policies_admins.return_value = _ok([])
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert "must be the name of one management access policy" in msg
-        mock_module.exit_json.assert_not_called()
-        mock_blade.get_admins.assert_not_called()
-        mock_blade.delete_management_access_policies_admins.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            mock_blade.delete_management_access_policies_admins.assert_not_called()
+        else:
+            mock_blade.delete_management_access_policies_admins.assert_called_once_with(
+                member_names=["svc-automation"],
+                policy_names=["tenant-a-ops", "tenant-a-readonly"],
+            )
 
     @patch(LOOSE)
-    def test_handle_attach_policy_list_entry_names_the_entry(self, mock_loose_version):
-        """Test the message names the entry with the comma, not the others"""
+    def test_handle_attach_policy_named_twice_is_sent_once(self, mock_loose_version):
+        """Test a policy named by an entry of its own and inside a list goes out once"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
             object="admin_attach",
             admin="svc-automation",
-            policies=["readonly", "tenant-a-ops,tenant-a-readonly"],
+            policies=["readonly", "tenant-a-ops,Readonly"],
         )
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
@@ -3407,36 +3503,192 @@ class TestPurefbMgmtRoleOneName:
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert msg.startswith("policies entry tenant-a-ops,tenant-a-readonly must be")
+        mock_blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["svc-automation"],
+            policy_names=["readonly", "tenant-a-ops"],
+        )
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @patch(LOOSE)
+    def test_handle_attach_entry_with_blanks_is_unchanged_when_attached(
+        self, mock_loose_version, check_mode
+    ):
+        """Test blanks around a name do not make an attached policy a new one"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            check_mode=check_mode,
+            object="admin_attach",
+            admin="svc-automation",
+            policies=[" tenant-a-ops "],
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok(
+            [_attached("tenant-a-ops")]
+        )
+        mock_blade.post_management_access_policies_admins.return_value = _err()
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_blade.post_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("entries", [[","], [""], [" ", ", ,"]])
+    @patch(LOOSE)
+    def test_handle_attach_entries_that_name_no_policy_fail(
+        self, mock_loose_version, entries, check_mode
+    ):
+        """Test an attach that names no policy fails as it does on the array"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            check_mode=check_mode,
+            object="admin_attach",
+            admin="svc-automation",
+            policies=entries,
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_called_once_with(
+            msg="policies names no management access policy: every entry is empty."
+        )
+        mock_module.exit_json.assert_not_called()
+        mock_blade.get_admins.assert_not_called()
         mock_blade.post_management_access_policies_admins.assert_not_called()
 
     @patch(LOOSE)
-    def test_handle_attach_mapping_policy_list_entry_is_refused(
+    def test_handle_attach_empty_name_beside_a_policy_is_skipped(
         self, mock_loose_version
     ):
-        """Test the entry is refused for a role mapping, check mode included"""
+        """Test an empty entry beside a policy is skipped, as the array skips it"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
-            check_mode=True,
+            object="admin_attach",
+            admin="svc-automation",
+            policies=["tenant-a-ops", ""],
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok(
+            [_attached("tenant-a-ops")]
+        )
+        mock_blade.post_management_access_policies_admins.return_value = _err()
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_blade.post_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("entries", [[","], [""], []])
+    @patch(LOOSE)
+    def test_handle_attach_detach_of_no_policy_is_unchanged(
+        self, mock_loose_version, entries
+    ):
+        """Test a detach that names no policy stays the no-op it was"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            object="admin_attach",
+            state="absent",
+            admin="svc-automation",
+            policies=entries,
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok(
+            [_attached("tenant-a-ops")]
+        )
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_blade.delete_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    @patch(LOOSE)
+    def test_handle_attach_empty_list_is_unchanged(self, mock_loose_version):
+        """Test an attach of an empty list stays the no-op it was"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            object="admin_attach", admin="svc-automation", policies=[]
+        )
+        mock_blade = Mock()
+        mock_blade.get_admins.return_value = _ok([Mock()])
+        mock_blade.get_management_access_policies_admins.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
+
+        mock_module.fail_json.assert_not_called()
+        mock_blade.post_management_access_policies_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @patch(LOOSE)
+    def test_handle_attach_mapping_policy_list_entry_is_unchanged_when_attached(
+        self, mock_loose_version, check_mode
+    ):
+        """Test the entry is read the same way for a role mapping"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            check_mode=check_mode,
             object="ds_attach",
             ds_role="tenant-a-admins",
             policies=["tenant-a-ops,tenant-a-readonly"],
         )
         mock_blade = Mock()
         mock_blade.get_directory_services_roles.return_value = _ok([Mock()])
-        mock_blade.get_management_access_policies_directory_services_roles.return_value = _ok(
-            []
+        members_get = mock_blade.get_management_access_policies_directory_services_roles
+        members_get.return_value = _ok(
+            [_attached("tenant-a-ops"), _attached("tenant-a-readonly")]
         )
+        members_post = (
+            mock_blade.post_management_access_policies_directory_services_roles
+        )
+        members_post.return_value = _err()
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "ds_role")
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert msg.startswith("policies entry tenant-a-ops,tenant-a-readonly must be")
-        mock_module.exit_json.assert_not_called()
-        mock_blade.get_directory_services_roles.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        members_post.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    @patch(LOOSE)
+    def test_handle_attach_mapping_policy_list_entry_detaches_each_policy(
+        self, mock_loose_version
+    ):
+        """Test a detach of the entry from a role mapping names each policy"""
+        mock_loose_version.return_value.__gt__ = Mock(return_value=False)
+        mock_module = _module(
+            object="ds_attach",
+            state="absent",
+            ds_role="tenant-a-admins",
+            policies=["tenant-a-ops,tenant-a-readonly"],
+        )
+        mock_blade = Mock()
+        mock_blade.get_directory_services_roles.return_value = _ok([Mock()])
+        members_get = mock_blade.get_management_access_policies_directory_services_roles
+        members_get.return_value = _ok(
+            [_attached("tenant-a-ops"), _attached("tenant-a-readonly")]
+        )
+        members_delete = (
+            mock_blade.delete_management_access_policies_directory_services_roles
+        )
+        members_delete.return_value = _ok([])
+
+        _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "ds_role")
+
+        mock_module.fail_json.assert_not_called()
+        members_delete.assert_called_once_with(
+            member_names=["tenant-a-admins"],
+            policy_names=["tenant-a-ops", "tenant-a-readonly"],
+        )
+        mock_module.exit_json.assert_called_once_with(changed=True)
 
     @patch(LOOSE)
     def test_handle_attach_separate_entries_are_attached_together(
@@ -3678,10 +3930,10 @@ class TestPurefbMgmtRoleOneName:
     @patch("plugins.modules.purefb_mgmt_role.get_system")
     @patch("plugins.modules.purefb_mgmt_role.AnsibleModule")
     @patch("plugins.modules.purefb_mgmt_role.HAS_PYPURECLIENT", True)
-    def test_main_admin_attach_policy_list_entry_sends_nothing(
+    def test_main_admin_attach_policy_list_entry_is_unchanged_when_attached(
         self, mock_ansible_module, mock_get_system, mock_loose_version
     ):
-        """Test main refuses an entry with a comma before any request"""
+        """Test main reports no change for an entry whose policies are attached"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(
             object="admin_attach",
@@ -3691,15 +3943,14 @@ class TestPurefbMgmtRoleOneName:
         mock_ansible_module.return_value = mock_module
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
-        mock_blade.get_management_access_policies_admins.return_value = _ok([])
-        mock_blade.post_management_access_policies_admins.return_value = _ok([])
+        mock_blade.get_management_access_policies_admins.return_value = _ok(
+            [_attached("tenant-a-ops"), _attached("tenant-a-readonly")]
+        )
+        mock_blade.post_management_access_policies_admins.return_value = _err()
         mock_get_system.return_value = mock_blade
 
         _run(main)
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert "must be the name of one management access policy" in msg
-        mock_blade.get_admins.assert_not_called()
+        mock_module.fail_json.assert_not_called()
         mock_blade.post_management_access_policies_admins.assert_not_called()
-        mock_module.exit_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)

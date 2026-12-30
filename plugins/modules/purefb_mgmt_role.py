@@ -147,8 +147,9 @@ options:
     - List of management access policy names to attach (with I(state=present))
       or detach (with I(state=absent)) from the subject.
     - Names are matched against the attached policies case-insensitively.
-    - Each entry is the name of one policy. An entry that holds a comma,
-      which the array reads as a list of names, is refused.
+    - An entry is read as the array reads it. A comma separates names, so
+      an entry that holds one names several policies, and blanks around a
+      name are ignored.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - Required for I(object=admin_attach) and I(object=ds_attach).
@@ -624,6 +625,24 @@ def _subject_exists(module, blade, kind, ctx_kwargs):
     return bool(_read_named(module, res, "{0} {1}".format(kind, subject)))
 
 
+def _policy_names(module):
+    """Return the policies of the task, one name each, as the array reads them.
+
+    The array reads a comma in a policy name as a separator of names,
+    ignores blanks around a name and skips an empty name. An entry sent as
+    it is written would be attached under the names the array reads in it
+    and then never match the policies the subject holds: a second attach is
+    refused by the array and a detach finds nothing to do. So an entry is
+    read here as the array reads it.
+    """
+    names = []
+    for entry in module.params["policies"] or []:
+        for name in entry.split(","):
+            if name.strip():
+                names.append(name.strip())
+    return names
+
+
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     if LooseVersion(MIN_ATTACH_API_VERSION) > LooseVersion(api_version):
         module.fail_json(
@@ -663,21 +682,15 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
                 "as a pattern."
             ).format(subject)
         )
-    for policy in module.params["policies"] or []:
-        if "," in policy:
-            # The array reads a comma as a separator of names, so the entry
-            # would be attached as several policies and never match the
-            # policies the subject holds: a second attach is refused by the
-            # array and a detach finds nothing to do.
-            module.fail_json(
-                msg=(
-                    "policies entry {0} must be the name of one management "
-                    "access policy: the array reads a comma as a separator "
-                    "of names. Give each policy as its own entry."
-                ).format(policy)
-            )
 
     state = module.params["state"]
+    policies = _policy_names(module)
+    if state == "present" and module.params["policies"] and not policies:
+        # The array answers a request that names no policy with "Missing or
+        # invalid parameter."
+        module.fail_json(
+            msg="policies names no management access policy: every entry is empty."
+        )
     if not _subject_exists(module, blade, kind, ctx_kwargs):
         # A missing subject trivially satisfies state=absent: nothing can
         # be attached to it, so detaching is an idempotent no-op.
@@ -692,7 +705,7 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     # diff on a lowercased key. Detach uses the array's canonical spelling.
     current_by_key = {name.lower(): name for name in current}
     requested_by_key = {}
-    for name in module.params["policies"]:
+    for name in policies:
         requested_by_key.setdefault(name.lower(), name)
 
     if state == "present":

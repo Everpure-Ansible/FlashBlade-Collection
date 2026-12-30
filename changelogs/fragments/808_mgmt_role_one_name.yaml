@@ -1,6 +1,6 @@
 ---
 bugfixes:
-  - purefb_mgmt_role - an entry of ``policies`` that holds a comma is refused instead of being sent to the
-    array as several policies.
+  - purefb_mgmt_role - an entry of ``policies`` that holds a comma or blanks around a name is read as the array
+    reads it, so a second run is unchanged and ``state=absent`` detaches the policies it names.
   - purefb_mgmt_role - an ``admin`` name that holds a ``*`` is refused instead of being sent to the array as a
     pattern.

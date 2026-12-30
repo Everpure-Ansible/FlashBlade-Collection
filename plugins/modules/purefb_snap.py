@@ -164,8 +164,10 @@ options:
       snapshot that the task recovers.
     - The array must have snapshot retention edit enabled. If it is not, the
       array refuses the request and the task fails with the array's message.
-    - Requires Purity//FB 4.8.9 (REST API 2.31) or higher and a py-pure-client
-      release that supports it.
+      Check mode does not detect this and reports a change.
+    - Requires Purity//FB 4.8.9 (REST API 2.31) or higher and py-pure-client
+      1.100.0 or higher. With I(state=present) the task fails when either
+      is older, in check mode as well.
     type: int
     version_added: '1.31.0'
 extends_documentation_fragment:
@@ -355,6 +357,20 @@ def _check_names(module):
                 "array reads * as a pattern and a comma as a separator of "
                 "names.".format(option, value)
             )
+
+
+def _sdk_sends_keep_for():
+    """Return True when the installed py-pure-client sends keep_for.
+
+    A py-pure-client release that does not know REST 2.31 builds the snapshot
+    from the fields it knows and leaves keep_for out without an error. The
+    array would then create a snapshot with no time to keep it for.
+    """
+    try:
+        snapshot = FileSystemSnapshotPost(suffix="s", keep_for=1000)
+        return getattr(snapshot, "keep_for", None) == 1000
+    except Exception:
+        return False
 
 
 def _context_kwargs(module, blade):
@@ -961,6 +977,19 @@ def main():
     state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    if keep_for is not None and state == "present":
+        # Decided before anything is read, so check mode and the real run agree
+        if LooseVersion(KEEP_FOR_API_VERSION) > LooseVersion(api_version):
+            module.fail_json(
+                msg="Minimum FlashBlade REST version for keep_for: {0}".format(
+                    KEEP_FOR_API_VERSION
+                )
+            )
+        if not _sdk_sends_keep_for():
+            module.fail_json(
+                msg="The installed py-pure-client does not send keep_for. "
+                "py-pure-client 1.100.0 or higher is required."
+            )
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]
@@ -980,16 +1009,6 @@ def main():
         module.fail_json(
             msg="Minimum FlashBlade REST version for filesystem copy from snapshot: {0}".format(
                 COPY_API_VERSION
-            )
-        )
-    if (
-        keep_for is not None
-        and state == "present"
-        and LooseVersion(KEEP_FOR_API_VERSION) > LooseVersion(api_version)
-    ):
-        module.fail_json(
-            msg="Minimum FlashBlade REST version for keep_for: {0}".format(
-                KEEP_FOR_API_VERSION
             )
         )
     # state=absent acts on the snapshot alone

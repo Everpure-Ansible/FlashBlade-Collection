@@ -2113,3 +2113,156 @@ class TestEmptyEmail:
         module = _run(blade)
         assert _changed(module) is False
         _no_write(blade)
+
+
+class TestNewNameBesideNamesakes:
+    """A group of the same name in another LDS is not the group of the task"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_namesakes_in_other_ldses_are_not_taken(self, check_mode):
+        blade = _array(
+            lds=["realm1::tenant_local", "realm2::tenant_local", "tenant_local"],
+            groups=[
+                _group("devs", lds="realm2::tenant_local", gid=6002),
+                _group("devs", lds="tenant_local", gid=6003),
+                _group("developers", lds="realm2::tenant_local", gid=6004),
+            ],
+        )
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            new_name="devs",
+            gid=7001,
+            local_directory_service="realm1::tenant_local",
+        )
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.patch_directory_services_local_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.post_directory_services_local_groups.assert_called_once_with(
+                names=["devs"],
+                local_directory_service_names=["realm1::tenant_local"],
+                local_group={"gid": 7001},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_group_under_the_new_name_is_changed_in_the_lds_of_the_task(
+        self, check_mode
+    ):
+        blade = _array(
+            lds=["realm1::tenant_local", "realm2::tenant_local"],
+            groups=[
+                _group("devs", lds="realm1::tenant_local", gid=6001),
+                _group("devs", lds="realm2::tenant_local", gid=6002),
+            ],
+        )
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            new_name="devs",
+            gid=7001,
+            local_directory_service="realm1::tenant_local",
+        )
+        assert _changed(module) is True
+        assert len(_warnings(module)) == 1
+        assert "local directory service realm1::tenant_local." in _warnings(module)[0]
+        blade.post_directory_services_local_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_directory_services_local_groups.assert_called_once_with(
+                names=["devs"],
+                local_directory_service_names=["realm1::tenant_local"],
+                local_group={"gid": 7001},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_names_that_differ_only_in_case_create_the_new_spelling(self, check_mode):
+        blade = _array()
+        module = _run(
+            blade, check_mode=check_mode, name="Devs", new_name="devs", gid=7001
+        )
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.post_directory_services_local_groups.assert_called_once_with(
+                names=["devs"],
+                local_directory_service_names=["myserver_local"],
+                local_group={"gid": 7001},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_prefix_in_both_names_is_refused_before_any_request(self, check_mode):
+        blade = _array(lds=["realm1::tenant_local", "realm2::tenant_local"])
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name="realm1::developers",
+            new_name="realm2::devs",
+            local_directory_service="realm1::tenant_local",
+        )
+        assert "takes no realm prefix" in _failed(module)
+        blade.get_directory_services_local_directory_services.assert_not_called()
+        blade.get_directory_services_local_groups.assert_not_called()
+        _no_write(blade)
+
+
+class TestMemberFailureNamesTheGroupAsItIsNow:
+    """A member request that fails names the group under the name it has"""
+
+    def test_member_read_refused_after_the_create_under_the_new_name(self):
+        blade = _array()
+        blade.get_directory_services_local_groups_members.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(blade, new_name="devs", local_users=["alice"])
+        msg = _failed(module)
+        assert "Failed to fetch memberships for group devs." in msg
+        assert "Operation not permitted." in msg
+        blade.post_directory_services_local_groups.assert_called_once()
+        blade.post_directory_services_local_groups_members.assert_not_called()
+        module.warn.assert_not_called()
+
+    def test_member_add_refused_after_the_create_under_the_new_name(self):
+        blade = _array()
+        blade.post_directory_services_local_groups_members.return_value = _error(
+            "Local user does not exist."
+        )
+        module = _run(blade, new_name="devs", local_users=["alice"])
+        msg = _failed(module)
+        assert "Failed to add user members ['alice'] to group devs." in msg
+        assert "Local user does not exist." in msg
+        module.warn.assert_not_called()
+
+    def test_member_read_refused_after_the_rename(self):
+        blade = _array(groups=[_group("developers")])
+        blade.get_directory_services_local_groups_members.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(blade, new_name="devs", local_users=["alice"])
+        assert "Failed to fetch memberships for group devs." in _failed(module)
+        blade.patch_directory_services_local_groups.assert_called_once()
+        module.warn.assert_not_called()
+
+    def test_member_read_refused_in_check_mode_keeps_the_name_of_the_group(self):
+        """Check mode renames nothing: the group is still called name"""
+        blade = _array(groups=[_group("developers")])
+        blade.get_directory_services_local_groups_members.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(blade, check_mode=True, new_name="devs", local_users=["alice"])
+        assert "Failed to fetch memberships for group developers." in _failed(module)
+        _no_write(blade)
+
+    def test_member_read_refused_on_a_task_without_a_new_name(self):
+        blade = _array(groups=[_group("developers")])
+        blade.get_directory_services_local_groups_members.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(blade, local_users=["alice"])
+        assert "Failed to fetch memberships for group developers." in _failed(module)
+        _no_write(blade)

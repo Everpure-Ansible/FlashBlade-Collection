@@ -395,10 +395,15 @@ def _resolve_rename(module, blade, local_ds_name, group):
 
 
 def _get_current_user_members(module, blade, local_ds_name, group_name=None):
-    """Return the set of user-member names currently attached to this group."""
+    """Return the set of user-member names currently attached to this group.
+
+    group_name is the name the group has now, which is not the name of the
+    task once the group was created under, or renamed to, its new name.
+    """
+    group_name = group_name or module.params["name"]
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_groups_members(
-        group_names=[group_name or module.params["name"]],
+        group_names=[group_name],
         filter=_lds_filter(local_ds_name),
         member_types=["User"],
         **ctx,
@@ -406,7 +411,7 @@ def _get_current_user_members(module, blade, local_ds_name, group_name=None):
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to fetch memberships for group {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                group_name, get_error_message(res)
             )
         )
     result = set()

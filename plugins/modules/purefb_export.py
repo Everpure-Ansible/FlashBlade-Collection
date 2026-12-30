@@ -28,6 +28,9 @@ description:
       C(realm::name). The export name itself is never realm-qualified.
     - A realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
+    - A file system has one export of each protocol on a server. A file
+      system created with its default exports has them on the default
+      server, under the name of the file system.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -35,6 +38,12 @@ options:
       - Export Name.
       - The export name is never realm-qualified. The realm of an export
         is that of I(filesystem) and I(server).
+      - With I(state=present) the module fails, in check mode as well, when
+        the file system already has an export of I(type) with another name
+        on I(server). Use I(rename) to change the name of that export.
+      - With I(state=present) the module fails, in check mode as well, when
+        the export of another file system has the name for I(type) on
+        I(server).
     required: true
     type: str
   server:
@@ -103,6 +112,12 @@ options:
         export with the new name on I(server), the rename is taken as
         already applied and nothing is changed. The task fails when neither
         export exists.
+      - The module fails, in check mode as well, when the export of another
+        file system has the new name for I(type) on I(server).
+      - With I(state=present) the module fails, in check mode as well, when
+        the new name is I(name) in another letter case. The array matches
+        export names without regard to case and does not rename an export
+        to the name it has.
     type: str
   context:
     description:
@@ -163,9 +178,12 @@ EXAMPLES = """
     fb_url: 10.10.10.2
     api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
 
+# A file system has one export of each protocol on a server. The exports that
+# file system bar got when it was created are on the default server and are
+# named bar, so its policies are set on the export of that name.
 - name: Attach NFS export policy to filesystem bar (replaces purefb_fs export_policy)
   everpure.flashblade.purefb_export:
-    name: bar_nfs
+    name: bar
     filesystem: bar
     type: NFS
     export_policy: nfs_pol1
@@ -175,7 +193,7 @@ EXAMPLES = """
 
 - name: Attach SMB share policy to filesystem bar (replaces purefb_fs share_policy)
   everpure.flashblade.purefb_export:
-    name: bar_smb
+    name: bar
     filesystem: bar
     type: SMB
     share_policy: smb_share_pol1
@@ -185,7 +203,7 @@ EXAMPLES = """
 
 - name: Attach SMB client policy to filesystem bar (replaces purefb_fs client_policy)
   everpure.flashblade.purefb_export:
-    name: bar_smb
+    name: bar
     filesystem: bar
     type: SMB
     client_policy: smb_client_pol1
@@ -330,6 +348,28 @@ def _check_names(module):
             "default server is not in a realm."
         ).format(fs_realm)
     module.fail_json(msg=msg)
+
+
+def _check_rename(module):
+    """Fail on a new name that is the name of the export in another letter case.
+
+    The array matches export names without regard to case, so such a new
+    name is the name the export has, and the array refuses the rename
+    ("Export Name already exists"). Called for state=present only, before
+    any request, so check mode does not report a rename the array refuses.
+    A new name spelled as the name is no rename.
+    """
+    name = module.params["name"]
+    rename = module.params["rename"]
+    if rename and rename != name and _same_name(rename, name):
+        module.fail_json(
+            msg=(
+                "rename {0} is not valid: it is the name of the export, {1}, "
+                "in another letter case. The array matches export names "
+                "without regard to case and does not rename an export to "
+                "the name it has."
+            ).format(rename, name)
+        )
 
 
 def _usable_policies(module):
@@ -485,9 +525,13 @@ def _check_create(module, blade):
     """Fail where the array would refuse to create the export.
 
     Decided before the check-mode branch, so check mode fails where a real
-    run does: an NFS export is created with an NFS export policy, and the
-    file system and every policy the task names have to exist.
+    run does: the file system has no other export of the protocol on the
+    server, no other file system has an export of that name there, an NFS
+    export is created with an NFS export policy, and the file system and
+    every policy the task names have to exist.
     """
+    _check_only_export(module, blade)
+    _check_create_name(module, blade)
     nfs = module.params["type"] == "NFS"
     if nfs and not module.params["export_policy"]:
         module.fail_json(
@@ -609,6 +653,137 @@ def get_export(module, blade, name=None):
     return None
 
 
+def _attribute(item, path):
+    """Return the attribute of an item that a dotted path names, or None."""
+    for part in path.split("."):
+        item = getattr(item, part, None)
+    return item
+
+
+def _exports_on_server(module, blade, field, value):
+    """Return the exports of the protocol and the server of the task that
+    have I(value) as I(field), which is C(export_name) or C(member.name)
+
+    As in get_export, the answer to the filter can hold other exports, so
+    only the exports that have the value, the protocol and the server asked
+    for are returned. A quote ends the quoted text of a filter, so a value
+    that holds one is left out of the filter and compared here only.
+    """
+    wanted = (
+        (field, value),
+        ("policy_type", module.params["type"]),
+        ("server.name", module.params["server"]),
+    )
+    res = blade.get_file_system_exports(
+        filter=" and ".join(
+            "{0}='{1}'".format(*pair) for pair in wanted if "'" not in pair[1]
+        ),
+        **_context_kwargs(module),
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to read the {0} exports on server {1}. Error: {2}".format(
+                module.params["type"],
+                module.params["server"],
+                get_error_message(res),
+            )
+        )
+    return [
+        item
+        for item in list(res.items)
+        if all(_same_name(_attribute(item, path), want) for path, want in wanted)
+    ]
+
+
+def _check_only_export(module, blade):
+    """Fail where the file system has an export of the protocol on the server.
+
+    A file system has one export of a protocol on a server, and the array
+    refuses a second one. Called when the export of the task does not
+    exist, so an export found here has another name. Decided before the
+    check-mode branch, so check mode does not report a create that the
+    array refuses.
+    """
+    exports = _exports_on_server(
+        module, blade, "member.name", module.params["filesystem"]
+    )
+    if exports:
+        module.fail_json(
+            msg=(
+                "Cannot create {0} export {1}: file system {2} already has "
+                "{0} export {3} on server {4}, and a file system has one "
+                "export of a protocol on a server. To change the name of "
+                "that export, give it as name and the new name as rename."
+            ).format(
+                module.params["type"],
+                module.params["name"],
+                module.params["filesystem"],
+                exports[0].export_name,
+                module.params["server"],
+            )
+        )
+
+
+def _check_name_in_use(module, blade, name, action):
+    """Fail where an export has the name that the export of the task is to get.
+
+    The array names an export by its server, its protocol and its export
+    name, so a name serves one export of the protocol on the server.
+    I(action) says what the task asks for. The export of the task does not
+    have the name: a create has no export yet, and a new name that is the
+    name of the export in another letter case is refused before.
+    """
+    exports = _exports_on_server(module, blade, "export_name", name)
+    if exports:
+        module.fail_json(
+            msg="Cannot {0}: file system {1} has {2} export {3} on server {4}.".format(
+                action,
+                exports[0].member.name,
+                module.params["type"],
+                exports[0].export_name,
+                module.params["server"],
+            )
+        )
+
+
+def _check_create_name(module, blade):
+    """Fail where the export of another file system has the name of the task.
+
+    Called when the file system has no export of that name, so an export
+    found here is the export of another file system. Decided before the
+    check-mode branch, so check mode does not report a create that cannot
+    be made.
+    """
+    _check_name_in_use(
+        module,
+        blade,
+        module.params["name"],
+        "create {0} export {1} for file system {2}".format(
+            module.params["type"],
+            module.params["name"],
+            module.params["filesystem"],
+        ),
+    )
+
+
+def _check_rename_target(module, blade):
+    """Fail where another export has the new name of the export.
+
+    The new name must not be the name that the export of another file
+    system has for the protocol on the server. Decided before the
+    check-mode branch, so check mode does not report a rename that cannot
+    be made.
+    """
+    _check_name_in_use(
+        module,
+        blade,
+        module.params["rename"],
+        "rename export {0} to {1}".format(
+            module.params["name"], module.params["rename"]
+        ),
+    )
+
+
 def _settle_missing_rename(module, blade):
     """End a rename task whose export does not exist.
 
@@ -723,6 +898,7 @@ def modify_export(module, blade, export):
     changed_export = False
     changed_policy = False
     if module.params["rename"] and module.params["rename"] != module.params["name"]:
+        _check_rename_target(module, blade)
         export_name = module.params["rename"]
         changed_export = True
     else:
@@ -844,6 +1020,7 @@ def main():
     state = module.params["state"]
     _check_names(module)
     if state == "present":
+        _check_rename(module)
         _check_policies(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

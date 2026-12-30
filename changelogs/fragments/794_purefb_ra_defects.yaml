@@ -1,0 +1,6 @@
+bugfixes:
+  - purefb_ra - a ``duration`` that differs from that of the open Remote Assist session now fails the task
+    instead of reporting no change.
+  - purefb_ra - the returned ``test_response`` is now documented.
+minor_changes:
+  - purefb_ra - ``duration`` has no default any more; a session is still opened for 24 hours when it is not set.

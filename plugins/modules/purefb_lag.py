@@ -46,6 +46,8 @@ options:
       be used.
     - A fully qualified port name of the form CHx.FMy.ETHz is also
       accepted and used as given.
+    - White space around a port name and the letter case of the name are
+      ignored, and a port that is given more than once is used once.
     - To modify required ports for a LAG specify only the ports required
       by the LAG. Any ports currently used by the LAG not specified will be
       disconnected from the LAG.
@@ -139,6 +141,22 @@ def normalize_port(module, port):
             msg="Invalid port name {0}. Format must be CHx.ETHy".format(port)
         )
     return [f"{parts[0]}.FM1.{parts[1]}", f"{parts[0]}.FM2.{parts[1]}"]
+
+
+def expand_ports(module):
+    """Return the port names the ports given expand to, each one once
+
+    A port can be given more than once: in another letter case, or as
+    CHx.ETHy beside one of the CHx.FMy.ETHz ports it expands to. The first
+    mention keeps its place.
+    """
+    return list(
+        dict.fromkeys(
+            norm
+            for port in module.params["ports"]
+            for norm in normalize_port(module, port)
+        )
+    )
 
 
 def _single_name(module):
@@ -243,9 +261,7 @@ def update_lag(module, blade, current_lag):
                 )
 
     # Build list of new ports
-    new_ports = [
-        norm for port in module.params["ports"] for norm in normalize_port(module, port)
-    ]
+    new_ports = expand_ports(module)
     ports_refs = [Reference(name=p) for p in new_ports]
 
     # Determine if change is needed
@@ -277,7 +293,6 @@ def create_lag(module, blade):
     changed = True
     lagfact = []
     used_ports = get_used_ports(module, blade)
-    new_ports = []
     for lag_port in module.params["ports"]:
         for norm_port in normalize_port(module, lag_port):
             if norm_port in used_ports:
@@ -286,8 +301,7 @@ def create_lag(module, blade):
                         lag_port.upper()
                     )
                 )
-            new_ports.append(norm_port)
-    ports = [Reference(name=final_port) for final_port in new_ports]
+    ports = [Reference(name=final_port) for final_port in expand_ports(module)]
     link_aggregation_group = LinkAggregationGroup(ports=ports)
     if not module.check_mode:
         res = blade.post_link_aggregation_groups(
@@ -340,8 +354,12 @@ def main():
     current_lags = _get_lags(module, blade, module.params["name"])
     exists = bool(current_lags)
     if module.params["ports"]:
-        # Remove duplicates
-        module.params["ports"] = list(dict.fromkeys(module.params["ports"]))
+        # White space around a port name is not part of the name. Remove
+        # duplicates: the same port under another spelling is removed where
+        # the names are expanded.
+        module.params["ports"] = list(
+            dict.fromkeys(str(port).strip() for port in module.params["ports"])
+        )
     if not exists and state == "present":
         create_lag(module, blade)
     elif exists and state == "present":

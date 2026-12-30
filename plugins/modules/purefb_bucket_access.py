@@ -74,6 +74,9 @@ options:
       63-character limit) before the existing rule is deleted. A rule the
       array refuses, or stores differently from the request, leaves the
       existing rule unchanged.
+    - A bucket without a policy gets one with its first rule. When the array
+      refuses that rule, the policy the task created is removed again. A
+      policy that existed before the task is left as it is.
     type: str
   effect:
     description:
@@ -795,11 +798,38 @@ def _replace_rule(module, blade, ctx, kind, body, rules):
         )
 
 
+def _remove_created_policy(module, blade, ctx, kind):
+    """Remove the policy this task created; return what to add to the message.
+
+    Called when the array refuses the rule the policy was created for, so
+    that the bucket is not left with a policy it did not have before the
+    task. The second value tells whether the policy is still there.
+    """
+    bucket = module.params["name"]
+    res = getattr(blade, kind["delete_policies"])(bucket_names=[bucket], **ctx)
+    if res.status_code != 200:
+        return (
+            " The {0} that was created for the rule could not be removed and "
+            "is left on the bucket without a rule. Error: {1}".format(
+                kind["label"], get_error_message(res)
+            ),
+            True,
+        )
+    return (
+        " The {0} that was created for the rule has been removed.".format(
+            kind["label"]
+        ),
+        False,
+    )
+
+
 def _create_rule(module, blade, kind, body):
     """Create a policy rule, replacing one whose content differs.
 
     The policy itself may be missing (never created, or removed with its
-    last rule), in which case it is created before the rule is posted.
+    last rule), in which case it is created before the rule is posted. A
+    policy created here is removed again when the array refuses the rule;
+    a policy that was there before the task is never removed.
     """
     api_version = get_rest_api_version(blade)
     ctx = _context_kwargs(module, api_version)
@@ -826,11 +856,17 @@ def _create_rule(module, blade, kind, body):
                 )
         res = _post_rule(blade, ctx, kind, bucket, rule_name, body)
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to create {0} rule {1} in policy {2}. Error: {3}".format(
-                    label, rule_name, bucket, get_error_message(res)
-                )
+            msg = "Failed to create {0} rule {1} in policy {2}. Error: {3}".format(
+                label, rule_name, bucket, get_error_message(res)
             )
+            if policy_exists:
+                module.fail_json(msg=msg)
+            # Only the policy this task created: policy_exists is what the
+            # array answered before anything was written.
+            note, policy_left = _remove_created_policy(module, blade, ctx, kind)
+            if policy_left:
+                module.fail_json(changed=True, msg=msg + note)
+            module.fail_json(msg=msg + note)
         # The array accepts a rule body it cannot honour and stores what it
         # supports instead (an action list with s3:GetObject and more is kept
         # as s3:GetObject alone). Left alone, every later run would see the

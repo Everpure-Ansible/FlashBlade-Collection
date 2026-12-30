@@ -207,13 +207,15 @@ def _wire_policy(
     readback_status=200,
     policy_status=200,
     rules_status=200,
+    policy_delete_status=200,
 ):
     """Back one policy kind's SDK methods with a small in-memory store.
 
     rules: the rules already on the array. stored: the content the array
     keeps for every rule that is POSTed (a rule matching the default request
     when None). The *_status knobs make a call fail; a list gives one status
-    per call, in order.
+    per call, in order. blade.policy_state["policy"] tells whether the
+    bucket has the policy.
     """
     store = dict((rule.name, rule) for rule in rules)
     state = {"policy": policy_exists}
@@ -233,6 +235,8 @@ def _wire_policy(
         return _response(200)
 
     def delete_policies(bucket_names, **kwargs):
+        if policy_delete_status != 200:
+            return _response(policy_delete_status)
         state["policy"] = False
         store.clear()
         return _response(200)
@@ -270,6 +274,7 @@ def _wire_policy(
     getattr(blade, kind["post_rules"]).side_effect = post_rules
     getattr(blade, kind["delete_rules"]).side_effect = delete_rules
     blade.rule_store = store
+    blade.policy_state = state
 
 
 def _blade(
@@ -2213,6 +2218,260 @@ class TestRuleNameBlanks:
             "Failed to create access policy rule a b in policy bkt. Error: " + refusal
         )
         assert _write_sequence(blade, _ACCESS_RULES) == [("post", "a b")]
+
+
+def _policy_calls(blade, kind):
+    """The policy and rule writes made on blade for one kind, in order."""
+    verbs = {
+        kind["post_policies"]: "post policy",
+        kind["delete_policies"]: "delete policy",
+        kind["post_rules"]: "post rule",
+        kind["delete_rules"]: "delete rule",
+    }
+    return [verbs[name] for name, args, kwargs in blade.mock_calls if name in verbs]
+
+
+# What the array answers for a rule it does not support, per policy kind.
+_ARRAY_REFUSAL = {
+    "access policy": "Invalid rule for a bucket access policy.",
+    "CORS policy": "Invalid rule for a bucket cross-origin resource sharing policy.",
+}
+_REFUSED = "Failed to create {0} rule rule1 in policy bkt. Error: {1}"
+_REMOVED = " The {0} that was created for the rule has been removed."
+_NOT_REMOVED = (
+    " The {0} that was created for the rule could not be removed and is left on "
+    "the bucket without a rule. Error: Internal error."
+)
+
+
+@patch("plugins.modules.purefb_bucket_access.LooseVersion", RealLooseVersion)
+@patch("plugins.modules.purefb_bucket_access.HAS_PYPURECLIENT", True)
+@patch("plugins.modules.purefb_bucket_access.get_rest_api_version", return_value="2.30")
+@patch("plugins.modules.purefb_bucket_access.purefb_argument_spec", return_value={})
+@patch("plugins.modules.purefb_bucket_access.get_system")
+@patch("plugins.modules.purefb_bucket_access.AnsibleModule")
+class TestRefusedNewRule:
+    """A policy the task created for a rule does not outlive a refused rule.
+
+    The policy of a bucket is created before its first rule is posted. When
+    the array then refuses the rule, the policy this task created is removed
+    again. A policy that was there before the task is never removed.
+    """
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_policy_created_for_the_rule_is_removed(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(**task)
+        blade = make_blade(policy_exists=False, post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value=_ARRAY_REFUSAL[kind["label"]],
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        kwargs = module.fail_json.call_args[1]
+        assert kwargs["msg"] == _REFUSED.format(
+            kind["label"], _ARRAY_REFUSAL[kind["label"]]
+        ) + _REMOVED.format(kind["label"])
+        assert "changed" not in kwargs
+        assert _policy_calls(blade, kind) == [
+            "post policy",
+            "post rule",
+            "delete policy",
+        ]
+        getattr(blade, kind["delete_policies"]).assert_called_once_with(
+            bucket_names=[BUCKET]
+        )
+        assert blade.policy_state["policy"] is False
+
+    def test_removal_carries_the_fleet_context(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(context="array-b")
+        blade = _blade(policy_exists=False, post_status=400)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        blade.delete_buckets_bucket_access_policies.assert_called_once_with(
+            bucket_names=[BUCKET], context_names=["array-b"]
+        )
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_failed_removal_is_reported(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(**task)
+        blade = make_blade(
+            policy_exists=False, post_status=400, policy_delete_status=400
+        )
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            side_effect=[_ARRAY_REFUSAL[kind["label"]], "Internal error."],
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        kwargs = module.fail_json.call_args[1]
+        assert kwargs["msg"] == _REFUSED.format(
+            kind["label"], _ARRAY_REFUSAL[kind["label"]]
+        ) + _NOT_REMOVED.format(kind["label"])
+        assert kwargs["changed"] is True
+        assert _policy_calls(blade, kind) == [
+            "post policy",
+            "post rule",
+            "delete policy",
+        ]
+        assert blade.policy_state["policy"] is True
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_policy_that_existed_without_a_rule_is_kept(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(**task)
+        blade = make_blade(policy_exists=True, post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value=_ARRAY_REFUSAL[kind["label"]],
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        kwargs = module.fail_json.call_args[1]
+        assert kwargs["msg"] == _REFUSED.format(
+            kind["label"], _ARRAY_REFUSAL[kind["label"]]
+        )
+        assert "changed" not in kwargs
+        assert _policy_calls(blade, kind) == ["post rule"]
+        assert blade.policy_state["policy"] is True
+
+    def test_policy_that_holds_another_rule_is_kept(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module()
+        blade = _blade(extra_rules=[_stored_rule(name="other")], post_status=400)
+
+        with patch(
+            "plugins.modules.purefb_bucket_access.get_error_message",
+            return_value=_ARRAY_REFUSAL["access policy"],
+        ):
+            _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"] == _REFUSED.format(
+            "access policy", _ARRAY_REFUSAL["access policy"]
+        )
+        assert _policy_calls(blade, _ACCESS_RULES) == ["post rule"]
+        assert sorted(blade.rule_store) == ["other"]
+        assert blade.policy_state["policy"] is True
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_check_mode_sends_nothing(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(**task)
+        module.check_mode = True
+        blade = make_blade(policy_exists=False, post_status=400)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _policy_calls(blade, kind) == []
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_policy_is_not_followed_by_a_removal(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module()
+        blade = _blade(policy_exists=False)
+        blade.post_buckets_bucket_access_policies.side_effect = None
+        blade.post_buckets_bucket_access_policies.return_value = _response(400)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Failed to create the access policy of bucket bkt. Error: "
+        )
+        assert _policy_calls(blade, _ACCESS_RULES) == ["post policy"]
+
+    @pytest.mark.parametrize(
+        "task, make_blade, kind, differs", _RULE_KINDS, ids=_RULE_KIND_IDS
+    )
+    def test_new_policy_stays_with_its_rule(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_spec,
+        mock_version,
+        task,
+        make_blade,
+        kind,
+        differs,
+    ):
+        module = _module(**task)
+        blade = make_blade(policy_exists=False)
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "exit_json")
+
+        assert _policy_calls(blade, kind) == ["post policy", "post rule"]
+        assert sorted(blade.rule_store) == [RULE]
+        assert blade.policy_state["policy"] is True
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_new_policy_stays_with_a_rule_stored_differently(
+        self, mock_ansible_module, mock_get_system, mock_spec, mock_version
+    ):
+        module = _module(actions=_CHANGED_REQUEST)
+        blade = _blade(
+            policy_exists=False, stored=_stored_rule(actions=["s3:GetObject"])
+        )
+
+        _run(mock_ansible_module, mock_get_system, module, blade, "fail_json")
+
+        kwargs = module.fail_json.call_args[1]
+        assert kwargs["changed"] is True
+        assert "was not stored as requested" in kwargs["msg"]
+        assert _policy_calls(blade, _ACCESS_RULES) == ["post policy", "post rule"]
+        assert sorted(blade.rule_store) == [RULE]
 
 
 _NOT_ALL_PRINCIPALS = "Invalid rule for a bucket access policy."

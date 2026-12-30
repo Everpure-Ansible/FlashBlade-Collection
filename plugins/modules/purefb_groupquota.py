@@ -175,6 +175,27 @@ def _check_name(module):
         )
 
 
+def _check_quota(module):
+    """Refuse a quota of 0.
+
+    The array takes no quota of 0, so the task is refused before anything is
+    read, in check mode as well. A quota that is not a size is left to the
+    code that reads it, and state absent reads no quota.
+    """
+    quota = module.params["quota"]
+    if module.params["state"] != "present" or quota is None:
+        return
+    try:
+        size = int(human_to_bytes(quota))
+    except ValueError:
+        return
+    if size == 0:
+        module.fail_json(
+            msg="quota {0} is not allowed: a quota must be greater than "
+            "zero.".format(quota)
+        )
+
+
 def _quota_of_group(quotas, gname):
     """Return the quota of the group called gname, None when it has none.
 
@@ -447,6 +468,7 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     _check_name(module)
+    _check_quota(module)
     state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

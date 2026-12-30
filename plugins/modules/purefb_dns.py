@@ -103,8 +103,8 @@ options:
   source:
     description:
     - A virtual network interface (vip)
-    - The network interface of an array-level configuration must have a
-      I(service) value of I(data).
+    - The network interface of an array-level configuration has the
+      C(data) or the C(egress-only) service.
     - A configuration and its source must be in the same realm, or both at
       array level. A configuration in a realm takes a network interface of
       that realm, named C(realm::name), normally the C(egress-only) interface
@@ -114,6 +114,8 @@ options:
     - The value is the name of one network interface. A value with a comma
       or a C(*), which the array reads as a list of names or as a pattern, is
       refused.
+    - White space around the name is ignored, as the array ignores it when
+      it reads a network interface. A value of white space only is refused.
     type: str
   service:
     description:
@@ -354,6 +356,30 @@ def _check_one_name(module):
                 "separator of names and * as a pattern, so this is not the "
                 "name of one {2}.".format(param, value, label)
             )
+
+
+def _strip_source(module):
+    """Take the source without the white space around it.
+
+    The array ignores white space around a name when it reads a network
+    interface, and a configuration holds its source under the name of the
+    interface. The same interface written with blanks around it is therefore
+    no other source: it is compared, read and sent without them. A value of
+    white space only names no interface and is not the empty string, which
+    clears the source, so it is refused. The value decides this, so it is
+    settled before the array is contacted and check mode agrees with a real
+    run.
+    """
+    source = module.params["source"]
+    if not source:
+        return
+    stripped = source.strip()
+    if not stripped:
+        module.fail_json(
+            msg="Invalid source '{0}': it holds only white space and is not "
+            "the name of a network interface.".format(source)
+        )
+    module.params["source"] = stripped
 
 
 def _find_config(configs, name):
@@ -693,6 +719,7 @@ def main():
 
     state = module.params["state"]
     _check_one_name(module)
+    _strip_source(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if module.params["context"] and LooseVersion(CONTEXT_API_VERSION) > LooseVersion(

@@ -1,0 +1,9 @@
+bugfixes:
+  - purefb_policy - a WORM policy create that the array refuses is no longer followed by a delete request for that
+    policy name.
+  - purefb_policy - a read that the array refuses while a policy, a rule or a user is updated or deleted fails the task
+    with the array's message instead of a traceback, an unchanged result or an attempt to add the rule or user.
+  - purefb_policy - copying an object store access policy rule that does not exist fails with a clear message instead
+    of a traceback.
+  - purefb_policy - renaming a network access policy fails when neither policy exists, when the new name is taken or
+    differs only in case, or when it names a realm, instead of reporting ok.

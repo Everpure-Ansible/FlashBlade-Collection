@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -817,6 +819,59 @@ class TestUsers:
         _run(module, array)
         assert "Deletion failed" in _failure(module)
 
+    def test_delete_user_failure_reports_the_array_message(self):
+        for account in ("acc1", "realm1::acc1"):
+            array = _Array(accounts=[account], users=[account + "/user1"])
+            array.refuse["delete_object_store_users"] = REFUSED
+            module = _module(state="absent", account=account)
+            _run(module, array)
+            assert _failure(module) == (
+                "Object Store Account user1: Deletion failed. Error: " + REFUSED
+            )
+            assert array.users == [account + "/user1"]
+
+    def test_delete_user_failure_without_a_message_from_the_array(self):
+        array = _Array(users=["acc1/user1"])
+        refused = Mock(spec=["status_code", "errors"])
+        refused.status_code = 500
+        refused.errors = []
+        array.blade.delete_object_store_users.side_effect = lambda **kwargs: refused
+        module = _module(state="absent")
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Account user1: Deletion failed. Error: Unknown error"
+        )
+
+    def test_delete_user_failure_in_a_fleet_context(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse["delete_object_store_users"] = REFUSED
+        module = _module(state="absent", context="fb2")
+        _run(module, array)
+        assert _failure(module).endswith("Deletion failed. Error: " + REFUSED)
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["acc1/user1"], context_names=["fb2"]
+        )
+
+    def test_delete_user_check_mode_never_reaches_the_refusal(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse["delete_object_store_users"] = REFUSED
+        module = _module(check_mode=True, state="absent")
+        _run(module, array)
+        assert _changed(module) is True
+        _no_writes(array.blade)
+
+    def test_failed_removal_of_a_new_user_reports_the_array_message(self):
+        """The removal of a new user whose access key the array refused"""
+        array = _Array()
+        array.refuse["post_object_store_access_keys"] = REFUSED
+        array.refuse["delete_object_store_users"] = "User is in use."
+        module = _module(access_key=True)
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Account user1: Deletion failed. Error: User is in use."
+        )
+        assert array.users == ["acc1/user1"]
+
     def test_fleet_context_is_passed_to_every_call(self):
         array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
         module = _module(
@@ -862,6 +917,367 @@ class TestUsers:
         array.blade.delete_object_store_access_keys.assert_called_once_with(
             names=[KEY_A]
         )
+
+
+GENERATED = "PSFBIGENERATED0001"
+# the array's message ends in a period, and the reason keeps exactly that one
+NOT_DISABLED = "Failed to disable access key {0} of object store user {1}. Error: {2}"
+
+
+class TestDisabledNewKey:
+    """A new access key that the array does not disable is not left enabled."""
+
+    PATCH = "patch_object_store_access_keys"
+
+    # ---------------- a user the task creates ----------------
+
+    def test_new_user_generated_key_not_disabled_removes_the_user(self):
+        array = _Array(users=["acc1/user2"], keys=[_key(KEY_B, "acc1/user2")])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/user1", REFUSED)
+            + " Object store user acc1/user1 was created by this task and has "
+            "been removed again."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == ["acc1/user2"]
+        assert list(array.keys) == [KEY_B]
+        array.blade.patch_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED], object_store_access_key={"enabled": False}
+        )
+        array.blade.delete_object_store_users.assert_called_once_with(
+            ids=["id-of-acc1/user1"]
+        )
+        array.blade.delete_object_store_access_keys.assert_not_called()
+
+    def test_new_user_imported_key_not_disabled_removes_the_user(self):
+        array = _Array()
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(imported_key=KEY_A, imported_secret=SECRET, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(KEY_A, "acc1/user1", REFUSED)
+            + " Object store user acc1/user1 was created by this task and has "
+            "been removed again."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == []
+        assert array.keys == {}
+        array.blade.delete_object_store_users.assert_called_once_with(
+            ids=["id-of-acc1/user1"]
+        )
+
+    def test_new_realm_user_key_not_disabled_removes_the_user(self):
+        array = _Array(accounts=["acc1", "realm1::acc1"], users=["acc1/user1"])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(account="realm1::acc1", access_key=True, enable_key=False)
+        _run(module, array)
+        message = _failure(module)
+        assert message.startswith(
+            NOT_DISABLED.format("realm1::" + GENERATED, "realm1::acc1/user1", REFUSED)
+        )
+        assert message.endswith("was created by this task and has been removed again.")
+        # the namesake outside the realm is another user
+        assert array.users == ["acc1/user1"]
+        array.blade.delete_object_store_users.assert_called_once_with(
+            ids=["id-of-realm1::acc1/user1"]
+        )
+
+    def test_new_user_key_not_disabled_attaches_no_policy(self):
+        array = _Array(policies=["pure:policy/object-read"])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(
+            access_key=True, enable_key=False, policy=["pure:policy/object-read"]
+        )
+        _run(module, array)
+        assert REFUSED in _failure(module)
+        assert array.users == []
+        attach = array.blade.post_object_store_access_policies_object_store_users
+        attach.assert_not_called()
+
+    def test_new_user_key_not_disabled_in_a_fleet_context(self):
+        array = _Array()
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, enable_key=False, context="fb2")
+        _run(module, array)
+        assert REFUSED in _failure(module)
+        array.blade.patch_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED],
+            object_store_access_key={"enabled": False},
+            context_names=["fb2"],
+        )
+        array.blade.delete_object_store_users.assert_called_once_with(
+            ids=["id-of-acc1/user1"], context_names=["fb2"]
+        )
+
+    def test_new_user_that_cannot_be_removed_is_reported(self):
+        array = _Array()
+        array.refuse[self.PATCH] = REFUSED
+        array.refuse["delete_object_store_users"] = "User is in use."
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/user1", REFUSED)
+            + " Object store user acc1/user1 was created by this task and could "
+            "not be removed again, so it is left on the array with that access "
+            "key enabled. The access key generated for it was not returned. "
+            "Error of the removal: User is in use."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == ["acc1/user1"]
+
+    def test_new_user_with_an_imported_key_that_cannot_be_removed_is_reported(self):
+        array = _Array()
+        array.refuse[self.PATCH] = REFUSED
+        array.refuse["delete_object_store_users"] = "User is in use."
+        module = _module(imported_key=KEY_A, imported_secret=SECRET, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(KEY_A, "acc1/user1", REFUSED)
+            + " Object store user acc1/user1 was created by this task and could "
+            "not be removed again, so it is left on the array with that access "
+            "key enabled. Error of the removal: User is in use."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+
+    def test_new_user_the_create_answer_does_not_identify_is_not_removed(self):
+        array = _Array()
+        post_user = array.blade.post_object_store_users.side_effect
+
+        def post(**kwargs):
+            post_user(**kwargs)
+            return _ok([])
+
+        array.blade.post_object_store_users.side_effect = post
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/user1", REFUSED)
+            + " Object store user acc1/user1 was created and is left on the "
+            "array with that access key enabled: the answer to the create "
+            "request did not identify the user, so it was not removed. The "
+            "access key generated for it was not returned."
+        )
+        array.blade.delete_object_store_users.assert_not_called()
+        assert array.users == ["acc1/user1"]
+
+    # ---------------- a user that exists ----------------
+
+    def test_existing_user_generated_key_not_disabled_removes_the_key(self):
+        array = _Array(
+            users=["acc1/user1", "acc1/user2"], keys=[_key(KEY_B, "acc1/user2")]
+        )
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/user1", REFUSED)
+            + " The access key was created by this task and has been removed "
+            "again."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == ["acc1/user1", "acc1/user2"]
+        assert list(array.keys) == [KEY_B]
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED]
+        )
+        array.blade.delete_object_store_users.assert_not_called()
+
+    def test_existing_user_second_key_not_disabled_keeps_the_first_key(self):
+        array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, multiple_keys=True, enable_key=False)
+        _run(module, array)
+        assert REFUSED in _failure(module)
+        assert array.keys_of("acc1/user1") == [KEY_A]
+        assert array.enabled(KEY_A) is True
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED]
+        )
+
+    def test_existing_user_imported_key_not_disabled_removes_the_key(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(imported_key=KEY_A, imported_secret=SECRET, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(KEY_A, "acc1/user1", REFUSED)
+            + " The access key was created by this task and has been removed "
+            "again."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.users == ["acc1/user1"]
+        assert array.keys == {}
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=[KEY_A]
+        )
+        # the next run imports and disables the key: nothing was left half done
+        del array.refuse[self.PATCH]
+        module = _module(imported_key=KEY_A, imported_secret=SECRET, enable_key=False)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.enabled(KEY_A) is False
+
+    def test_existing_realm_user_key_not_disabled_removes_the_realm_key(self):
+        # the same access key ID outside any realm and in realm1
+        array = _Array(
+            accounts=["acc1", "realm1::acc1"],
+            users=["acc1/user1", "realm1::acc1/user1"],
+            keys=[
+                _key(KEY_A, "acc1/user1"),
+                _key("realm1::" + KEY_A, "realm1::acc1/user1"),
+            ],
+        )
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(
+            account="realm1::acc1",
+            access_key=True,
+            multiple_keys=True,
+            enable_key=False,
+        )
+        _run(module, array)
+        assert _failure(module).startswith(
+            NOT_DISABLED.format("realm1::" + GENERATED, "realm1::acc1/user1", REFUSED)
+        )
+        assert sorted(array.keys) == sorted([KEY_A, "realm1::" + KEY_A])
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=["realm1::" + GENERATED]
+        )
+
+    def test_existing_user_key_not_disabled_in_a_fleet_context(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(access_key=True, enable_key=False, context="fb2")
+        _run(module, array)
+        assert REFUSED in _failure(module)
+        array.blade.patch_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED],
+            object_store_access_key={"enabled": False},
+            context_names=["fb2"],
+        )
+        array.blade.delete_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED], context_names=["fb2"]
+        )
+
+    def test_existing_user_key_that_cannot_be_removed_is_reported(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse[self.PATCH] = REFUSED
+        array.refuse["delete_object_store_access_keys"] = "Key is in use."
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(GENERATED, "acc1/user1", REFUSED)
+            + " The access key was created by this task and could not be removed "
+            "again, so it is left on the array enabled. Its secret access key "
+            "was not returned. Error of the removal: Key is in use."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+        assert array.keys_of("acc1/user1") == [GENERATED]
+
+    def test_existing_user_imported_key_that_cannot_be_removed_is_reported(self):
+        array = _Array(users=["acc1/user1"])
+        array.refuse[self.PATCH] = REFUSED
+        array.refuse["delete_object_store_access_keys"] = "Key is in use."
+        module = _module(imported_key=KEY_A, imported_secret=SECRET, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            NOT_DISABLED.format(KEY_A, "acc1/user1", REFUSED)
+            + " The access key was created by this task and could not be removed "
+            "again, so it is left on the array enabled. Error of the removal: "
+            "Key is in use."
+        )
+        assert SECRET not in str(module.fail_json.call_args)
+
+    def test_refusal_without_a_message_from_the_array(self):
+        array = _Array(users=["acc1/user1"])
+        refused = Mock(spec=["status_code", "errors"])
+        refused.status_code = 500
+        refused.errors = []
+        array.blade.patch_object_store_access_keys.side_effect = lambda **kw: refused
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to disable access key " + GENERATED + " of object store user "
+            "acc1/user1. Error: Unknown error. The access key was created by this "
+            "task and has been removed again."
+        )
+        assert array.keys == {}
+
+    # ---------------- what stays as it was ----------------
+
+    @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
+    @pytest.mark.parametrize(
+        "key,name",
+        [
+            ({"access_key": True}, GENERATED),
+            ({"imported_key": KEY_A, "imported_secret": SECRET}, KEY_A),
+        ],
+    )
+    def test_accepted_disable_removes_nothing(self, key, name, users):
+        array = _Array(users=users)
+        module = _module(enable_key=False, **key)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.users == ["acc1/user1"]
+        assert array.enabled(name) is False
+        array.blade.patch_object_store_access_keys.assert_called_once_with(
+            names=[name], object_store_access_key={"enabled": False}
+        )
+        array.blade.delete_object_store_users.assert_not_called()
+        array.blade.delete_object_store_access_keys.assert_not_called()
+
+    @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
+    @pytest.mark.parametrize(
+        "key,name",
+        [
+            ({"access_key": True}, GENERATED),
+            ({"imported_key": KEY_A, "imported_secret": SECRET}, KEY_A),
+        ],
+    )
+    def test_enabled_key_is_never_patched(self, key, name, users):
+        """A task that wants the key enabled does not meet the refusal"""
+        array = _Array(users=users)
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(**key)
+        _run(module, array)
+        assert _changed(module) is True
+        assert array.enabled(name) is True
+        array.blade.patch_object_store_access_keys.assert_not_called()
+
+    @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
+    @pytest.mark.parametrize(
+        "key",
+        [{"access_key": True}, {"imported_key": KEY_A, "imported_secret": SECRET}],
+    )
+    def test_check_mode_sends_nothing(self, key, users):
+        array = _Array(users=users)
+        array.refuse[self.PATCH] = REFUSED
+        module = _module(check_mode=True, enable_key=False, **key)
+        _run(module, array)
+        assert _changed(module) is True
+        _no_writes(array.blade)
+
+    @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
+    def test_disable_carries_no_context_below_rest_2_17(self, users):
+        array = _Array(users=users)
+        module = _module(access_key=True, enable_key=False, context="fb2")
+        _run(module, array, api_version="2.16")
+        assert _changed(module) is True
+        array.blade.patch_object_store_access_keys.assert_called_once_with(
+            names=[GENERATED], object_store_access_key={"enabled": False}
+        )
+
+    def test_disabled_generated_key_is_returned_as_disabled(self):
+        array = _Array(users=["acc1/user1"])
+        module = _module(access_key=True, enable_key=False)
+        _run(module, array)
+        facts = _facts(module)["fb_s3user"]
+        assert facts["enabled"] is False
+        assert facts["access_id"] == GENERATED
+        assert facts["access_key"] == SECRET
 
 
 class TestKeyStates:

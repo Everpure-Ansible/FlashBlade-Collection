@@ -90,6 +90,10 @@ options:
   enable_key:
     description:
     - Is the access key enabled?
+    - A new access key is disabled with a request of its own. If the array
+      refuses it, the task fails and removes what it has just created, either
+      the access key of a user that existed or the new user with its access
+      key.
     type: bool
     default: true
     version_added: "1.20.0"
@@ -294,6 +298,9 @@ REALM_API_VERSION = "2.19"
 REALM_CONTEXT_API_VERSION = "2.24"
 BUILT_IN_POLICIES = "pure:policy/"
 FULL_ACCESS = "pure:policy/full-access"
+# How a failed task describes a new user that it could not remove again.
+NOT_ALL_POLICIES = "without all the policies of the task"
+KEY_NOT_DISABLED = "with that access key enabled"
 
 
 def _context_kwargs(module, api_version):
@@ -557,15 +564,20 @@ def _created_user(res, user):
     return None
 
 
-def _undo_create(module, blade, api_version, created, reason, with_key=False):
+def _undo_create(
+    module, blade, api_version, created, reason, with_key=False, left=NOT_ALL_POLICIES
+):
     """Remove the user this task has just created and fail with the reason.
 
     A user that keeps only a part of its policies would be found by the next
-    run, which attaches nothing to a user that exists. Only the object the
-    create request answered with is removed, by its id: a user that existed
-    before the task, or that the answer did not identify, is never deleted.
-    The access key the task may have generated goes with the user; it was
-    never returned, and a failure that leaves the user behind says so.
+    run, which attaches nothing to a user that exists. The same goes for a
+    user whose new access key the array did not disable: the next run adds
+    no key to a user that has one and leaves that key enabled. Only the
+    object the create request answered with is removed, by its id: a user
+    that existed before the task, or that the answer did not identify, is
+    never deleted. The access key the task may have generated goes with the
+    user; it was never returned, and a failure that leaves the user behind
+    says so, and in which state (left).
     """
     user = _user_name(module)
     key_note = ""
@@ -574,10 +586,8 @@ def _undo_create(module, blade, api_version, created, reason, with_key=False):
     if created is None:
         module.fail_json(
             msg="{0} Object store user {1} was created and is left on the array "
-            "without all the policies of the task: the answer to the create "
-            "request did not identify the user, so it was not removed.{2}".format(
-                reason, user, key_note
-            )
+            "{2}: the answer to the create request did not identify the user, "
+            "so it was not removed.{3}".format(reason, user, left, key_note)
         )
     res = blade.delete_object_store_users(
         ids=[created.id], **_context_kwargs(module, api_version)
@@ -585,14 +595,67 @@ def _undo_create(module, blade, api_version, created, reason, with_key=False):
     if res.status_code != 200:
         module.fail_json(
             msg="{0} Object store user {1} was created by this task and could "
-            "not be removed again, so it is left on the array without all the "
-            "policies of the task.{2} Error of the removal: {3}".format(
-                reason, user, key_note, get_error_message(res)
+            "not be removed again, so it is left on the array {2}.{3} Error of "
+            "the removal: {4}".format(
+                reason, user, left, key_note, get_error_message(res)
             )
         )
     module.fail_json(
         msg="{0} Object store user {1} was created by this task and has been "
         "removed again.".format(reason, user)
+    )
+
+
+def _disable_new_key(module, blade, api_version, key):
+    """Disable the access key this task has just made, when it asks for that.
+
+    A new access key is enabled; a task with enable_key false disables it
+    with a request of its own. Return None when there is nothing to disable
+    or the array has disabled the key, else the reason of the failure with
+    the array's message.
+    """
+    if module.params["enable_key"]:
+        return None
+    res = blade.patch_object_store_access_keys(
+        names=[key.name],
+        object_store_access_key=ObjectStoreAccessKey(enabled=False),
+        **_context_kwargs(module, api_version)
+    )
+    if res.status_code == 200:
+        return None
+    # the reason is followed by what became of the key: it ends in one period
+    return (
+        "Failed to disable access key {0} of object store user {1}. Error: {2}.".format(
+            key.name, _user_name(module), str(get_error_message(res)).rstrip(".")
+        )
+    )
+
+
+def _undo_new_key(module, blade, api_version, key, reason, generated=False):
+    """Remove the access key this task has just made and fail with the reason.
+
+    For a user that existed before the task. The task asked for a disabled
+    access key and the array did not disable it. The next run would find the
+    key, add nothing and leave it enabled, and the secret of a generated key
+    was never returned. Only the key the create request answered with is
+    removed; the user and its other access keys are left as they were. A
+    failure that leaves the key behind says so.
+    """
+    res = blade.delete_object_store_access_keys(
+        names=[key.name], **_context_kwargs(module, api_version)
+    )
+    if res.status_code != 200:
+        secret_note = ""
+        if generated:
+            secret_note = " Its secret access key was not returned."
+        module.fail_json(
+            msg="{0} The access key was created by this task and could not be "
+            "removed again, so it is left on the array enabled.{1} Error of the "
+            "removal: {2}".format(reason, secret_note, get_error_message(res))
+        )
+    module.fail_json(
+        msg="{0} The access key was created by this task and has been removed "
+        "again.".format(reason)
     )
 
 
@@ -721,26 +784,13 @@ def update_s3user(module, blade):
                                 )
                             if res.status_code == 200:
                                 result = list(res.items)[0]
-                                if not module.params["enable_key"]:
-                                    if (
-                                        LooseVersion(CONTEXT_API_VERSION)
-                                        <= LooseVersion(api_version)
-                                        and module.params["context"]
-                                    ):
-                                        blade.patch_object_store_access_keys(
-                                            names=[result.name],
-                                            object_store_access_key=ObjectStoreAccessKey(
-                                                enabled=False
-                                            ),
-                                            context_names=[module.params["context"]],
-                                        )
-                                    else:
-                                        blade.patch_object_store_access_keys(
-                                            names=[result.name],
-                                            object_store_access_key=ObjectStoreAccessKey(
-                                                enabled=False
-                                            ),
-                                        )
+                                reason = _disable_new_key(
+                                    module, blade, api_version, result
+                                )
+                                if reason:
+                                    _undo_new_key(
+                                        module, blade, api_version, result, reason, True
+                                    )
                                 s3user_facts["fb_s3user"] = _key_facts(
                                     module, user, result
                                 )
@@ -778,26 +828,13 @@ def update_s3user(module, blade):
                             )
                         if res.status_code == 200:
                             result = list(res.items)[0]
-                            if not module.params["enable_key"]:
-                                if (
-                                    LooseVersion(CONTEXT_API_VERSION)
-                                    <= LooseVersion(api_version)
-                                    and module.params["context"]
-                                ):
-                                    blade.patch_object_store_access_keys(
-                                        names=[result.name],
-                                        object_store_access_key=ObjectStoreAccessKey(
-                                            enabled=False
-                                        ),
-                                        context_names=[module.params["context"]],
-                                    )
-                                else:
-                                    blade.patch_object_store_access_keys(
-                                        names=[result.name],
-                                        object_store_access_key=ObjectStoreAccessKey(
-                                            enabled=False
-                                        ),
-                                    )
+                            reason = _disable_new_key(
+                                module, blade, api_version, result
+                            )
+                            if reason:
+                                _undo_new_key(
+                                    module, blade, api_version, result, reason
+                                )
                         else:
                             module.fail_json(
                                 msg="Object Store User {0} access Key creation failed. "
@@ -874,21 +911,19 @@ def create_s3user(module, blade, policies=None):
                 )
             if res.status_code == 200:
                 result = list(res.items)[0]
-                if not module.params["enable_key"]:
-                    if (
-                        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
-                        and module.params["context"]
-                    ):
-                        blade.patch_object_store_access_keys(
-                            names=[result.name],
-                            object_store_access_key=ObjectStoreAccessKey(enabled=False),
-                            context_names=[module.params["context"]],
-                        )
-                    else:
-                        blade.patch_object_store_access_keys(
-                            names=[result.name],
-                            object_store_access_key=ObjectStoreAccessKey(enabled=False),
-                        )
+                reason = _disable_new_key(module, blade, api_version, result)
+                if reason:
+                    # The user would keep an enabled access key whose secret
+                    # was never returned: the user of this task is removed.
+                    _undo_create(
+                        module,
+                        blade,
+                        api_version,
+                        created,
+                        reason,
+                        True,
+                        KEY_NOT_DISABLED,
+                    )
                 s3user_facts["fb_s3user"] = _key_facts(module, user, result)
             else:
                 delete_s3user(module, blade, True)
@@ -921,26 +956,16 @@ def create_s3user(module, blade, policies=None):
                     )
                 if res.status_code == 200:
                     result = list(res.items)[0]
-                    if not module.params["enable_key"]:
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION)
-                            <= LooseVersion(api_version)
-                            and module.params["context"]
-                        ):
-                            blade.patch_object_store_access_keys(
-                                names=[result.name],
-                                object_store_access_key=ObjectStoreAccessKey(
-                                    enabled=False
-                                ),
-                                context_names=[module.params["context"]],
-                            )
-                        else:
-                            blade.patch_object_store_access_keys(
-                                names=[result.name],
-                                object_store_access_key=ObjectStoreAccessKey(
-                                    enabled=False
-                                ),
-                            )
+                    reason = _disable_new_key(module, blade, api_version, result)
+                    if reason:
+                        _undo_create(
+                            module,
+                            blade,
+                            api_version,
+                            created,
+                            reason,
+                            left=KEY_NOT_DISABLED,
+                        )
                 else:
                     # Roll the user back without exiting: delete_s3user would
                     # otherwise exit_json(changed=True) here and hide the
@@ -1119,8 +1144,8 @@ def delete_s3user(module, blade, internal=False):
             res = blade.delete_object_store_users(names=[user])
         if res.status_code != 200:
             module.fail_json(
-                msg="Object Store Account {0}: Deletion failed".format(
-                    module.params["name"]
+                msg="Object Store Account {0}: Deletion failed. Error: {1}".format(
+                    module.params["name"], get_error_message(res)
                 )
             )
     if internal:

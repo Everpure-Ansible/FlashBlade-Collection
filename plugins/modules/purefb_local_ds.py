@@ -40,6 +40,9 @@ options:
       name is not placed in, or resolved to, the administrator's realm.
     - A task manages one LDS. A name that contains a comma is refused,
       because the array reads a comma as the separator of a list of names.
+    - No LDS can have a name that is empty or made of blanks only.
+      I(state=absent) reports no change for such a name; I(state=present)
+      fails with the answer of the array.
     type: str
     required: true
   state:
@@ -203,6 +206,15 @@ def _check_name(module):
                 "than one local directory service. Give one name."
             ).format(name)
         )
+
+
+def _is_blank(name):
+    """True for a name that is empty or made of blanks only.
+
+    The array refuses such a name ("Missing or invalid parameter."), so no
+    LDS can have it.
+    """
+    return not name.strip()
 
 
 def _get_lds(module, blade):
@@ -372,6 +384,10 @@ def main():
                 "Minimum version required: {0} (Purity//FB 4.6.8+)"
             ).format(MIN_REQUIRED_API_VERSION)
         )
+
+    if module.params["state"] == "absent" and _is_blank(module.params["name"]):
+        # nothing to look up and nothing to delete
+        module.exit_json(changed=False)
 
     if not module.params["context"]:
         # If no context is provided set the context to the local array name

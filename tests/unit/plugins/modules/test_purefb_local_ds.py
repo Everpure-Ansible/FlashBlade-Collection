@@ -1172,6 +1172,8 @@ class TestPurefbLocalDsOneName:
 MISSING = "Local directory service does not exist."
 NOT_IN_FLEET = "Cannot find array in fleet"
 BLANK_NAME = "Missing or invalid parameter."
+# Names the array answers with BLANK_NAME: empty, or blanks only.
+BLANK_NAMES = ("", " ", "   ", "\t", " \n\t\r ", "\u00a0", "\u3000")
 
 
 def _refused(message=None, status_code=400):
@@ -1359,23 +1361,81 @@ class TestPurefbLocalDsLookup:
             module.exit_json.assert_not_called()
             _assert_nothing_written(blade)
 
-    def test_blank_name_is_not_read_as_absent(self, _mock_err):
+    def test_present_of_a_blank_name_fails_with_the_answer_of_the_array(
+        self, _mock_err
+    ):
         # the array refuses a blank name; that is no answer about an LDS
-        for name in ("", " "):
-            for state in ("present", "absent"):
-                for check_mode in (False, True):
-                    module, blade, post_model, _patch_model = _run_main(
-                        lookup=_refused(BLANK_NAME),
-                        params=_base_params(name=name, state=state),
-                        check_mode=check_mode,
-                    )
+        for name in BLANK_NAMES:
+            for check_mode in (False, True):
+                module, blade, post_model, _patch_model = _run_main(
+                    lookup=_refused(BLANK_NAME),
+                    params=_base_params(name=name, state="present"),
+                    check_mode=check_mode,
+                )
 
-                    module.fail_json.assert_called_once()
-                    msg = module.fail_json.call_args[1]["msg"]
-                    assert msg == (
-                        "Failed to read local directory service {0}. "
-                        "Error: Missing or invalid parameter.".format(name)
-                    )
-                    module.exit_json.assert_not_called()
-                    post_model.assert_not_called()
-                    _assert_nothing_written(blade)
+                module.fail_json.assert_called_once()
+                msg = module.fail_json.call_args[1]["msg"]
+                assert msg == (
+                    "Failed to read local directory service {0}. "
+                    "Error: Missing or invalid parameter.".format(name)
+                )
+                module.exit_json.assert_not_called()
+                post_model.assert_not_called()
+                _assert_nothing_written(blade)
+
+    def test_absent_of_a_blank_name_is_unchanged_without_a_request(self, _mock_err):
+        # no LDS can have a blank name: nothing to look up, nothing to delete
+        for name in BLANK_NAMES:
+            for check_mode in (False, True):
+                module, blade, _post_model, _patch_model = _run_main(
+                    lookup=_refused(BLANK_NAME),
+                    params=_base_params(name=name, state="absent"),
+                    check_mode=check_mode,
+                )
+
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+                lookup = blade.get_directory_services_local_directory_services
+                lookup.assert_not_called()
+                blade.get_fleets.assert_not_called()
+                _assert_nothing_written(blade)
+
+    def test_absent_of_a_name_with_blanks_around_it_is_looked_up(self, _mock_err):
+        # only a name of nothing but blanks is decided without the array
+        for name in (" lds1", "lds1 ", " realm1::lds1 ", " :: "):
+            module, blade, _post_model, _patch_model = _run_main(
+                lookup=_refused(MISSING),
+                params=_base_params(name=name, state="absent"),
+            )
+
+            lookup = blade.get_directory_services_local_directory_services
+            lookup.assert_called_once_with(names=[name])
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            _assert_nothing_written(blade)
+
+    @patch("plugins.modules.purefb_local_ds.LooseVersion")
+    @patch("plugins.modules.purefb_local_ds.get_system")
+    @patch("plugins.modules.purefb_local_ds.AnsibleModule")
+    @patch("plugins.modules.purefb_local_ds.HAS_PYPURECLIENT", True)
+    def test_absent_of_a_blank_name_still_needs_a_supported_array(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, _mock_err
+    ):
+        mock_loose_version.return_value.__gt__ = Mock(return_value=True)
+        module = Mock()
+        module.exit_json = Mock(side_effect=SystemExit)
+        module.fail_json = Mock(side_effect=SystemExit)
+        module.params = _base_params(name=" ", state="absent")
+        module.check_mode = False
+        mock_ansible_module.return_value = module
+        mock_get_system.return_value = Mock()
+
+        try:
+            main()
+        except SystemExit:
+            pass
+
+        mock_get_system.assert_called_once_with(module)
+        module.fail_json.assert_called_once()
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()

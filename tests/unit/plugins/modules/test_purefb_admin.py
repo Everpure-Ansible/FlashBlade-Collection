@@ -77,6 +77,8 @@ MOD = "plugins.modules.purefb_admin"
 REFUSED = "Operation not permitted."
 READ_FAILED = "Failed to read Global Admin settings. Error: {0}"
 CHANGE_FAILED = "Failed to change Global Admin settings. Error: {0}"
+LOCKOUT_RANGE = "Lockout must be between 0 and 7776000 seconds"
+MAX_LOGIN_RANGE = "Maximum login attempts must be between 0 and 100"
 
 
 class ExitJson(Exception):
@@ -369,13 +371,13 @@ class TestPurefbAdminSettings:
         assert _failure(module) == CHANGE_FAILED.format(REFUSED)
         blade.patch_admins_settings.assert_called_once()
 
-    @pytest.mark.parametrize("lockout", [0, -1, 7776001])
+    @pytest.mark.parametrize("lockout", [-1, 7776001])
     def test_lockout_out_of_range_fails_before_the_login(self, lockout):
         module = _module(lockout=lockout)
         blade = _blade()
         run = _run(module, blade)
         assert run.outcome == "fail"
-        assert _failure(module) == "Lockout must be between 1 and 7776000 seconds"
+        assert _failure(module) == LOCKOUT_RANGE
         run.get_system.assert_not_called()
         blade.patch_admins_settings.assert_not_called()
 
@@ -412,3 +414,182 @@ class TestPurefbAdminSettings:
         assert run.outcome == "fail"
         assert _failure(module) == "py-pure-client sdk is required for this module"
         run.get_system.assert_not_called()
+
+
+class TestPurefbAdminMaxLoginRange:
+    """The range of max_login is decided before the array is contacted."""
+
+    @pytest.mark.parametrize("max_login", [-1, 101, 1000])
+    def test_max_login_out_of_range_fails_before_the_login(self, max_login):
+        module = _module(max_login=max_login)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == MAX_LOGIN_RANGE
+        run.get_system.assert_not_called()
+        blade.patch_admins_settings.assert_not_called()
+
+    @pytest.mark.parametrize("max_login", [-1, 101])
+    def test_max_login_out_of_range_fails_in_check_mode(self, max_login):
+        module = _module(check_mode=True, max_login=max_login)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == MAX_LOGIN_RANGE
+        run.get_system.assert_not_called()
+
+    def test_max_login_out_of_range_fails_with_valid_other_options(self):
+        module = _module(max_login=101, min_password=11, lockout=120)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == MAX_LOGIN_RANGE
+        run.get_system.assert_not_called()
+
+    def test_lockout_out_of_range_is_reported_first(self):
+        module = _module(max_login=101, lockout=-1)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == LOCKOUT_RANGE
+        run.get_system.assert_not_called()
+
+    @pytest.mark.parametrize("max_login", [1, 100], ids=["lowest", "highest"])
+    def test_max_login_limits_are_accepted(self, max_login):
+        module = _module(max_login=max_login)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": max_login,
+                "lockout_duration": 300000,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestPurefbAdminRemoval:
+    """0 removes the lockout duration or the limit of login attempts."""
+
+    def test_lockout_zero_removes_the_lockout(self):
+        module = _module(lockout=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 5,
+                "lockout_duration": 0,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_lockout_zero_in_check_mode_sends_no_write(self):
+        module = _module(check_mode=True, lockout=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    def test_lockout_zero_without_a_lockout_changes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_max_login_zero_removes_the_limit(self):
+        module = _module(max_login=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 0,
+                "lockout_duration": 300000,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_max_login_zero_in_check_mode_sends_no_write(self):
+        module = _module(check_mode=True, max_login=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    def test_max_login_zero_without_a_limit_changes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, max_login=0)
+        blade = _blade(read=_valid([_settings(max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_both_rules_removed_together(self):
+        module = _module(max_login=0, lockout=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 0,
+                "lockout_duration": 0,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_both_rules_removed_again_changes_nothing(self):
+        module = _module(max_login=0, min_password=10, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_rules_already_removed_stay_out_of_another_change(self):
+        module = _module(max_login=0, min_password=11, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 11,
+                "max_login_attempts": None,
+                "lockout_duration": None,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_one_rule_removed_while_the_other_is_already_removed(self):
+        module = _module(max_login=0, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 0,
+                "lockout_duration": None,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_lockout_set_again_after_a_removal(self):
+        module = _module(max_login=5, lockout=300)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 5,
+                "lockout_duration": 300000,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_removal_reports_the_answer_of_the_array(self):
+        module = _module(lockout=0)
+        blade = _blade(write=_error())
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == CHANGE_FAILED.format(REFUSED)
+        blade.patch_admins_settings.assert_called_once()

@@ -28,6 +28,8 @@ options:
   max_login:
     description:
     - Maximum number of failed logins before account is locked
+    - Range between 1 and 100
+    - Use 0 to remove the limit
     type: int
   min_password:
     description:
@@ -38,6 +40,7 @@ options:
     description:
     - Account lockout duration, in seconds, after max_login exceeded
     - Range between 1 second and 90 days (7776000 seconds)
+    - Use 0 to remove the lockout
     type: int
 extends_documentation_fragment:
 - everpure.flashblade.everpure.fb
@@ -49,6 +52,13 @@ EXAMPLES = r"""
     max_login: 5
     min_password: 10
     lockout: 300
+    fb_url: 10.10.10.2
+    api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
+
+- name: Remove the account lockout
+  everpure.flashblade.purefb_admin:
+    max_login: 0
+    lockout: 0
     fb_url: 10.10.10.2
     api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
 """
@@ -108,18 +118,24 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
     if (
         module.params["lockout"] is not None
-        and not 1 <= module.params["lockout"] <= 7776000
+        and not 0 <= module.params["lockout"] <= 7776000
     ):
-        module.fail_json(msg="Lockout must be between 1 and 7776000 seconds")
+        module.fail_json(msg="Lockout must be between 0 and 7776000 seconds")
     if (
         module.params["min_password"] is not None
         and not 1 <= module.params["min_password"] <= 100
     ):
         module.fail_json(msg="Minimum password length must be between 1 and 100")
+    if (
+        module.params["max_login"] is not None
+        and not 0 <= module.params["max_login"] <= 100
+    ):
+        module.fail_json(msg="Maximum login attempts must be between 0 and 100")
     blade = get_system(module)
     changed = False
-    # Settings that are omitted keep their current value; the array reports
-    # a disabled lockout rule as an absent (null) field.
+    # Settings that are omitted keep their current value. The array reports
+    # a rule that is not set as an absent (null) field, and 0 is the value
+    # that removes one: 0 for a rule that is not set changes nothing.
     current_settings = _get_settings(module, blade)
     lockout = getattr(current_settings, "lockout_duration", None)
     max_login = getattr(current_settings, "max_login_attempts", None)
@@ -132,13 +148,13 @@ def main():
         min_password = module.params["min_password"]
     if (
         module.params["lockout"] is not None
-        and lockout != module.params["lockout"] * 1000
+        and (lockout or 0) != module.params["lockout"] * 1000
     ):
         changed = True
         lockout = module.params["lockout"] * 1000
     if (
         module.params["max_login"] is not None
-        and max_login != module.params["max_login"]
+        and (max_login or 0) != module.params["max_login"]
     ):
         changed = True
         max_login = module.params["max_login"]

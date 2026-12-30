@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_fleet - a member added with ``member_url`` joins the fleet of this array when ``name`` is omitted, instead of a fleet with no name.
+  - purefb_fleet - a member is removed whatever the letter case of the name given.
+  - purefb_fleet - an answer to the fleet key request that holds no key fails the task with a message instead of an ``IndexError``.

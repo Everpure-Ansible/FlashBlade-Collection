@@ -1,0 +1,11 @@
+bugfixes:
+  - all modules - a read of the REST API versions that fails after the login fails the task with
+    the reason instead of a traceback.
+  - all modules - an error of the array that has no message is reported as ``Unknown error``
+    instead of ``None``.
+  - purefb_fs - a read of the filesystem that the array refuses fails the task with the message
+    of the array instead of being taken for a filesystem that does not exist.
+  - purefb_groupquota - a read of the filesystem that the array refuses fails the task with the
+    message of the array instead of the message that the filesystem does not exist.
+  - purefb_userquota - a read of the filesystem that the array refuses fails the task with the
+    message of the array instead of the message that the filesystem does not exist.

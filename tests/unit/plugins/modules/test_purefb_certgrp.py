@@ -1063,6 +1063,18 @@ class TestPurefbCertgrpEmptyList:
             assert _writes(blade) == []
             assert blade.groups == {GROUP: ["ca1"]}
 
+    def test_absent_with_an_empty_list_reports_a_refused_member_read(self):
+        for check_mode in (True, False):
+            blade = _blade({GROUP: ["ca1"]})
+            blade.get_certificate_groups_certificates.side_effect = None
+            blade.get_certificate_groups_certificates.return_value = _error("boom", 500)
+            module = _run(blade, check_mode=check_mode, state="absent", certificates=[])
+            assert _failure(module) == (
+                "Failed to get certificate list for group ca-group. Error: boom"
+            )
+            assert _writes(blade) == []
+            assert blade.groups == {GROUP: ["ca1"]}
+
     def test_absent_with_a_named_certificate_still_removes_it(self):
         blade = _blade({GROUP: ["ca1", "ca2"]})
         module = _run(blade, state="absent", certificates=["ca2"])

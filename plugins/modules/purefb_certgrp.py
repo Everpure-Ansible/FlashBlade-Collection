@@ -50,7 +50,8 @@ options:
     - Certificates already in the group are left alone, so repeated runs
       report no change.
     - When I(certificates) is not given, I(state=absent) deletes the whole
-      group.
+      group. A value of null, such as a variable that has no value, is read
+      as not given.
     - An empty list names no certificate. No certificate is added or
       removed, and I(state=absent) keeps the group.
     - A group can only hold certificates of its own realm. Certificates in a

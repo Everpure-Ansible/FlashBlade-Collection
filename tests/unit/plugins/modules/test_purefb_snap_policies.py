@@ -106,6 +106,7 @@ def _module(**overrides):
         "context": "",
         "detach_policies": ["pol1"],
         "detach_all_policies": False,
+        "keep_for": None,
     }
     params.update(overrides)
     module = Mock()

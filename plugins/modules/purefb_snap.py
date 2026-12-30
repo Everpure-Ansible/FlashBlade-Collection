@@ -155,6 +155,19 @@ options:
     type: bool
     default: false
     version_added: '1.30.0'
+  keep_for:
+    description:
+    - Time, in seconds, that the array keeps the snapshot this task creates.
+      When the time is over the array removes the snapshot.
+    - Used only when the task creates the snapshot, with I(state=present).
+      A snapshot that already exists is left as it is, and so is a destroyed
+      snapshot that the task recovers.
+    - The array must have snapshot retention edit enabled. If it is not, the
+      array refuses the request and the task fails with the array's message.
+    - Requires Purity//FB 4.8.9 (REST API 2.31) or higher and a py-pure-client
+      release that supports it.
+    type: int
+    version_added: '1.31.0'
 extends_documentation_fragment:
 - everpure.flashblade.everpure.fb
 """
@@ -172,6 +185,15 @@ EXAMPLES = r"""
   everpure.flashblade.purefb_snap:
     name: tenant1::foo
     suffix: ansible
+    fb_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+    state: present
+
+- name: Create snapshot foo.ansible that the array keeps for one day
+  everpure.flashblade.purefb_snap:
+    name: foo
+    suffix: ansible
+    keep_for: 86400
     fb_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
     state: present
@@ -304,6 +326,7 @@ except ImportError:
 SNAP_NOW_API = "2.10"
 CONTEXT_API_VERSION = "2.17"
 COPY_API_VERSION = "2.25"
+KEEP_FOR_API_VERSION = "2.31"
 
 
 def _realm_of(name):
@@ -501,6 +524,11 @@ def create_snapshot(module, blade):
             module.fail_json(msg="Selected target is not a correctly connected system")
     changed = True
     if not module.check_mode:
+        post_kwargs = {"suffix": module.params["suffix"]}
+        if module.params["keep_for"]:
+            # The array takes the time in milliseconds
+            post_kwargs["keep_for"] = module.params["keep_for"] * 1000
+        snapshot = FileSystemSnapshotPost(**post_kwargs)
         if module.params["target"]:
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -510,9 +538,7 @@ def create_snapshot(module, blade):
                     source_names=[module.params["name"]],
                     send=module.params["now"],
                     targets=[module.params["target"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                     context_names=[module.params["context"]],
                 )
             else:
@@ -520,9 +546,7 @@ def create_snapshot(module, blade):
                     source_names=[module.params["name"]],
                     send=module.params["now"],
                     targets=[module.params["target"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                 )
         else:
             if (
@@ -531,17 +555,13 @@ def create_snapshot(module, blade):
             ):
                 res = blade.post_file_system_snapshots(
                     source_names=[module.params["name"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                     context_names=[module.params["context"]],
                 )
             else:
                 res = blade.post_file_system_snapshots(
                     source_names=[module.params["name"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                 )
         if res.status_code != 200:
             module.fail_json(
@@ -909,6 +929,7 @@ def main():
             context=dict(type="str", default=""),
             detach_policies=dict(type="list", elements="str"),
             detach_all_policies=dict(type="bool", default=False),
+            keep_for=dict(type="int"),
         )
     )
 
@@ -921,6 +942,13 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     _check_names(module)
+    keep_for = module.params["keep_for"]
+    if keep_for is not None and keep_for <= 0:
+        module.fail_json(
+            msg="keep_for must be a number of seconds greater than 0, not {0}.".format(
+                keep_for
+            )
+        )
     # Remember whether the caller named a suffix before a default is
     # generated; state=restore uses the named snapshot only in that case.
     module.params["suffix_given"] = module.params["suffix"] is not None
@@ -952,6 +980,16 @@ def main():
         module.fail_json(
             msg="Minimum FlashBlade REST version for filesystem copy from snapshot: {0}".format(
                 COPY_API_VERSION
+            )
+        )
+    if (
+        keep_for is not None
+        and state == "present"
+        and LooseVersion(KEEP_FOR_API_VERSION) > LooseVersion(api_version)
+    ):
+        module.fail_json(
+            msg="Minimum FlashBlade REST version for keep_for: {0}".format(
+                KEEP_FOR_API_VERSION
             )
         )
     # state=absent acts on the snapshot alone

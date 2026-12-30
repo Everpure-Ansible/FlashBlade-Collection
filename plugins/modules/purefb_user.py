@@ -336,8 +336,9 @@ DYNAMIC = "dynamic"
 # Value the array reports for a stored public key when it masks it.
 PUBLIC_KEY_MASK = "****"
 MAX_PUBLIC_KEYS = 2
-# The names the module accepts for a user account.
-NAME_PATTERN = re.compile("^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$")
+# The names the module accepts for a user account. \Z is the end of the name;
+# $ would also match before a final line break.
+NAME_PATTERN = re.compile(r"^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?\Z")
 REALM_NAME_MSG = (
     "Invalid name '{0}': user accounts are array-level objects and their names "
     "cannot be realm-qualified (realm::name). Use the unqualified account "

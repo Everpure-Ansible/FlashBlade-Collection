@@ -378,6 +378,48 @@ class TestValidateName:
         assert "name must contain a minimum of 1 and a maximum of 32" in msg
         assert "array-level" not in msg
 
+    @pytest.mark.parametrize("name", ["qa-admin\n", "a\n", "7\n", "a" * 32 + "\n"])
+    def test_name_followed_by_a_line_break_gets_the_name_rule(self, name):
+        """A name that ends in a line break, as a YAML block scalar gives
+        it, does not end with a letter or digit."""
+        module = _module(name=name)
+        with pytest.raises(SystemExit):
+            validate_name(module)
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "name must contain a minimum of 1 and a maximum of 32" in msg
+        assert "array-level" not in msg
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "qa-admin\r\n",
+            "qa-admin\n\n",
+            "qa-admin ",
+            "qa-admin\t",
+            "\nqa-admin",
+            " qa-admin",
+            "qa\nadmin",
+            "\n",
+        ],
+    )
+    def test_name_with_other_white_space_gets_the_name_rule(self, name):
+        module = _module(name=name)
+        with pytest.raises(SystemExit):
+            validate_name(module)
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "name must contain a minimum of 1 and a maximum of 32" in msg
+
+    def test_realm_qualified_name_followed_by_a_line_break_gets_the_realm_message(
+        self,
+    ):
+        module = _module(name="realm-a::svc\n")
+        with pytest.raises(SystemExit):
+            validate_name(module)
+        module.fail_json.assert_called_once()
+        assert "array-level" in module.fail_json.call_args[1]["msg"]
+
     @pytest.mark.parametrize(
         "name", ["a", "7", "qa-admin", "svc-2", "a-b-c", "realm-a-svc", "a" * 32]
     )
@@ -1863,6 +1905,57 @@ class TestMain:
         msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
         assert "name must contain a minimum of 1 and a maximum of 32" in msg
         assert "array-level" not in msg
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"state": "absent"},
+            {"role": "readonly"},
+            {"admin_type": "service-account", "api": True},
+            {"ad_user": True, "api": True},
+            {"ad_user": True, "state": "absent"},
+        ],
+    )
+    def test_name_followed_by_a_line_break_fails_before_connecting(
+        self, mock_ansible_module, mock_get_system, mock_api_version, params, check_mode
+    ):
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            **params
+        )
+        module.check_mode = check_mode
+        try:
+            main()
+        except SystemExit:
+            pass
+        msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
+        assert "name must contain a minimum of 1 and a maximum of 32" in msg
+
+    def test_pureuser_followed_by_a_line_break_fails_before_connecting(
+        self, mock_ansible_module, mock_get_system, mock_api_version
+    ):
+        """The fixed role of pureuser is decided by its exact name, so the
+        name with a line break must not reach that comparison."""
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="pureuser\n",
+            role="readonly",
+        )
+        try:
+            main()
+        except SystemExit:
+            pass
+        msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
+        assert "name must contain a minimum of 1 and a maximum of 32" in msg
 
     def test_name_is_checked_before_the_other_options(
         self, mock_ansible_module, mock_get_system, mock_api_version

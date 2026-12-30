@@ -224,6 +224,14 @@ REALM_SHAREABLE = {
 # refuse a new resource access that names one in another case than it holds
 EXACT_NAME_ON_CREATE = ("realms", "subnets", "dns", "targets", "sso/oidc/idps")
 
+# What the look-up selects a resource access by: the attribute the filter
+# names, and the option that holds its value
+LOOKUP_TERMS = (
+    ("resource.resource_type", "resource_type"),
+    ("scope.name", "scope_name"),
+    ("scope.resource_type", "scope_type"),
+)
+
 ONE_NAME_MSG = (
     "{0} must be the name of one {1}: in {2} the array reads a comma as a "
     "separator of names."
@@ -398,18 +406,32 @@ def _predict_create(module, blade):
             )
 
 
+def _attribute_text(item, attribute):
+    """Return a nested attribute of a resource access as lower-case text"""
+    for part in attribute.split("."):
+        item = getattr(item, part, None)
+    return "" if item is None else str(item).lower()
+
+
 def get_resource_access(module, blade):
-    """Get resource access"""
-    filter_string = (
-        "resource.resource_type='"
-        + module.params["resource_type"]
-        + "' and scope.name='"
-        + module.params["scope_name"]
-        + "' and scope.resource_type='"
-        + module.params["scope_type"]
-        + "'"
-    )
-    res = blade.get_resource_accesses(filter=filter_string)
+    """Get resource access
+
+    The filter of the look-up quotes each value, and the array has no escape
+    for a quote inside one: the value would end the quoted text and the rest
+    of it would be read as part of the query. A value with a quote is left
+    out of the filter and compared here instead, whatever its case, as the
+    filter compares it.
+    """
+    terms = []
+    compared = []
+    for attribute, option in LOOKUP_TERMS:
+        value = module.params[option]
+        if "'" in value:
+            compared.append((attribute, value.lower()))
+        else:
+            terms.append("{0}='{1}'".format(attribute, value))
+    kwargs = {"filter": " and ".join(terms)} if terms else {}
+    res = blade.get_resource_accesses(**kwargs)
     if res.status_code != 200:
         if module.params["state"] == "present" and not module.check_mode:
             # Whether the access exists is not known, but the create request
@@ -421,7 +443,11 @@ def get_resource_access(module, blade):
             )
         )
     if res.total_item_count:
-        items = list(res.items)
+        items = [
+            item
+            for item in res.items
+            if all(_attribute_text(item, key) == value for key, value in compared)
+        ]
         wanted = module.params["resource_name"]
         for item in items:
             if item.resource.name == wanted:

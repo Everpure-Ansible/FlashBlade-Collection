@@ -48,6 +48,8 @@ options:
       and begins and ends with a letter or digit.
     - User accounts are array-level objects, so a realm-qualified name
       (C(realm::name)) is refused.
+    - One line break at the end of the name, as a YAML block scalar leaves
+      it, is ignored.
     type: str
     required: true
   role:
@@ -371,12 +373,19 @@ def parse_public_keys(text):
 def validate_name(module):
     """Fail before the array is contacted when the name cannot be an account's.
 
+    A YAML block scalar ends in a line break, which the array ignores. It
+    is dropped here, so the name the module compares, sends and reports is
+    the name of the account.
+
     User accounts are array-level objects: none can be created in a realm,
     so a realm-qualified name (``realm::name``) names nothing. It is refused
     with a message that says how an account is confined to a realm; the
     general name rule does not mention realms.
     """
     name = module.params["name"]
+    if name.endswith("\n"):
+        name = name[:-1]
+        module.params["name"] = name
     if "::" in name:
         module.fail_json(msg=REALM_NAME_MSG.format(name))
     if not NAME_PATTERN.match(name):

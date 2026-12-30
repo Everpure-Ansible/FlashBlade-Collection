@@ -11,7 +11,7 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -378,32 +378,37 @@ class TestValidateName:
         assert "name must contain a minimum of 1 and a maximum of 32" in msg
         assert "array-level" not in msg
 
-    @pytest.mark.parametrize("name", ["qa-admin\n", "a\n", "7\n", "a" * 32 + "\n"])
-    def test_name_followed_by_a_line_break_gets_the_name_rule(self, name):
-        """A name that ends in a line break, as a YAML block scalar gives
-        it, does not end with a letter or digit."""
-        module = _module(name=name)
-        with pytest.raises(SystemExit):
-            validate_name(module)
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "name must contain a minimum of 1 and a maximum of 32" in msg
-        assert "array-level" not in msg
+    @pytest.mark.parametrize("name", ["qa-admin", "a", "7", "pureuser", "a" * 32])
+    def test_one_line_break_at_the_end_is_dropped(self, name):
+        """A YAML block scalar leaves a line break at the end of the name
+        and the array ignores it: the module goes on with the name of the
+        account."""
+        module = _module(name=name + "\n")
+        validate_name(module)
+        module.fail_json.assert_not_called()
+        assert module.params["name"] == name
 
     @pytest.mark.parametrize(
         "name",
         [
             "qa-admin\r\n",
             "qa-admin\n\n",
+            "qa-admin\r",
             "qa-admin ",
+            "qa-admin \n",
             "qa-admin\t",
             "\nqa-admin",
             " qa-admin",
+            "\tqa-admin",
             "qa\nadmin",
+            "qa\nadmin\n",
+            "qa-\n",
+            "a" * 33 + "\n",
             "\n",
         ],
     )
     def test_name_with_other_white_space_gets_the_name_rule(self, name):
+        """Only one line break at the end of the name is ignored."""
         module = _module(name=name)
         with pytest.raises(SystemExit):
             validate_name(module)
@@ -418,7 +423,9 @@ class TestValidateName:
         with pytest.raises(SystemExit):
             validate_name(module)
         module.fail_json.assert_called_once()
-        assert "array-level" in module.fail_json.call_args[1]["msg"]
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "'realm-a::svc'" in msg
+        assert "array-level" in msg
 
     @pytest.mark.parametrize(
         "name", ["a", "7", "qa-admin", "svc-2", "a-b-c", "realm-a-svc", "a" * 32]
@@ -427,6 +434,7 @@ class TestValidateName:
         module = _module(name=name)
         validate_name(module)
         module.fail_json.assert_not_called()
+        assert module.params["name"] == name
 
 
 class TestValidatePublicKey:
@@ -1906,28 +1914,28 @@ class TestMain:
         assert "name must contain a minimum of 1 and a maximum of 32" in msg
         assert "array-level" not in msg
 
-    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
-        "params",
-        [
-            {},
-            {"state": "absent"},
-            {"role": "readonly"},
-            {"admin_type": "service-account", "api": True},
-            {"ad_user": True, "api": True},
-            {"ad_user": True, "state": "absent"},
-        ],
+        "name",
+        ["qa-admin\n\n", "qa-admin\r\n", "qa-admin ", "\nqa-admin", "qa\nadmin"],
     )
-    def test_name_followed_by_a_line_break_fails_before_connecting(
-        self, mock_ansible_module, mock_get_system, mock_api_version, params, check_mode
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_name_with_other_white_space_fails_before_connecting(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_api_version,
+        state,
+        check_mode,
+        name,
     ):
         module, blade = self._run(
             mock_ansible_module,
             mock_get_system,
             mock_api_version,
             "2.30",
-            name="qa-admin\n",
-            **params
+            name=name,
+            state=state,
         )
         module.check_mode = check_mode
         try:
@@ -1937,25 +1945,244 @@ class TestMain:
         msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
         assert "name must contain a minimum of 1 and a maximum of 32" in msg
 
-    def test_pureuser_followed_by_a_line_break_fails_before_connecting(
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_name_followed_by_a_line_break_reads_the_account(
+        self, mock_ansible_module, mock_get_system, mock_api_version, check_mode
+    ):
+        """One line break at the end of the name is dropped: the account
+        is read under its name and, with the values it has, unchanged."""
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            role="storage_admin",
+        )
+        module.check_mode = check_mode
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_user()]
+        try:
+            main()
+        except SystemExit:
+            pass
+        assert blade.mock_calls == [call.get_admins(names=["qa-admin"])]
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @patch("plugins.modules.purefb_user.get_error_message")
+    @patch("plugins.modules.purefb_user.new_admin_post")
+    def test_name_followed_by_a_line_break_creates_the_account(
+        self,
+        mock_body,
+        mock_gem,
+        mock_ansible_module,
+        mock_get_system,
+        mock_api_version,
+    ):
+        mock_gem.return_value = "Admin does not exist."
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            admin_type="service-account",
+        )
+        blade.get_admins.return_value.status_code = 400
+        blade.post_admins.return_value.status_code = 200
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.get_admins.assert_called_once_with(names=["qa-admin"])
+        blade.post_admins.assert_called_once_with(
+            names=["qa-admin"], admin=mock_body.return_value
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @patch("plugins.modules.purefb_user.get_error_message")
+    def test_name_followed_by_a_line_break_in_a_failure_message(
+        self, mock_gem, mock_ansible_module, mock_get_system, mock_api_version
+    ):
+        mock_gem.return_value = "Service unavailable."
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+        )
+        blade.get_admins.return_value.status_code = 503
+        try:
+            main()
+        except SystemExit:
+            pass
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read admin qa-admin. Error: Service unavailable."
+        )
+
+    def test_name_followed_by_a_line_break_changes_the_role(
         self, mock_ansible_module, mock_get_system, mock_api_version
     ):
-        """The fixed role of pureuser is decided by its exact name, so the
-        name with a line break must not reach that comparison."""
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            role="readonly",
+        )
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_user()]
+        blade.patch_admins.return_value.status_code = 200
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.patch_admins.assert_called_once()
+        assert blade.patch_admins.call_args[1]["names"] == ["qa-admin"]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_name_followed_by_a_line_break_changes_the_policies(
+        self, mock_ansible_module, mock_get_system, mock_api_version
+    ):
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            management_access_policies=["readonly"],
+        )
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_user()]
+        blade.post_management_access_policies_admins.return_value.status_code = 200
+        blade.delete_management_access_policies_admins.return_value.status_code = 200
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["qa-admin"], policy_names=["readonly"]
+        )
+        blade.delete_management_access_policies_admins.assert_called_once_with(
+            member_names=["qa-admin"], policy_names=["storage_admin"]
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_name_followed_by_a_line_break_replaces_the_api_token(
+        self, mock_ansible_module, mock_get_system, mock_api_version
+    ):
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            api=True,
+        )
+        user = _user(admin_type="service-account")
+        user.api_token = Mock(created_at=1700000000000, expires_at=None)
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [user]
+        blade.delete_admins_api_tokens.return_value.status_code = 200
+        blade.post_admins_api_tokens.return_value = _token_response(200, "T-1")
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.delete_admins_api_tokens.assert_called_once_with(admin_names=["qa-admin"])
+        blade.post_admins_api_tokens.assert_called_once()
+        assert blade.post_admins_api_tokens.call_args[1]["admin_names"] == ["qa-admin"]
+        assert module.exit_json.call_args[1] == {"changed": True, "user_info": "T-1"}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_name_followed_by_a_line_break_deletes_the_account(
+        self, mock_ansible_module, mock_get_system, mock_api_version, check_mode
+    ):
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            state="absent",
+        )
+        module.check_mode = check_mode
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_user()]
+        blade.delete_admins.return_value.status_code = 200
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.get_admins.assert_called_once_with(names=["qa-admin"])
+        if check_mode:
+            blade.delete_admins.assert_not_called()
+        else:
+            blade.delete_admins.assert_called_once_with(names=["qa-admin"])
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_remote_user_name_followed_by_a_line_break(
+        self, mock_ansible_module, mock_get_system, mock_api_version
+    ):
+        module, blade = self._run(
+            mock_ansible_module,
+            mock_get_system,
+            mock_api_version,
+            "2.30",
+            name="qa-admin\n",
+            ad_user=True,
+            state="absent",
+        )
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_remote_user(token=True)]
+        blade.delete_admins_api_tokens.return_value.status_code = 200
+        blade.delete_admins_cache.return_value.status_code = 200
+        try:
+            main()
+        except SystemExit:
+            pass
+        blade.delete_admins_api_tokens.assert_called_once_with(admin_names=["qa-admin"])
+        blade.delete_admins_cache.assert_called_once_with(names=["qa-admin"])
+        blade.delete_admins.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize(
+        "params,warning",
+        [
+            ({"role": "readonly"}, "Role for 'pureuser' cannot be modified."),
+            (
+                {"management_access_policies": ["readonly"]},
+                "Management access policies for 'pureuser' cannot be modified.",
+            ),
+        ],
+    )
+    def test_pureuser_followed_by_a_line_break_is_pureuser(
+        self, mock_ansible_module, mock_get_system, mock_api_version, params, warning
+    ):
+        """The fixed role and policies of pureuser are decided by its name:
+        with the line break dropped the request ends in the warning and no
+        change is sent."""
         module, blade = self._run(
             mock_ansible_module,
             mock_get_system,
             mock_api_version,
             "2.30",
             name="pureuser\n",
-            role="readonly",
+            **params
         )
+        blade.get_admins.return_value.status_code = 200
+        blade.get_admins.return_value.items = [_user(role="array_admin")]
         try:
             main()
         except SystemExit:
             pass
-        msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
-        assert "name must contain a minimum of 1 and a maximum of 32" in msg
+        assert blade.mock_calls == [call.get_admins(names=["pureuser"])]
+        module.warn.assert_called_once_with(warning)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
 
     def test_name_is_checked_before_the_other_options(
         self, mock_ansible_module, mock_get_system, mock_api_version

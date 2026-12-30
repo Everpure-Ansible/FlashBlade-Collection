@@ -1,2 +1,2 @@
 bugfixes:
-  - purefb_user - a name that ends in a line break is refused by the name rule instead of being sent to the array.
+  - purefb_user - a line break at the end of the name is ignored instead of being sent to the array as part of the name.

@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - purefb_bucket - ``hard_limit`` true without ``quota`` on a bucket that has no quota now fails
+    before anything is changed, instead of reporting changed on every run.

@@ -63,7 +63,10 @@ def get_error_message(response, default="Unknown error"):
         default: Default message to return if no error found (default: 'Unknown error')
 
     Returns:
-        str: Error message from response.errors[0].message, or default if unavailable
+        str: Message of the first error in response.errors that has one, or
+        default if there is none. An error can come without a message: the
+        SDK builds one for an answer with status 403 or 429 whose body has
+        no message.
 
     Examples:
         >>> # Safe - handles empty errors list
@@ -79,9 +82,10 @@ def get_error_message(response, default="Unknown error"):
         res.errors[0].message directly without checking if errors exist.
     """
     if hasattr(response, "errors") and response.errors:
-        errors = list(response.errors)
-        if errors:
-            return errors[0].message
+        for error in list(response.errors):
+            message = getattr(error, "message", None)
+            if message:
+                return message
     return default
 
 
@@ -113,6 +117,56 @@ def poll_until(fetch, finished, timeout, interval=10):
         time.sleep(min(interval, remaining))
 
 
+def _get_api_versions(blade, module=None):
+    """Return the REST API versions the FlashBlade supports, as a list.
+
+    The read is checked: it can raise, be answered with an error or list no
+    version. Such a read fails the task with the reason, through ``module``
+    or, when none is given, through the module that ``get_system()`` created
+    the client for.
+
+    A client that the caller created itself has no module. For it an error
+    of the SDK is raised unchanged and an answer without versions raises
+    ValueError with the reason, for the caller to report.
+
+    Args:
+        blade: FlashBlade client object
+        module: Ansible module object to fail through (default: the module
+            of the client)
+
+    Returns:
+        list: REST API versions, never empty
+    """
+    if module is None:
+        # set by get_system() in purefb.py
+        module = getattr(blade, "_ansible_module", None)
+    try:
+        res = blade.get_versions()
+    except Exception as exc:
+        if module is not None:
+            detail = str(exc)
+            if not detail.startswith(type(exc).__name__):
+                detail = "{0}: {1}".format(type(exc).__name__, detail)
+            module.fail_json(
+                msg="Failed to read the REST API versions of the FlashBlade. "
+                "Error: {0}".format(detail)
+            )
+        raise
+    if res.status_code == 200:
+        versions = [] if res.items is None else list(res.items)
+        if versions:
+            return versions
+        detail = "The array listed no REST API version."
+    else:
+        detail = get_error_message(res)
+    msg = "Failed to read the REST API versions of the FlashBlade. Error: {0}".format(
+        detail
+    )
+    if module is not None:
+        module.fail_json(msg=msg)
+    raise ValueError(msg)
+
+
 def get_filesystem(module, blade):
     """Get filesystem from FlashBlade.
 
@@ -124,7 +178,13 @@ def get_filesystem(module, blade):
         blade: FlashBlade client object
 
     Returns:
-        Filesystem object if found, None otherwise
+        Filesystem object if found, None if the array answers that the
+        filesystem does not exist
+
+    Raises:
+        AnsibleModule.fail_json: If the array refuses the read for any other
+            reason. Such an answer is no proof that the filesystem is
+            absent, so it is reported with the message of the array.
 
     Example:
         >>> fs = get_filesystem(module, blade)
@@ -133,7 +193,7 @@ def get_filesystem(module, blade):
     """
     CONTEXT_API_VERSION = "2.17"
 
-    api_version = list(blade.get_versions().items)
+    api_version = _get_api_versions(blade, module)
     if CONTEXT_API_VERSION in api_version and module.params.get("context"):
         res = blade.get_file_systems(
             names=[module.params["name"]], context_names=[module.params["context"]]
@@ -145,19 +205,31 @@ def get_filesystem(module, blade):
         items = list(res.items)
         if items:
             return items[0]
+        return None
+    error = get_error_message(res)
+    if "does not exist" not in str(error).lower():
+        module.fail_json(
+            msg="Failed to read filesystem {0}. Error: {1}".format(
+                module.params["name"], error
+            )
+        )
     return None
 
 
-def get_rest_api_version(blade):
+def get_rest_api_version(blade, module=None):
     """Return the highest REST API version the FlashBlade supports as a string.
 
     Mirrors FlashArray's ``array.get_rest_version()``, which pypureclient does
     not expose for FlashBlade. ``blade.get_versions().items`` is the full list
     of supported versions; this helper picks the highest using LooseVersion
     ordering so the result can be fed straight into LooseVersion comparisons.
+
+    A read of the versions that fails ends the task with the reason instead
+    of a traceback, see ``_get_api_versions()``. ``module`` is only needed
+    for a client that was not created by ``get_system()``.
     """
 
-    versions = list(blade.get_versions().items)
+    versions = _get_api_versions(blade, module)
     return str(max(versions, key=LooseVersion))
 
 

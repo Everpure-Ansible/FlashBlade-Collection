@@ -8,15 +8,107 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 from unittest.mock import Mock, patch
+
+import pytest
+
 from plugins.module_utils.common import (
     _findstr,
     poll_until,
     remove_duplicates,
     get_error_message,
+    get_filesystem,
+    get_rest_api_version,
     human_to_bytes,
     human_to_real,
     wait_for,
 )
+
+VERSIONS_FAILED = "Failed to read the REST API versions of the FlashBlade. Error: "
+
+
+class ApiError:
+    """One error of an answer, as the SDK models it."""
+
+    def __init__(self, context, message):
+        self.context = context
+        self.message = message
+
+
+class ErrorResponse:
+    """An answer that is not 200, as the SDK models it: errors and no items."""
+
+    def __init__(self, status_code, errors):
+        self.status_code = status_code
+        self.errors = errors
+        self.headers = None
+
+
+class ValidResponse:
+    """An answer with status 200, as the SDK models it: items and no errors."""
+
+    def __init__(self, items):
+        self.status_code = 200
+        self.items = items
+        self.headers = None
+
+
+class PureError(Exception):
+    """Stands in for pypureclient.PureError: same name and text."""
+
+    def __init__(self, reason=None):
+        self.reason = reason
+        super().__init__()
+
+    def __str__(self):
+        return "PureError: {0}".format(self.reason)
+
+
+class FakeClient:
+    """A client as the SDK returns it, with no module attached to it."""
+
+    def __init__(self, versions=None, file_systems=None):
+        self.get_versions = Mock(side_effect=self._answer(versions))
+        self.get_file_systems = Mock(side_effect=self._answer(file_systems))
+
+    @staticmethod
+    def _answer(answer):
+        def call(**kwargs):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        return call
+
+
+def refused(status_code, message, context=None):
+    """The answer of the array to a request it refuses."""
+    return ErrorResponse(status_code, [ApiError(context, message)])
+
+
+def no_message(status_code=403):
+    """What the SDK builds for a 403 or 429 answer whose body has no message."""
+    return ErrorResponse(status_code, [ApiError(None, None)])
+
+
+def task_module(**params):
+    """Mock module of a task; fail_json ends the task as AnsibleModule does."""
+    module = Mock()
+    module.params = params
+    module.fail_json.side_effect = SystemExit("fail_json called")
+    return module
+
+
+def client_of(module, versions=None, file_systems=None):
+    """A client as get_system() returns it: it carries the module of the task."""
+    client = FakeClient(versions=versions, file_systems=file_systems)
+    setattr(client, "_ansible_module", module)
+    return client
+
+
+def failure(module):
+    """The message the task failed with."""
+    module.fail_json.assert_called_once()
+    return module.fail_json.call_args[1]["msg"]
 
 
 class TestFindstr:
@@ -139,6 +231,266 @@ class TestGetErrorMessage:
         response = Mock()
         response.errors = None
         assert get_error_message(response) == "Unknown error"
+
+    @pytest.mark.parametrize("status_code", [403, 429])
+    def test_error_without_a_message_gives_the_default(self, status_code):
+        """An error that has no message is not reported as None."""
+        response = no_message(status_code)
+        assert get_error_message(response) == "Unknown error"
+        assert "Error: {0}".format(get_error_message(response)) != "Error: None"
+
+    def test_error_without_a_message_gives_the_custom_default(self):
+        """The default of the caller is used for an error without a message."""
+        assert get_error_message(no_message(), "") == ""
+        assert get_error_message(no_message(), "Refused") == "Refused"
+
+    def test_empty_message_gives_the_default(self):
+        """An empty message says nothing, so the default is returned."""
+        assert get_error_message(refused(400, "")) == "Unknown error"
+
+    def test_first_error_that_has_a_message_is_returned(self):
+        """An error without a message does not hide the message of a later one."""
+        response = ErrorResponse(
+            400, [ApiError(None, None), ApiError("fs1", "File system does not exist.")]
+        )
+        assert get_error_message(response) == "File system does not exist."
+
+    def test_error_entry_without_message_attribute(self):
+        """An entry that is not an error object gives the default, no exception."""
+        response = ErrorResponse(400, ["Bad request"])
+        assert get_error_message(response) == "Unknown error"
+
+    def test_message_of_a_refused_request_is_unchanged(self):
+        """The message of the array is returned as it is."""
+        response = refused(400, "File system does not exist.", context="fs1")
+        assert get_error_message(response) == "File system does not exist."
+        assert get_error_message(response, "") == "File system does not exist."
+
+    def test_valid_response_gives_the_default(self):
+        """An answer with status 200 has no errors."""
+        assert get_error_message(ValidResponse(["fs1"])) == "Unknown error"
+
+
+class TestGetRestApiVersion:
+    """Tests for get_rest_api_version function."""
+
+    def test_highest_version_is_returned(self):
+        """The versions are compared as versions, not as text."""
+        client = FakeClient(versions=ValidResponse(["1.0", "2.9", "2.10", "2.30"]))
+        assert get_rest_api_version(client) == "2.30"
+        client = FakeClient(versions=ValidResponse(["2.10", "2.9"]))
+        assert get_rest_api_version(client) == "2.10"
+        client.get_versions.assert_called_once_with()
+
+    def test_versions_are_read_once_for_the_client_of_a_task(self):
+        """A client that carries a module is read like any other client."""
+        module = task_module()
+        client = client_of(module, versions=ValidResponse(iter(["2.15", "2.16"])))
+        assert get_rest_api_version(client) == "2.16"
+        client.get_versions.assert_called_once_with()
+        module.fail_json.assert_not_called()
+
+    def test_refused_read_fails_the_task(self):
+        """A refused read of the versions is a failure with the array's message."""
+        module = task_module()
+        client = client_of(module, versions=refused(503, "Service unavailable."))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client)
+        assert failure(module) == VERSIONS_FAILED + "Service unavailable."
+
+    def test_refused_read_without_a_message_fails_the_task(self):
+        """A refusal without a message is still a failure, not 'Error: None'."""
+        module = task_module()
+        client = client_of(module, versions=no_message(429))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client)
+        assert failure(module) == VERSIONS_FAILED + "Unknown error"
+
+    def test_read_that_raises_fails_the_task(self):
+        """An error of the SDK is reported, with its text, by the module."""
+        module = task_module()
+        client = client_of(module, versions=PureError("Server is busy"))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client)
+        assert failure(module) == VERSIONS_FAILED + "PureError: Server is busy"
+
+    def test_error_that_does_not_name_itself_is_named(self):
+        """An error whose text does not say what it is gets its type."""
+        module = task_module()
+        client = client_of(module, versions=OSError("Connection reset by peer"))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client)
+        assert failure(module) == VERSIONS_FAILED + "OSError: Connection reset by peer"
+
+    @pytest.mark.parametrize("items", [[], None], ids=["empty", "none"])
+    def test_answer_without_versions_fails_the_task(self, items):
+        """An answer that lists no version is a failure, not a traceback."""
+        module = task_module()
+        client = client_of(module, versions=ValidResponse(items))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client)
+        assert failure(module) == (
+            VERSIONS_FAILED + "The array listed no REST API version."
+        )
+
+    def test_module_given_by_the_caller_is_used(self):
+        """A caller can name the module for a client it created itself."""
+        module = task_module()
+        client = FakeClient(versions=refused(503, "Service unavailable."))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client, module)
+        assert failure(module) == VERSIONS_FAILED + "Service unavailable."
+
+    def test_module_given_by_the_caller_goes_first(self):
+        """The module the caller names is used, not the one of the client."""
+        login_module = task_module()
+        module = task_module()
+        client = client_of(login_module, versions=refused(503, "Service unavailable."))
+        with pytest.raises(SystemExit):
+            get_rest_api_version(client, module)
+        assert failure(module) == VERSIONS_FAILED + "Service unavailable."
+        login_module.fail_json.assert_not_called()
+
+    def test_refused_read_without_a_module_is_raised_with_the_reason(self):
+        """A client the caller created itself: the caller gets the reason."""
+        client = FakeClient(versions=refused(503, "Service unavailable."))
+        with pytest.raises(ValueError) as raised:
+            get_rest_api_version(client)
+        assert str(raised.value) == VERSIONS_FAILED + "Service unavailable."
+
+    def test_answer_without_versions_and_without_a_module_is_raised(self):
+        """A client the caller created itself: no versions is a ValueError."""
+        client = FakeClient(versions=ValidResponse([]))
+        with pytest.raises(ValueError) as raised:
+            get_rest_api_version(client)
+        assert str(raised.value) == (
+            VERSIONS_FAILED + "The array listed no REST API version."
+        )
+
+    def test_sdk_error_without_a_module_is_raised_unchanged(self):
+        """A client the caller created itself: the SDK's error is the caller's."""
+        error = PureError("Server is busy")
+        client = FakeClient(versions=error)
+        with pytest.raises(PureError) as raised:
+            get_rest_api_version(client)
+        assert raised.value is error
+
+
+class TestGetFilesystem:
+    """Tests for get_filesystem function."""
+
+    VERSIONS = ["2.0", "2.16", "2.17", "2.30"]
+
+    def client(self, module, file_systems, versions=None):
+        return client_of(
+            module,
+            versions=versions or ValidResponse(self.VERSIONS),
+            file_systems=file_systems,
+        )
+
+    def test_filesystem_is_returned(self):
+        """The filesystem the array answers with is returned."""
+        module = task_module(name="fs1", context=None)
+        fsys = Mock()
+        client = self.client(module, ValidResponse([fsys]))
+        assert get_filesystem(module, client) is fsys
+        client.get_file_systems.assert_called_once_with(names=["fs1"])
+        module.fail_json.assert_not_called()
+
+    def test_filesystem_is_read_without_a_context_option(self):
+        """A module that has no context option reads without one."""
+        module = task_module(name="realm1::fs1")
+        fsys = Mock()
+        client = self.client(module, ValidResponse(iter([fsys])))
+        assert get_filesystem(module, client) is fsys
+        client.get_file_systems.assert_called_once_with(names=["realm1::fs1"])
+
+    def test_context_is_sent_where_the_array_takes_one(self):
+        """With REST 2.17 the context of the task is part of the read."""
+        module = task_module(name="fs1", context="array1")
+        fsys = Mock()
+        client = self.client(module, ValidResponse([fsys]))
+        assert get_filesystem(module, client) is fsys
+        client.get_file_systems.assert_called_once_with(
+            names=["fs1"], context_names=["array1"]
+        )
+
+    def test_context_is_not_sent_to_an_older_array(self):
+        """Before REST 2.17 the read carries no context."""
+        module = task_module(name="fs1", context="array1")
+        fsys = Mock()
+        client = self.client(
+            module, ValidResponse([fsys]), versions=ValidResponse(["2.15", "2.16"])
+        )
+        assert get_filesystem(module, client) is fsys
+        client.get_file_systems.assert_called_once_with(names=["fs1"])
+
+    @pytest.mark.parametrize(
+        "message",
+        ["File system does not exist.", "FILE SYSTEM DOES NOT EXIST"],
+        ids=["as_the_array_words_it", "other_letter_case"],
+    )
+    def test_missing_filesystem_is_none(self, message):
+        """Only 'does not exist' means that the filesystem is absent."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(module, refused(400, message, context="fs1"))
+        assert get_filesystem(module, client) is None
+        module.fail_json.assert_not_called()
+
+    def test_empty_answer_is_none(self):
+        """An answer with status 200 and no item means absent as well."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(module, ValidResponse([]))
+        assert get_filesystem(module, client) is None
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "status_code, message",
+        [
+            (400, "Cannot find array in fleet"),
+            (400, "Missing or invalid parameter."),
+            (400, "File system was not found."),
+            (403, "Operation not permitted."),
+            (500, "Internal server error."),
+        ],
+        ids=["context", "parameter", "pattern", "permission", "server"],
+    )
+    def test_refused_read_fails_the_task(self, status_code, message):
+        """A refusal is no proof of absence: the array's message is reported."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(module, refused(status_code, message))
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Error: {0}".format(message)
+        )
+
+    def test_refused_read_without_a_message_fails_the_task(self):
+        """A refusal without a message is not taken for an absent filesystem."""
+        module = task_module(name="fs1", context=None)
+        client = self.client(module, no_message(403))
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == "Failed to read filesystem fs1. Error: Unknown error"
+
+    def test_refused_versions_read_fails_the_task(self):
+        """The versions read before the filesystem is checked too."""
+        module = task_module(name="fs1", context="array1")
+        client = self.client(
+            module, ValidResponse([Mock()]), versions=refused(503, "Service busy.")
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == VERSIONS_FAILED + "Service busy."
+        client.get_file_systems.assert_not_called()
+
+    def test_versions_read_fails_through_the_module_of_the_caller(self):
+        """The module given to get_filesystem reports a failed versions read."""
+        module = task_module(name="fs1", context=None)
+        client = FakeClient(versions=PureError("Server is busy"))
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == VERSIONS_FAILED + "PureError: Server is busy"
 
 
 class TestHumanToBytes:

@@ -116,7 +116,9 @@ def get_system(module):
             - disable_warnings: Whether to disable urllib3 warnings
 
     Returns:
-        flashblade.Client: Authenticated FlashBlade client object
+        flashblade.Client: Authenticated FlashBlade client object. It carries
+        the module it was created for, so that a shared helper that is given
+        only the client can fail the task when a read fails.
 
     Raises:
         AnsibleModule.fail_json: If pypureclient is not installed, no complete
@@ -227,6 +229,9 @@ def get_system(module):
             module.fail_json(msg=_login_error(target, exc))
         if session.status_code in (401, 403):
             module.fail_json(msg=_session_error(target, session))
+    # The shared helpers that take only the client, such as
+    # get_rest_api_version(), report a failed read through this module.
+    setattr(system, "_ansible_module", module)
     return system
 
 

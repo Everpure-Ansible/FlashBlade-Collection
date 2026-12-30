@@ -845,6 +845,73 @@ class TestPurefbLagPortNames:
             "ports": _refs(["CH1.ETH5", "CH1.ETH55", "CH2.ETH5"])
         }
 
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports, names",
+        [
+            (
+                ["CH1.FM1.ETH5", "ch1.fm1.eth5", "CH1.FM1.ETH6", "CH1.FM2.ETH6"],
+                ["CH1.FM1.ETH5", "CH1.FM1.ETH6", "CH1.FM2.ETH6"],
+            ),
+            (
+                ["CH1.ETH5", "ch1.eth5", "CH1.FM1.ETH6", " CH1.FM1.ETH6"],
+                ["CH1.FM1.ETH5", "CH1.FM2.ETH5", "CH1.FM1.ETH6"],
+            ),
+            (
+                ["CH1.ETH5", " CH1.FM1.ETH5", "CH1.FM2.ETH5\t", "ch1.eth5"],
+                ["CH1.FM1.ETH5", "CH1.FM2.ETH5"],
+            ),
+        ],
+    )
+    def test_port_given_twice_does_not_stand_for_a_missing_port(
+        self, ports, names, check_mode
+    ):
+        """As many entries as lag2 holds ports, naming fewer ports."""
+        module = _module(check_mode=check_mode, name="lag2", ports=list(ports))
+        blade = _blade(
+            lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5", "CH1.ETH6"])]
+        )
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module)["changed"] is True
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_link_aggregation_groups.assert_called_once_with(
+                names=["lag2"],
+                link_aggregation_group={"ports": [{"name": name} for name in names]},
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports, names",
+        [
+            (["CH1.FM1.ETH5"], None),
+            ([" ch1.fm1.eth5"], None),
+            (["CH1.FM1.ETH5", "ch1.fm1.eth5\n"], None),
+            (["CH1.ETH5"], ["CH1.FM1.ETH5", "CH1.FM2.ETH5"]),
+            (["CH1.FM1.ETH5", "ch1.eth5 "], ["CH1.FM1.ETH5", "CH1.FM2.ETH5"]),
+            ([" CH1.FM2.ETH5", "ch1.fm2.eth5"], ["CH1.FM2.ETH5"]),
+        ],
+    )
+    def test_lag_that_holds_the_port_of_one_fabric_module(
+        self, ports, names, check_mode
+    ):
+        """lag2 holds CH1.FM1.ETH5 alone: CH1.ETH5 names that port and its pair."""
+        lag2 = _lag("lag2", ["CH1.ETH5"])
+        lag2.ports = lag2.ports[:1]
+        lag2.lag_speed = lag2.port_speed
+        module = _module(check_mode=check_mode, name="lag2", ports=list(ports))
+        blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), lag2])
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module)["changed"] is (names is not None)
+        if names is None or check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_link_aggregation_groups.assert_called_once_with(
+                names=["lag2"],
+                link_aggregation_group={"ports": [{"name": name} for name in names]},
+            )
+
     def test_absent_does_not_read_the_ports(self):
         module = _module(name="lag2", state="absent", ports=[" CH1.ETH5 ", "ch1.eth5"])
         blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])

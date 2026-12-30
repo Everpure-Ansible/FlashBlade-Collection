@@ -206,14 +206,29 @@ def _check_name(module):
 
 
 def _get_lds(module, blade):
+    """Return the LDS called name, or None when it does not exist.
+
+    The array answers a name it does not have with an error ("Local
+    directory service does not exist."), so only that answer reads as
+    absent. Any other failed read fails the task with the array's message
+    instead of passing for a missing LDS, which would let state=absent
+    report ok and state=present attempt a create.
+    """
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_directory_services(
         names=[module.params["name"]], **ctx
     )
     if res.status_code == 200:
         items = list(res.items)
-        if items:
-            return items[0]
+        return items[0] if items else None
+    error = get_error_message(res)
+    if "does not exist" in str(error).lower():
+        return None
+    module.fail_json(
+        msg="Failed to read local directory service {0}. Error: {1}".format(
+            module.params["name"], error
+        )
+    )
     return None
 
 

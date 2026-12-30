@@ -111,6 +111,11 @@ BOTH_CURRENT = (
     '"Keep Current Version For" value and "Keep Current Version Until" value '
     "are mutual exclusive."
 )
+NOTHING_SET = (
+    'At least one of "Keep Current Version For" value, "Keep Current Version '
+    'Until" value, "Keep Previous Version For" value or "Abort Incomplete '
+    'Multipart Uploads" value must be specified.'
+)
 MANY_NAMES = "Cannot process more than one name at a time."
 NO_NAME = "Missing or invalid parameter."
 BAD_RULE_NAME = (
@@ -168,9 +173,12 @@ class _Array:
     is matched exactly, a rule is changed only under the stored spelling of
     its bucket name, the rules of a destroyed bucket are hidden, a zero for
     the previous versions is refused on create, a duration and a date for
-    current versions exclude each other and a zero removes a setting on
-    update. POST, PATCH and DELETE change the state so that a later GET reads
-    it back. refuse maps a method name to the message of a refused request.
+    current versions exclude each other, a zero removes a duration or a date
+    and an empty string removes the prefix on update, and a rule that would
+    have no duration and no date is refused on create and on update. A
+    setting the rule does not have is read back as None. POST, PATCH and
+    DELETE change the state so that a later GET reads it back. refuse maps a
+    method name to the message of a refused request.
     realm is the realm of a realm-scoped administrator: the array shows it
     only the buckets of that realm and answers every other bucket the way it
     answers a name without a bucket.
@@ -332,6 +340,8 @@ class _Array:
         bucket = self._bucket(rule["bucket"]["name"])
         if bucket is None or bucket.destroyed:
             return _response(400, error=NO_SUCH_BUCKET)
+        if not any(rule.get(key) for key in SETTINGS[:4]):
+            return _response(400, error=NOTHING_SET)
         if rule.get("keep_previous_version_for") == 0:
             return _response(400, error=ZERO_PREVIOUS)
         if rule.get("keep_current_version_for") and rule.get(
@@ -357,10 +367,12 @@ class _Array:
             value = lifecycle.get(key)
             if value is None:
                 continue
-            # a zero removes a duration or a date
+            # a zero removes a duration or a date, an empty string the prefix
             merged[key] = value if (value or key == "enabled") else None
         if merged["keep_current_version_for"] and merged["keep_current_version_until"]:
             return _response(400, error=BOTH_CURRENT)
+        if not any(merged[key] for key in SETTINGS[:4]):
+            return _response(400, error=NOTHING_SET)
         for key, value in merged.items():
             setattr(rule, key, value)
         return _response()
@@ -479,11 +491,45 @@ class TestHelpers:
             assert lifecycle._context_kwargs(_module(context="array2"), "2.16") == {}
 
     @pytest.mark.parametrize(
-        "value, expected", [("2d", 2 * DAY), ("1w", 7 * DAY), (None, None), ("", None)]
+        "value, expected",
+        [
+            ("2d", 2 * DAY),
+            ("1w", 7 * DAY),
+            ("2D", 2 * DAY),
+            (None, None),
+            ("", None),
+            ("0d", None),
+            ("0w", None),
+        ],
     )
     def test_duration(self, value, expected):
         module = _module(keep_current_for=value)
         assert lifecycle._duration(module, "keep_current_for") == expected
+
+    @pytest.mark.parametrize(
+        "value, current, expected",
+        [
+            (None, 2 * DAY, 2 * DAY),
+            (None, None, None),
+            ("", 2 * DAY, 2 * DAY),
+            ("3d", 2 * DAY, 3 * DAY),
+            ("3d", None, 3 * DAY),
+            ("0d", 2 * DAY, 0),
+            ("0w", 2 * DAY, 0),
+            ("0d", None, None),
+        ],
+    )
+    def test_wanted_duration(self, value, current, expected):
+        module = _module(keep_current_for=value)
+        wanted = lifecycle._wanted_duration(module, "keep_current_for", current)
+        assert wanted == expected
+        assert type(wanted) is type(expected)
+
+    @pytest.mark.parametrize("value", [None, "", "2d", "1w", "2D", "3W", "0d"])
+    def test_check_duration_accepts_days_and_weeks(self, value):
+        module = _module(keep_current_for=value)
+        lifecycle._check_duration(module, "keep_current_for")
+        module.fail_json.assert_not_called()
 
     def test_check_one_name_refuses_a_comma(self):
         module = _module(name="rule1,bkt2/rule1")
@@ -951,6 +997,324 @@ class TestUpdate:
         assert _changed(module) is True
         call = array.blade.patch_lifecycle_rules.call_args[1]
         assert call["context_names"] == ["array2"]
+
+
+class TestRemoveSetting:
+    """A zero duration and an empty prefix remove the setting from a rule"""
+
+    OPTIONS = {
+        "keep_previous_for": "keep_previous_version_for",
+        "keep_current_for": "keep_current_version_for",
+        "abort_uploads_after": "abort_incomplete_multipart_uploads_after",
+    }
+
+    @staticmethod
+    def _array():
+        return _Array(
+            rules={
+                "bkt/rule1": {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_for": 7 * DAY,
+                    "abort_incomplete_multipart_uploads_after": DAY,
+                    "prefix": "logs/",
+                },
+                "bkt/rule2": {"keep_previous_version_for": 2 * DAY},
+            },
+        )
+
+    @pytest.mark.parametrize("option", sorted(OPTIONS))
+    @pytest.mark.parametrize("zero", ["0d", "0w", "0D"])
+    def test_zero_removes_a_duration_once(self, option, zero):
+        array = self._array()
+        setting = self.OPTIONS[option]
+        kept = {
+            key: value
+            for key, value in {
+                "keep_previous_version_for": 2 * DAY,
+                "keep_current_version_for": 7 * DAY,
+                "abort_incomplete_multipart_uploads_after": DAY,
+                "prefix": "logs/",
+            }.items()
+            if key != setting
+        }
+        params = {option: zero}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.patch_lifecycle_rules.call_args[1]
+        assert call["names"] == ["bkt/rule1"]
+        assert "confirm_date" not in call
+        assert _sent(call["lifecycle"]) == dict(kept, enabled=True, **{setting: 0})
+        rule = array.rules["bkt/rule1"]
+        assert getattr(rule, setting) is None
+        for key, value in kept.items():
+            assert getattr(rule, key) == value, key
+        assert _changed(_run(array, check_mode=True, **params)) is False
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    @pytest.mark.parametrize("option", ["keep_current_for", "abort_uploads_after"])
+    def test_zero_for_a_setting_the_rule_does_not_have_changes_nothing(self, option):
+        array = self._array()
+        params = {"name": "rule2", option: "0d"}
+        assert _changed(_run(array, check_mode=True, **params)) is False
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 0
+        assert array.rules["bkt/rule2"].keep_previous_version_for == 2 * DAY
+
+    def test_zero_for_a_setting_the_rule_does_not_have_is_not_sent(self):
+        """Another change of the same task is sent without the zero"""
+        array = self._array()
+        params = {
+            "name": "rule2",
+            "keep_previous_for": "3d",
+            "keep_current_for": "0d",
+            "abort_uploads_after": "0d",
+        }
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 3 * DAY,
+            "enabled": True,
+        }
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_two_durations_removed_by_one_task(self):
+        array = self._array()
+        params = {"keep_previous_for": "0d", "abort_uploads_after": "0d"}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 0,
+            "keep_current_version_for": 7 * DAY,
+            "abort_incomplete_multipart_uploads_after": 0,
+            "prefix": "logs/",
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_previous_version_for is None
+        assert rule.abort_incomplete_multipart_uploads_after is None
+        assert rule.keep_current_version_for == 7 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_zero_for_current_versions_removes_a_date(self):
+        """keep_current_for takes the place of a date, a zero leaves neither"""
+        array = _Array(
+            rules={
+                "bkt/rule1": {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_until": DATE_2031,
+                }
+            },
+        )
+        params = {"keep_current_for": "0d"}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        call = array.blade.patch_lifecycle_rules.call_args[1]
+        assert "confirm_date" not in call
+        assert _sent(call["lifecycle"]) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_until": 0,
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_current_version_until is None
+        assert rule.keep_current_version_for is None
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "settings, params",
+        [
+            ({"keep_previous_version_for": 2 * DAY}, {"keep_previous_for": "0d"}),
+            ({"keep_current_version_for": 3 * DAY}, {"keep_current_for": "0d"}),
+            (
+                {"abort_incomplete_multipart_uploads_after": DAY, "prefix": "logs/"},
+                {"abort_uploads_after": "0d"},
+            ),
+            ({"keep_current_version_until": DATE_2031}, {"keep_current_for": "0d"}),
+            (
+                {
+                    "keep_previous_version_for": 2 * DAY,
+                    "keep_current_version_for": 3 * DAY,
+                },
+                {"keep_previous_for": "0d", "keep_current_for": "0d"},
+            ),
+        ],
+    )
+    def test_removing_the_last_duration_is_refused(self, settings, params, check_mode):
+        array = _Array(buckets=("realm1::bkt",), rules={"realm1::bkt/rule1": settings})
+        module = _run(array, check_mode=check_mode, bucket="REALM1::bkt", **params)
+        assert _failure(module) == (
+            "Lifecycle rule rule1 for bucket realm1::bkt would be left without a "
+            "duration and without a date. A rule needs at least one of them, "
+            "delete the rule with state=absent instead."
+        )
+        assert array.writes() == 0
+        rule = array.rules["realm1::bkt/rule1"]
+        for key, value in settings.items():
+            assert getattr(rule, key) == value, key
+
+    def test_last_duration_can_be_exchanged(self):
+        """A rule keeps one setting when a task removes one and sets another"""
+        array = _Array(rules={"bkt/rule1": {"keep_previous_version_for": 2 * DAY}})
+        params = {"keep_previous_for": "0d", "abort_uploads_after": "1d"}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 0,
+            "abort_incomplete_multipart_uploads_after": DAY,
+            "enabled": True,
+        }
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_empty_prefix_removes_the_prefix_once(self):
+        array = self._array()
+        params = {"prefix": ""}
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_for": 7 * DAY,
+            "abort_incomplete_multipart_uploads_after": DAY,
+            "prefix": "",
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.prefix is None
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert rule.keep_current_version_for == 7 * DAY
+        assert _changed(_run(array, check_mode=True, **params)) is False
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_empty_prefix_on_a_rule_without_prefix_changes_nothing(self):
+        array = self._array()
+        module = _run(array, name="rule2", prefix="")
+        assert _changed(module) is False
+        assert array.writes() == 0
+
+    def test_empty_prefix_is_not_sent_with_another_change(self):
+        array = self._array()
+        params = {"name": "rule2", "prefix": "", "keep_previous_for": "3d"}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 3 * DAY,
+            "enabled": True,
+        }
+        assert _changed(_run(array, **params)) is False
+
+    def test_prefix_not_named_is_kept(self):
+        array = self._array()
+        params = {"keep_previous_for": "3d"}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array)["prefix"] == "logs/"
+        assert array.rules["bkt/rule1"].prefix == "logs/"
+        assert _changed(_run(array, **params)) is False
+
+    def test_prefix_and_duration_removed_by_one_task(self):
+        array = self._array()
+        params = {"prefix": "", "keep_current_for": "0d"}
+        assert _changed(_run(array, **params)) is True
+        assert _patch_body(array) == {
+            "keep_previous_version_for": 2 * DAY,
+            "keep_current_version_for": 0,
+            "abort_incomplete_multipart_uploads_after": DAY,
+            "prefix": "",
+            "enabled": True,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.prefix is None
+        assert rule.keep_current_version_for is None
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_removed_settings_can_be_set_again(self):
+        array = self._array()
+        assert _changed(_run(array, prefix="", keep_previous_for="0d")) is True
+        rule = array.rules["bkt/rule1"]
+        assert rule.prefix is None
+        assert rule.keep_previous_version_for is None
+        params = {"prefix": "logs/", "keep_previous_for": "2d"}
+        assert _changed(_run(array, **params)) is True
+        assert rule.prefix == "logs/"
+        assert rule.keep_previous_version_for == 2 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 2
+
+
+class TestCreateWithZero:
+    """A zero duration is a setting a new rule does not have"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"keep_previous_for": "0d"},
+            {"keep_current_for": "0d"},
+            {"abort_uploads_after": "0w"},
+            {
+                "keep_previous_for": "0d",
+                "keep_current_for": "0d",
+                "abort_uploads_after": "0d",
+                "prefix": "logs/",
+            },
+        ],
+    )
+    def test_nothing_but_zero_is_refused(self, params, check_mode):
+        array = _Array()
+        module = _run(array, check_mode=check_mode, **params)
+        assert _failure(module) == (
+            "At least one parameter is required to create a new lifecycle rule"
+        )
+        assert array.writes() == 0
+        assert not array.rules
+
+    def test_zero_is_left_out_of_a_new_rule(self):
+        array = _Array()
+        params = {
+            "keep_previous_for": "0d",
+            "keep_current_for": "7d",
+            "abort_uploads_after": "0d",
+        }
+        assert _changed(_run(array, check_mode=True, **params)) is True
+        assert array.writes() == 0
+        assert _changed(_run(array, **params)) is True
+        assert _post_body(array) == {
+            "bucket": {"name": "bkt"},
+            "rule_id": "rule1",
+            "keep_current_version_for": 7 * DAY,
+        }
+        rule = array.rules["bkt/rule1"]
+        assert rule.keep_previous_version_for is None
+        assert rule.keep_current_version_for == 7 * DAY
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_zero_next_to_a_date(self):
+        array = _Array()
+        params = {"keep_previous_for": "0d", "keep_current_until": "2031-01-01"}
+        assert _changed(_run(array, **params)) is True
+        assert _post_body(array) == {
+            "bucket": {"name": "bkt"},
+            "rule_id": "rule1",
+            "keep_current_version_until": DATE_2031,
+        }
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
+
+    def test_empty_prefix_on_a_new_rule(self):
+        """An empty prefix is a rule without a prefix, read back as None"""
+        array = _Array()
+        params = {"keep_current_for": "3d", "prefix": ""}
+        assert _changed(_run(array, **params)) is True
+        assert array.rules["bkt/rule1"].prefix is None
+        assert _changed(_run(array, **params)) is False
+        assert array.writes() == 1
 
 
 class TestDelete:
@@ -1738,6 +2102,43 @@ class TestOptions:
             "'{0}' format incorrect - specify as 'd' or 'w'".format(option)
         )
         array.blade.get_buckets.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("rule", [True, False])
+    @pytest.mark.parametrize(
+        "option", ["keep_previous_for", "keep_current_for", "abort_uploads_after"]
+    )
+    @pytest.mark.parametrize("value", ["d", "w", "D", "xd", "-2d", "1.5d", "2dd"])
+    def test_duration_without_a_whole_number(self, value, option, rule, check_mode):
+        """Refused the same way for a new rule and an existing one"""
+        rules = {"bkt/rule1": {"keep_previous_version_for": 2 * DAY}} if rule else {}
+        array = _Array(rules=rules)
+        module = _run(array, check_mode=check_mode, **{option: value})
+        assert _failure(module) == (
+            "'{0}' format incorrect - specify a whole number of days or weeks, "
+            "for example 30d or 2w".format(option)
+        )
+        array.blade.get_buckets.assert_not_called()
+        assert array.writes() == 0
+
+    @pytest.mark.parametrize("value", ["d", "3h"])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_duration_is_checked_before_the_array_is_contacted(self, value, state):
+        module = _module(state=state, keep_current_for=value)
+        get_system = Mock()
+        with _helpers(), patch(MOD + ".AnsibleModule", return_value=module), patch(
+            MOD + ".get_system", get_system
+        ):
+            with pytest.raises(SystemExit):
+                main()
+        assert "'keep_current_for' format incorrect" in _failure(module)
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("value, expected", [("2D", 2 * DAY), ("1W", 7 * DAY)])
+    def test_unit_in_upper_case(self, value, expected):
+        array = _Array()
+        assert _changed(_run(array, keep_current_for=value)) is True
+        assert _post_body(array)["keep_current_version_for"] == expected
 
     def test_date_format(self):
         array = _Array()

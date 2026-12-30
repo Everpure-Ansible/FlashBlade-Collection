@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_saml - ``state=absent`` fails, in check mode too, for an identity provider that is still shared
+    with a realm instead of sending the delete.
+  - purefb_saml - ``state=present`` fails, in check mode too, for an identity provider that does not exist
+    when the task gives none of the options that configure one, instead of creating an empty provider.

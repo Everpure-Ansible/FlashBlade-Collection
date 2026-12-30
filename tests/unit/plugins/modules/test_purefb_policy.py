@@ -171,9 +171,7 @@ def _blade(existing_rule):
 
     policy = Mock()
     policy.enabled = True
-    policy_resp = Mock()
-    policy_resp.items = [policy]
-    blade.get_nfs_export_policies.return_value = policy_resp
+    blade.get_nfs_export_policies.return_value = _found(policy)
     return blade
 
 
@@ -574,9 +572,7 @@ def _snap_blade(existing_rule, enabled=True):
         policy.rules = existing_rule
     else:
         policy.rules = [existing_rule]
-    policies_resp = Mock()
-    policies_resp.items = [policy]
-    blade.get_policies.return_value = policies_resp
+    blade.get_policies.return_value = _found(policy)
 
     ok = Mock()
     ok.status_code = 200
@@ -949,9 +945,7 @@ def _share_blade(rules):
 
     policy = Mock()
     policy.enabled = True
-    policy_resp = Mock()
-    policy_resp.items = [policy]
-    blade.get_smb_share_policies.return_value = policy_resp
+    blade.get_smb_share_policies.return_value = _found(policy)
     return blade
 
 
@@ -1422,9 +1416,7 @@ def _net_blade(rules):
 
     policy = Mock()
     policy.enabled = True
-    policy_resp = Mock()
-    policy_resp.items = [policy]
-    blade.get_network_access_policies.return_value = policy_resp
+    blade.get_network_access_policies.return_value = _found(policy)
     return blade
 
 
@@ -2385,7 +2377,10 @@ class TestOsPolicyMainActions:
         module = _actions_module(["s3:PutObjectTagging"])
         mock_ansible_module.return_value = module
         blade = self._blade(policy_exists=True)
-        blade.get_object_store_access_policies_rules.return_value.status_code = 400
+        # A rule read by name that finds nothing is an ErrorResponse.
+        blade.get_object_store_access_policies_rules.return_value = _error_response(
+            "Rule does not exist."
+        )
         blade.post_object_store_access_policies_rules.return_value.status_code = 200
         mock_get_system.return_value = blade
 
@@ -2437,8 +2432,8 @@ class TestOsPolicyMainActions:
         module.params["force_delete"] = False
         mock_ansible_module.return_value = module
         blade = self._blade(policy_exists=True)
-        blade.get_object_store_access_policies_object_store_users.return_value.items = (
-            []
+        blade.get_object_store_access_policies_object_store_users.return_value = (
+            _found()
         )
         blade.delete_object_store_access_policies.return_value.status_code = 200
         mock_get_system.return_value = blade
@@ -3694,3 +3689,1221 @@ class TestCopyWormPolicyCommitMode:
             "delay_on": "creation",
             "delay_period": 7200000,
         }
+
+
+# ---------------------------------------------------------------------------
+# Reads inside the update, delete and rule copy functions, a refused WORM
+# create and the rename of a network access policy.
+#
+# main() has found the policy before an update or delete function runs. What
+# the function reads after that is judged like the lookup in main(): 400
+# "... does not exist." means there is nothing, any other answer that is not
+# 200 fails the task with the array's message.
+# ---------------------------------------------------------------------------
+
+REFUSED = "Operation not permitted."
+NET_POLICY = "default-network-access-policy"
+
+
+def _refused():
+    """The array's answer to a read the administrator may not make."""
+    return _error_response(REFUSED, status=403)
+
+
+def _writes(blade):
+    """The SDK writes a function sent, by method name."""
+    return [
+        call[0]
+        for call in blade.method_calls
+        if call[0].split("_")[0] in ("post", "patch", "delete")
+    ]
+
+
+def _fn(name):
+    import plugins.modules.purefb_policy as pol
+
+    return getattr(pol, name)
+
+
+@patch("plugins.modules.purefb_policy.get_error_message", new=_array_message)
+class TestAnswered:
+    """Only "does not exist" means there is nothing to read."""
+
+    def test_answer_is_true(self):
+        module = _main_module()
+
+        assert _fn("_answered")(module, _found(), "the rules of policy pol1") is True
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Rule does not exist.",
+            "Member does not exist.",
+            "NFS export policy does not exist.",
+            "Network access policy rule does not exist.",
+        ],
+    )
+    def test_does_not_exist_is_false(self, message):
+        module = _main_module()
+
+        res = _error_response(message)
+        assert _fn("_answered")(module, res, "the rules of policy pol1") is False
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("status", [400, 403, 500])
+    def test_any_other_answer_fails_with_the_array_message(self, status):
+        module = _main_module()
+
+        with pytest.raises(SystemExit):
+            _fn("_answered")(
+                module,
+                _error_response(REFUSED, status=status),
+                "the rules of policy pol1",
+            )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the rules of policy pol1. Error: " + REFUSED
+        )
+
+
+# function, lookup, task, what the message calls the policy, a policy as read
+POLICY_READS = [
+    (
+        "update_smb_share_policy",
+        "get_smb_share_policies",
+        {"name": "realm1::share1"},
+        "SMB share policy realm1::share1",
+        "SMB share policy does not exist.",
+    ),
+    (
+        "update_smb_client_policy",
+        "get_smb_client_policies",
+        {"name": "realm1::client1"},
+        "SMB client policy realm1::client1",
+        "SMB client policy does not exist.",
+    ),
+    (
+        "update_nfs_policy",
+        "get_nfs_export_policies",
+        {"name": "realm1::nfs1"},
+        "NFS export policy realm1::nfs1",
+        "NFS export policy does not exist.",
+    ),
+    (
+        "update_network_access_policy",
+        "get_network_access_policies",
+        {"name": NET_POLICY},
+        "network access policy " + NET_POLICY,
+        "Network access policy does not exist.",
+    ),
+    (
+        "update_worm_data_policy",
+        "get_worm_data_policies",
+        {"name": "realm1::worm1"},
+        "WORM data policy realm1::worm1",
+        "Worm data policy does not exist.",
+    ),
+    (
+        "update_snap_policy",
+        "get_policies",
+        {"name": "realm1::snap1"},
+        "snapshot policy realm1::snap1",
+        "Policy does not exist.",
+    ),
+    (
+        "delete_snap_policy",
+        "get_policies",
+        {"name": "realm1::snap1", "state": "absent", "keep_for": 86400, "every": 86400},
+        "snapshot policy realm1::snap1",
+        "Policy does not exist.",
+    ),
+]
+
+
+@pytest.mark.usefixtures("no_context")
+@pytest.mark.parametrize("function,getter,params,what,missing", POLICY_READS)
+class TestPolicyReadAgain:
+    """The policy an update or delete function reads again."""
+
+    def test_refused_read_fails_with_the_array_message(
+        self, function, getter, params, what, missing
+    ):
+        module = _main_module(**params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _refused()
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read {0}. Error: {1}".format(what, REFUSED)
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    def test_policy_removed_in_the_meantime_fails(
+        self, function, getter, params, what, missing
+    ):
+        module = _main_module(**params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _error_response(missing)
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read {0}. Error: the policy no longer exists.".format(what)
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    def test_policy_as_the_task_wants_it_is_unchanged(
+        self, function, getter, params, what, missing
+    ):
+        module = _main_module(**params)
+        blade = Mock()
+        if function == "update_worm_data_policy":
+            policy = _worm_policy()
+        else:
+            policy = _sdk_policy(params["name"], "id-1")
+            policy.rules = []
+        getattr(blade, getter).return_value = _found(policy)
+
+        _fn(function)(module, blade)
+
+        assert getattr(blade, getter).call_args[1]["names"] == [params["name"]]
+        assert _writes(blade) == []
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+OS_TASK = {"account": "realm1::account1", "name": "pol1"}
+
+# function, read, task, what the message calls the read
+RULE_READS = [
+    (
+        "delete_smb_share_policy",
+        "get_smb_share_policies_rules",
+        {"name": "realm1::share1", "principal": "Everyone"},
+        "the rules of SMB share policy realm1::share1",
+    ),
+    (
+        "delete_smb_client_policy",
+        "get_smb_client_policies_rules",
+        {"name": "realm1::client1", "client": "192.0.2.10"},
+        "the rules of SMB client policy realm1::client1",
+    ),
+    (
+        "delete_nfs_policy",
+        "get_nfs_export_policies_rules",
+        {"name": "realm1::nfs1", "client": "192.0.2.10"},
+        "the rules of NFS export policy realm1::nfs1",
+    ),
+    (
+        "delete_network_access_policy",
+        "get_network_access_policies_rules",
+        {"name": NET_POLICY, "client": "192.0.2.10"},
+        "the rules of network access policy " + NET_POLICY,
+    ),
+    (
+        "delete_os_policy",
+        "get_object_store_access_policies_rules",
+        dict(OS_TASK, rule="rule1"),
+        "rule rule1 of policy realm1::account1/pol1",
+    ),
+    (
+        "delete_os_policy",
+        "get_object_store_access_policies_object_store_users",
+        dict(OS_TASK, user="user1"),
+        "user realm1::account1/user1 of policy realm1::account1/pol1",
+    ),
+    (
+        "delete_os_policy",
+        "get_object_store_access_policies_object_store_users",
+        dict(OS_TASK),
+        "the users of policy realm1::account1/pol1",
+    ),
+    (
+        "update_smb_client_policy",
+        "get_smb_client_policies_rules",
+        {"name": "realm1::client1", "client": "192.0.2.10"},
+        "the rules of SMB client policy realm1::client1",
+    ),
+    (
+        "update_nfs_policy",
+        "get_nfs_export_policies_rules",
+        {"name": "realm1::nfs1", "client": "192.0.2.10"},
+        "the rules of NFS export policy realm1::nfs1",
+    ),
+    (
+        "update_network_access_policy",
+        "get_network_access_policies_rules",
+        {"name": NET_POLICY, "client": "192.0.2.10", "interfaces": ["snmp"]},
+        "the rules of network access policy " + NET_POLICY,
+    ),
+    (
+        "update_os_policy",
+        "get_object_store_access_policies_rules",
+        dict(OS_TASK, rule="rule1", actions=["s3:GetObject"], object_resources=["*"]),
+        "rule rule1 of policy realm1::account1/pol1",
+    ),
+    (
+        "update_os_policy",
+        "get_object_store_access_policies_object_store_users",
+        dict(OS_TASK, user="user1"),
+        "user realm1::account1/user1 of policy realm1::account1/pol1",
+    ),
+]
+
+
+@pytest.mark.usefixtures("no_context")
+class TestRuleAndMemberReads:
+    """The rule and member reads of the update and delete functions."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("function,getter,params,what", RULE_READS)
+    def test_refused_read_fails_with_the_array_message(
+        self, function, getter, params, what, check_mode
+    ):
+        """Not "nothing to delete", and not a rule or member to add."""
+        module = _main_module(check_mode=check_mode, **params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _refused()
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read {0}. Error: {1}".format(what, REFUSED)
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "function,getter,params,missing",
+        [
+            (
+                "delete_smb_share_policy",
+                "get_smb_share_policies_rules",
+                {"name": "realm1::share1", "principal": "Everyone"},
+                "SMB share policy does not exist.",
+            ),
+            (
+                "delete_smb_client_policy",
+                "get_smb_client_policies_rules",
+                {"name": "realm1::client1", "client": "192.0.2.10"},
+                "SMB client policy does not exist.",
+            ),
+            (
+                "delete_nfs_policy",
+                "get_nfs_export_policies_rules",
+                {"name": "realm1::nfs1", "client": "192.0.2.10"},
+                "NFS export policy does not exist.",
+            ),
+            (
+                "delete_network_access_policy",
+                "get_network_access_policies_rules",
+                {"name": NET_POLICY, "client": "192.0.2.10"},
+                "Network access policy does not exist.",
+            ),
+            (
+                "delete_os_policy",
+                "get_object_store_access_policies_rules",
+                dict(OS_TASK, rule="rule1"),
+                "Rule does not exist.",
+            ),
+            (
+                "delete_os_policy",
+                "get_object_store_access_policies_object_store_users",
+                dict(OS_TASK, user="user1"),
+                "Member does not exist.",
+            ),
+        ],
+    )
+    def test_delete_of_what_does_not_exist_is_unchanged(
+        self, function, getter, params, missing
+    ):
+        module = _main_module(state="absent", **params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _error_response(missing)
+
+        _fn(function)(module, blade)
+
+        assert _writes(blade) == []
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "function,getter,params",
+        [
+            (
+                "delete_smb_share_policy",
+                "get_smb_share_policies_rules",
+                {"name": "realm1::share1", "principal": "Everyone"},
+            ),
+            (
+                "delete_smb_client_policy",
+                "get_smb_client_policies_rules",
+                {"name": "realm1::client1", "client": "192.0.2.10"},
+            ),
+            (
+                "delete_nfs_policy",
+                "get_nfs_export_policies_rules",
+                {"name": "realm1::nfs1", "client": "192.0.2.10"},
+            ),
+            (
+                "delete_network_access_policy",
+                "get_network_access_policies_rules",
+                {"name": NET_POLICY, "client": "192.0.2.10"},
+            ),
+            (
+                "delete_os_policy",
+                "get_object_store_access_policies_object_store_users",
+                dict(OS_TASK, user="user1"),
+            ),
+        ],
+    )
+    def test_delete_with_no_match_is_unchanged(self, function, getter, params):
+        """A filter that matches nothing answers 200 with no items."""
+        module = _main_module(state="absent", **params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _found()
+
+        _fn(function)(module, blade)
+
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "function,getter,deleter,params,rule_name",
+        [
+            (
+                "delete_smb_client_policy",
+                "get_smb_client_policies_rules",
+                "delete_smb_client_policies_rules",
+                {"name": "realm1::client1", "client": "192.0.2.10"},
+                "realm1::client1.1",
+            ),
+            (
+                "delete_nfs_policy",
+                "get_nfs_export_policies_rules",
+                "delete_nfs_export_policies_rules",
+                {"name": "realm1::nfs1", "client": "192.0.2.10"},
+                "realm1::nfs1.1",
+            ),
+            (
+                "delete_network_access_policy",
+                "get_network_access_policies_rules",
+                "delete_network_access_policies_rules",
+                {"name": NET_POLICY, "client": "192.0.2.10"},
+                NET_POLICY + ".1",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_matching_rule_is_deleted(
+        self, function, getter, deleter, params, rule_name, check_mode
+    ):
+        module = _main_module(check_mode=check_mode, state="absent", **params)
+        blade = Mock()
+        rule = Mock()
+        rule.name = rule_name
+        rule.client = "192.0.2.10"
+        getattr(blade, getter).return_value = _found(rule)
+        getattr(blade, deleter).return_value = _found()
+
+        _fn(function)(module, blade)
+
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            getattr(blade, deleter).assert_called_once_with(names=[rule_name])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "function,getter,poster,policy_getter,params,missing",
+        [
+            (
+                "update_smb_client_policy",
+                "get_smb_client_policies_rules",
+                "post_smb_client_policies_rules",
+                "get_smb_client_policies",
+                {"name": "realm1::client1", "client": "192.0.2.10"},
+                "SMB client policy does not exist.",
+            ),
+            (
+                "update_nfs_policy",
+                "get_nfs_export_policies_rules",
+                "post_nfs_export_policies_rules",
+                "get_nfs_export_policies",
+                {"name": "realm1::nfs1", "client": "192.0.2.10"},
+                "NFS export policy does not exist.",
+            ),
+            (
+                "update_os_policy",
+                "get_object_store_access_policies_rules",
+                "post_object_store_access_policies_rules",
+                None,
+                dict(
+                    OS_TASK,
+                    rule="rule1",
+                    actions=["s3:GetObject"],
+                    object_resources=["*"],
+                ),
+                "Rule does not exist.",
+            ),
+            (
+                "update_os_policy",
+                "get_object_store_access_policies_object_store_users",
+                "post_object_store_access_policies_object_store_users",
+                None,
+                dict(OS_TASK, user="user1"),
+                "Member does not exist.",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rule_or_member_that_does_not_exist_is_added(
+        self, function, getter, poster, policy_getter, params, missing, check_mode
+    ):
+        module = _main_module(check_mode=check_mode, **params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _error_response(missing)
+        getattr(blade, poster).return_value = _found()
+        if policy_getter:
+            getattr(blade, policy_getter).return_value = _found(
+                _sdk_policy(params["name"], "id-1")
+            )
+
+        _fn(function)(module, blade)
+
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == [poster]
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "function,getter,poster,policy_getter,params",
+        [
+            (
+                "update_smb_client_policy",
+                "get_smb_client_policies_rules",
+                "post_smb_client_policies_rules",
+                "get_smb_client_policies",
+                {"name": "realm1::client1", "client": "192.0.2.10"},
+            ),
+            (
+                "update_nfs_policy",
+                "get_nfs_export_policies_rules",
+                "post_nfs_export_policies_rules",
+                "get_nfs_export_policies",
+                {"name": "realm1::nfs1", "client": "192.0.2.10"},
+            ),
+            (
+                "update_network_access_policy",
+                "get_network_access_policies_rules",
+                "post_network_access_policies_rules",
+                "get_network_access_policies",
+                {"name": NET_POLICY, "client": "192.0.2.10", "interfaces": ["snmp"]},
+            ),
+            (
+                "update_os_policy",
+                "get_object_store_access_policies_object_store_users",
+                "post_object_store_access_policies_object_store_users",
+                None,
+                dict(OS_TASK, user="user1"),
+            ),
+        ],
+    )
+    def test_rule_or_member_with_no_match_is_added(
+        self, function, getter, poster, policy_getter, params
+    ):
+        """A filter that matches nothing answers 200 with no items."""
+        module = _main_module(**params)
+        blade = Mock()
+        getattr(blade, getter).return_value = _found()
+        getattr(blade, poster).return_value = _found()
+        if policy_getter:
+            getattr(blade, policy_getter).return_value = _found(
+                _sdk_policy(params["name"], "id-1")
+            )
+
+        _fn(function)(module, blade)
+
+        assert _writes(blade) == [poster]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_attached_user_is_unchanged(self):
+        module = _main_module(user="user1", **OS_TASK)
+        blade = Mock()
+        blade.get_object_store_access_policies_object_store_users.return_value = _found(
+            Mock()
+        )
+
+        _fn("update_os_policy")(module, blade)
+
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+@pytest.mark.usefixtures("no_context")
+class TestDeleteOsPolicyUsers:
+    """A whole access policy is deleted only when the read of its users
+    answered."""
+
+    def test_policy_without_users_is_deleted(self):
+        module = _main_module(state="absent", **OS_TASK)
+        blade = Mock()
+        blade.get_object_store_access_policies_object_store_users.return_value = (
+            _found()
+        )
+        blade.delete_object_store_access_policies.return_value = _found()
+
+        _fn("delete_os_policy")(module, blade)
+
+        blade.get_object_store_access_policies_object_store_users.assert_called_once_with(
+            policy_names=["realm1::account1/pol1"]
+        )
+        blade.delete_object_store_access_policies.assert_called_once_with(
+            names=["realm1::account1/pol1"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_policy_with_users_is_refused_without_force(self):
+        module = _main_module(state="absent", force_delete=False, **OS_TASK)
+        blade = Mock()
+        member = Mock()
+        member.member.name = "realm1::account1/user1"
+        blade.get_object_store_access_policies_object_store_users.return_value = _found(
+            member
+        )
+
+        with pytest.raises(SystemExit):
+            _fn("delete_os_policy")(module, blade)
+
+        assert "connected users" in module.fail_json.call_args[1]["msg"]
+        assert _writes(blade) == []
+
+    def test_force_removes_the_users_first(self):
+        module = _main_module(state="absent", force_delete=True, **OS_TASK)
+        blade = Mock()
+        member = Mock()
+        member.member.name = "realm1::account1/user1"
+        blade.get_object_store_access_policies_object_store_users.return_value = _found(
+            member
+        )
+        blade.delete_object_store_access_policies_object_store_users.return_value = (
+            _found()
+        )
+        blade.delete_object_store_access_policies.return_value = _found()
+
+        _fn("delete_os_policy")(module, blade)
+
+        assert _writes(blade) == [
+            "delete_object_store_access_policies_object_store_users",
+            "delete_object_store_access_policies",
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_read_deletes_nothing_in_check_mode_either(self):
+        module = _main_module(check_mode=True, state="absent", **OS_TASK)
+        blade = Mock()
+        blade.get_object_store_access_policies_object_store_users.return_value = (
+            _refused()
+        )
+
+        with pytest.raises(SystemExit):
+            _fn("delete_os_policy")(module, blade)
+
+        assert REFUSED in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
+
+
+@pytest.mark.usefixtures("no_context")
+class TestCopyOsPolicyRuleReads:
+    """state=copy of an access policy rule reads the target rule, which must
+    not exist, and then the source rule."""
+
+    MISSING = "Rule does not exist."
+
+    @staticmethod
+    def _module(check_mode=False):
+        return _main_module(
+            check_mode=check_mode,
+            state="copy",
+            rule="rule1",
+            target="account2/pol2",
+            ignore_enforcement=True,
+            **OS_TASK
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rule_is_copied(self, check_mode):
+        module = self._module(check_mode)
+        blade = Mock()
+        blade.get_object_store_access_policies_rules.side_effect = [
+            _error_response(self.MISSING),
+            _found(_os_rule()),
+        ]
+        blade.post_object_store_access_policies_rules.return_value = _found()
+
+        copy_os_policy_rule(module, blade)
+
+        reads = blade.get_object_store_access_policies_rules.call_args_list
+        assert [call[1] for call in reads] == [
+            {"policy_names": ["account2/pol2"], "names": ["rule1"]},
+            {"policy_names": ["realm1::account1/pol1"], "names": ["rule1"]},
+        ]
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.post_object_store_access_policies_rules.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_target_read_fails_with_the_array_message(self, check_mode):
+        module = self._module(check_mode)
+        blade = Mock()
+        blade.get_object_store_access_policies_rules.return_value = _refused()
+
+        with pytest.raises(SystemExit):
+            copy_os_policy_rule(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read rule rule1 of policy account2/pol2. Error: " + REFUSED
+        )
+        blade.get_object_store_access_policies_rules.assert_called_once()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_source_read_fails_with_the_array_message(self, check_mode):
+        module = self._module(check_mode)
+        blade = Mock()
+        blade.get_object_store_access_policies_rules.side_effect = [
+            _error_response(self.MISSING),
+            _refused(),
+        ]
+
+        with pytest.raises(SystemExit):
+            copy_os_policy_rule(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read rule rule1 of policy realm1::account1/pol1. Error: "
+            + REFUSED
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_missing_source_rule_fails(self, check_mode):
+        module = self._module(check_mode)
+        blade = Mock()
+        blade.get_object_store_access_policies_rules.side_effect = [
+            _error_response(self.MISSING),
+            _error_response(self.MISSING),
+        ]
+
+        with pytest.raises(SystemExit):
+            copy_os_policy_rule(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Rule rule1 does not exist in policy realm1::account1/pol1"
+        )
+        assert _writes(blade) == []
+
+
+@patch("plugins.modules.purefb_policy.get_error_message", new=_array_message)
+class TestRefusedWormCreate:
+    """A create the array refuses is reported; nothing is deleted."""
+
+    REASON = "Worm data policy min retention is larger than the max retention."
+
+    @pytest.mark.parametrize("context", ["", "fb-member"])
+    @worm_env()
+    def test_refused_create_sends_no_delete(self, context):
+        module = _worm_module(min_retention="2d", max_retention="1d", context=context)
+        blade = _worm_blade()
+        blade.post_worm_data_policies.return_value = _error_response(self.REASON)
+
+        with pytest.raises(SystemExit):
+            create_worm_data_policy(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to create WORM data policy worm_pol.Error: " + self.REASON
+        )
+        blade.post_worm_data_policies.assert_called_once()
+        blade.delete_worm_data_policies.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @worm_env()
+    def test_create_the_array_accepts_sends_no_delete(self):
+        module = _worm_module()
+        blade = _worm_blade()
+
+        create_worm_data_policy(module, blade)
+
+        blade.delete_worm_data_policies.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestNetworkRenameInMain:
+    """The rename of a network access policy is settled in main() like the
+    rename of every other policy type: before the check-mode branch, and ok
+    is reported only when nothing is left to rename."""
+
+    MISSING = "Network access policy does not exist."
+
+    @classmethod
+    def _run(cls, policies, check_mode=False, **params):
+        task = {
+            "policy_type": "network",
+            "name": NET_POLICY,
+            "interfaces": ["management-ssh"],
+        }
+        task.update(params)
+        module = _main_module(check_mode=check_mode, **task)
+        blade = _main_blade()
+        lookup = blade.get_network_access_policies
+        lookup.side_effect = _by_name(policies, missing=cls.MISSING)
+        entries = {
+            "rename_network_access_policy": Mock(),
+            "update_network_access_policy": Mock(),
+            "create_network_access_policy": Mock(),
+            "delete_network_access_policy": Mock(),
+        }
+        try:
+            _run_main(module, blade, **entries)
+            failed = False
+        except SystemExit:
+            failed = True
+        return module, lookup, entries, failed
+
+    @staticmethod
+    def _called(entries):
+        return [name for name, entry in entries.items() if entry.called]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rename_is_sent(self, check_mode):
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, check_mode=check_mode, rename="net2"
+        )
+
+        assert not failed
+        assert [call[1] for call in lookup.call_args_list] == [
+            {"names": [NET_POLICY]},
+            {"names": ["net2"]},
+        ]
+        assert self._called(entries) == ["rename_network_access_policy"]
+        assert module.params["rename"] == "net2"
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_neither_name_exists_fails(self, check_mode):
+        module, lookup, entries, failed = self._run(
+            {}, check_mode=check_mode, name="net1", rename="net2"
+        )
+
+        assert failed
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Cannot rename network access policy net1 to net2: net1 does not exist."
+        )
+        assert self._called(entries) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_new_name_that_differs_only_in_case_fails(self, check_mode):
+        """The array finds the policy itself under the new name."""
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, check_mode=check_mode, rename=NET_POLICY.upper()
+        )
+
+        assert failed
+        assert "only in case" in module.fail_json.call_args[1]["msg"]
+        assert self._called(entries) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_new_name_of_another_policy_fails(self, check_mode):
+        policies = {
+            "net1": _sdk_policy("net1", "id-1"),
+            "net2": _sdk_policy("net2", "id-2"),
+        }
+
+        module, lookup, entries, failed = self._run(
+            policies, check_mode=check_mode, name="net1", rename="net2"
+        )
+
+        assert failed
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Cannot rename network access policy net1 to net2: net2 already exists."
+        )
+        assert self._called(entries) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("new_name", ["realm1::net2", "REALM1::" + NET_POLICY])
+    def test_new_name_in_a_realm_is_refused(self, new_name, check_mode):
+        """Decided from the names alone: nothing is read or written."""
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, check_mode=check_mode, rename=new_name
+        )
+
+        assert failed
+        assert "into, out of or between realms" in module.fail_json.call_args[1]["msg"]
+        lookup.assert_not_called()
+        assert self._called(entries) == []
+
+    def test_already_renamed_is_unchanged(self):
+        policies = {"net2": _sdk_policy("net2", "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, name="net1", rename="net2"
+        )
+
+        assert not failed
+        assert self._called(entries) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_own_name_is_unchanged(self):
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(policies, rename=NET_POLICY)
+
+        assert not failed
+        assert self._called(entries) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_refused_read_of_the_new_name_fails_with_the_array_message(self):
+        module = _main_module(
+            policy_type="network",
+            name=NET_POLICY,
+            rename="net2",
+            interfaces=["management-ssh"],
+        )
+        blade = _main_blade()
+        blade.get_network_access_policies.side_effect = [
+            _found(_sdk_policy(NET_POLICY, "id-1")),
+            _refused(),
+        ]
+        rename = Mock()
+
+        with pytest.raises(SystemExit):
+            _run_main(module, blade, rename_network_access_policy=rename)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read network access policy net2. Error: " + REFUSED
+        )
+        rename.assert_not_called()
+
+    def test_new_name_is_only_acted_on_with_state_present(self):
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, state="absent", rename="net2", client="192.0.2.10"
+        )
+
+        assert not failed
+        assert [call[1] for call in lookup.call_args_list] == [{"names": [NET_POLICY]}]
+        assert self._called(entries) == ["delete_network_access_policy"]
+
+    def test_task_without_a_new_name_updates_the_policy(self):
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(policies, client="192.0.2.10")
+
+        assert not failed
+        assert [call[1] for call in lookup.call_args_list] == [{"names": [NET_POLICY]}]
+        assert self._called(entries) == ["update_network_access_policy"]
+
+    def test_missing_policy_without_a_new_name_cannot_be_created(self):
+        module, lookup, entries, failed = self._run({}, name="net1")
+
+        assert not failed
+        assert self._called(entries) == ["create_network_access_policy"]
+
+    def test_copy_is_still_refused(self):
+        policies = {NET_POLICY: _sdk_policy(NET_POLICY, "id-1")}
+
+        module, lookup, entries, failed = self._run(
+            policies, state="copy", target="net2"
+        )
+
+        assert failed
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Network access policies cannot be copied"
+        )
+
+
+@patch("plugins.modules.purefb_policy.get_error_message", new=_array_message)
+class TestRenameNetworkAccessPolicy:
+    """The rename request itself: no fleet context, the array's answer."""
+
+    @staticmethod
+    def _module(check_mode=False):
+        return _main_module(
+            check_mode=check_mode, name=NET_POLICY, rename="net2", context="fb-member"
+        )
+
+    def test_rename_patches_the_name_without_context(self):
+        import plugins.modules.purefb_policy as pol
+
+        module = self._module()
+        blade = Mock()
+        blade.patch_network_access_policies.return_value = _found()
+
+        pol.rename_network_access_policy(module, blade)
+
+        blade.patch_network_access_policies.assert_called_once_with(
+            names=[NET_POLICY], policy=pol.NetworkAccessPolicy.return_value
+        )
+        assert pol.NetworkAccessPolicy.call_args[1] == {"name": "net2"}
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_check_mode_sends_nothing(self):
+        module = self._module(check_mode=True)
+        blade = Mock()
+
+        _fn("rename_network_access_policy")(module, blade)
+
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_rename_fails_with_the_array_message(self):
+        module = self._module()
+        blade = Mock()
+        blade.patch_network_access_policies.return_value = _error_response(REFUSED)
+
+        with pytest.raises(SystemExit):
+            _fn("rename_network_access_policy")(module, blade)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to rename network access policy {0} to net2. Error: {1}".format(
+                NET_POLICY, REFUSED
+            )
+        )
+        module.exit_json.assert_not_called()
+
+
+UNEXPECTED = "Unexpected error."
+
+# function, read, write that adds a rule, lookup of the policy, task
+CLIENT_RULE_READS = [
+    (
+        "update_nfs_policy",
+        "get_nfs_export_policies_rules",
+        "post_nfs_export_policies_rules",
+        "get_nfs_export_policies",
+        {"name": "realm1::nfs1", "client": "192.0.2.10"},
+    ),
+    (
+        "delete_nfs_policy",
+        "get_nfs_export_policies_rules",
+        None,
+        None,
+        {"name": "realm1::nfs1", "client": "192.0.2.10", "state": "absent"},
+    ),
+    (
+        "update_smb_client_policy",
+        "get_smb_client_policies_rules",
+        "post_smb_client_policies_rules",
+        "get_smb_client_policies",
+        {"name": "realm1::client1", "client": "192.0.2.10"},
+    ),
+    (
+        "delete_smb_client_policy",
+        "get_smb_client_policies_rules",
+        None,
+        None,
+        {"name": "realm1::client1", "client": "192.0.2.10", "state": "absent"},
+    ),
+    (
+        "update_network_access_policy",
+        "get_network_access_policies_rules",
+        "post_network_access_policies_rules",
+        "get_network_access_policies",
+        {"name": NET_POLICY, "client": "192.0.2.10", "interfaces": ["snmp"]},
+    ),
+    (
+        "delete_network_access_policy",
+        "get_network_access_policies_rules",
+        None,
+        None,
+        {"name": NET_POLICY, "client": "192.0.2.10", "state": "absent"},
+    ),
+]
+
+
+def _filtered_read(filtered, unfiltered):
+    """A rule read that answers I(filtered) to a read with a filter and
+    I(unfiltered) to the same read without one."""
+
+    def read(**kwargs):
+        return filtered if "filter" in kwargs else unfiltered
+
+    return read
+
+
+@pytest.mark.usefixtures("no_context")
+@pytest.mark.parametrize(
+    "function,getter,poster,policy_getter,params", CLIENT_RULE_READS
+)
+class TestClientRuleFilterWithoutMatch:
+    """Purity//FB 4.8.8 answers 500 "Unexpected error." to a read of NFS
+    export policy rules whose filter matches nothing. A filtered read that
+    fails is repeated without the filter to tell the two cases apart."""
+
+    @staticmethod
+    def _blade(getter, poster, policy_getter, params, filtered, unfiltered):
+        blade = Mock()
+        getattr(blade, getter).side_effect = _filtered_read(filtered, unfiltered)
+        if poster:
+            getattr(blade, poster).return_value = _found()
+            getattr(blade, policy_getter).return_value = _found(
+                _sdk_policy(params["name"], "id-1")
+            )
+        return blade
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_unexpected_error_with_an_answered_reread_is_no_match(
+        self, function, getter, poster, policy_getter, params, check_mode
+    ):
+        module = _main_module(check_mode=check_mode, **params)
+        other_rule = Mock()
+        other_rule.client = "192.0.2.99"
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(UNEXPECTED, status=500),
+            _found(other_rule),
+        )
+
+        _fn(function)(module, blade)
+
+        reads = [call[1] for call in getattr(blade, getter).call_args_list]
+        assert reads == [
+            {"policy_names": [params["name"]], "filter": "client='192.0.2.10'"},
+            {"policy_names": [params["name"]]},
+        ]
+        module.fail_json.assert_not_called()
+        if poster:
+            # no rule for the client yet: it is added
+            assert _writes(blade) == ([] if check_mode else [poster])
+            module.exit_json.assert_called_once_with(changed=True)
+        else:
+            # no rule for the client: nothing to delete
+            assert _writes(blade) == []
+            module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_reread_fails_with_its_message(
+        self, function, getter, poster, policy_getter, params, check_mode
+    ):
+        module = _main_module(check_mode=check_mode, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response(UNEXPECTED, status=500),
+            _refused(),
+        )
+
+        with pytest.raises(SystemExit):
+            _fn(function)(module, blade)
+
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Failed to read the rules of ")
+        assert msg.endswith(params["name"] + ". Error: " + REFUSED)
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    def test_policy_that_does_not_exist_is_not_read_again(
+        self, function, getter, poster, policy_getter, params
+    ):
+        module = _main_module(check_mode=True, **params)
+        blade = self._blade(
+            getter,
+            poster,
+            policy_getter,
+            params,
+            _error_response("NFS export policy does not exist."),
+            _refused(),
+        )
+
+        _fn(function)(module, blade)
+
+        getattr(blade, getter).assert_called_once()
+        module.fail_json.assert_not_called()
+
+    def test_answered_filter_is_not_read_again(
+        self, function, getter, poster, policy_getter, params
+    ):
+        module = _main_module(check_mode=True, **params)
+        blade = self._blade(getter, poster, policy_getter, params, _found(), _refused())
+
+        _fn(function)(module, blade)
+
+        getattr(blade, getter).assert_called_once()
+        module.fail_json.assert_not_called()
+
+
+@patch("plugins.modules.purefb_policy.LooseVersion", _RealLooseVersion)
+@patch("plugins.modules.purefb_policy.get_rest_api_version", lambda blade: "2.30")
+@patch("plugins.modules.purefb_policy.get_error_message", new=_array_message)
+class TestClientRuleRereadContext:
+    """The read without the filter carries the fleet context of the read
+    with it; the network access policy endpoints take none."""
+
+    def test_nfs_reread_keeps_the_context(self):
+        module = _main_module(
+            check_mode=True, name="nfs1", client="192.0.2.10", context="fb-member"
+        )
+        blade = Mock()
+        blade.get_nfs_export_policies_rules.side_effect = _filtered_read(
+            _error_response(UNEXPECTED, status=500), _found()
+        )
+        blade.get_nfs_export_policies.return_value = _found(_sdk_policy("nfs1", "id-1"))
+
+        _fn("update_nfs_policy")(module, blade)
+
+        reads = [call[1] for call in blade.get_nfs_export_policies_rules.call_args_list]
+        assert reads == [
+            {
+                "policy_names": ["nfs1"],
+                "filter": "client='192.0.2.10'",
+                "context_names": ["fb-member"],
+            },
+            {"policy_names": ["nfs1"], "context_names": ["fb-member"]},
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_network_reread_sends_no_context(self):
+        module = _main_module(
+            check_mode=True,
+            state="absent",
+            name=NET_POLICY,
+            client="192.0.2.10",
+            context="fb-member",
+        )
+        blade = Mock()
+        blade.get_network_access_policies_rules.side_effect = _filtered_read(
+            _error_response(UNEXPECTED, status=500), _found()
+        )
+
+        _fn("delete_network_access_policy")(module, blade)
+
+        reads = [
+            call[1] for call in blade.get_network_access_policies_rules.call_args_list
+        ]
+        assert reads == [
+            {"policy_names": [NET_POLICY], "filter": "client='192.0.2.10'"},
+            {"policy_names": [NET_POLICY]},
+        ]
+        module.exit_json.assert_called_once_with(changed=False)

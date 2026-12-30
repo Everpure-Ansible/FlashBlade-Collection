@@ -100,6 +100,7 @@ NO_NAMES = (
     "service enabled or an Active Directory configuration created with service "
     "principal names for the NFS service."
 )
+ZERO_QUOTA = "Quota must be greater than zero."
 
 
 def _base_params(**overrides):
@@ -195,7 +196,7 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
     fleet "member" puts the array in a fleet, REFUSED makes the fleet read
     fail the way it does for a realm-scoped administrator. blade.fail maps
     "get", "post", "patch" or "delete" to the message of a refused quota
-    request. blade.logins counts the logins.
+    request. A quota of 0 is refused. blade.logins counts the logins.
     """
     blade = Mock()
     blade.quotas = dict(quotas or {})
@@ -241,6 +242,8 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         name = kwargs["file_system_names"][0]
         if "post" in blade.fail or not _visible(name):
             return _error(blade.fail.get("post", NO_FS))
+        if kwargs["quota"]["quota"] == 0:
+            return _error(ZERO_QUOTA)
         blade.quotas[(name, _write_user(kwargs))] = kwargs["quota"]["quota"]
         return _response()
 
@@ -248,6 +251,8 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         name = kwargs["file_system_names"][0]
         if "patch" in blade.fail or not _visible(name):
             return _error(blade.fail.get("patch", NO_FS))
+        if kwargs["quota"]["quota"] == 0:
+            return _error(ZERO_QUOTA)
         blade.quotas[(name, _write_user(kwargs))] = kwargs["quota"]["quota"]
         return _response()
 
@@ -739,6 +744,90 @@ class TestRefusedQuotaRead:
     def test_quota_read_ignores_a_trailing_comma(self):
         blade = _blade(quotas={(FS, 1234): GIB})
         assert _lookup(_module(name=FS + ",", uid=1234), blade).quota == GIB
+
+
+class TestRefusedWrite:
+    """A refused write names what was asked, the user and the array's reason"""
+
+    # request, user of the task, the word for the request, the user as reported
+    CASES = [
+        ("post", {"uid": 1234}, "create", "UID 1234"),
+        ("post", {"uid": 0}, "create", "UID 0"),
+        ("post", {"uname": "bar"}, "create", "username bar"),
+        ("patch", {"uid": 1234}, "update", "UID 1234"),
+        ("patch", {"uid": 0}, "update", "UID 0"),
+        ("patch", {"uname": "bar"}, "update", "username bar"),
+        ("delete", {"uid": 1234}, "delete", "UID 1234"),
+        ("delete", {"uid": 0}, "delete", "UID 0"),
+        ("delete", {"uname": "bar"}, "delete", "username bar"),
+    ]
+
+    @staticmethod
+    def _refused(verb, user, name=FS, context=""):
+        """Run the task whose only write is verb, refused with NOT_PERMITTED."""
+        key = list(user.values())[0]
+        quotas = {} if verb == "post" else {(name, key): GIB}
+        blade = _blade(file_systems=(FS, REALM_FS), quotas=quotas)
+        blade.fail[verb] = NOT_PERMITTED
+        module = _module(
+            name=name,
+            state="absent" if verb == "delete" else "present",
+            quota=None if verb == "delete" else "2G",
+            context=context,
+            **user
+        )
+        _run(module, blade)
+        getattr(blade, verb + "_quotas_users").assert_called_once()
+        assert blade.quotas == quotas
+        return _failure(module)
+
+    @pytest.mark.parametrize("verb, user, action, reported", CASES)
+    @pytest.mark.parametrize("name", [FS, REALM_FS])
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_whole_message(self, verb, user, action, reported, name, context):
+        msg = self._refused(verb, user, name=name, context=context)
+        assert (
+            msg
+            == "Failed to {0} quota for {1} on filesystem {2}. Error: {3}".format(
+                action, reported, name, NOT_PERMITTED
+            )
+        )
+
+    @pytest.mark.parametrize("verb", ["post", "patch", "delete"])
+    def test_user_name_is_not_called_a_uid(self, verb):
+        msg = self._refused(verb, {"uname": "bar"})
+        assert "username bar" in msg
+        assert "UID" not in msg
+
+    @pytest.mark.parametrize("verb", ["post", "patch", "delete"])
+    def test_uid_is_not_called_a_user_name(self, verb):
+        msg = self._refused(verb, {"uid": 1234})
+        assert "UID 1234" in msg
+        assert "username" not in msg
+
+    @pytest.mark.parametrize("user", [{"uid": 1234}, {"uname": "bar"}])
+    def test_zero_quota_refused_on_create(self, user):
+        """The array takes no quota of 0; its message is passed on."""
+        blade = _blade()
+        module = _module(quota="0M", **user)
+        _run(module, blade)
+        msg = _failure(module)
+        assert msg.startswith("Failed to create quota for ")
+        assert msg.endswith(" on filesystem foo. Error: " + ZERO_QUOTA)
+        assert _kwargs(blade.post_quotas_users)["quota"] == {"quota": 0}
+        assert blade.quotas == {}
+
+    @pytest.mark.parametrize("user", [1234, "bar"])
+    def test_zero_quota_refused_on_update(self, user):
+        key = "uid" if isinstance(user, int) else "uname"
+        blade = _blade(quotas={(FS, user): GIB})
+        module = _module(quota="0M", **{key: user})
+        _run(module, blade)
+        msg = _failure(module)
+        assert msg.startswith("Failed to update quota for ")
+        assert msg.endswith(" on filesystem foo. Error: " + ZERO_QUOTA)
+        assert _kwargs(blade.patch_quotas_users)["quota"] == {"quota": 0}
+        assert blade.quotas == {(FS, user): GIB}
 
 
 class TestNameIsOneFileSystem:

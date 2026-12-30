@@ -276,7 +276,7 @@ def create_quota(module, blade):
         if res.status_code != 200:
             if module.params["uid"] is not None:
                 module.fail_json(
-                    msg="Failed to create quote for UID {0} on filesystem {1}. Error: {2}".format(
+                    msg="Failed to create quota for UID {0} on filesystem {1}. Error: {2}".format(
                         module.params["uid"],
                         module.params["name"],
                         get_error_message(res),
@@ -284,7 +284,7 @@ def create_quota(module, blade):
                 )
             else:
                 module.fail_json(
-                    msg="Failed to create quote for username {0} on filesystem {1}. Error: {2}".format(
+                    msg="Failed to create quota for username {0} on filesystem {1}. Error: {2}".format(
                         module.params["uname"],
                         module.params["name"],
                         get_error_message(res),
@@ -346,7 +346,7 @@ def update_quota(module, blade):
                     )
                 if res.status_code != 200:
                     module.fail_json(
-                        msg="Failed to update quota for UID {0} on filesystem {1}. Error: {2}".format(
+                        msg="Failed to update quota for username {0} on filesystem {1}. Error: {2}".format(
                             module.params["uname"],
                             module.params["name"],
                             get_error_message(res),

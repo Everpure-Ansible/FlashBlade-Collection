@@ -2,7 +2,7 @@ bugfixes:
   - purefb_resource_access - a name or type with a single quote no longer breaks the lookup of an
     existing resource access or selects the resource access of another realm.
   - purefb_resource_access - a realm ``scope_name`` with a ``*``, which the array reads as a
-    pattern, is refused before the array is contacted.
+    pattern, is refused before the array is contacted, whatever the letter case of ``scope_type``.
   - purefb_resource_access - an existing resource access is found only under the resource type,
     scope type and scope name of the task, so a pattern or a list in one of them no longer selects
     another resource access.

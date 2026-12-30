@@ -95,7 +95,9 @@ options:
       - For a realm scope, the name of the realm as the array holds it. A
         realm name with a comma, which the array reads as a separator of
         names, is refused, and so is a realm name with a C(*), which the
-        array reads as a pattern.
+        array reads as a pattern. A C(*) is refused whatever the letter
+        case of I(scope_type), because an existing resource access is
+        found under any letter case of it.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -252,14 +254,16 @@ def _refuse_list_of_names(module):
     objects than the one asked for, and no resource access is held under it.
     It reads a * in the name of a realm as a pattern, in the read of the
     realm and in the look-up of the resource access, so such a name answers
-    for the realms the pattern matches and for their resource accesses.
+    for the realms the pattern matches and for their resource accesses. The
+    look-up finds a realm scope whatever the case of the scope type, so the
+    * is refused whatever its case.
     A scope type or a resource type the module does not read by name is left
     to the array.
     """
     scope_name = module.params["scope_name"]
     if module.params["scope_type"] == "realms" and "," in scope_name:
         module.fail_json(msg=ONE_NAME_MSG.format("scope_name", "realm", scope_name))
-    if module.params["scope_type"] == "realms" and "*" in scope_name:
+    if module.params["scope_type"].lower() == "realms" and "*" in scope_name:
         module.fail_json(msg=ONE_REALM_MSG.format(scope_name))
     resource_type = module.params["resource_type"]
     resource_name = module.params["resource_name"]

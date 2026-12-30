@@ -1500,6 +1500,7 @@ class TestResourceAccessDocumentation:
     def test_a_realm_name_with_a_pattern_is_documented_as_refused(self):
         text = " ".join(resource_access.DOCUMENTATION.split())
         assert "a realm name with a C(*), which the array reads as a pattern" in text
+        assert "refused whatever the letter case of I(scope_type)" in text
 
 
 ERR_SYNTAX = "Syntax error in query."
@@ -1798,7 +1799,6 @@ ERR_NOT_A_TYPE = (
 NOT_ONE_VALUE = [
     {"scope_name": '("realm1")'},
     {"scope_name": '("realm9","realm1")', "scope_type": "Realms"},
-    {"scope_name": "realm*", "scope_type": "Realms"},
     {"scope_name": "realm*", "scope_type": "realm*"},
     {"scope_name": "*", "scope_type": "*"},
     {"resource_type": "d*"},
@@ -1877,6 +1877,68 @@ class TestResourceAccessOnlyTheOneOfTheTask:
             msg=ONE_NAME.format("scope_name", "realm", "realm1,realm*")
         )
         _not_contacted(blade, connect)
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    @pytest.mark.parametrize("scope_type", ["Realms", "REALMS", "rEaLmS"])
+    @pytest.mark.parametrize("scope_name", ["realm*", "*"])
+    def test_pattern_is_refused_whatever_the_case_of_the_scope_type(
+        self, scope_name, scope_type, state, check_mode
+    ):
+        # the look-up finds a realm scope under any letter case of its type,
+        # so a pattern for its name is no more the name of one realm there
+        blade = _dns_blade(accesses=_both_shares())
+        connect = Mock()
+        params = _dns_params(scope_type=scope_type, scope_name=scope_name, state=state)
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        module.fail_json.assert_called_once_with(msg=ONE_REALM.format(scope_name))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _not_contacted(blade, connect)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("scope_type", ["realm", " realms", "realms ", "realm*"])
+    def test_pattern_under_a_scope_type_that_is_not_realms_reaches_the_array(
+        self, scope_type, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(scope_type=scope_type, scope_name="realm*", state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.delete_resource_accesses.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    def test_comma_under_another_case_of_the_scope_type_reaches_the_array(
+        self, state, check_mode
+    ):
+        # the array takes a comma in a value of the filter as it is, so no
+        # resource access is found; the create is left to the array, which
+        # knows the scope type only as realms
+        blade = _dns_blade(accesses=_both_shares(), post=_error(ERR_NOT_A_TYPE))
+        params = _dns_params(
+            scope_type="Realms", scope_name="realm1,realm2", state=state
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        blade.delete_resource_accesses.assert_not_called()
+        if state == "absent":
+            module.exit_json.assert_called_once_with(changed=False)
+            module.fail_json.assert_not_called()
+        elif check_mode:
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_called_once()
+            blade.post_resource_accesses_batch.assert_not_called()
+        else:
+            blade.post_resource_accesses_batch.assert_called_once()
+            module.fail_json.assert_called_once()
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("values", NOT_ONE_VALUE)

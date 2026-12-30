@@ -990,11 +990,107 @@ class TestPurefbCertgrpRealms:
         assert blade.method_calls == []
         assert blade.groups == {}
 
-    def test_delete_of_a_realm_group_names_no_certificate(self):
+    def test_delete_of_a_realm_group_takes_no_certificates(self):
         blade = _twins()
-        module = _run(blade, name=REALM_GROUP, state="absent", certificates=[])
+        module = _run(blade, name=REALM_GROUP, state="absent", certificates=None)
         assert _changed(module) is True
         assert REALM_GROUP not in blade.groups
+
+
+class TestPurefbCertgrpEmptyList:
+    """An empty certificates list names no certificate and deletes no group"""
+
+    def _groups(self, blade):
+        return dict((group, list(members)) for group, members in blade.groups.items())
+
+    def test_absent_with_an_empty_list_keeps_the_group(self):
+        for group in (GROUP, REALM_GROUP):
+            for check_mode in (True, False):
+                blade = _twins()
+                before = self._groups(blade)
+                module = _run(
+                    blade,
+                    check_mode=check_mode,
+                    name=group,
+                    state="absent",
+                    certificates=[],
+                )
+                assert _changed(module) is False
+                assert _writes(blade) == []
+                assert blade.groups == before
+
+    def test_absent_with_an_empty_list_keeps_a_group_without_members(self):
+        for check_mode in (True, False):
+            blade = _blade({GROUP: []})
+            module = _run(blade, check_mode=check_mode, state="absent", certificates=[])
+            assert _changed(module) is False
+            assert _writes(blade) == []
+            assert blade.groups == {GROUP: []}
+
+    def test_absent_with_an_empty_list_on_a_missing_group_is_unchanged(self):
+        blade = _blade({"other": ["ca1"]})
+        module = _run(blade, state="absent", certificates=[])
+        assert _changed(module) is False
+        assert _writes(blade) == []
+        blade.get_certificate_groups_certificates.assert_not_called()
+        assert blade.groups == {"other": ["ca1"]}
+
+    def test_check_mode_and_the_real_run_agree(self):
+        results = []
+        for check_mode in (True, False):
+            blade = _blade({GROUP: ["ca1", "ca2"]})
+            module = _run(blade, check_mode=check_mode, state="absent", certificates=[])
+            results.append(_changed(module))
+            blade.delete_certificate_groups.assert_not_called()
+            blade.delete_certificate_groups_certificates.assert_not_called()
+        assert results == [False, False]
+
+    def test_only_a_task_without_certificates_deletes_the_group(self):
+        blade = _blade({GROUP: ["ca1"]})
+        assert _changed(_run(blade, state="absent", certificates=[])) is False
+        assert blade.groups == {GROUP: ["ca1"]}
+        module = _run(blade, state="absent")
+        assert _changed(module) is True
+        blade.delete_certificate_groups.assert_called_once_with(names=[GROUP])
+        assert blade.groups == {}
+
+    def test_absent_with_a_list_that_names_nothing_keeps_the_group(self):
+        # each of these reaches the module as a list without a name in it
+        for certificates in ([], [""], [" "], [","], ["", " , "]):
+            blade = _blade({GROUP: ["ca1"]})
+            module = _run(blade, state="absent", certificates=certificates)
+            assert _changed(module) is False
+            assert _writes(blade) == []
+            assert blade.groups == {GROUP: ["ca1"]}
+
+    def test_absent_with_a_named_certificate_still_removes_it(self):
+        blade = _blade({GROUP: ["ca1", "ca2"]})
+        module = _run(blade, state="absent", certificates=["ca2"])
+        assert _changed(module) is True
+        blade.delete_certificate_groups_certificates.assert_called_once_with(
+            certificate_names=["ca2"], certificate_group_names=[GROUP]
+        )
+        blade.delete_certificate_groups.assert_not_called()
+        assert blade.groups == {GROUP: ["ca1"]}
+
+    def test_present_with_an_empty_list_leaves_an_existing_group_alone(self):
+        for check_mode in (True, False):
+            blade = _blade({GROUP: ["ca1"]})
+            module = _run(blade, check_mode=check_mode, certificates=[])
+            assert _changed(module) is False
+            assert _writes(blade) == []
+            assert blade.groups == {GROUP: ["ca1"]}
+
+    def test_present_with_an_empty_list_creates_a_group_without_members(self):
+        blade = _blade()
+        module = _run(blade, certificates=[])
+        assert _changed(module) is True
+        blade.post_certificate_groups.assert_called_once_with(names=[GROUP])
+        blade.post_certificate_groups_certificates.assert_not_called()
+        assert blade.groups == {GROUP: []}
+        blade.reset_mock()
+        assert _changed(_run(blade, certificates=[])) is False
+        assert _writes(blade) == []
 
 
 class TestPurefbCertgrpCheckModeRealm:

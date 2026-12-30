@@ -3,3 +3,4 @@ bugfixes:
     name instead of creating the old name and renaming it on the next run.
   - purefb_local_group - the warning of a rename task that is run again is also given when the run
     fails after it changed the group.
+  - purefb_local_group - a member read that fails after a rename names the group under its new name.

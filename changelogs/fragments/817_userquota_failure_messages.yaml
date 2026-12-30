@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_userquota - corrected the failure messages of a refused create (``quote`` for quota) and of a refused
+    update by user name (the name was labelled ``UID``).

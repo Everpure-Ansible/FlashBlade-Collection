@@ -5,9 +5,15 @@ bugfixes:
     instead of ``None``.
   - purefb_fs - a read of the filesystem that the array refuses fails the task with the message
     of the array instead of being taken for a filesystem that does not exist.
+  - purefb_fs - a ``context`` that names no array of the fleet fails the task for every state
+    with a message that says so.
+  - purefb_groupquota - a ``context`` that names no array of the fleet fails the task with a
+    message that says so.
   - purefb_groupquota - a read of the filesystem that the array refuses fails the task with the
     message of the array instead of the message that the filesystem does not exist.
   - purefb_realm_connection - a failed read of the REST API versions of the remote FlashBlade
     fails the task with the reason instead of a traceback.
+  - purefb_userquota - a ``context`` that names no array of the fleet fails the task with a
+    message that says so.
   - purefb_userquota - a read of the filesystem that the array refuses fails the task with the
     message of the array instead of the message that the filesystem does not exist.

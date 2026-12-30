@@ -276,18 +276,35 @@ class TestFilesystemRead:
     @CALLERS
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_refused_read_fails_the_task(self, caller, state, check_mode):
-        """A refusal is not taken for a filesystem that does not exist."""
+    def test_context_not_in_the_fleet_fails_the_task(self, caller, state, check_mode):
+        """Every state fails and says that the array named is not in the fleet."""
         client = Client(refused(400, NO_ARRAY, "array9"))
         module = run(
             caller, client, check_mode=check_mode, state=state, context="array9"
         )
         assert failure(module) == (
-            "Failed to read filesystem fs1. Error: Cannot find array in fleet"
+            "Failed to read filesystem fs1. Array array9 given as context is not "
+            "in the fleet. Error: Cannot find array in fleet"
         )
         assert client.file_system_reads() == [
-            {"names": ["fs1"], "context_names": ["array9"]},
-            {"filter": "name='fs1'", "context_names": ["array9"]},
+            {"names": ["fs1"], "context_names": ["array9"]}
+        ]
+
+    @CALLERS
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_fails_the_task(self, caller, state, check_mode):
+        """A refusal is not taken for a filesystem that does not exist."""
+        client = Client(refused(503, "Services are restarting."))
+        module = run(
+            caller, client, check_mode=check_mode, state=state, context="array2"
+        )
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Error: Services are restarting."
+        )
+        assert client.file_system_reads() == [
+            {"names": ["fs1"], "context_names": ["array2"]},
+            {"filter": "name='fs1'", "context_names": ["array2"]},
         ]
 
     @CALLERS

@@ -167,6 +167,33 @@ def _get_api_versions(blade, module=None):
     raise ValueError(msg)
 
 
+def context_not_in_fleet(response, context):
+    """Say that the array named as context is not in the fleet, if that is
+    why the array refused a request.
+
+    The array answers a request whose context names no array of the fleet
+    with status 400 and the message "Cannot find array in fleet", whatever
+    is read or written. An array that is in no fleet answers the same for
+    every name but its own.
+
+    Args:
+        response: Answer of the array to a request sent with a context
+        context: Name of the array that was given as context
+
+    Returns:
+        str: "Array <context> given as context is not in the fleet.", to be
+        put in front of the message of the array, or an empty string for
+        any other answer and for a request without a context
+    """
+    if not context or getattr(response, "status_code", None) != 400:
+        return ""
+    for error in getattr(response, "errors", None) or []:
+        message = getattr(error, "message", None)
+        if "cannot find array in fleet" in str(message).lower():
+            return "Array {0} given as context is not in the fleet.".format(context)
+    return ""
+
+
 def get_filesystem(module, blade):
     """Get filesystem from FlashBlade.
 
@@ -184,7 +211,8 @@ def get_filesystem(module, blade):
     Raises:
         AnsibleModule.fail_json: If the array refuses the read for any other
             reason. Such an answer is no proof that the filesystem is
-            absent, so it is reported with the message of the array.
+            absent, so it is reported with the message of the array. A
+            context that names no array of the fleet is reported as that.
 
     Note:
         The array answers the read of a missing name with "File system does
@@ -215,6 +243,16 @@ def get_filesystem(module, blade):
         return None
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
+        return None
+    not_in_fleet = ""
+    if context:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(
+            msg="Failed to read filesystem {0}. {1} Error: {2}".format(
+                name, not_in_fleet, error
+            )
+        )
         return None
     # A quote cannot be written inside the quoted value of a filter.
     if "'" not in name and "\\" not in name:

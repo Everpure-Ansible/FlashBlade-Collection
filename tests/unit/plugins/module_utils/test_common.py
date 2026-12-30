@@ -15,6 +15,7 @@ from plugins.module_utils.common import (
     _findstr,
     poll_until,
     remove_duplicates,
+    context_not_in_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -386,6 +387,51 @@ class TestGetRestApiVersion:
         assert raised.value is error
 
 
+class TestContextNotInFleet:
+    """Tests for context_not_in_fleet function."""
+
+    SENTENCE = "Array array9 given as context is not in the fleet."
+
+    def test_answer_of_the_array_is_recognised(self):
+        """The answer to a context that names no array of the fleet."""
+        response = refused(400, "Cannot find array in fleet", context="array9")
+        assert context_not_in_fleet(response, "array9") == self.SENTENCE
+
+    def test_name_is_shown_as_given(self):
+        """The array is named as the task named it."""
+        response = refused(400, "Cannot find array in fleet", context="Array9")
+        assert context_not_in_fleet(response, "Array9") == (
+            "Array Array9 given as context is not in the fleet."
+        )
+
+    def test_longer_message_is_recognised(self):
+        """The text may be followed by more of it."""
+        response = refused(400, "Cannot find array in fleet: not in a fleet")
+        assert context_not_in_fleet(response, "array9") == self.SENTENCE
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            refused(400, "File system does not exist.", context="fs1"),
+            refused(400, "Missing or invalid parameter."),
+            refused(500, "Cannot find array in fleet"),
+            no_message(403),
+            ErrorResponse(400, []),
+            ValidResponse([]),
+        ],
+        ids=["missing", "parameter", "other_status", "no_message", "no_error", "valid"],
+    )
+    def test_other_answers_are_not(self, response):
+        """Only the answer the array gives for this case is taken for it."""
+        assert context_not_in_fleet(response, "array9") == ""
+
+    @pytest.mark.parametrize("context", [None, ""])
+    def test_request_without_a_context(self, context):
+        """Without a context there is no array to name."""
+        response = refused(400, "Cannot find array in fleet")
+        assert context_not_in_fleet(response, context) == ""
+
+
 class TestGetFilesystem:
     """Tests for get_filesystem function."""
 
@@ -467,12 +513,11 @@ class TestGetFilesystem:
     @pytest.mark.parametrize(
         "status_code, message",
         [
-            (400, "Cannot find array in fleet"),
             (403, "Operation not permitted."),
             (500, "Internal server error."),
             (503, "Services are restarting."),
         ],
-        ids=["context", "permission", "server", "restarting"],
+        ids=["permission", "server", "restarting"],
     )
     def test_refused_read_fails_the_task(self, status_code, message):
         """A refusal is no proof of absence: the array's message is reported."""
@@ -499,19 +544,59 @@ class TestGetFilesystem:
 
     def test_refused_read_with_a_context_lists_in_that_context(self):
         """The listing that could prove absence is read in the same context."""
+        module = task_module(name="fs1", context="array2")
+        client = self.client(module, refused(503, "Services are restarting."))
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Error: Services are restarting."
+        )
+        assert client.get_file_systems.call_args_list == [
+            call(names=["fs1"], context_names=["array2"]),
+            call(filter="name='fs1'", context_names=["array2"]),
+        ]
+
+    @pytest.mark.parametrize("context", ["array9", "ARRAY9"])
+    def test_context_that_names_no_array_of_the_fleet(self, context):
+        """The task says that the array given as context is not in the fleet."""
+        module = task_module(name="fs1", context=context)
+        client = self.client(
+            module, refused(400, "Cannot find array in fleet", context=context)
+        )
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Array {0} given as context is not in "
+            "the fleet. Error: Cannot find array in fleet".format(context)
+        )
+        # the answer is final: no listing is asked for
+        client.get_file_systems.assert_called_once_with(
+            names=["fs1"], context_names=[context]
+        )
+
+    def test_context_is_not_blamed_for_another_refusal(self):
+        """A refusal for another reason keeps the message of the array."""
+        module = task_module(name="fs1", context="array2")
+        client = self.client(module, refused(400, "Operation failed."))
+        with pytest.raises(SystemExit):
+            get_filesystem(module, client)
+        assert (
+            failure(module) == "Failed to read filesystem fs1. Error: Operation failed."
+        )
+
+    def test_context_is_not_blamed_when_none_was_sent(self):
+        """Before REST 2.17 no context is sent, so none is named."""
         module = task_module(name="fs1", context="array9")
         client = self.client(
-            module, refused(400, "Cannot find array in fleet", context="array9")
+            module,
+            refused(400, "Cannot find array in fleet"),
+            versions=ValidResponse(["2.15", "2.16"]),
         )
         with pytest.raises(SystemExit):
             get_filesystem(module, client)
         assert failure(module) == (
             "Failed to read filesystem fs1. Error: Cannot find array in fleet"
         )
-        assert client.get_file_systems.call_args_list == [
-            call(names=["fs1"], context_names=["array9"]),
-            call(filter="name='fs1'", context_names=["array9"]),
-        ]
 
     @pytest.mark.parametrize(
         "name, message",

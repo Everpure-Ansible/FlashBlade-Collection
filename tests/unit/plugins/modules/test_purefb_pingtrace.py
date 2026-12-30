@@ -78,6 +78,7 @@ from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_pingtrace import (
     DOCUMENTATION,
     EXAMPLES,
+    RETURN,
     main,
     run_ping,
     run_trace,
@@ -121,6 +122,38 @@ PING_THREE = (
     "--- 127.0.0.1 ping statistics ---\n"
     "3 packets transmitted, 3 received, 0% packet loss, time 2065ms\n"
     "rtt min/avg/max/mdev = 0.022/0.045/0.072/0.020 ms\n"
+)
+# A blade that cannot reach the destination from the source it was given: the
+# statistics count the errors between the packets received and the loss
+PING_ONE_ERROR = (
+    "PING 127.0.0.1 (127.0.0.1) from 192.0.2.50 bond0.100: 56(84) bytes of data.\n"
+    "From 192.0.2.50 icmp_seq=1 Destination Host Unreachable\n"
+    "\n"
+    "--- 127.0.0.1 ping statistics ---\n"
+    "1 packets transmitted, 0 received, +1 errors, 100% packet loss, time 0ms\n"
+    "\n"
+)
+PING_THREE_ERRORS = (
+    "PING 127.0.0.1 (127.0.0.1) from 192.0.2.50 bond0.100: 56(84) bytes of data.\n"
+    "From 192.0.2.50 icmp_seq=1 Destination Host Unreachable\n"
+    "From 192.0.2.50 icmp_seq=2 Destination Host Unreachable\n"
+    "From 192.0.2.50 icmp_seq=3 Destination Host Unreachable\n"
+    "\n"
+    "--- 127.0.0.1 ping statistics ---\n"
+    "3 packets transmitted, 0 received, +3 errors, 100% packet loss, time 2050ms\n"
+    "pipe 3\n"
+)
+# The other event the ping utility counts in the same place. This form is the
+# one of the utility; it was not taken from an array.
+PING_DUPLICATE = (
+    "PING 127.0.0.1 (127.0.0.1) 56(84) bytes of data.\n"
+    "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.028 ms\n"
+    "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=0.031 ms (DUP!)\n"
+    "64 bytes from 127.0.0.1: icmp_seq=2 ttl=64 time=0.030 ms\n"
+    "\n"
+    "--- 127.0.0.1 ping statistics ---\n"
+    "2 packets transmitted, 2 received, +1 duplicates, 0% packet loss, time 1001ms\n"
+    "rtt min/avg/max/mdev = 0.028/0.029/0.031/0.001 ms\n"
 )
 # A destination that does not answer and a name that does not resolve
 PING_NO_ANSWER = ""
@@ -362,6 +395,65 @@ class TestRunPing:
         assert list(result["pingfact"]) == ["CH1_FM2"]
         module.warn.assert_called_once_with("CH1_FM1: {0}.".format(details))
 
+    @pytest.mark.parametrize(
+        "details, count, received, loss, time",
+        [
+            (PING_ONE_ERROR, 1, 0, "100%", "0ms"),
+            (PING_THREE_ERRORS, 3, 0, "100%", "2050ms"),
+            (PING_DUPLICATE, 2, 2, "0%", "1001ms"),
+        ],
+        ids=["one-error", "three-errors", "one-duplicate"],
+    )
+    def test_statistics_that_count_further_events_are_a_result(
+        self, details, count, received, loss, time
+    ):
+        answer = _response(_item("CH1.FB1", details, source="data-subnet"))
+        module = _module(source="data-subnet", component="CH1.FB1", count=count)
+        _call(run_ping, module, _blade(ping=answer))
+        assert _result(module) == {
+            "changed": False,
+            "pingfact": {
+                "CH1_FB1": {
+                    "destination": DEST,
+                    "source": "data-subnet",
+                    "packet_loss": loss,
+                    "packet_tx": count,
+                    "packet_rx": received,
+                    "time": time,
+                    "details": details,
+                }
+            },
+        }
+        module.warn.assert_not_called()
+
+    def test_component_with_errors_next_to_one_that_answers(self):
+        answer = _response(_item("CH1.FB1", PING_ONE_ERROR), _item("CH1.FB2", PING_ONE))
+        module = _module()
+        _call(run_ping, module, _blade(ping=answer))
+        facts = _result(module)["pingfact"]
+        assert sorted(facts) == ["CH1_FB1", "CH1_FB2"]
+        assert (facts["CH1_FB1"]["packet_rx"], facts["CH1_FB1"]["packet_loss"]) == (
+            0,
+            "100%",
+        )
+        assert (facts["CH1_FB2"]["packet_rx"], facts["CH1_FB2"]["packet_loss"]) == (
+            1,
+            "0%",
+        )
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_errors_are_a_result_in_check_mode_too(self, check_mode):
+        answer = _response(_item("CH1.FB1", PING_ONE_ERROR, source="data-subnet"))
+        module = _module(
+            check_mode=check_mode, source="data-subnet", component="CH1.FB1"
+        )
+        _run(module, _blade(ping=answer))
+        result = _result(module)
+        assert result["changed"] is False
+        assert result["pingfact"]["CH1_FB1"]["packet_loss"] == "100%"
+        module.warn.assert_not_called()
+
 
 class TestRunTrace:
     """The trace request and the result per component"""
@@ -602,3 +694,41 @@ class TestDocumentation:
         assert components
         for component in components:
             assert COMPONENT_NAME.match(component)
+
+
+class TestReturnDocumentation:
+    """RETURN documents the two results of the module as the module returns them"""
+
+    def test_both_results_are_documented(self):
+        documented = yaml.safe_load(RETURN)
+        assert sorted(documented) == ["pingfact", "tracefact"]
+        assert documented["pingfact"]["type"] == "dict"
+        assert documented["pingfact"]["returned"] == "when I(action) is C(ping)"
+        assert documented["tracefact"]["type"] == "dict"
+        assert documented["tracefact"]["returned"] == "when I(action) is C(trace)"
+
+    @pytest.mark.parametrize(
+        "action, func, fact",
+        [("ping", run_ping, "pingfact"), ("trace", run_trace, "tracefact")],
+    )
+    def test_documented_result_is_what_the_module_returns(self, action, func, fact):
+        documented = yaml.safe_load(RETURN)[fact]
+        module = _module(action=action, source="vir0")
+        _call(func, module, _blade(source="vir0"))
+        result = _result(module)
+        assert sorted(result) == ["changed", fact]
+        returned = result[fact]
+        # One entry per component, keyed like the sample
+        assert list(returned) == list(documented["sample"]) == ["CH1_FM1"]
+        entry = returned["CH1_FM1"]
+        sample = documented["sample"]["CH1_FM1"]
+        assert sorted(entry) == sorted(sample)
+        text = " ".join(documented["description"])
+        for key in entry:
+            assert "C({0})".format(key) in text
+            assert isinstance(sample[key], type(entry[key]))
+
+    def test_component_without_statistics_is_documented(self):
+        text = " ".join(yaml.safe_load(RETURN)["pingfact"]["description"])
+        assert "named in a warning" in text
+        assert "has no entry" in text

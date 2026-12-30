@@ -154,6 +154,9 @@ options:
     - Removal runs from this array alone, so no credentials for the target
       are needed. A member that is not C(joined) is removed with a
       one-sided disconnect.
+    - A name that no member is listed under exactly is matched without
+      regard to letter case; the task fails when more than one member
+      matches that way.
     - Only valid with I(state=absent). Mutually exclusive with I(member_url),
       I(members) and I(rename).
     type: list
@@ -355,6 +358,9 @@ def add_fleet_members(module, blade):
     changed = False
     if not module.params["member_url"] or not module.params["member_api"]:
         module.fail_json(msg="missing required arguments: member_api, member_url")
+    # the array at member_url is told which fleet to join; without a name
+    # that is the fleet this array belongs to
+    fleet_name = module.params["name"] or _current_fleet_name(module, blade)
     if HAS_URLLIB3 and module.params["disable_warnings"]:
         urllib3.disable_warnings()
     if HAS_DISTRO:
@@ -402,7 +408,13 @@ def add_fleet_members(module, blade):
                         get_error_message(res)
                     )
                 )
-            fleet_key = list(res.items)[0].fleet_key
+            keys = list(res.items)
+            if not keys or not keys[0].fleet_key:
+                module.fail_json(
+                    msg="Fleet key generation failed. "
+                    "The array returned no fleet key."
+                )
+            fleet_key = keys[0].fleet_key
             # the fleet key lets an array join the fleet, so it is masked in
             # everything the module reports from here on
             _mask(module, fleet_key)
@@ -410,14 +422,14 @@ def add_fleet_members(module, blade):
                 module,
                 _join_fleet,
                 remote_system,
-                module.params["name"],
+                fleet_name,
                 local_name,
                 fleet_key,
             )
             if res.status_code != 200:
                 module.fail_json(
                     "Array {0} failed to join fleet {1}. Error: {2}".format(
-                        local_name, module.params["name"], get_error_message(res)
+                        local_name, fleet_name, get_error_message(res)
                     )
                 )
     module.exit_json(changed=changed)
@@ -508,6 +520,29 @@ def _get_fleet_members(module, blade):
             )
         )
     return {member.member.name: member for member in list(res.items)}
+
+
+def _find_member(module, members, name):
+    """Return the fleet member called I(name), or None.
+
+    The fleet lists a member in the spelling it stores. A name that is not
+    listed as it is given is compared without regard to letter case; when
+    that finds more than one member the task fails, so that a member is
+    never picked on a guess.
+    """
+    if name in members:
+        return members[name]
+    matches = sorted(
+        member_name
+        for member_name in members
+        if member_name and member_name.lower() == name.lower()
+    )
+    if len(matches) > 1:
+        module.fail_json(
+            msg="{0} matches more than one fleet member ({1}). "
+            "Give the name as the fleet lists it.".format(name, ", ".join(matches))
+        )
+    return members[matches[0]] if matches else None
 
 
 def _mask(module, secret):
@@ -757,8 +792,11 @@ def delete_fleet_members_by_name(module, blade):
     """Remove fleet members by name from this array, without remote credentials"""
     changed = False
     members = _get_fleet_members(module, blade)
+    # every name is resolved before a member is removed, so a name that is
+    # refused leaves the fleet as it is
+    targets = []
     for name in module.params["member_name"]:
-        member = members.get(name)
+        member = _find_member(module, members, name)
         if member is None:
             continue
         if member.member.is_local:
@@ -766,6 +804,11 @@ def delete_fleet_members_by_name(module, blade):
                 msg="{0} is this array. Use state=absent without member_name "
                 "to delete the fleet.".format(name)
             )
+        # a member is removed once, under the name the fleet lists it by
+        if member.member.name not in targets:
+            targets.append(member.member.name)
+    for name in targets:
+        member = members[name]
         changed = True
         if not module.check_mode:
             if member.status not in JOINED_STATES:

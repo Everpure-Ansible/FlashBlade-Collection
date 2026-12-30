@@ -805,29 +805,98 @@ class TestRefusedWrite:
         assert "UID 1234" in msg
         assert "username" not in msg
 
-    @pytest.mark.parametrize("user", [{"uid": 1234}, {"uname": "bar"}])
-    def test_zero_quota_refused_on_create(self, user):
-        """The array takes no quota of 0; its message is passed on."""
-        blade = _blade()
-        module = _module(quota="0M", **user)
-        _run(module, blade)
-        msg = _failure(module)
-        assert msg.startswith("Failed to create quota for ")
-        assert msg.endswith(" on filesystem foo. Error: " + ZERO_QUOTA)
-        assert _kwargs(blade.post_quotas_users)["quota"] == {"quota": 0}
-        assert blade.quotas == {}
 
-    @pytest.mark.parametrize("user", [1234, "bar"])
-    def test_zero_quota_refused_on_update(self, user):
-        key = "uid" if isinstance(user, int) else "uname"
-        blade = _blade(quotas={(FS, user): GIB})
-        module = _module(quota="0M", **{key: user})
+class TestZeroQuota:
+    """A quota of 0, which the array does not take, is refused by the module"""
+
+    # Every one of these is 0 bytes; the last is rounded down to it.
+    ZERO = ["0", "0M", "0G", "0T", "0.0000001M"]
+    USERS = [{"uid": 1234}, {"uid": 0}, {"uname": "bar"}]
+
+    @staticmethod
+    def _message(quota):
+        return "quota {0} is not allowed: a quota must be greater than zero.".format(
+            quota
+        )
+
+    @pytest.mark.parametrize("quota", ZERO)
+    @pytest.mark.parametrize("user", USERS)
+    @pytest.mark.parametrize("has_quota", [False, True])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_before_the_array_is_contacted(
+        self, quota, user, has_quota, check_mode
+    ):
+        """The same failure for a create and an update, in check mode as well."""
+        key = list(user.values())[0]
+        quotas = {(FS, key): GIB} if has_quota else {}
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=check_mode, quota=quota, **user)
         _run(module, blade)
-        msg = _failure(module)
-        assert msg.startswith("Failed to update quota for ")
-        assert msg.endswith(" on filesystem foo. Error: " + ZERO_QUOTA)
-        assert _kwargs(blade.patch_quotas_users)["quota"] == {"quota": 0}
-        assert blade.quotas == {(FS, user): GIB}
+        assert _failure(module) == self._message(quota)
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_before_the_file_system_is_looked_up(self, check_mode):
+        blade = _blade(file_systems=())
+        module = _module(check_mode=check_mode, uid=1234, quota="0M")
+        _run(module, blade)
+        assert _failure(module) == self._message("0M")
+        _not_contacted(blade)
+
+    def test_name_is_checked_first(self):
+        blade = _blade()
+        module = _module(name="fo*", uid=1234, quota="0M")
+        _run(module, blade)
+        assert "is not the name of one filesystem" in _failure(module)
+        _not_contacted(blade)
+
+    @pytest.mark.parametrize("user", USERS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_reads_no_quota(self, user, check_mode):
+        """state absent takes no quota, so a 0 given with it is not looked at."""
+        key = list(user.values())[0]
+        blade = _blade(quotas={(FS, key): GIB})
+        module = _module(check_mode=check_mode, state="absent", quota="0", **user)
+        _run(module, blade)
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+            assert blade.quotas == {(FS, key): GIB}
+        else:
+            blade.delete_quotas_users.assert_called_once()
+            assert blade.quotas == {}
+
+    def test_absent_without_a_quota_on_the_array(self):
+        blade = _blade()
+        module = _module(uid=1234, state="absent", quota="0")
+        _run(module, blade)
+        assert _changed(module) is False
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("quota, size", [("1", 1), ("0.5M", 512 * 1024)])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_small_quota_is_taken(self, quota, size, check_mode):
+        """Anything above 0 bytes is sent as before."""
+        blade = _blade()
+        module = _module(check_mode=check_mode, uid=1234, quota=quota)
+        _run(module, blade)
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.post_quotas_users)["quota"] == {"quota": size}
+
+    @pytest.mark.parametrize("quota", ["-1G", "-0", "abc", ""])
+    def test_no_size_is_not_taken_for_zero(self, quota):
+        """A value that is no size fails where the quota is read, as before."""
+        blade = _blade()
+        module = _module(uid=1234, quota=quota)
+        with pytest.raises(ValueError):
+            _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert blade.logins == 1
+        _no_writes(blade)
 
 
 class TestNameIsOneFileSystem:

@@ -88,9 +88,10 @@ options:
       exists neither that snapshot nor the source snapshot can be
       destroyed, and once the copy is eradicated the source snapshot
       stays a baseline snapshot that only I(latest_replica=true) destroys.
-    - The array may allow only one copy per source filesystem, and a
-      destroyed but not yet eradicated copy counts towards that limit;
-      the task fails with the array's message when the limit is reached.
+    - The array allows one copy of a filesystem, and a copy that is
+      destroyed but not yet eradicated counts. If I(name) already has a
+      copy under another name the task fails, in check mode as well, and
+      names that copy.
       Filesystems created before Purity//FB 3.0 cannot be copied.
       Purity//FB 4.8.5 or higher is recommended.
     - If I(target_fs) already exists and is a copy of I(name) the task
@@ -144,6 +145,7 @@ options:
       policy with the array's message, and the policies detached before
       it stay detached.
     - Policies in a realm are matched on their full C(realm::policy) name.
+      The letter case of a name does not matter.
     type: list
     elements: str
     version_added: '1.30.0'
@@ -155,6 +157,21 @@ options:
     type: bool
     default: false
     version_added: '1.30.0'
+  keep_for:
+    description:
+    - Time, in seconds, that the array keeps the snapshot this task creates.
+      When the time is over the array removes the snapshot.
+    - Used only when the task creates the snapshot, with I(state=present).
+      A snapshot that already exists is left as it is, and so is a destroyed
+      snapshot that the task recovers.
+    - The array must have snapshot retention edit enabled. If it is not, the
+      array refuses the request and the task fails with the array's message.
+      Check mode does not detect this and reports a change.
+    - Requires Purity//FB 4.8.9 (REST API 2.31) or higher and py-pure-client
+      1.100.0 or higher. With I(state=present) the task fails when either
+      is older, in check mode as well.
+    type: int
+    version_added: '1.31.0'
 extends_documentation_fragment:
 - everpure.flashblade.everpure.fb
 """
@@ -172,6 +189,15 @@ EXAMPLES = r"""
   everpure.flashblade.purefb_snap:
     name: tenant1::foo
     suffix: ansible
+    fb_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+    state: present
+
+- name: Create snapshot foo.ansible that the array keeps for one day
+  everpure.flashblade.purefb_snap:
+    name: foo
+    suffix: ansible
+    keep_for: 86400
     fb_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
     state: present
@@ -304,6 +330,7 @@ except ImportError:
 SNAP_NOW_API = "2.10"
 CONTEXT_API_VERSION = "2.17"
 COPY_API_VERSION = "2.25"
+KEEP_FOR_API_VERSION = "2.31"
 
 
 def _realm_of(name):
@@ -332,6 +359,20 @@ def _check_names(module):
                 "array reads * as a pattern and a comma as a separator of "
                 "names.".format(option, value)
             )
+
+
+def _sdk_sends_keep_for():
+    """Return True when the installed py-pure-client sends keep_for.
+
+    A py-pure-client release that does not know REST 2.31 builds the snapshot
+    from the fields it knows and leaves keep_for out without an error. The
+    array would then create a snapshot with no time to keep it for.
+    """
+    try:
+        snapshot = FileSystemSnapshotPost(suffix="s", keep_for=1000)
+        return getattr(snapshot, "keep_for", None) == 1000
+    except Exception:
+        return False
 
 
 def _context_kwargs(module, blade):
@@ -474,6 +515,29 @@ def get_target_filesystem(module, blade):
     return _first_item(module, res, "filesystem {0}".format(module.params["target_fs"]))
 
 
+def get_copy_of(module, blade, filesystem):
+    """Return a copy that filesystem already has, or None.
+
+    The array reports the source of a copy by its ID, so the copies of a
+    filesystem are the filesystems whose source has that ID. A copy that
+    is destroyed and not yet eradicated is among them.
+    """
+    filesystem_id = getattr(filesystem, "id", None)
+    if not filesystem_id:
+        return None
+    res = blade.get_file_systems(
+        filter="source.id='{0}'".format(filesystem_id), **_context_kwargs(module, blade)
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the copies of filesystem {0}. Error: {1}".format(
+                module.params["name"], get_error_message(res)
+            )
+        )
+    copies = list(res.items)
+    return copies[0] if copies else None
+
+
 def create_snapshot(module, blade):
     """Create Snapshot"""
     api_version = get_rest_api_version(blade)
@@ -501,6 +565,11 @@ def create_snapshot(module, blade):
             module.fail_json(msg="Selected target is not a correctly connected system")
     changed = True
     if not module.check_mode:
+        post_kwargs = {"suffix": module.params["suffix"]}
+        if module.params["keep_for"]:
+            # The array takes the time in milliseconds
+            post_kwargs["keep_for"] = module.params["keep_for"] * 1000
+        snapshot = FileSystemSnapshotPost(**post_kwargs)
         if module.params["target"]:
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -510,9 +579,7 @@ def create_snapshot(module, blade):
                     source_names=[module.params["name"]],
                     send=module.params["now"],
                     targets=[module.params["target"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                     context_names=[module.params["context"]],
                 )
             else:
@@ -520,9 +587,7 @@ def create_snapshot(module, blade):
                     source_names=[module.params["name"]],
                     send=module.params["now"],
                     targets=[module.params["target"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                 )
         else:
             if (
@@ -531,17 +596,13 @@ def create_snapshot(module, blade):
             ):
                 res = blade.post_file_system_snapshots(
                     source_names=[module.params["name"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                     context_names=[module.params["context"]],
                 )
             else:
                 res = blade.post_file_system_snapshots(
                     source_names=[module.params["name"]],
-                    file_system_snapshot=FileSystemSnapshotPost(
-                        suffix=module.params["suffix"]
-                    ),
+                    file_system_snapshot=snapshot,
                 )
         if res.status_code != 200:
             module.fail_json(
@@ -620,7 +681,8 @@ def copy_snapshot(module, blade, filesystem, snap=None):
     of the filesystem. The target is created with ``include_snapshot`` so
     the array copies the snapshot's data into it. A target that already
     exists as a copy of the source is left alone; any other existing
-    filesystem is never overwritten.
+    filesystem is never overwritten. A new target is refused when the
+    source already has a copy under another name.
     """
     api_version = get_rest_api_version(blade)
     if filesystem is None:
@@ -655,6 +717,22 @@ def copy_snapshot(module, blade, filesystem, snap=None):
     changed = False
     promotion_status = None
     if target is None:
+        # The array creates one copy of a filesystem and counts a destroyed
+        # copy until it is eradicated. It is read here, so that check mode
+        # does not report a copy that the array then refuses
+        existing = get_copy_of(module, blade, filesystem)
+        if existing is not None:
+            detail, action = "", "Destroy and eradicate"
+            if existing.destroyed:
+                detail = ", which is destroyed but not eradicated,"
+                action = "Eradicate"
+            module.fail_json(
+                msg="Filesystem {0} already has the copy {1}{2} and the array "
+                "allows one copy of a filesystem. {3} {1} before copying to "
+                "{4}.".format(
+                    module.params["name"], existing.name, detail, action, target_name
+                )
+            )
         changed = True
         if not module.check_mode:
             post_kwargs = {
@@ -796,9 +874,13 @@ def detach_snapshot_policies(module, blade, snap):
     if module.params["detach_all_policies"]:
         to_detach = attached
     else:
+        # The array finds a policy whatever the letter case of its name, so
+        # a name is compared that way and sent as the snapshot reports it
+        stored = dict((policy_name.lower(), policy_name) for policy_name in attached)
         to_detach = []
         for policy_name in module.params["detach_policies"]:
-            if policy_name in attached and policy_name not in to_detach:
+            policy_name = stored.get(policy_name.lower())
+            if policy_name and policy_name not in to_detach:
                 to_detach.append(policy_name)
     changed = bool(to_detach)
     if changed and not module.check_mode:
@@ -909,6 +991,7 @@ def main():
             context=dict(type="str", default=""),
             detach_policies=dict(type="list", elements="str"),
             detach_all_policies=dict(type="bool", default=False),
+            keep_for=dict(type="int"),
         )
     )
 
@@ -921,6 +1004,13 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     _check_names(module)
+    keep_for = module.params["keep_for"]
+    if keep_for is not None and keep_for <= 0:
+        module.fail_json(
+            msg="keep_for must be a number of seconds greater than 0, not {0}.".format(
+                keep_for
+            )
+        )
     # Remember whether the caller named a suffix before a default is
     # generated; state=restore uses the named snapshot only in that case.
     module.params["suffix_given"] = module.params["suffix"] is not None
@@ -933,6 +1023,19 @@ def main():
     state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    if keep_for is not None and state == "present":
+        # Decided before anything is read, so check mode and the real run agree
+        if LooseVersion(KEEP_FOR_API_VERSION) > LooseVersion(api_version):
+            module.fail_json(
+                msg="Minimum FlashBlade REST version for keep_for: {0}".format(
+                    KEEP_FOR_API_VERSION
+                )
+            )
+        if not _sdk_sends_keep_for():
+            module.fail_json(
+                msg="The installed py-pure-client does not send keep_for. "
+                "py-pure-client 1.100.0 or higher is required."
+            )
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]

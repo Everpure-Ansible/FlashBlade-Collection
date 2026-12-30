@@ -194,6 +194,9 @@ def main():
                 msg="state is present but all of the following are missing: "
                 "{0}".format(", ".join(missing))
             )
+        # A host with no name in it would make a proxy address without a host.
+        if not module.params["host"].strip():
+            module.fail_json(msg="host must not be empty when state is present")
     blade = get_system(module)
     current_proxy = _get_proxy(module, blade)
 

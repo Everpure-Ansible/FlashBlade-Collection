@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_lag - white space around a port name is ignored, so the ports a LAG already holds no
+    longer report a change when they are given with blanks.
+  - purefb_lag - a port given more than once, in another letter case or as both ``CHx.ETHy`` and
+    ``CHx.FMy.ETHz``, is used once.

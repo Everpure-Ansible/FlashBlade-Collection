@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_mgmt_policy - a rule whose arrays scope names the array in another letter case is sent with
+    the name as the array holds it instead of being refused.
+  - purefb_mgmt_policy - the refusal to delete a policy that an API client holds names the API client
+    and ``purefb_apiclient`` instead of pointing to ``purefb_mgmt_role``.

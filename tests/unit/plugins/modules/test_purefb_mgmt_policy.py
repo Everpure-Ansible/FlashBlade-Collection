@@ -71,6 +71,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
+import plugins.modules.purefb_mgmt_policy as mgmt_policy
 from plugins.modules.purefb_mgmt_policy import (
     main,
     _ctx,
@@ -424,7 +425,7 @@ class TestPurefbMgmtPolicy:
     # ---------------- _members_attached ----------------
 
     def test_members_attached_true_when_items(self):
-        """Test _members_attached returns True when at least one member is attached"""
+        """Test _members_attached returns the members that are attached"""
         mock_module = Mock()
         mock_module.params = _base_params()
 
@@ -435,10 +436,10 @@ class TestPurefbMgmtPolicy:
         get_response.items = [member]
         mock_blade.get_management_access_policies_members.return_value = get_response
 
-        assert _members_attached(mock_module, mock_blade, {}) is True
+        assert _members_attached(mock_module, mock_blade, {}) == [member]
 
     def test_members_attached_false_when_empty(self):
-        """Test _members_attached returns False when no members are attached"""
+        """Test _members_attached returns an empty list when no members are attached"""
         mock_module = Mock()
         mock_module.params = _base_params()
 
@@ -448,7 +449,7 @@ class TestPurefbMgmtPolicy:
         get_response.items = []
         mock_blade.get_management_access_policies_members.return_value = get_response
 
-        assert _members_attached(mock_module, mock_blade, {}) is False
+        assert _members_attached(mock_module, mock_blade, {}) == []
 
     @patch("plugins.modules.purefb_mgmt_policy.get_error_message")
     def test_members_attached_fails_on_error(self, mock_error):
@@ -2300,10 +2301,17 @@ def _module(check_mode=False, **params):
     return module
 
 
-def _blade(policy=None, rules=(), members=(), realms=("tenant1",)):
+def _array(name):
+    array = Mock()
+    array.name = name
+    return array
+
+
+def _blade(policy=None, rules=(), members=(), realms=("tenant1",), arrays=("fb1",)):
     """A blade that answers reads as the array does and accepts every write.
 
     ``policy`` is the stored policy, or None when the array has none.
+    ``arrays`` are the names GET arrays answers with: the array itself.
     """
     blade = Mock()
     if policy is None:
@@ -2313,6 +2321,7 @@ def _blade(policy=None, rules=(), members=(), realms=("tenant1",)):
     blade.get_management_access_policies_rules.return_value = _items(*rules)
     blade.get_management_access_policies_members.return_value = _items(*members)
     blade.get_realms = _realm_reads(*realms)
+    blade.get_arrays.return_value = _items(*[_array(name) for name in arrays])
     for write in (
         "post_management_access_policies",
         "patch_management_access_policies",
@@ -2885,7 +2894,7 @@ class TestRealmScopes:
         module.exit_json.assert_called_once_with(changed=True)
         assert self._sent_scopes(mock_ref) == [
             ("realms", "tenant1"),
-            ("arrays", "FB1"),
+            ("arrays", "fb1"),
         ]
         # The role travels as the task wrote it.
         assert any(call.kwargs == {"name": "Admin"} for call in mock_ref.call_args_list)
@@ -3184,3 +3193,499 @@ class TestOnePolicyName:
         )
         module.exit_json.assert_called_once_with(changed=True)
         assert _writes(blade) == ["patch_management_access_policies"]
+
+
+# ---------------- array scopes and the delete refusal ----------------
+
+SCOPE_REFUSED = (
+    "Scope name in management access policy rule is not a valid array /realm name"
+)
+
+
+def _sent_scopes(mock_ref):
+    """(resource_type, name) of every scope reference that was built."""
+    return [
+        (call.kwargs["resource_type"], call.kwargs["name"])
+        for call in mock_ref.call_args_list
+        if "resource_type" in call.kwargs
+    ]
+
+
+class TestArrayScopes:
+    """The array accepts the arrays scope of a new rule only with its name
+    as it holds it. A scope that names the array in another letter case is
+    sent in that spelling, in check mode and in the real run alike."""
+
+    # ---- _find_array ----
+
+    def test_find_array_returns_the_stored_spelling(self):
+        blade = _blade(arrays=("FB1",))
+
+        assert _run(mgmt_policy._find_array, blade, {}, "fb1") == "FB1"
+        assert _run(mgmt_policy._find_array, blade, {}, "Fb1") == "FB1"
+        assert _run(mgmt_policy._find_array, blade, {}, "FB1") == "FB1"
+        blade.get_arrays.assert_called_with()
+
+    def test_find_array_leaves_another_name_as_it_is(self):
+        """Neither a list nor a pattern nor blanks are matched"""
+        blade = _blade()
+
+        for name in ("fb2", "fb*", "*", "fb1,fb2", " fb1 ", "fb", ""):
+            assert _run(mgmt_policy._find_array, blade, {}, name) == name
+
+    def test_find_array_picks_the_array_of_that_name_among_several(self):
+        blade = _blade(arrays=("fb1", "Fb2", "fb3"))
+
+        assert _run(mgmt_policy._find_array, blade, {}, "FB2") == "Fb2"
+
+    def test_find_array_leaves_the_name_when_the_read_fails(self):
+        blade = _blade()
+        for response in (
+            _refused(NOT_PERMITTED),
+            _refused("Internal error.", status_code=500),
+        ):
+            blade.get_arrays.return_value = response
+
+            assert _run(mgmt_policy._find_array, blade, {}, "FB1") == "FB1"
+
+    def test_find_array_leaves_the_name_for_an_empty_answer(self):
+        blade = _blade(arrays=())
+
+        assert _run(mgmt_policy._find_array, blade, {}, "FB1") == "FB1"
+
+    def test_find_array_forwards_the_context(self):
+        blade = _blade()
+
+        _run(mgmt_policy._find_array, blade, {"context_names": ["fb2"]}, "FB1")
+
+        blade.get_arrays.assert_called_once_with(context_names=["fb2"])
+
+    # ---- _resolve_array_scopes ----
+
+    def test_new_array_scope_takes_the_stored_spelling(self):
+        module = _module(rules=[_rule_spec("Viewer", "FB1")])
+        blade = _blade()
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+        blade.get_arrays.assert_called_once_with()
+        module.fail_json.assert_not_called()
+        # The role travels as the task wrote it.
+        assert module.params["rules"] == [_rule_spec("Viewer", "fb1")]
+
+    def test_one_read_for_several_rules_at_the_array(self):
+        module = _module(
+            rules=[
+                _rule_spec("viewer", "FB1"),
+                _rule_spec("storage", "Fb1"),
+                _rule_spec("support", "fb1"),
+            ]
+        )
+        blade = _blade()
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+        assert blade.get_arrays.call_count == 1
+        assert [rule["scope"]["name"] for rule in module.params["rules"]] == [
+            "fb1",
+            "fb1",
+            "fb1",
+        ]
+
+    def test_array_scope_of_a_current_rule_is_not_read_again(self):
+        """A second role at the array scope the policy already has a rule on"""
+        module = _module(rules=[_rule_spec("admin"), _rule_spec("storage", "FB1")])
+        blade = _blade(arrays=())
+
+        _run(
+            mgmt_policy._resolve_array_scopes,
+            module,
+            blade,
+            {},
+            [_current_rule("admin")],
+        )
+
+        blade.get_arrays.assert_not_called()
+        # The added rule carries the spelling of the rule the policy has.
+        assert module.params["rules"][1] == _rule_spec("storage", "fb1")
+
+    def test_name_of_no_array_is_left_to_the_array(self):
+        module = _module(rules=[_rule_spec("viewer", "fb2")])
+        blade = _blade()
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+        blade.get_arrays.assert_called_once_with()
+        module.fail_json.assert_not_called()
+        assert module.params["rules"] == [_rule_spec("viewer", "fb2")]
+
+    def test_realm_scopes_are_neither_read_nor_respelled(self):
+        module = _module(rules=[_realm_rule("admin", "FB1")])
+        blade = _blade()
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+        blade.get_arrays.assert_not_called()
+        assert module.params["rules"] == [_realm_rule("admin", "FB1")]
+
+    def test_array_of_the_same_name_as_a_current_realm_scope_is_read(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        blade = _blade()
+        current = [_current_rule("viewer", name="Fb1", resource_type="realms")]
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, current)
+
+        blade.get_arrays.assert_called_once_with()
+        assert module.params["rules"] == [_rule_spec("viewer", "fb1")]
+
+    def test_no_rules_no_array_read(self):
+        for rules in (None, []):
+            module = _module(rules=rules)
+            blade = _blade()
+
+            _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+            blade.get_arrays.assert_not_called()
+            module.fail_json.assert_not_called()
+
+    def test_failed_array_read_leaves_the_decision_to_the_array(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        blade = _blade()
+        blade.get_arrays.return_value = _refused(NOT_PERMITTED)
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [])
+
+        module.fail_json.assert_not_called()
+        assert module.params["rules"] == [_rule_spec("viewer", "FB1")]
+
+    def test_array_read_forwards_the_context(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        blade = _blade()
+
+        _run(
+            mgmt_policy._resolve_array_scopes,
+            module,
+            blade,
+            {"context_names": ["fb2"]},
+            [],
+        )
+
+        blade.get_arrays.assert_called_once_with(context_names=["fb2"])
+
+    def test_current_rule_without_references_is_tolerated(self):
+        """A rule whose role was deleted comes back with role: null"""
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        blade = _blade()
+        broken = Mock(spec=["id", "name", "role", "scope"])
+        broken.role = None
+        broken.scope = None
+
+        _run(mgmt_policy._resolve_array_scopes, module, blade, {}, [broken])
+
+        blade.get_arrays.assert_called_once_with()
+        assert module.params["rules"] == [_rule_spec("viewer", "fb1")]
+
+    # ---- create ----
+
+    def test_create_sends_the_stored_spelling_of_the_array(self):
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, rules=[_rule_spec("viewer", "FB1")])
+            blade = _blade()
+
+            with patch(MOD + ".ReferenceWritable") as mock_ref:
+                _main(module, blade)
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            # Check mode reads the array as the real run does.
+            blade.get_arrays.assert_called_once_with()
+            if check_mode:
+                assert _writes(blade) == []
+            else:
+                assert _writes(blade) == ["post_management_access_policies"]
+                assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_create_on_rest_2_21_sends_the_stored_spelling_of_the_array(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        blade = _blade()
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade, api_version="2.21")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == ["post_management_access_policies"]
+        assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_create_in_the_stored_spelling_is_sent_as_written(self):
+        module = _module(rules=[_rule_spec("viewer", "fb1")])
+        blade = _blade()
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_create_with_the_name_of_no_array_is_left_to_the_array(self):
+        """The array refuses the scope and the task fails with its message"""
+        module = _module(rules=[_rule_spec("viewer", "fb2")])
+        blade = _blade()
+        blade.post_management_access_policies.return_value = _refused(SCOPE_REFUSED)
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade)
+
+        assert _sent_scopes(mock_ref) == [("arrays", "fb2")]
+        module.fail_json.assert_called_once_with(
+            msg="Failed to create policy tenant-a-ops. Error: " + SCOPE_REFUSED
+        )
+        module.exit_json.assert_not_called()
+
+    def test_create_goes_on_when_the_array_read_fails(self):
+        module = _module(rules=[_rule_spec("viewer", "fb1")])
+        blade = _blade()
+        blade.get_arrays.return_value = _refused(NOT_PERMITTED)
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_create_without_array_rules_reads_no_array(self):
+        for rules in (None, [], [_realm_rule("admin", "tenant1")]):
+            module = _module(rules=rules)
+            blade = _blade()
+
+            _main(module, blade)
+
+            blade.get_arrays.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    # ---- update, REST 2.26 and later ----
+
+    def test_update_adds_a_rule_with_the_stored_spelling_of_the_array(self):
+        for check_mode in (True, False):
+            module = _module(
+                check_mode=check_mode,
+                rules=[_realm_rule("admin", "tenant1"), _rule_spec("viewer", "FB1")],
+            )
+            current = [_current_rule("admin", name="tenant1", resource_type="realms")]
+            blade = _blade(policy=_stored_policy(), rules=current)
+
+            with patch(MOD + ".ReferenceWritable") as mock_ref:
+                _main(module, blade)
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            blade.get_arrays.assert_called_once_with()
+            if check_mode:
+                assert _writes(blade) == []
+            else:
+                assert _writes(blade) == ["post_management_access_policies_rules"]
+                assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_update_second_role_at_the_array_sends_the_spelling_of_the_current_rule(
+        self,
+    ):
+        module = _module(rules=[_rule_spec("viewer"), _rule_spec("storage", "FB1")])
+        blade = _blade(
+            policy=_stored_policy(), rules=[_current_rule("viewer")], arrays=()
+        )
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade)
+
+        blade.get_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == ["post_management_access_policies_rules"]
+        assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_update_same_array_rule_in_another_case_is_unchanged(self):
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, rules=[_rule_spec("VIEWER", "FB1")])
+            blade = _blade(policy=_stored_policy(), rules=[_current_rule("viewer")])
+
+            _main(module, blade)
+
+            blade.get_arrays.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            assert _writes(blade) == []
+
+    def test_update_role_change_at_the_array_scope_reads_no_array(self):
+        module = _module(rules=[_rule_spec("storage", "FB1")])
+        blade = _blade(policy=_stored_policy(), rules=[_current_rule("viewer")])
+
+        _main(module, blade)
+
+        blade.get_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == ["patch_management_access_policies_rules"]
+
+    def test_update_without_rules_reads_no_array(self):
+        module = _module(enabled=False)
+        blade = _blade(policy=_stored_policy())
+
+        _main(module, blade)
+
+        blade.get_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_update_with_the_name_of_no_array_fails_with_the_message_of_the_array(
+        self,
+    ):
+        module = _module(
+            rules=[_realm_rule("admin", "tenant1"), _rule_spec("viewer", "fb2")]
+        )
+        current = [_current_rule("admin", name="tenant1", resource_type="realms")]
+        blade = _blade(policy=_stored_policy(), rules=current)
+        blade.post_management_access_policies_rules.return_value = _refused(
+            SCOPE_REFUSED
+        )
+
+        _main(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Failed to add rule (role=viewer, scope=arrays/fb2) to policy "
+                "tenant-a-ops. Error: " + SCOPE_REFUSED
+            )
+        )
+
+    # ---- update, REST 2.19 to 2.25 (rules inline on the policy) ----
+
+    def test_inline_update_sends_the_stored_spelling_of_the_array(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        stored = _stored_policy(rules=[_inline_rule("viewer", "realms", "tenant1")])
+        blade = _blade(policy=stored)
+
+        with patch(MOD + ".ReferenceWritable") as mock_ref:
+            _main(module, blade, api_version="2.21")
+
+        blade.get_arrays.assert_called_once_with()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == ["patch_management_access_policies"]
+        assert _sent_scopes(mock_ref) == [("arrays", "fb1")]
+
+    def test_inline_update_same_array_rule_in_another_case_is_unchanged(self):
+        module = _module(rules=[_rule_spec("viewer", "FB1")])
+        stored = _stored_policy(rules=[_inline_rule("viewer", "arrays", "fb1")])
+        blade = _blade(policy=stored)
+
+        _main(module, blade, api_version="2.21")
+
+        blade.get_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+
+def _member(name, resource_type):
+    """A member as GET management-access-policies/members returns it."""
+    item = Mock()
+    item.policy = Mock()
+    item.policy.name = "tenant-a-ops"
+    item.policy.resource_type = "management-access-policies"
+    item.member = Mock()
+    item.member.name = name
+    item.member.resource_type = resource_type
+    return item
+
+
+class TestDeleteRefusal:
+    """A policy that has members is not deleted. The refusal says how each
+    kind of member lets go of the policy: an admin or a directory service
+    role is detached, an API client has to be deleted."""
+
+    ATTACHED = "Policy tenant-a-ops is attached to one or more members."
+    DETACH = " Detach it first (see purefb_mgmt_role)."
+    API_CLIENT = (
+        " An API client keeps its policies until it is deleted: delete API "
+        "client {0} first (see purefb_apiclient)."
+    )
+
+    def _refusal(self, members, check_mode):
+        module = _module(check_mode=check_mode, state="absent")
+        blade = _blade(policy=_stored_policy(), members=members)
+
+        _main(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert _writes(blade) == []
+        return module.fail_json.call_args[1]["msg"]
+
+    def test_api_client_as_the_only_member_is_named(self):
+        for check_mode in (True, False):
+            msg = self._refusal([_member("client1", "api-clients")], check_mode)
+
+            assert msg == self.ATTACHED + self.API_CLIENT.format("client1")
+            assert "purefb_mgmt_role" not in msg
+
+    def test_several_api_clients_are_named_in_order(self):
+        members = [
+            _member("client2", "api-clients"),
+            _member("client1", "api-clients"),
+        ]
+
+        msg = self._refusal(members, True)
+
+        assert msg == self.ATTACHED + self.API_CLIENT.format("client1, client2")
+
+    def test_admin_or_role_mapping_points_to_the_role_module(self):
+        for members in (
+            [_member("admin1", "admins")],
+            [_member("role1", "directory-services/roles")],
+            [
+                _member("admin1", "admins"),
+                _member("role1", "directory-services/roles"),
+            ],
+        ):
+            for check_mode in (True, False):
+                msg = self._refusal(members, check_mode)
+
+                assert msg == self.ATTACHED + self.DETACH
+
+    def test_mixed_members_get_both_hints(self):
+        members = [
+            _member("admin1", "admins"),
+            _member("client1", "api-clients"),
+            _member("role1", "directory-services/roles"),
+        ]
+
+        msg = self._refusal(members, False)
+
+        assert msg == (self.ATTACHED + self.DETACH + self.API_CLIENT.format("client1"))
+
+    def test_api_client_names(self):
+        members = [
+            _member("admin1", "admins"),
+            _member("client2", "api-clients"),
+            _member("client1", "api-clients"),
+        ]
+
+        assert mgmt_policy._api_client_names(members) == ["client2", "client1"]
+        assert mgmt_policy._api_client_names(members[:1]) == []
+        assert mgmt_policy._api_client_names([]) == []
+
+    def test_members_attached_returns_the_members(self):
+        module = _module(state="absent")
+        members = [_member("client1", "api-clients"), _member("admin1", "admins")]
+        blade = _blade(policy=_stored_policy(), members=members)
+
+        assert _run(_members_attached, module, blade, {}) == members
+        blade.get_management_access_policies_members.assert_called_once_with(
+            policy_names=["tenant-a-ops"]
+        )
+
+    def test_policy_without_members_is_deleted(self):
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, state="absent")
+            blade = _blade(policy=_stored_policy())
+
+            _main(module, blade)
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            expected = [] if check_mode else ["delete_management_access_policies"]
+            assert _writes(blade) == expected

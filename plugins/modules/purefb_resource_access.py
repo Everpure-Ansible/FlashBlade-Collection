@@ -72,7 +72,9 @@ options:
         in another case when a resource access is created.
       - This is the name of one resource. For the resource types named
         under I(resource_type) a name with a comma, which the array reads
-        as a separator of names, is refused.
+        as a separator of names, is refused with I(state=present). With
+        I(state=absent) no resource access is held under such a name and
+        the task reports no change.
     type: str
     required: true
   state:
@@ -94,7 +96,13 @@ options:
       - The name of the scope, that should be using the resource.
       - For a realm scope, the name of the realm as the array holds it. A
         realm name with a comma, which the array reads as a separator of
-        names, is refused.
+        names, is refused, and so is a realm name with a C(*), which the
+        array reads as a pattern. A C(*) is refused whatever the letter
+        case of I(scope_type), because an existing resource access is
+        found under any letter case of it.
+      - These names are refused with I(state=present). With I(state=absent)
+        no resource access is held under such a name, so the task reports
+        no change and revokes nothing.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -224,9 +232,21 @@ REALM_SHAREABLE = {
 # refuse a new resource access that names one in another case than it holds
 EXACT_NAME_ON_CREATE = ("realms", "subnets", "dns", "targets", "sso/oidc/idps")
 
+# What the look-up selects a resource access by: the attribute the filter
+# names, and the option that holds its value
+LOOKUP_TERMS = (
+    ("resource.resource_type", "resource_type"),
+    ("scope.name", "scope_name"),
+    ("scope.resource_type", "scope_type"),
+)
+
 ONE_NAME_MSG = (
     "{0} must be the name of one {1}: in {2} the array reads a comma as a "
     "separator of names."
+)
+ONE_REALM_MSG = (
+    "scope_name must be the name of one realm: in {0} the array reads * as a "
+    "pattern."
 )
 
 
@@ -237,12 +257,27 @@ def _refuse_list_of_names(module):
     so a name with a comma is never the name of one realm or of one resource
     the array shares with a realm: the read of such a name answers for other
     objects than the one asked for, and no resource access is held under it.
+    It reads a * in the name of a realm as a pattern, in the read of the
+    realm and in the look-up of the resource access, so such a name answers
+    for the realms the pattern matches and for their resource accesses. The
+    look-up finds a realm scope whatever the case of the scope type, so the
+    * is refused whatever its case.
     A scope type or a resource type the module does not read by name is left
     to the array.
+
+    Only a resource access that is to exist is refused. To see that one is
+    absent the module reads nothing by name, and the look-up returns a
+    resource access only under the names and types of the task: no resource
+    access is held under such a name, so the task finds none and reports no
+    change.
     """
+    if module.params["state"] == "absent":
+        return
     scope_name = module.params["scope_name"]
     if module.params["scope_type"] == "realms" and "," in scope_name:
         module.fail_json(msg=ONE_NAME_MSG.format("scope_name", "realm", scope_name))
+    if module.params["scope_type"].lower() == "realms" and "*" in scope_name:
+        module.fail_json(msg=ONE_REALM_MSG.format(scope_name))
     resource_type = module.params["resource_type"]
     resource_name = module.params["resource_name"]
     if resource_type in REALM_SHAREABLE and "," in resource_name:
@@ -398,18 +433,37 @@ def _predict_create(module, blade):
             )
 
 
+def _attribute_text(item, attribute):
+    """Return a nested attribute of a resource access as lower-case text"""
+    for part in attribute.split("."):
+        item = getattr(item, part, None)
+    return "" if item is None else str(item).lower()
+
+
 def get_resource_access(module, blade):
-    """Get resource access"""
-    filter_string = (
-        "resource.resource_type='"
-        + module.params["resource_type"]
-        + "' and scope.name='"
-        + module.params["scope_name"]
-        + "' and scope.resource_type='"
-        + module.params["scope_type"]
-        + "'"
-    )
-    res = blade.get_resource_accesses(filter=filter_string)
+    """Get resource access
+
+    The filter of the look-up quotes each value, and the array has no escape
+    for a quote inside one: the value would end the quoted text and the rest
+    of it would be read as part of the query. A value with a quote is left
+    out of the filter.
+
+    The filter narrows the answer, it does not decide it: the array reads a
+    * in a value as a pattern and a value in parentheses as a list of
+    values, so the answer can hold other resource accesses than the one
+    asked for. Only a resource access whose resource type, scope name and
+    scope type are the ones of the task is returned, whatever their case,
+    as the filter compares them.
+    """
+    terms = []
+    compared = []
+    for attribute, option in LOOKUP_TERMS:
+        value = module.params[option]
+        compared.append((attribute, value.lower()))
+        if "'" not in value:
+            terms.append("{0}='{1}'".format(attribute, value))
+    kwargs = {"filter": " and ".join(terms)} if terms else {}
+    res = blade.get_resource_accesses(**kwargs)
     if res.status_code != 200:
         if module.params["state"] == "present" and not module.check_mode:
             # Whether the access exists is not known, but the create request
@@ -421,7 +475,11 @@ def get_resource_access(module, blade):
             )
         )
     if res.total_item_count:
-        items = list(res.items)
+        items = [
+            item
+            for item in res.items
+            if all(_attribute_text(item, key) == value for key, value in compared)
+        ]
         wanted = module.params["resource_name"]
         for item in items:
             if item.resource.name == wanted:

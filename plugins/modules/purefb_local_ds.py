@@ -40,6 +40,9 @@ options:
       name is not placed in, or resolved to, the administrator's realm.
     - A task manages one LDS. A name that contains a comma is refused,
       because the array reads a comma as the separator of a list of names.
+    - No LDS can have a name that is empty or made of blanks only.
+      I(state=absent) reports no change for such a name; I(state=present)
+      fails with the answer of the array.
     type: str
     required: true
   state:
@@ -73,6 +76,7 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -172,6 +176,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 
 MIN_REQUIRED_API_VERSION = "2.24"
+# What the array answers when the array named in context is not in its fleet
+NOT_IN_FLEET = "cannot find array in fleet"
 
 
 def _context_kwargs(module):
@@ -205,15 +211,45 @@ def _check_name(module):
         )
 
 
+def _is_blank(name):
+    """True for a name that is empty or made of blanks only.
+
+    The array refuses such a name ("Missing or invalid parameter."), so no
+    LDS can have it.
+    """
+    return not name.strip()
+
+
 def _get_lds(module, blade):
+    """Return the LDS called name, or None when it does not exist.
+
+    The array answers a name it does not have with an error ("Local
+    directory service does not exist."), so only that answer reads as
+    absent. Any other failed read fails the task with the array's message
+    instead of passing for a missing LDS, which would let state=absent
+    report ok and state=present attempt a create. When the array answers
+    that the array named in context is not in its fleet, the failure names
+    that array.
+    """
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_directory_services(
         names=[module.params["name"]], **ctx
     )
     if res.status_code == 200:
         items = list(res.items)
-        if items:
-            return items[0]
+        return items[0] if items else None
+    error = get_error_message(res)
+    if "does not exist" in str(error).lower():
+        return None
+    if module.params["context"] and NOT_IN_FLEET in str(error).lower():
+        msg = "Array {0} named in context is not in the fleet. Error: {1}".format(
+            module.params["context"], error
+        )
+    else:
+        msg = "Failed to read local directory service {0}. Error: {1}".format(
+            module.params["name"], error
+        )
+    module.fail_json(msg=msg)
     return None
 
 
@@ -357,6 +393,10 @@ def main():
                 "Minimum version required: {0} (Purity//FB 4.6.8+)"
             ).format(MIN_REQUIRED_API_VERSION)
         )
+
+    if module.params["state"] == "absent" and _is_blank(module.params["name"]):
+        # nothing to look up and nothing to delete
+        module.exit_json(changed=False)
 
     if not module.params["context"]:
         # If no context is provided set the context to the local array name

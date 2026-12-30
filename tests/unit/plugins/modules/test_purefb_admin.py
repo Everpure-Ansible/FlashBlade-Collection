@@ -79,6 +79,10 @@ READ_FAILED = "Failed to read Global Admin settings. Error: {0}"
 CHANGE_FAILED = "Failed to change Global Admin settings. Error: {0}"
 LOCKOUT_RANGE = "Lockout must be between 0 and 7776000 seconds"
 MAX_LOGIN_RANGE = "Maximum login attempts must be between 0 and 100"
+PAIRED_RULES = (
+    "max_login and lockout can only be removed (0) or set together: supply "
+    "both in the same task, both 0 or both greater than 0"
+)
 
 
 class ExitJson(Exception):
@@ -470,67 +474,7 @@ class TestPurefbAdminMaxLoginRange:
 
 
 class TestPurefbAdminRemoval:
-    """0 removes the lockout duration or the limit of login attempts.
-
-    The array decides whether one rule may be removed while the other stays
-    set: the tests of a single rule state what the module sends.
-    """
-
-    def test_lockout_zero_is_sent_with_the_other_settings(self):
-        module = _module(lockout=0)
-        blade = _blade()
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_called_once_with(
-            admin_setting={
-                "min_password_length": 10,
-                "max_login_attempts": 5,
-                "lockout_duration": 0,
-            }
-        )
-        module.exit_json.assert_called_once_with(changed=True)
-
-    def test_lockout_zero_in_check_mode_sends_no_write(self):
-        module = _module(check_mode=True, lockout=0)
-        blade = _blade()
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=True)
-
-    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
-    def test_lockout_zero_without_a_lockout_changes_nothing(self, check_mode):
-        module = _module(check_mode=check_mode, lockout=0)
-        blade = _blade(read=_valid([_settings(lockout=None)]))
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=False)
-
-    def test_max_login_zero_is_sent_with_the_other_settings(self):
-        module = _module(max_login=0)
-        blade = _blade()
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_called_once_with(
-            admin_setting={
-                "min_password_length": 10,
-                "max_login_attempts": 0,
-                "lockout_duration": 300000,
-            }
-        )
-        module.exit_json.assert_called_once_with(changed=True)
-
-    def test_max_login_zero_in_check_mode_sends_no_write(self):
-        module = _module(check_mode=True, max_login=0)
-        blade = _blade()
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=True)
-
-    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
-    def test_max_login_zero_without_a_limit_changes_nothing(self, check_mode):
-        module = _module(check_mode=check_mode, max_login=0)
-        blade = _blade(read=_valid([_settings(max_login=None)]))
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=False)
+    """0 for both rules removes the limit of login attempts and the lockout."""
 
     def test_both_rules_removed_together(self):
         module = _module(max_login=0, lockout=0)
@@ -545,8 +489,45 @@ class TestPurefbAdminRemoval:
         )
         module.exit_json.assert_called_once_with(changed=True)
 
-    def test_both_rules_removed_again_changes_nothing(self):
-        module = _module(max_login=0, min_password=10, lockout=0)
+    def test_both_rules_removed_in_check_mode_sends_no_write(self):
+        module = _module(check_mode=True, max_login=0, lockout=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_both_rules_removed_with_another_min_password(self):
+        module = _module(max_login=0, min_password=11, lockout=0)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 11,
+                "max_login_attempts": 0,
+                "lockout_duration": 0,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    def test_both_rules_removed_again_changes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, max_login=0, min_password=10, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    def test_lockout_zero_without_the_rules_changes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    def test_max_login_zero_without_the_rules_changes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, max_login=0)
         blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
         assert _run(module, blade).outcome == "exit"
         blade.patch_admins_settings.assert_not_called()
@@ -565,20 +546,7 @@ class TestPurefbAdminRemoval:
         )
         module.exit_json.assert_called_once_with(changed=True)
 
-    def test_one_rule_removed_while_the_other_is_already_removed(self):
-        module = _module(max_login=0, lockout=0)
-        blade = _blade(read=_valid([_settings(lockout=None)]))
-        assert _run(module, blade).outcome == "exit"
-        blade.patch_admins_settings.assert_called_once_with(
-            admin_setting={
-                "min_password_length": 10,
-                "max_login_attempts": 0,
-                "lockout_duration": None,
-            }
-        )
-        module.exit_json.assert_called_once_with(changed=True)
-
-    def test_lockout_set_again_after_a_removal(self):
+    def test_both_rules_set_again_after_a_removal(self):
         module = _module(max_login=5, lockout=300)
         blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
         assert _run(module, blade).outcome == "exit"
@@ -591,9 +559,194 @@ class TestPurefbAdminRemoval:
         )
         module.exit_json.assert_called_once_with(changed=True)
 
+    def test_both_rules_set_again_in_check_mode_sends_no_write(self):
+        module = _module(check_mode=True, max_login=5, lockout=300)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
     def test_refused_removal_reports_the_answer_of_the_array(self):
-        module = _module(lockout=0)
+        module = _module(max_login=0, lockout=0)
         blade = _blade(write=_error())
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == CHANGE_FAILED.format(REFUSED)
         blade.patch_admins_settings.assert_called_once()
+
+
+class TestPurefbAdminPairedRules:
+    """max_login and lockout change between set and removed together.
+
+    The array refuses a request that sets or removes only one of them, so
+    the module refuses the task: from the task alone where both options are
+    given, from the current settings where one is omitted.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"max_login": 0, "lockout": 300},
+            {"max_login": 0, "lockout": 7776000},
+            {"max_login": 5, "lockout": 0},
+            {"max_login": 100, "lockout": 0},
+            {"max_login": 0, "lockout": 300, "min_password": 11},
+        ],
+        ids=["no-limit", "no-limit-longest", "no-lockout", "no-lockout-most", "more"],
+    )
+    def test_one_removed_and_one_set_fails_before_the_login(self, params, check_mode):
+        module = _module(check_mode=check_mode, **params)
+        blade = _blade()
+        run = _run(module, blade)
+        assert run.outcome == "fail"
+        assert _failure(module) == PAIRED_RULES
+        run.get_system.assert_not_called()
+        blade.patch_admins_settings.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "params, message",
+        [
+            ({"max_login": 0, "lockout": -1}, LOCKOUT_RANGE),
+            ({"max_login": 101, "lockout": 0}, MAX_LOGIN_RANGE),
+            (
+                {"max_login": 0, "lockout": 300, "min_password": 0},
+                "Minimum password length must be between 1 and 100",
+            ),
+        ],
+        ids=["lockout", "max_login", "min_password"],
+    )
+    def test_a_value_out_of_range_is_reported_first(self, params, message):
+        module = _module(**params)
+        run = _run(module, _blade())
+        assert run.outcome == "fail"
+        assert _failure(module) == message
+        run.get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"max_login": 0},
+            {"lockout": 0},
+            {"max_login": 0, "min_password": 11},
+            {"lockout": 0, "min_password": 11},
+        ],
+        ids=["limit", "lockout", "limit-and-more", "lockout-and-more"],
+    )
+    def test_one_rule_removed_alone_is_refused(self, params, check_mode):
+        module = _module(check_mode=check_mode, **params)
+        blade = _blade()
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == PAIRED_RULES
+        blade.get_admins_settings.assert_called_once_with()
+        blade.patch_admins_settings.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"max_login": 5},
+            {"lockout": 300},
+            {"max_login": 5, "min_password": 11},
+            {"lockout": 300, "min_password": 11},
+        ],
+        ids=["limit", "lockout", "limit-and-more", "lockout-and-more"],
+    )
+    def test_one_rule_set_alone_is_refused(self, params, check_mode):
+        module = _module(check_mode=check_mode, **params)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == PAIRED_RULES
+        blade.get_admins_settings.assert_called_once_with()
+        blade.patch_admins_settings.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True], ids=["run", "check"])
+    @pytest.mark.parametrize(
+        "params, body",
+        [
+            ({"max_login": 6}, (10, 6, 300000)),
+            ({"lockout": 120}, (10, 5, 120000)),
+            ({"max_login": 6, "lockout": 120}, (10, 6, 120000)),
+            ({"min_password": 11}, (11, 5, 300000)),
+        ],
+        ids=["limit", "lockout", "both", "min_password"],
+    )
+    def test_each_rule_changes_on_its_own_while_both_are_set(
+        self, params, body, check_mode
+    ):
+        module = _module(check_mode=check_mode, **params)
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        if check_mode:
+            blade.patch_admins_settings.assert_not_called()
+        else:
+            blade.patch_admins_settings.assert_called_once_with(
+                admin_setting={
+                    "min_password_length": body[0],
+                    "max_login_attempts": body[1],
+                    "lockout_duration": body[2],
+                }
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_min_password_changes_while_both_rules_are_removed(self):
+        module = _module(min_password=11)
+        blade = _blade(read=_valid([_settings(lockout=None, max_login=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 11,
+                "max_login_attempts": None,
+                "lockout_duration": None,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_read_is_reported_before_the_pair_is_judged(self):
+        module = _module(lockout=0)
+        blade = _blade(read=_error())
+        assert _run(module, blade).outcome == "fail"
+        assert _failure(module) == READ_FAILED.format(REFUSED)
+        blade.patch_admins_settings.assert_not_called()
+
+
+class TestPurefbAdminOneRuleSet:
+    """Settings that hold only one of the two rules.
+
+    The array is not known to report them. The module then refuses only a
+    task that would again end with one rule set and the other removed, and
+    leaves the rest to the array.
+    """
+
+    def test_zero_for_the_rule_that_is_not_set_changes_nothing(self):
+        module = _module(lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_the_rule_that_is_set_is_removed(self):
+        module = _module(max_login=0, lockout=0)
+        blade = _blade(read=_valid([_settings(lockout=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 0,
+                "lockout_duration": None,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_a_value_changed_without_setting_or_removing_is_sent(self):
+        module = _module(max_login=7)
+        blade = _blade(read=_valid([_settings(lockout=None)]))
+        assert _run(module, blade).outcome == "exit"
+        blade.patch_admins_settings.assert_called_once_with(
+            admin_setting={
+                "min_password_length": 10,
+                "max_login_attempts": 7,
+                "lockout_duration": None,
+            }
+        )
+        module.exit_json.assert_called_once_with(changed=True)

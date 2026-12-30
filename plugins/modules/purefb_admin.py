@@ -27,14 +27,15 @@ author:
 notes:
 - The array only allows I(max_login) and I(lockout) to change between set
   and removed (0) together, so supply both in the same task when removing
-  these rules or setting them again. Once both are set, each can be changed
-  on its own.
+  these rules or setting them again. A task that would change only one of
+  them that way fails and changes nothing. Once both are set, each can be
+  changed on its own.
 options:
   max_login:
     description:
     - Maximum number of failed logins before account is locked
     - Range between 1 and 100
-    - Use 0 to remove the limit
+    - Use 0, together with I(lockout) 0, to remove the limit
     type: int
   min_password:
     description:
@@ -45,7 +46,7 @@ options:
     description:
     - Account lockout duration, in seconds, after max_login exceeded
     - Range between 1 second and 90 days (7776000 seconds)
-    - Use 0 to remove the lockout
+    - Use 0, together with I(max_login) 0, to remove the lockout
     type: int
 extends_documentation_fragment:
 - everpure.flashblade.everpure.fb
@@ -85,6 +86,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     get_error_message,
+)
+
+PAIRED_RULES = (
+    "max_login and lockout can only be removed (0) or set together: supply "
+    "both in the same task, both 0 or both greater than 0"
 )
 
 
@@ -136,6 +142,15 @@ def main():
         and not 0 <= module.params["max_login"] <= 100
     ):
         module.fail_json(msg="Maximum login attempts must be between 0 and 100")
+    # The array only lets the limit of login attempts and the lockout change
+    # between set and removed together: one of them 0 and the other not can
+    # never be applied.
+    if (
+        module.params["max_login"] is not None
+        and module.params["lockout"] is not None
+        and bool(module.params["max_login"]) != bool(module.params["lockout"])
+    ):
+        module.fail_json(msg=PAIRED_RULES)
     blade = get_system(module)
     changed = False
     # Settings that are omitted keep their current value. The array reports
@@ -145,6 +160,8 @@ def main():
     lockout = getattr(current_settings, "lockout_duration", None)
     max_login = getattr(current_settings, "max_login_attempts", None)
     min_password = getattr(current_settings, "min_password_length", None)
+    lockout_was_set = bool(lockout)
+    max_login_was_set = bool(max_login)
     if (
         module.params["min_password"] is not None
         and min_password != module.params["min_password"]
@@ -163,6 +180,13 @@ def main():
     ):
         changed = True
         max_login = module.params["max_login"]
+    # With one of the two options omitted the current settings decide: a
+    # rule that would be set or removed while the other stays as it is, is
+    # refused here, in check mode too.
+    if (
+        bool(lockout) != lockout_was_set or bool(max_login) != max_login_was_set
+    ) and bool(lockout) != bool(max_login):
+        module.fail_json(msg=PAIRED_RULES)
 
     if changed and not module.check_mode:
         admin = AdminSetting(

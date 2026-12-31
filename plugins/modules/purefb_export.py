@@ -37,6 +37,8 @@ description:
       a server. A I(name), I(filesystem) or I(server) that is empty or holds
       a comma or a C(*) ends such a task with a warning. I(rename) and the
       policies are not used.
+    - Exports require FlashBlade REST API version 2.16 or later.
+      I(state=present) fails on an older array.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -134,6 +136,9 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet. The task fails
       for an array that is not in the fleet.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -246,11 +251,14 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     one_object_name,
 )
 
+# Exports and servers arrived with REST 2.16, the fleet context with 2.17.
+EXPORT_API_VERSION = "2.16"
 MIN_API_VERSION = "2.17"
 ARRAY_SERVER = "_array_server"
 # option: (what the array calls the policy, the SDK method that reads it)
@@ -1074,6 +1082,22 @@ def main():
         _check_policies(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    # An array below the REST version of the context is in no fleet and its
+    # requests take no context, so a context that names another array fails
+    # the task here, for every state and in check mode, before anything is
+    # read.
+    fail_if_context_without_fleet(module, blade, api_version, MIN_API_VERSION)
+    if LooseVersion(MIN_API_VERSION) > LooseVersion(api_version):
+        # What is left is a context that names this array itself: the task
+        # is carried out on it, with requests that take no context.
+        module.params["context"] = ""
+        if state == "present" and LooseVersion(EXPORT_API_VERSION) > LooseVersion(
+            api_version
+        ):
+            module.fail_json(
+                msg="FlashBlade REST version not supported. "
+                "Minimum version required: {0}".format(EXPORT_API_VERSION)
+            )
     if (
         LooseVersion(MIN_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]

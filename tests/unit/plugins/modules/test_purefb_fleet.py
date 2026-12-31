@@ -2400,17 +2400,180 @@ class TestFleetAbsent:
         module.warn.assert_not_called()
         get_system.assert_called_once()
 
-    def test_name_is_not_looked_at_when_members_are_removed(self):
-        """The member options name what is removed, as before."""
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "members",
+        [
+            {"member_name": ["array2"]},
+            {"member_name": ["array2", "array3"]},
+            {
+                "member_url": "array2.example.com",
+                "member_api": "T-11111111-2222-3333-4444-555555555555",
+            },
+        ],
+    )
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_name_of_no_fleet_ends_a_member_removal_unchanged(
+        self, name, reason, members, check_mode
+    ):
+        """The fleet is named exactly when its members are removed, too."""
+        blade = self._blade()
+        module, get_system, clients = _run_absent(
+            _base_params(state="absent", name=name, **members),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        for client in clients:
+            client.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "members",
+        [
+            {"member_name": ["array2"]},
+            {"member_name": ["array2", "array3"]},
+            {"member_name": ["local"]},
+            {
+                "member_url": "array2.example.com",
+                "member_api": "T-11111111-2222-3333-4444-555555555555",
+            },
+        ],
+    )
+    @pytest.mark.parametrize("name", ["fleet2", "fleet", "fleet11"])
+    def test_member_of_a_fleet_of_another_name_is_not_removed(
+        self, name, members, check_mode
+    ):
+        """An array is in one fleet. The fleet the task names is not there,
+        and neither is a member of it: no member of this fleet is removed."""
+        blade = self._blade()
+        module, _login, clients = _run_absent(
+            _base_params(state="absent", name=name, **members),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_fleets_members.assert_not_called()
+        _assert_no_write(blade)
+        for client in clients:
+            client.assert_not_called()
+
+    @pytest.mark.parametrize("name", [None, "fleet1", "FLEET1", " fleet1 "])
+    def test_member_of_the_fleet_the_task_names_is_removed(self, name):
+        """Without a name the task is about the fleet of this array."""
         blade = self._blade()
         module, _login, _clients = _run_absent(
-            _base_params(state="absent", name="fleet*", member_name=["array2"]),
+            _base_params(state="absent", name=name, member_name=["array2"]),
             blade,
         )
         module.warn.assert_not_called()
         blade.delete_fleets_members.assert_called_once_with(member_names=["array2"])
         blade.delete_fleets.assert_not_called()
         module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("name", [None, "fleet1", "FLEET1", "fleet2"])
+    def test_member_at_an_address_is_removed_from_the_fleet_the_task_names(self, name):
+        blade = self._blade()
+        module, _fb, _fa = _run_member_url(
+            _member_url_params(state="absent", name=name), blade, _remote("array2")
+        )
+        module.fail_json.assert_not_called()
+        if name == "fleet2":
+            _assert_no_write(blade)
+            module.exit_json.assert_called_once_with(changed=False)
+        else:
+            blade.delete_fleets_members.assert_called_once_with(member_names=["array2"])
+            module.exit_json.assert_called_once_with(changed=True)
+        blade.delete_fleets.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [None, "fleet1", "fleet2"])
+    @pytest.mark.parametrize(
+        "option, members",
+        [
+            ("member_name", {"member_name": []}),
+            (
+                "member_url",
+                {
+                    "member_url": "",
+                    "member_api": "T-11111111-2222-3333-4444-555555555555",
+                },
+            ),
+            (
+                "member_url",
+                {
+                    "member_url": "  ",
+                    "member_api": "T-11111111-2222-3333-4444-555555555555",
+                },
+            ),
+        ],
+    )
+    def test_member_option_given_empty_never_deletes_the_fleet(
+        self, option, members, name, check_mode
+    ):
+        """Left out, the member options make the task the deletion of the
+        fleet. Given empty they name no member: nothing is removed."""
+        blade = self._blade()
+        module, get_system, clients = _run_absent(
+            _base_params(state="absent", name=name, **members),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "{0} is empty and names no member, so nothing is removed. "
+            "To delete the fleet leave {0} out.".format(option)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        for client in clients:
+            client.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "create"])
+    def test_member_option_given_empty_is_used_as_before_by_other_states(self, state):
+        blade = self._blade()
+        module, get_system, _clients = _run_absent(
+            _base_params(state=state, name="fleet1", member_name=[]),
+            blade,
+            check_mode=True,
+        )
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_member_removal_is_unchanged_on_an_array_in_no_fleet(self, check_mode):
+        blade = Mock()
+        blade.get_fleets.return_value = _response([])
+        for members in (
+            {"member_name": ["array2"]},
+            {
+                "member_url": "array2.example.com",
+                "member_api": "T-11111111-2222-3333-4444-555555555555",
+            },
+        ):
+            for name in (None, "fleet1"):
+                module, _login, clients = _run_absent(
+                    _base_params(state="absent", name=name, **members),
+                    blade,
+                    check_mode=check_mode,
+                )
+                module.fail_json.assert_not_called()
+                module.warn.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+                blade.get_fleets_members.assert_not_called()
+                _assert_no_write(blade)
+                for client in clients:
+                    client.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["fleet2", "fleet", "fleet11"])

@@ -41,10 +41,16 @@ options:
     - Fleet deletion can only occiur when the current array
       is the only fleet member.
     - I(state=absent) without I(member_url) and I(member_name) deletes the
-      fleet called I(name). When the array is in no fleet, or in a fleet
-      of another name, there is nothing to delete and the task reports no
-      change. A I(name) that is empty or holds a comma or C(*) is the name
-      of no fleet, so the task reports no change with a warning.
+      fleet called I(name). With one of them it removes members of the
+      fleet called I(name), or of the fleet of this array when I(name) is
+      not given.
+    - When the array is in no fleet, or in a fleet of another name, the
+      fleet of the task is not there, so nothing is removed and the task
+      reports no change. A I(name) that is empty or holds a comma or C(*)
+      is the name of no fleet, so the task reports no change with a warning.
+    - With I(state=absent) a I(member_name) or I(member_url) that is given
+      empty names no member. Nothing is removed and the task reports no
+      change with a warning. It does not delete the fleet.
     - I(state=absent) also reports no change on an array without Fusion,
       which has no fleet and no members to remove.
     default: present
@@ -365,11 +371,7 @@ def delete_fleet(module, blade, fleets):
         if local:
             msg += " This array is a member of fleet {0}.".format(local[0])
         module.fail_json(msg=msg)
-    names = [
-        fleet.name
-        for fleet in fleets
-        if same_object_name(fleet.name, module.params["name"])
-    ]
+    names = _fleets_of_task(module, fleets)
     if not names:
         module.exit_json(changed=False)
     changed = True
@@ -382,6 +384,47 @@ def delete_fleet(module, blade, fleets):
                 )
             )
     module.exit_json(changed=changed)
+
+
+def _fleets_of_task(module, fleets):
+    """Return the names, as the array stores them, of the fleets a removing
+    task is about.
+
+    I(fleets) are the fleets the array listed; an array is a member of at
+    most one fleet. A task that names a fleet is about that fleet only: when
+    the array is in a fleet of another name, the fleet of the task is not
+    there and neither are its members, so nothing is returned and nothing
+    is removed. A task without a name is about the fleet of this array.
+    """
+    name = module.params["name"]
+    return [
+        fleet.name
+        for fleet in fleets
+        if name is None or same_object_name(fleet.name, name)
+    ]
+
+
+def _empty_member_option(module):
+    """End state=absent without a change for a member option given empty.
+
+    A member option that is left out makes the task the deletion of the
+    fleet. One that is given empty, as a variable without a value is, names
+    a member that cannot exist: nothing is removed, and the task never
+    becomes the deletion of the fleet. Decided before the array is asked,
+    so check mode and the real run agree.
+    """
+    for option in ("member_name", "member_url"):
+        value = module.params[option]
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+        if not value:
+            module.warn(
+                "{0} is empty and names no member, so nothing is removed. "
+                "To delete the fleet leave {0} out.".format(option)
+            )
+            module.exit_json(changed=False)
 
 
 def add_fleet_members(module, blade):
@@ -943,6 +986,12 @@ def main():
         )
 
     state = module.params["state"]
+    # A removing task names its fleet exactly, whether the fleet or one of
+    # its members is removed: a name the array would read as a list or a
+    # pattern, like an empty one, is the name of no fleet.
+    absent_unless_one_object_name(module, ["name"])
+    if state == "absent":
+        _empty_member_option(module)
     if state == "absent" and module.params["member_name"]:
         # A member is named exactly. An entry the array would read as a
         # list or a pattern, like an empty one, is the name of no member.
@@ -953,9 +1002,6 @@ def main():
         )
         if not module.params["member_name"]:
             module.exit_json(changed=False)
-    elif state == "absent" and not module.params["member_url"]:
-        # The fleet to delete is named exactly as well
-        absent_unless_one_object_name(module, ["name"])
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -989,6 +1035,10 @@ def main():
         )
     fleets = list(fleet_res.items)
     fleet = bool(fleets)
+    if state == "absent" and not _fleets_of_task(module, fleets):
+        # The array is in no fleet, or in a fleet of another name: the fleet
+        # of the task is not there, and neither is a member of it
+        module.exit_json(changed=False)
 
     if state == "present" and module.params["members"]:
         add_fleet_members_batch(module, blade)

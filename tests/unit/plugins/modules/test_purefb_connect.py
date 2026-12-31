@@ -1890,3 +1890,62 @@ class TestAbsent:
         ]
         for request in blade.method_calls:
             assert "context_names" not in request[2]
+
+    def test_module_runs_with_the_name_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("target_api", [None, REMOTE_TOKEN])
+    @pytest.mark.parametrize("target_url", ["", "  "])
+    def test_empty_address_is_the_address_of_no_array(
+        self, client, target_url, target_api, check_mode
+    ):
+        """No connection is the one of the task, also on an array that holds
+        a connection another array formed: no array is asked."""
+        module = _module(
+            check_mode=check_mode,
+            state="absent",
+            target_url=target_url,
+            target_api=target_api,
+        )
+        blade = _blade([_target(management_address=None), _target()])
+
+        login = _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "target_url {0!r} is not the name of one object: it is empty. "
+            "Nothing was removed.".format(target_url)
+        )
+        login.assert_not_called()
+        client.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("target_url", ["10.0.0.2,10.0.0.3", "10.0.0.*"])
+    def test_address_is_compared_as_it_is_given(self, client, target_url):
+        """target_url is an address, not a name: it is never read as a list
+        or a pattern and matches no connection."""
+        module = _module(state="absent", target_url=target_url, target_api=None)
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    def test_empty_address_is_left_to_the_connection_for_present(self, client):
+        module = _module(target_url="")
+        blade = _blade()
+        client.return_value = _remote()
+
+        login = _run_main(module, blade)
+
+        module.warn.assert_not_called()
+        login.assert_called_once()

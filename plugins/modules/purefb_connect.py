@@ -28,7 +28,9 @@ options:
     description:
     - Create or delete replication connection
     - With C(absent) the bandwidth limits and the window times are not used
-      and not checked.
+      and not checked. A I(target_url) that is empty is the address of no
+      array, so there is no connection to remove and the task reports no
+      change with a warning.
     default: present
     type: str
     choices: [ absent, present ]
@@ -166,6 +168,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
@@ -622,6 +625,11 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    if state == "absent" and not module.params["target_url"].strip():
+        # No array has an empty address, so no connection is the one of the
+        # task. Only that is decided here: target_url is an address, which
+        # the module compares with the address of each connection.
+        absent_unless_one_object_name(module, ["target_url"])
     # A disconnect uses neither the window times nor the bandwidth limits,
     # so they are checked for a connection that is created or updated only
     if state == "present":

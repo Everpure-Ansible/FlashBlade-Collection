@@ -43,16 +43,20 @@ options:
     - Define whether the topology group should exist or not.
     - With I(state=absent) and I(array) or I(tgroup) set, only those members
       are removed from the topology group; the group itself is kept.
-    - With I(state=absent) and no members given the topology group is
-      deleted. The array refuses to delete a group that still has members
-      or is referenced by a preset; remove the members first.
+    - With I(state=absent) and both I(array) and I(tgroup) left out the
+      topology group is deleted. The array refuses to delete a group that
+      still has members or is referenced by a preset; remove the members
+      first.
     - Member names given with I(state=absent) that are not current members
-      are ignored.
+      are ignored. An I(array) or I(tgroup) that is given as an empty list
+      names no member, so nothing is removed and the task reports no change
+      with a warning. It does not delete the topology group.
     - I(state=absent) reports no change for what is not there. That is the
       case for a topology group that does not exist, on an array that is not
       a member of a fleet and on an array without topology groups. I(parent)
-      and I(rename) are not used. With a I(context) the task still fails
-      on such an array.
+      and I(rename) are not used. With a I(context) the task fails on an
+      array that is not a member of a fleet, because the array named in
+      I(context) is not in the fleet.
     - A name that is empty or holds a comma or C(*) is not the name of one
       topology group or member. With I(state=absent) such a I(name) reports
       no change with a warning, and such an entry of I(array) or I(tgroup)
@@ -169,6 +173,8 @@ try:
 except ImportError:
     HAS_PYPURECLIENT = False
 
+from types import SimpleNamespace
+
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import (
     get_system,
@@ -194,6 +200,8 @@ CONTEXT_HINT = (
     "Purity//FB version; retry without the context option."
 )
 NOT_FOUND_MARKERS = ("does not exist", "not found")
+# What an array answers for a context that names no array of its fleet
+NOT_IN_FLEET = "Cannot find array in fleet"
 
 
 def _context_kwargs(module):
@@ -279,15 +287,15 @@ def _outside_fleet(module, reason):
     Such an array holds no topology group, so state=absent has nothing to
     remove and ends without a change. With a context the task is about
     another array, and no array is in the fleet of an array that has none:
-    that is a failure, which names the array given as context.
+    that is a failure, in the words the collection has for an array that
+    says so itself.
     """
     if module.params["state"] == "absent":
         context = module.params["context"]
         if not context:
             module.exit_json(changed=False)
-        reason = "Array {0} named in context is not in the fleet. Error: {1}".format(
-            context, reason
-        )
+        answer = SimpleNamespace(errors=[SimpleNamespace(message=NOT_IN_FLEET)])
+        reason = context_not_in_fleet(answer, context)
     module.fail_json(msg=reason)
 
 
@@ -614,12 +622,25 @@ def main():
     # one, is the name of no group: nothing is read and nothing is removed.
     absent_unless_one_object_name(module, ["name"])
     # The members to remove are named one by one as well. What the task
-    # gives decides whether members or the group are removed: a list whose
-    # entries are all left out never turns into the removal of the group.
-    remove_members_only = state == "absent" and bool(
-        module.params["array"] or module.params["tgroup"]
-    )
+    # gives decides whether members or the group are removed: with a member
+    # list the task removes members, also when the list is empty or all its
+    # entries are left out, and never turns into the removal of the group.
+    given = [
+        option for option in ("array", "tgroup") if module.params[option] is not None
+    ]
+    remove_members_only = state == "absent" and bool(given)
     if remove_members_only:
+        if not any(module.params[option] for option in given):
+            # Lists that are given empty, as a variable without a value is
+            module.warn(
+                "{0} empty and {1} no member, so nothing is removed. To delete "
+                "topology group {2} leave array and tgroup out.".format(
+                    " and ".join(given) + (" are" if len(given) > 1 else " is"),
+                    "name" if len(given) > 1 else "names",
+                    module.params["name"].strip(),
+                )
+            )
+            module.exit_json(changed=False)
         for option in ("array", "tgroup"):
             module.params[option] = drop_unless_one_object_name(module, option)
         if not (module.params["array"] or module.params["tgroup"]):

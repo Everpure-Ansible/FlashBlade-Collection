@@ -1640,34 +1640,86 @@ class TestPurefbTgroupAbsent:
         assert _writes(blade) == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("members", [None, ["child"]])
     @pytest.mark.parametrize(
-        "fleets, reason",
-        [
-            (
-                _resp(items=[]),
-                "Topology groups require the array to be a member of a fleet.",
-            ),
-            (
-                _resp(404, errors=[_err("Not found")]),
-                "Fusion is not enabled on this system.",
-            ),
-        ],
+        "fleets",
+        [_resp(items=[]), _resp(404, errors=[_err("Not found")])],
     )
     def test_context_fails_a_removal_on_an_array_in_no_fleet(
-        self, fleets, reason, check_mode
+        self, fleets, members, check_mode
     ):
         """The task is about another array, and no array is in the fleet of
-        an array that has none."""
+        an array that has none: the failure is the one the collection has
+        for a context that is not in the fleet, whatever is removed."""
         blade = self._held()
         blade.get_fleets.return_value = fleets
         module, _login = _run_absent(
-            blade, check_mode=check_mode, state="absent", context="fb-b"
+            blade, check_mode=check_mode, state="absent", context="fb-b", tgroup=members
         )
         module.fail_json.assert_called_once_with(
-            msg="Array fb-b named in context is not in the fleet. Error: " + reason
+            msg="Array fb-b named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
         )
         module.exit_json.assert_not_called()
         blade.get_topology_groups.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "array, tgroup, warning",
+        [
+            ([], None, "array is empty and names no member"),
+            (None, [], "tgroup is empty and names no member"),
+            ([], [], "array and tgroup are empty and name no member"),
+        ],
+    )
+    def test_member_list_given_empty_never_deletes_the_group(
+        self, array, tgroup, warning, check_mode
+    ):
+        """Left out, the member options make the task the removal of the
+        group. Given empty they name no member: nothing is removed."""
+        blade = self._held()
+        module, get_system = _run_absent(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            name=" app-stack ",
+            array=array,
+            tgroup=tgroup,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            warning + ", so nothing is removed. To delete topology group "
+            "app-stack leave array and tgroup out."
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_empty_member_list_next_to_a_named_member_removes_that_member(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", array=[], tgroup=["child"])
+        blade.delete_topology_groups_members.assert_called_once_with(
+            topology_group_names=["app-stack"], member_names=["child"]
+        )
+        assert _writes(blade) == ["delete_topology_groups_members"]
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_options_left_out_delete_the_group(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", name="tg2")
+        blade.delete_topology_groups.assert_called_once_with(names=["tg2"])
+        assert _writes(blade) == ["delete_topology_groups"]
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_list_given_empty_is_used_as_before_by_other_states(self):
+        """state=present with an empty list adds nothing, as before."""
+        blade = self._held()
+        module, _login = _run_absent(blade, name="tg2", array=[], tgroup=[])
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
         assert _writes(blade) == []
 
     def test_context_keeps_the_message_of_other_states_on_an_array_in_no_fleet(self):

@@ -120,6 +120,10 @@ options:
     - If C(true) the module deletes the junction and creates it again with
       the requested values. When only the destination changes the junction
       is re-created on its existing directory.
+    - A I(name) that no junction can have, as described for
+      I(state=absent), fails the task before anything is deleted. The
+      array answers such a name with the junctions of a list or a pattern,
+      and none of them is the junction the task names.
     type: bool
     default: false
   context:
@@ -239,6 +243,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -602,8 +607,21 @@ def update_junction(module, blade, junction):
                 "re-create it."
             ).format(module.params["name"], ", ".join(drift))
         )
-    changed = True
     stored_name = current["name"] or module.params["name"]
+    parts = _name_parts(module.params["name"]).values()
+    if [part for part in parts if one_object_name(part) is None]:
+        # The array reads a comma in a name as a separator of names and *
+        # as a pattern, so the junction it returned is one of a list or of
+        # a pattern, not the one the task names. It is not deleted.
+        module.fail_json(
+            msg=(
+                "File system junction {0} was returned for the name {1!r}, "
+                "which is not the name of one junction: the array reads a "
+                "comma as a separator of names and * as a pattern. Nothing "
+                "was deleted."
+            ).format(stored_name, module.params["name"])
+        )
+    changed = True
     facts = _requested_facts(module, stored_name)
     if not module.check_mode:
         _delete_junction(module, blade, stored_name)

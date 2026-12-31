@@ -2162,3 +2162,142 @@ class TestPurefbFsJunctionAbsent:
             "Error: {0}".format(message)
         )
         blade.delete_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("context", ["array2", ""])
+    @pytest.mark.parametrize(
+        "params, writes",
+        [
+            (
+                {"state": "absent", "name": "junction1"},
+                ["delete_file_system_junctions"],
+            ),
+            (
+                {"name": "junction1", "path": "/other", "recreate": True},
+                ["delete_file_system_junctions", "post_file_system_junctions"],
+            ),
+            ({"name": "junction9"}, ["post_file_system_junctions"]),
+        ],
+    )
+    def test_every_request_goes_to_the_array_of_the_context(
+        self, context, params, writes
+    ):
+        """What is read on the array named in context is deleted and created
+        there, and a task without a context names no array in any request"""
+        blade = _array("junction1")
+        blade.post_file_system_junctions.return_value = _answer(
+            [_junction(name=params["name"])]
+        )
+        module = _run(blade, context=context, **params)
+
+        module.fail_json.assert_not_called()
+        requests = [call for call in blade.mock_calls if "." not in call[0]]
+        assert [call[0] for call in requests if not call[0].startswith("get")] == writes
+        for call in requests:
+            if context:
+                assert call[2]["context_names"] == [context], call
+            else:
+                assert "context_names" not in call[2], call
+
+
+class TestPurefbFsJunctionRecreate:
+    """recreate=true deletes only the junction the task names"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].one_object_name is real_common.one_object_name
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("junction1,", "junction1"),
+            (",junction1", "junction1"),
+            ("junction1,junction9", "junction1"),
+            ("junction9,junction1", "junction1"),
+            ("junction2,junction1", "junction1"),
+            ("junction*", "junction1"),
+            ("*", "junction1"),
+            ("realm1::junction*", "realm1::junction1"),
+            ("realm1::junction1,", "realm1::junction1"),
+        ],
+    )
+    def test_recreate_with_a_name_of_no_junction_deletes_nothing(
+        self, check_mode, name, stored
+    ):
+        """The array answers a list or a pattern with a junction the task
+        does not name: it is neither deleted nor created again"""
+        blade = _array("junction1", "junction2", "realm1::junction1")
+        realm = "realm1::" if "::" in name else ""
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name=name,
+            origin_fs=realm + "projects",
+            destination_fs=realm + "alpha",
+            path="/other",
+            recreate=True,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="File system junction {0} was returned for the name {1!r}, which "
+            "is not the name of one junction: the array reads a comma as a "
+            "separator of names and * as a pattern. Nothing was "
+            "deleted.".format(stored, name)
+        )
+        blade.delete_file_system_junctions.assert_not_called()
+        blade.post_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("junction1", "junction1"),
+            (" JUNCTION1 ", "junction1"),
+            ("realm1::junction1", "realm1::junction1"),
+        ],
+    )
+    def test_recreate_of_the_junction_the_task_names_is_as_before(
+        self, check_mode, name, stored
+    ):
+        blade = _array("junction1", "junction2", "realm1::junction1")
+        blade.post_file_system_junctions.return_value = _answer(
+            [_junction(name=stored, path="/other")]
+        )
+        realm = "realm1::" if "::" in name else ""
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name=name,
+            origin_fs=realm + "projects",
+            destination_fs=realm + "alpha",
+            path="/other",
+            recreate=True,
+        )
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        if check_mode:
+            blade.delete_file_system_junctions.assert_not_called()
+            blade.post_file_system_junctions.assert_not_called()
+        else:
+            blade.delete_file_system_junctions.assert_called_once_with(names=[stored])
+            assert blade.post_file_system_junctions.call_args[1]["names"] == [stored]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_with_such_a_name_is_otherwise_as_before(self, check_mode):
+        """Only the deletion is refused: without drift the task reports the
+        junction the array returned, and drift without recreate fails"""
+        blade = _array("junction1", "junction2")
+        module = _run(blade, check_mode=check_mode, name="junction1,junction2")
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+        module = _run(
+            blade, check_mode=check_mode, name="junction1,junction2", path="/other"
+        )
+
+        module.exit_json.assert_not_called()
+        assert "set recreate=true" in module.fail_json.call_args[1]["msg"]
+        blade.delete_file_system_junctions.assert_not_called()

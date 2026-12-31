@@ -79,8 +79,9 @@ options:
     - With I(state=absent) and I(target) C(locks) or C(open_files), a name
       that no file system can have ends the task without a change and with
       a warning, before the array is contacted. That is a name, or one side
-      of its C(::), that is blank or holds a comma or C(*), which the array
-      reads as a list of names and as a pattern.
+      of its C(::), that is empty or holds a comma or C(*), which the array
+      reads as a list of names and as a pattern. An empty I(file_system)
+      does not stand for every file system.
     - The array can answer a lock request narrowed to a file system in a
       realm as if the file system did not exist. The task then fails with a
       message that says the file system exists and names the realm it is in.
@@ -99,6 +100,12 @@ options:
     - Paths, relative to the root of I(file_system), of the files whose
       locks or open files to list or clear.
     - Requires I(file_system) and is mutually exclusive with I(inode).
+    - The array reads a comma in a path as a separator of paths and drops
+      an empty entry, so the path of a file with a comma in its name cannot
+      be sent. With I(state=absent) and I(target) C(locks) or
+      C(open_files), a path that is empty or holds a comma ends the task
+      without a change and with a warning, before the array is contacted.
+      Use I(inode) for the locks of such a file.
     type: list
     elements: str
   inode:
@@ -375,15 +382,45 @@ def _file_system_parts(module):
 
     A file system in a realm is ``realm::name``. Either side can be the name
     of nothing although the whole reads as a name, so a removal is settled
-    by the parts. An empty file_system is an option that is not given.
+    by the parts. An empty file_system is the name of no file system: a task
+    that gives it does not ask for the locks or open files of every file
+    system.
     """
     name = module.params["file_system"]
-    if not name:
+    if name is None:
         return {}
     if "::" in name:
         realm, leaf = name.split("::", 1)
         return {"realm in file_system": realm, "file_system": leaf}
     return {"file_system": name}
+
+
+def _absent_unless_one_path_each(module):
+    """End a clearing task for a path the array cannot be asked about.
+
+    The array takes the paths of a request as one list separated by commas
+    and drops an empty entry, so it reads ``/a,`` as ``/a`` and ``/a,/b`` as
+    two paths. A file can have a comma in its name, but its path cannot be
+    sent, and the locks or open files of another file would be cleared. An
+    empty path is the path of no file. The task ends without a change after
+    one warning, before the array is contacted. A ``*`` is not a pattern in
+    a path and is sent as it is.
+    """
+    if not _clears_by_file_system(module):
+        return
+    for path in module.params["path"] or []:
+        if not path.strip():
+            reason = "it is empty"
+        elif "," in path:
+            reason = "the array reads a comma as a separator of paths"
+        else:
+            continue
+        module.warn(
+            "path {0!r} is not the path of one file: {1}. "
+            "Nothing was removed.".format(path, reason)
+        )
+        module.exit_json(changed=False)
+        return
 
 
 def _clears_by_file_system(module):
@@ -515,13 +552,18 @@ def _lock_refusal(module, blade, action, res):
     realm it is in. The file system is missing when the lookup is refused
     the same way, and it holds no lock when it is destroyed. A lookup
     answered with no item, as for a file system the identity cannot see, or
-    refused for another reason leaves the state unknown.
+    refused for another reason leaves the state unknown. So does a file
+    that does not exist in a request for several paths or inodes: the
+    refusal does not say that the others hold no lock.
     """
     error = get_error_message(res)
     msg = "Failed to {0} file locks. Error: {1}".format(action, error)
     file_system = module.params["file_system"]
     wording = str(error).lower()
     if not file_system or "file system does not exist" not in wording:
+        files = len(module.params["path"] or []) + len(module.params["inode"] or [])
+        if files > 1 and "file does not exist" in wording:
+            return False, msg
         return "does not exist" in wording, msg
     found, reason = _find_file_system(module, blade)
     if found is None:
@@ -909,6 +951,7 @@ def main():
     absent_unless_one_object_name(
         module, _file_system_parts(module), removing=_clears_by_file_system(module)
     )
+    _absent_unless_one_path_each(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

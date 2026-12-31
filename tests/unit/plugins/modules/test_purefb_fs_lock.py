@@ -113,6 +113,8 @@ NOT_IN_FLEET_MSG = (
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 EMPTY = "it is empty"
 CONTROL_CHARACTER = "it holds a control character"
+# The reason the module gives for a path that it does not send to the array.
+COMMA_IN_PATH = "the array reads a comma as a separator of paths"
 
 
 @pytest.fixture(autouse=True)
@@ -1534,13 +1536,40 @@ class TestPurefbFsLockAbsent:
         module.get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    def test_empty_file_system_is_an_option_that_is_not_given(self):
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, narrow",
+        [
+            ("locks", {"client": ["10.0.0.1"]}),
+            ("open_files", {"client": ["10.0.0.1"]}),
+            ("open_files", {"path": ["/build/output.db"]}),
+            ("open_files", {"user": ["alice"]}),
+        ],
+    )
+    def test_empty_file_system_does_not_stand_for_every_file_system(
+        self, check_mode, target, narrow
+    ):
+        """The locks and open files of the other file systems are left alone"""
+        blade = _blade(
+            locks=[_lock("lock1"), _lock("lock2", file_system="fs2")],
+            open_files=[_open_file("of1"), _open_file("of2", file_system="fs2")],
+        )
+        module = _run(
+            _params(state="absent", target=target, file_system="", **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning("file_system", "", EMPTY))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_file_system_that_is_not_given_clears_by_client_as_before(self):
         blade = _blade(locks=[_lock("lock1")])
         module = _run(
-            _params(
-                state="absent", target="locks", file_system="", client=["10.0.0.1"]
-            ),
-            blade,
+            _params(state="absent", target="locks", client=["10.0.0.1"]), blade
         )
 
         assert _result(module)["changed"] is True
@@ -1548,6 +1577,135 @@ class TestPurefbFsLockAbsent:
         blade.delete_file_systems_locks.assert_called_once_with(
             client_names=["10.0.0.1"]
         )
+
+    def test_empty_file_system_in_a_query_is_not_given_as_before(self):
+        blade = _blade(locks=[_lock("lock1")])
+        module = _run(
+            _params(target="locks", file_system="", client=["10.0.0.1"]), blade
+        )
+
+        assert list(_result(module)["locks"]) == ["lock1"]
+        module.warn.assert_not_called()
+        blade.get_file_systems_locks.assert_called_once_with(client_names=["10.0.0.1"])
+
+    # ---------------- a path the array cannot be asked about ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, recursive", [("locks", False), ("locks", True), ("open_files", False)]
+    )
+    @pytest.mark.parametrize(
+        "path, shown, reason",
+        [
+            (["/a,"], "/a,", COMMA_IN_PATH),
+            ([",/a"], ",/a", COMMA_IN_PATH),
+            (["/a,/b"], "/a,/b", COMMA_IN_PATH),
+            (["/a", "/b,c"], "/b,c", COMMA_IN_PATH),
+            (["/a", ""], "", EMPTY),
+            ([""], "", EMPTY),
+            (["  "], "  ", EMPTY),
+        ],
+    )
+    def test_path_that_is_not_one_path_ends_the_clearing_unchanged(
+        self, check_mode, target, recursive, path, shown, reason
+    ):
+        """The array reads "/a," as "/a": the locks and open files of that
+        file are not the ones the task names"""
+        blade = _blade(
+            locks=[_lock("lock1", path="/a")], open_files=[_open_file("of1", path="/a")]
+        )
+        module = _run(
+            _params(
+                state="absent",
+                target=target,
+                file_system="fs1",
+                path=path,
+                recursive=recursive,
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "path {0!r} is not the path of one file: {1}. "
+            "Nothing was removed.".format(shown, reason)
+        )
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("path", ["/a*", "/*", "/build/output.db", " /a "])
+    def test_path_without_a_comma_reaches_the_array_as_given(self, path):
+        """A * is no pattern in a path, so the array is asked about it"""
+        blade = _blade(locks=[_lock("lock1", path=path)])
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", path=[path]),
+            blade,
+        )
+
+        assert _result(module)["changed"] is True
+        module.warn.assert_not_called()
+        blade.delete_file_systems_locks.assert_called_once_with(
+            file_system_names=["fs1"], paths=[path]
+        )
+
+    @pytest.mark.parametrize("target", ["locks", "open_files"])
+    def test_query_is_not_settled_by_the_path(self, target):
+        """A listing goes to the array with the path as given, as before"""
+        blade = _blade(locks=[_lock("lock1")], open_files=[_open_file("of1")])
+        module = _run(_params(target=target, file_system="fs1", path=["/a,"]), blade)
+
+        _result(module)
+        module.warn.assert_not_called()
+        request = getattr(blade, "get_file_systems_" + target)
+        assert request.call_args[1]["paths"] == ["/a,"]
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("context", ["array2", ""])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"target": "locks", "client": ["10.0.0.1"]},
+            {"target": "locks", "file_system": "fs1", "path": ["/a"]},
+            {"target": "locks", "file_system": "fs1", "inode": [42]},
+            {"target": "sessions", "client": ["10.0.0.1"], "user": ["alice"]},
+            {"nlm_reclaim": True},
+        ],
+    )
+    def test_every_request_of_a_clearing_goes_to_the_array_of_the_context(
+        self, context, params
+    ):
+        """What is read on the array named in context is cleared there, and
+        a task without a context names no array in any request"""
+        blade = _blade(locks=[_lock("lock1", path="/a")], sessions=[_session("sess1")])
+        module = _run(_params(state="absent", context=context, **params), blade)
+
+        assert _result(module)["changed"] is True
+        requests = [call for call in blade.mock_calls if call[0].count(".") == 0]
+        assert [call[0] for call in requests if call[0].startswith(("delete", "post"))]
+        for call in requests:
+            if context:
+                assert call[2]["context_names"] == [context], call
+            else:
+                assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_closing_open_files_with_a_context_sends_nothing(self, check_mode):
+        """The open-files requests take no context, so nothing is read on
+        the array named there and closed on the array that is asked"""
+        blade = _blade(open_files=[_open_file("of1")])
+        module = _run(
+            _params(
+                state="absent", target="open_files", file_system="fs1", context="array2"
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == "context is not supported for open files"
+        assert blade.mock_calls == []
 
     def test_query_is_not_settled_by_the_name(self):
         """A listing goes to the array with the name as given, as before"""
@@ -1695,6 +1853,25 @@ class TestPurefbFsLockAbsent:
         )
 
         assert _failure(module) == "Failed to list file locks. Error: " + NO_FILE_SYSTEM
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "narrow", [{"path": ["/a", "/nope"]}, {"inode": [42, 999999999]}]
+    )
+    def test_clear_locks_of_several_files_with_one_missing_still_fails(
+        self, check_mode, narrow
+    ):
+        """The refusal does not say that the other file holds no lock"""
+        blade = _blade(locks=[_lock("lock1", path="/a")])
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE)
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == "Failed to list file locks. Error: " + NO_FILE
         blade.delete_file_systems_locks.assert_not_called()
 
     @pytest.mark.parametrize("message", [NO_FILE_SYSTEM, NO_REALM, NO_FILE])

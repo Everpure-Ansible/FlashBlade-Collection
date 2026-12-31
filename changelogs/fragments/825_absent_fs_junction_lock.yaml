@@ -3,7 +3,11 @@ bugfixes:
     with a warning, and deletes no junction.
   - purefb_fs_junction - ``state=absent`` reports no change on an array that is older than junctions.
   - purefb_fs_junction - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_fs_junction - ``recreate=true`` with a ``name`` that holds a comma or ``*`` fails before a junction is
+    deleted.
   - purefb_fs_lock - ``state=absent`` reports no change for a file system, realm, path or inode that does not exist.
-  - purefb_fs_lock - ``state=absent`` with a ``file_system`` that is blank or holds a comma or ``*`` reports no
+  - purefb_fs_lock - ``state=absent`` with a ``file_system`` that is empty or holds a comma or ``*`` reports no
     change, with a warning, and clears nothing.
+  - purefb_fs_lock - ``state=absent`` with a ``path`` that is empty or holds a comma reports no change, with a
+    warning, and clears nothing.
   - purefb_fs_lock - a ``context`` that names no array of the fleet fails with a message that says so.

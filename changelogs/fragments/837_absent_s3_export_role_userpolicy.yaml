@@ -1,0 +1,21 @@
+bugfixes:
+  - purefb_object_role - ``remove_access_policies`` leaves alone a policy that does not exist or belongs to another
+    account, and leaves out an entry that is empty or holds a comma or ``*``, with a warning.
+  - purefb_object_role - ``state=absent`` does not validate ``max_session_duration`` and reports no change on an
+    array that is older than object store roles.
+  - purefb_object_role - ``state=absent`` with a ``name`` or ``account`` that no role can have reports no change,
+    with a warning, and deletes no role.
+  - purefb_object_role - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_object_role - a fleet member that does not return its name fails with the reason, without a traceback.
+  - purefb_s3_export_policy - ``state=absent`` reports no change on an array that is older than S3 export policies.
+  - purefb_s3_export_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+    change, with a warning, and deletes no policy.
+  - purefb_s3_export_policy - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_s3_export_policy - a fleet member that does not return its name fails with the reason, without a
+    traceback.
+  - purefb_userpolicy - ``state=absent`` leaves alone a policy that does not exist and removes the other entries,
+    and leaves out an entry that is empty or holds a comma or ``*``, with a warning.
+  - purefb_userpolicy - ``state=absent`` with an ``account`` or ``name`` that is empty or holds a comma or ``*``
+    reports no change, with a warning.
+  - purefb_userpolicy - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_userpolicy - a fleet member that does not return its name fails with the reason, without a traceback.

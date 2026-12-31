@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
@@ -91,6 +93,21 @@ from plugins.modules.purefb_mgmt_role import (
     _handle_attach,
     RESOURCE_PREFIX,
 )
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        "plugins.modules.purefb_mgmt_role.context_not_in_fleet",
+        common.context_not_in_fleet,
+    ):
+        yield
 
 
 def _base_params(**overrides):
@@ -2903,7 +2920,7 @@ class TestPurefbMgmtRoleDeleteGuardCase:
         mock_module.exit_json.assert_not_called()
 
     def test_delete_unreferenced_role_under_case_variant(self):
-        """Test a role no rule grants is deleted under the task's spelling"""
+        """Test a role no rule grants is deleted under the stored spelling"""
         mock_module = _module(name="BACKUP-OPERATOR", state="absent")
         mock_blade = Mock()
         mock_blade.get_management_access_policies_rules.return_value = _ok(
@@ -2915,7 +2932,7 @@ class TestPurefbMgmtRoleDeleteGuardCase:
 
         mock_module.fail_json.assert_not_called()
         mock_blade.delete_management_access_policies_roles.assert_called_once_with(
-            names=["BACKUP-OPERATOR"]
+            names=["backup-operator"]
         )
         mock_module.exit_json.assert_called_once_with(changed=True)
 
@@ -3020,18 +3037,15 @@ class TestPurefbMgmtRoleOneName:
 
         _run(_handle_role, mock_module, mock_blade, "2.30", {})
 
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert "must be the name of one role" in msg
-        mock_blade.get_management_access_policies_roles.assert_not_called()
-        mock_blade.delete_management_access_policies_roles.assert_not_called()
-        mock_module.exit_json.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert mock_blade.method_calls == []
 
     @patch(LOOSE)
     def test_handle_role_absent_pattern_check_mode_predicts_no_change(
         self, mock_loose_version
     ):
-        """Test check mode refuses a pattern instead of predicting a delete"""
+        """Test check mode reads no pattern and predicts no delete"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(check_mode=True, state="absent", name="backup-*")
         mock_blade = Mock()
@@ -3043,15 +3057,12 @@ class TestPurefbMgmtRoleOneName:
 
         _run(_handle_role, mock_module, mock_blade, "2.30", {})
 
-        mock_module.fail_json.assert_called_once()
-        assert (
-            "must be the name of one role" in mock_module.fail_json.call_args[1]["msg"]
-        )
-        mock_module.exit_json.assert_not_called()
-        mock_blade.delete_management_access_policies_roles.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert mock_blade.method_calls == []
 
     @patch(LOOSE)
-    def test_handle_role_absent_list_with_builtin_role_is_refused(
+    def test_handle_role_absent_list_with_builtin_role_is_not_read(
         self, mock_loose_version
     ):
         """Test a built-in role behind a custom one on a list is not addressed"""
@@ -3069,9 +3080,9 @@ class TestPurefbMgmtRoleOneName:
 
         _run(_handle_role, mock_module, mock_blade, "2.30", {})
 
-        mock_module.fail_json.assert_called_once()
-        mock_blade.delete_management_access_policies_roles.assert_not_called()
-        mock_module.exit_json.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert mock_blade.method_calls == []
 
     @patch(LOOSE)
     def test_handle_role_present_pattern_is_not_an_existing_role(
@@ -3848,7 +3859,7 @@ class TestPurefbMgmtRoleOneName:
     def test_main_role_absent_list_sends_no_delete(
         self, mock_ansible_module, mock_get_system, mock_loose_version
     ):
-        """Test main refuses a list of roles before the array is asked"""
+        """Test main ends a removal of a list of roles before the array is asked"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         mock_module = _module(state="absent", name="free-role,backup-operator")
         mock_ansible_module.return_value = mock_module
@@ -3862,12 +3873,11 @@ class TestPurefbMgmtRoleOneName:
 
         _run(main)
 
-        mock_module.fail_json.assert_called_once()
-        assert (
-            "must be the name of one role" in mock_module.fail_json.call_args[1]["msg"]
-        )
-        mock_blade.delete_management_access_policies_roles.assert_not_called()
-        mock_module.exit_json.assert_not_called()
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        mock_module.warn.assert_called_once()
+        mock_get_system.assert_not_called()
+        assert mock_blade.method_calls == []
 
     @patch(LOOSE)
     @patch("plugins.modules.purefb_mgmt_role.get_system")
@@ -3954,3 +3964,713 @@ class TestPurefbMgmtRoleOneName:
         mock_module.fail_json.assert_not_called()
         mock_blade.post_management_access_policies_admins.assert_not_called()
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- a removing task for what is not there ----------------
+
+MOD = "plugins.modules.purefb_mgmt_role"
+NO_NAME = "Missing or invalid parameter."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+NO_NAME_WARNING = "{0} {1!r} is not the name of one object: {2}. Nothing was removed."
+LEFT_OUT_WARNING = (
+    "policies entries left out, none is the name of one object: {0}. "
+    "Nothing was removed for them."
+)
+FLEET_FAILURE = (
+    "Array fb9 named in context is not in the fleet. Error: Cannot find array in fleet"
+)
+ATTACHED = ("tenant-a-ops", "tenant-b-ops", "tenant-c-ops")
+
+
+def _refused(message):
+    """An error answer of the array: a status and the errors, no items."""
+    res = Mock(spec=["status_code", "errors"])
+    res.status_code = 400
+    res.errors = [Mock(message=message)]
+    return res
+
+
+def _array_message(response, default="Unknown error"):
+    """What module_utils.common.get_error_message returns for a response."""
+    errors = getattr(response, "errors", None)
+    return errors[0].message if errors else default
+
+
+def _named(name):
+    item = Mock()
+    item.name = name
+    return item
+
+
+def _reading_array(
+    roles=("backup-operator", "restore-operator"),
+    admins=("alice", "bob"),
+    ds_roles=("tenant-a-admins", "tenant-b-admins"),
+    attached=ATTACHED,
+    rules=(),
+    fleet=("fb1", "fb2"),
+):
+    """A client that reads names as the array does and accepts every removal.
+
+    A name matches without regard to letter case and blanks around it are
+    ignored. A comma separates the names of a list and * is a pattern, so
+    the answer holds everything that matches. Role mappings know no
+    pattern, and the policies of a pattern of admins cannot be read. A name
+    the array does not know, a pattern without a match and an empty name
+    are each refused with their own message, and so is a context that names
+    no array of ``fleet``. Every admin and role mapping holds ``attached``.
+    """
+    blade = Mock()
+    stored_roles = dict((name.lower(), _role_obj(name, "id-" + name)) for name in roles)
+    stored_roles["viewer"] = _role_obj("viewer", "id-viewer", pure_defined=True)
+    stored_admins = dict((name.lower(), _named(name)) for name in admins)
+    stored_ds_roles = dict((name.lower(), _named(name)) for name in ds_roles)
+
+    def read(stored, missing, no_match, pattern=True):
+        def get(names=None, context_names=None):
+            if context_names is not None and context_names[0] not in fleet:
+                return _refused(NOT_IN_FLEET)
+            parts = [part.strip().lower() for name in names for part in name.split(",")]
+            parts = [part for part in parts if part]
+            if not parts:
+                return _refused(NO_NAME)
+            found = []
+            for part in parts:
+                if "*" in part and pattern:
+                    matches = [key for key in stored if fnmatch.fnmatchcase(key, part)]
+                    if not matches:
+                        return _refused(no_match)
+                elif part in stored:
+                    matches = [part]
+                else:
+                    return _refused(missing)
+                found.extend(stored[key] for key in matches if stored[key] not in found)
+            return _ok(found)
+
+        return Mock(side_effect=get)
+
+    def policies_of(stored, missing):
+        def get(member_names=None, context_names=None):
+            if context_names is not None and context_names[0] not in fleet:
+                return _refused(NOT_IN_FLEET)
+            name = member_names[0].strip().lower()
+            if "*" in name or "," in name:
+                return _refused(PATTERN_MEMBER)
+            if name not in stored:
+                return _refused(missing)
+            return _ok([_attached(policy) for policy in attached])
+
+        return Mock(side_effect=get)
+
+    def get_rules(context_names=None):
+        if context_names is not None and context_names[0] not in fleet:
+            return _refused(NOT_IN_FLEET)
+        return _ok(list(rules))
+
+    blade.get_management_access_policies_roles = read(
+        stored_roles, ROLE_MISSING, "Management access policy role was not found."
+    )
+    blade.get_management_access_policies_rules = Mock(side_effect=get_rules)
+    blade.get_admins = read(stored_admins, ADMIN_MISSING, PATTERN_ADMIN)
+    blade.get_directory_services_roles = read(
+        stored_ds_roles, DS_ROLE_MISSING, DS_ROLE_MISSING, pattern=False
+    )
+    blade.get_management_access_policies_admins = policies_of(
+        stored_admins, "User does not exist."
+    )
+    blade.get_management_access_policies_directory_services_roles = policies_of(
+        stored_ds_roles, DS_ROLE_MISSING
+    )
+    for write in (
+        "delete_management_access_policies_roles",
+        "post_management_access_policies_admins",
+        "delete_management_access_policies_admins",
+        "post_management_access_policies_directory_services_roles",
+        "delete_management_access_policies_directory_services_roles",
+    ):
+        getattr(blade, write).return_value = _ok([])
+    return blade
+
+
+def _writes(blade):
+    """Names of the write calls a blade received."""
+    return sorted(
+        call[0]
+        for call in blade.mock_calls
+        if call[0].split("_")[0] in ("post", "patch", "delete")
+    )
+
+
+def _removal(blade, api_version="2.30", check_mode=False, **params):
+    """Run main() for a task; returns the module and the login stand-in."""
+    module = _module(check_mode=check_mode, **params)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        LOOSE, side_effect=lambda v: tuple(int(p) for p in str(v).split("."))
+    ), patch(
+        GEM, side_effect=_array_message
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ):
+        _run(main)
+    return module, get_system
+
+
+NO_NAMES = [
+    ("{0},{1}", LIST_OR_PATTERN),
+    ("{0},", LIST_OR_PATTERN),
+    (",{0}", LIST_OR_PATTERN),
+    ("{0}*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("zz*", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("   ", EMPTY),
+    ("{0}\n{1}", "it holds a control character"),
+]
+SUBJECTS = [
+    ("role", "name", "backup-operator", "restore-operator"),
+    ("admin_attach", "admin", "alice", "bob"),
+    ("ds_attach", "ds_role", "tenant-a-admins", "tenant-b-admins"),
+]
+
+
+def _task(obj, option, value, **params):
+    task = {"object": obj, option: value}
+    if obj != "role":
+        task["policies"] = ["tenant-a-ops"]
+    task.update(params)
+    return task
+
+
+class TestRemovalOfWhatIsNotThere:
+    """state=absent reports ok for what is not there or cannot be there, and
+    removes nothing the task does not name exactly."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "drop_unless_one_object_name",
+            "one_object_name",
+        ):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    # ----- a name that is not the name of one object
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("template, reason", NO_NAMES)
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, obj, option, first, second, template, reason, check_mode
+    ):
+        """Decided from the task alone: no login, no read, one warning"""
+        blade = _reading_array()
+        value = template.format(first, second)
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, **_task(obj, option, value, state="absent")
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            NO_NAME_WARNING.format(option, value, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("template", ["{0},{1}", "{0},"])
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS)
+    def test_only_a_removing_task_is_settled_by_its_name(
+        self, obj, option, first, second, template, check_mode
+    ):
+        """state=present with a list is refused as before"""
+        blade = _reading_array()
+        value = template.format(first, second)
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, **_task(obj, option, value)
+        )
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "must be the name of one" in module.fail_json.call_args[1]["msg"]
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("template", ["{0}*", "{0},", "*"])
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS)
+    def test_pattern_or_list_with_one_match_removes_nothing(
+        self, obj, option, first, second, template
+    ):
+        """The read would answer with the one object that matches"""
+        blade = _reading_array(roles=(first,), admins=(first,), ds_roles=(first,))
+
+        module, get_system = _removal(
+            blade, **_task(obj, option, template.format(first), state="absent")
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+
+    def test_handle_role_reads_no_name_that_is_not_one_role(self):
+        """The check is repeated where the role is read"""
+        for name in ("backup-*", "backup-operator,", "", "*"):
+            blade = _reading_array()
+            module = _module(state="absent", name=name)
+
+            with patch(
+                LOOSE, side_effect=lambda v: tuple(int(p) for p in v.split("."))
+            ):
+                _run(_handle_role, module, blade, "2.30", {})
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            assert blade.mock_calls == []
+
+    # ----- a role
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["nosuch", "_reserved", "a" * 80, "realm1::role"])
+    def test_missing_role_is_absent_whatever_its_name(self, check_mode, name):
+        """The rules for the name of a new role do not fail a removal"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, object="role", name=name, state="absent"
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.get_management_access_policies_roles.assert_called_once_with(names=[name])
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("name", ["_reserved", "a" * 80])
+    def test_name_of_a_new_role_is_still_checked(self, name):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, object="role", name=name)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "name", ["BACKUP-OPERATOR", "  backup-operator ", "Backup-Operator"]
+    )
+    def test_role_is_removed_under_the_stored_name(self, name):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, object="role", name=name, state="absent")
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.delete_management_access_policies_roles.assert_called_once_with(
+            names=["backup-operator"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_builtin_role_in_another_case_is_still_refused(self, check_mode):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, object="role", name=" Viewer ", state="absent"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "Built-in role" in module.fail_json.call_args[1]["msg"]
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_role_a_rule_grants_is_still_refused(self, check_mode):
+        blade = _reading_array(rules=[_rule("backup-operator", "id-backup-operator")])
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            object="role",
+            name="Backup-Operator",
+            state="absent",
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "is referenced by one or more policy rules" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert _writes(blade) == []
+
+    # ----- an array without the objects
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["backup-operator", "nosuch", "viewer"])
+    def test_array_without_custom_roles_has_none_to_remove(self, check_mode, name):
+        """Below REST 2.26 the removal is ok and no role request is sent"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            api_version="2.25",
+            check_mode=check_mode,
+            object="role",
+            name=name,
+            state="absent",
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.18"])
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS[1:])
+    def test_array_without_policies_has_none_to_detach(
+        self, obj, option, first, second, api_version, check_mode
+    ):
+        """Below REST 2.19 the detach is ok and no request is sent"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            api_version=api_version,
+            check_mode=check_mode,
+            **_task(obj, option, first, state="absent")
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "api_version, obj, option, first, required",
+        [
+            ("2.25", "role", "name", "backup-operator", "requires 2.26+"),
+            ("2.18", "admin_attach", "admin", "alice", "requires 2.19+"),
+            ("2.18", "ds_attach", "ds_role", "tenant-a-admins", "requires 2.19+"),
+        ],
+    )
+    def test_old_array_with_a_context_cannot_say_what_another_array_holds(
+        self, api_version, obj, option, first, required
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            api_version=api_version,
+            **_task(obj, option, first, state="absent", context="fb2")
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert required in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "api_version, obj, option, first, required",
+        [
+            ("2.25", "role", "name", "backup-operator", "requires 2.26+"),
+            ("2.18", "admin_attach", "admin", "alice", "requires 2.19+"),
+            ("2.18", "ds_attach", "ds_role", "tenant-a-admins", "requires 2.19+"),
+        ],
+    )
+    def test_old_array_still_refuses_state_present(
+        self, api_version, obj, option, first, required
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, api_version=api_version, **_task(obj, option, first)
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert required in module.fail_json.call_args[1]["msg"]
+
+    # ----- the fleet
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "obj, option, value",
+        [
+            ("role", "name", "backup-operator"),
+            ("role", "name", "nosuch"),
+            ("admin_attach", "admin", "alice"),
+            ("admin_attach", "admin", "nosuch"),
+        ],
+    )
+    def test_context_outside_the_fleet_fails_with_its_own_message(
+        self, obj, option, value, state, check_mode
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, value, state=state, context="fb9")
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=FLEET_FAILURE)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_another_refused_read_keeps_its_message(self, state):
+        blade = _reading_array()
+        blade.get_management_access_policies_roles = Mock(
+            return_value=_refused(REFUSED)
+        )
+
+        module, get_system = _removal(
+            blade, object="role", name="backup-operator", state=state, context="fb2"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read role backup-operator. Error: Operation not permitted."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_role_mapping_with_a_context_is_still_refused(self, check_mode):
+        """No request for a role mapping takes a context"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(
+                "ds_attach", "ds_role", "tenant-a-admins", state="absent", context="fb2"
+            )
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "context is not supported with object=ds_attach" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert blade.mock_calls == []
+
+    def test_removals_with_a_context_send_every_request_to_that_array(self):
+        for task, requests in (
+            (
+                _task("role", "name", "Backup-Operator", state="absent", context="fb2"),
+                [
+                    "get_management_access_policies_roles",
+                    "get_management_access_policies_rules",
+                    "delete_management_access_policies_roles",
+                ],
+            ),
+            (
+                _task("admin_attach", "admin", "Alice", state="absent", context="fb2"),
+                [
+                    "get_admins",
+                    "get_management_access_policies_admins",
+                    "delete_management_access_policies_admins",
+                ],
+            ),
+        ):
+            blade = _reading_array()
+
+            module, get_system = _removal(blade, **task)
+
+            module.exit_json.assert_called_once_with(changed=True)
+            assert [call[0] for call in blade.mock_calls] == requests
+            for call in blade.mock_calls:
+                assert call[2]["context_names"] == ["fb2"]
+
+    def test_removals_without_a_context_name_no_array(self):
+        for task in (
+            _task("role", "name", "backup-operator", state="absent"),
+            _task("admin_attach", "admin", "alice", state="absent"),
+            _task("ds_attach", "ds_role", "tenant-a-admins", state="absent"),
+        ):
+            blade = _reading_array()
+
+            module, get_system = _removal(blade, **task)
+
+            module.exit_json.assert_called_once_with(changed=True)
+            assert len(blade.mock_calls) == 3
+            for call in blade.mock_calls:
+                assert "context_names" not in call[2]
+
+    # ----- detach
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS[1:])
+    def test_missing_subject_holds_nothing_to_detach(
+        self, obj, option, first, second, check_mode
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, **_task(obj, option, "nosuch", state="absent")
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "obj, option, value, stored, read, delete",
+        [
+            (
+                "admin_attach",
+                "admin",
+                " ALICE ",
+                "alice",
+                "get_management_access_policies_admins",
+                "delete_management_access_policies_admins",
+            ),
+            (
+                "ds_attach",
+                "ds_role",
+                "Tenant-A-Admins",
+                "tenant-a-admins",
+                "get_management_access_policies_directory_services_roles",
+                "delete_management_access_policies_directory_services_roles",
+            ),
+        ],
+    )
+    def test_policies_are_detached_under_the_stored_names(
+        self, obj, option, value, stored, read, delete
+    ):
+        """Subject and policies go out as the array holds them"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            **_task(obj, option, value, state="absent", policies=[" TENANT-A-OPS "])
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        getattr(blade, read).assert_called_once_with(member_names=[stored])
+        getattr(blade, delete).assert_called_once_with(
+            member_names=[stored], policy_names=["tenant-a-ops"]
+        )
+
+    def test_policies_are_attached_under_the_name_of_the_task(self):
+        """state=present sends the subject as the task names it, as before"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, **_task("admin_attach", "admin", "ALICE", policies=["tenant-d-ops"])
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_management_access_policies_admins.assert_called_once_with(
+            member_names=["ALICE"]
+        )
+        blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["ALICE"], policy_names=["tenant-d-ops"]
+        )
+
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS[1:])
+    def test_comma_entry_of_policies_still_names_several_policies(
+        self, obj, option, first, second
+    ):
+        """A comma separates the policies of an entry, for a detach too"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            **_task(
+                obj,
+                option,
+                first,
+                state="absent",
+                policies=["tenant-a-ops, tenant-b-ops,", "nosuch"],
+            )
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        delete = [call for call in blade.mock_calls if call[0].startswith("delete_")]
+        assert len(delete) == 1
+        assert delete[0][2] == {
+            "member_names": [first],
+            "policy_names": ["tenant-a-ops", "tenant-b-ops"],
+        }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "policies, left_out",
+        [
+            (["tenant-a-ops", "tenant-*"], "'tenant-*'"),
+            (["tenant-a-ops,*"], "'*'"),
+            (["tenant-*,tenant-a-ops", "*-ops"], "'tenant-*', '*-ops'"),
+        ],
+    )
+    def test_pattern_in_policies_is_left_out_of_a_detach(
+        self, policies, left_out, check_mode
+    ):
+        """No policy has such a name: one warning, the named policy goes"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task("admin_attach", "admin", "alice", state="absent", policies=policies)
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once_with(
+            LEFT_OUT_WARNING.format("{0} ({1})".format(left_out, LIST_OR_PATTERN))
+        )
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_management_access_policies_admins.assert_called_once_with(
+                member_names=["alice"], policy_names=["tenant-a-ops"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "policies, warnings",
+        [(["tenant-*"], 1), (["*", "t*"], 1), ([""], 0), ([" ", ","], 0), ([], 0)],
+    )
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS[1:])
+    def test_detach_that_names_no_policy_has_nothing_to_do(
+        self, obj, option, first, second, policies, warnings, check_mode
+    ):
+        """Settled before the array is contacted"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, first, state="absent", policies=policies)
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert module.warn.call_count == warnings
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_attach_that_names_no_policy_is_still_refused(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, **_task("admin_attach", "admin", "alice", policies=[" ", ","])
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="policies names no management access policy: every entry is empty."
+        )

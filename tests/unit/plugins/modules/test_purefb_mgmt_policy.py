@@ -9,9 +9,12 @@ __metaclass__ = type
 
 import sys
 import fnmatch
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -91,6 +94,21 @@ from plugins.modules.purefb_mgmt_policy import (
     update_policy,
     delete_policy,
 )
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        "plugins.modules.purefb_mgmt_policy.context_not_in_fleet",
+        common.context_not_in_fleet,
+    ):
+        yield
 
 
 def _base_params(**overrides):
@@ -1123,7 +1141,7 @@ class TestPurefbMgmtPolicy:
         )
 
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _stored_policy())
         except SystemExit:
             pass
 
@@ -1154,7 +1172,7 @@ class TestPurefbMgmtPolicy:
         mock_blade.delete_management_access_policies.return_value = delete_response
 
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _stored_policy())
         except SystemExit:
             pass
 
@@ -1179,7 +1197,7 @@ class TestPurefbMgmtPolicy:
         )
 
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _stored_policy())
         except SystemExit:
             pass
 
@@ -1208,7 +1226,7 @@ class TestPurefbMgmtPolicy:
         mock_blade.delete_management_access_policies.return_value = delete_response
 
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _stored_policy())
         except SystemExit:
             pass
 
@@ -1773,7 +1791,7 @@ class TestPurefbMgmtPolicy:
     def test_main_refuses_to_delete_builtin_policy(
         self, mock_ansible_module, mock_get_system, mock_loose_version
     ):
-        """Test main refuses to delete a built-in policy"""
+        """Test main refuses to delete a built-in policy the array holds"""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
 
         mock_module = Mock()
@@ -1782,6 +1800,10 @@ class TestPurefbMgmtPolicy:
         mock_module.params = _base_params(name="readonly", state="absent")
         mock_module.check_mode = False
         mock_ansible_module.return_value = mock_module
+        stored = _stored_policy()
+        stored.name = "readonly"
+        mock_blade = _blade(policy=stored)
+        mock_get_system.return_value = mock_blade
 
         try:
             main()
@@ -1793,6 +1815,9 @@ class TestPurefbMgmtPolicy:
             "Built-in policy readonly cannot be modified or deleted"
             in mock_module.fail_json.call_args[1]["msg"]
         )
+        mock_module.exit_json.assert_not_called()
+        mock_blade.get_management_access_policies_members.assert_not_called()
+        assert _writes(mock_blade) == []
 
     @patch("plugins.modules.purefb_mgmt_policy.get_system")
     @patch("plugins.modules.purefb_mgmt_policy.AnsibleModule")
@@ -3154,20 +3179,19 @@ class TestOnePolicyName:
             module.exit_json.assert_not_called()
             assert blade.method_calls == []
 
-    def test_main_refuses_a_list_name_for_absent(self):
-        """A list with one missing policy read as "does not exist" before"""
+    def test_main_absent_reads_no_list_name(self):
+        """A list names no policy to remove: unchanged, and nothing is read"""
         for check_mode in (True, False):
             module = _module(
                 check_mode=check_mode, name="tenant-a-ops,gone", state="absent"
             )
-            blade = _blade()
+            blade = _blade(policy=_stored_policy())
 
             _main(module, blade)
 
-            module.fail_json.assert_called_once_with(
-                msg=self.MESSAGE.format("tenant-a-ops,gone")
-            )
-            module.exit_json.assert_not_called()
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once()
             assert blade.method_calls == []
 
     def test_main_refuses_a_list_that_hides_a_builtin_policy(self):
@@ -3689,3 +3713,425 @@ class TestDeleteRefusal:
             module.exit_json.assert_called_once_with(changed=True)
             expected = [] if check_mode else ["delete_management_access_policies"]
             assert _writes(blade) == expected
+
+
+# ---------------- a removing task for what is not there ----------------
+
+NOT_IN_FLEET = "Cannot find array in fleet"
+NO_POLICY_MATCHES = "Management access policy was not found."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+DUPLICATE_RULES = [_rule_spec("viewer"), _rule_spec("viewer")]
+
+
+def _policy_named(name):
+    policy = _stored_policy()
+    policy.name = name
+    return policy
+
+
+def _reading_array(
+    policies=("tenant-a-ops", "tenant-b-ops", "readonly"),
+    members=None,
+    fleet=("fb1", "fb2"),
+):
+    """A client that reads names as the array does and accepts a delete.
+
+    A name matches without regard to letter case and blanks around it are
+    ignored. A comma separates the names of a list and * is a wildcard, so
+    the answer holds every policy that matches. A name the array does not
+    know, a wildcard without a match and an empty name are each refused with
+    their own message, and so is a context that names no array of ``fleet``.
+    ``members`` maps a stored policy name to the members it is attached to.
+    """
+    blade = Mock()
+    stored = dict((name.lower(), _policy_named(name)) for name in policies)
+    members = members or {}
+
+    def outside_the_fleet(context_names):
+        return context_names is not None and context_names[0] not in fleet
+
+    def get_policies(names=None, context_names=None):
+        if outside_the_fleet(context_names):
+            return _refused(NOT_IN_FLEET)
+        parts = [part.strip().lower() for name in names for part in name.split(",")]
+        parts = [part for part in parts if part]
+        if not parts:
+            return _refused(INVALID_NAME)
+        found = []
+        for part in parts:
+            if "*" in part:
+                matches = [key for key in stored if fnmatch.fnmatchcase(key, part)]
+                if not matches:
+                    return _refused(NO_POLICY_MATCHES)
+            elif part in stored:
+                matches = [part]
+            else:
+                return _refused(POLICY_NOT_FOUND)
+            found.extend(stored[key] for key in matches if stored[key] not in found)
+        return _items(*found)
+
+    def get_members(policy_names=None, context_names=None):
+        if outside_the_fleet(context_names):
+            return _refused(NOT_IN_FLEET)
+        return _items(
+            *[item for name in policy_names for item in members.get(name, [])]
+        )
+
+    blade.get_management_access_policies = Mock(side_effect=get_policies)
+    blade.get_management_access_policies_members = Mock(side_effect=get_members)
+    blade.delete_management_access_policies.return_value = _ok()
+    return blade
+
+
+def _removal(blade, api_version="2.30", check_mode=False, **params):
+    """Run main() for a task; returns the module and the login stand-in."""
+    module = _module(check_mode=check_mode, **params)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ):
+        _run(main)
+    return module, get_system
+
+
+class TestRemovalOfWhatIsNotThere:
+    """state=absent reports ok for a policy that is not there or cannot be
+    there, and removes nothing the task does not name exactly."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            mgmt_policy.absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, reason",
+        [
+            ("tenant-a-ops,tenant-b-ops", LIST_OR_PATTERN),
+            ("tenant-a-ops,", LIST_OR_PATTERN),
+            (",tenant-a-ops", LIST_OR_PATTERN),
+            ("tenant-a*", LIST_OR_PATTERN),
+            ("*", LIST_OR_PATTERN),
+            ("zz*", LIST_OR_PATTERN),
+            ("tenant-a-ops,readonly", LIST_OR_PATTERN),
+            ("", EMPTY),
+            ("   ", EMPTY),
+            ("tenant-a-ops\ntenant-b-ops", "it holds a control character"),
+        ],
+    )
+    def test_name_of_no_policy_ends_the_removal_unchanged(
+        self, check_mode, name, reason
+    ):
+        """Decided from the task alone: no login, no read, one warning"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["tenant-a-ops,tenant-*", "*", ""])
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode, name):
+        """state=present with such a name is refused or sent on as before"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="present", name=name
+        )
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert blade.delete_management_access_policies.call_count == 0
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["nosuch", "_tenant", "a" * 80, "tenant ops", "realm1::tenant-a-ops"]
+    )
+    def test_missing_policy_is_absent_without_a_warning(self, check_mode, name):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.get_management_access_policies_members.assert_not_called()
+        blade.delete_management_access_policies.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["tenant-*", "tenant-a-ops,", "*"])
+    def test_pattern_or_list_with_one_match_removes_nothing(self, name):
+        """The read would answer with the one policy that matches"""
+        blade = _reading_array(policies=("tenant-a-ops",))
+
+        module, get_system = _removal(blade, state="absent", name=name)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "name", ["TENANT-A-OPS", "  tenant-a-ops ", "Tenant-A-Ops"]
+    )
+    def test_policy_is_removed_under_the_stored_name(self, name):
+        """The members are read and the policy is deleted as the array holds it"""
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, state="absent", name=name)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_management_access_policies_members.assert_called_once_with(
+            policy_names=["tenant-a-ops"]
+        )
+        blade.delete_management_access_policies.assert_called_once_with(
+            names=["tenant-a-ops"]
+        )
+
+    def test_removal_in_check_mode_sends_no_delete(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=True, state="absent", name="TENANT-A-OPS"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_attached_policy_in_another_case_is_still_refused(self, check_mode):
+        """The guard reads the members of the stored policy"""
+        blade = _reading_array(members={"tenant-a-ops": [_member("alice", "admins")]})
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=" Tenant-A-Ops "
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "is attached to one or more members" in msg
+        assert _writes(blade) == []
+
+    # ----- the rules decide nothing for a removal
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_does_not_check_the_rules(self, check_mode):
+        """A duplicate rule fails state=present only"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            name="nosuch",
+            rules=DUPLICATE_RULES,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_removal_with_duplicate_rules_deletes_the_policy(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, state="absent", name="tenant-a-ops", rules=DUPLICATE_RULES
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.delete_management_access_policies.assert_called_once_with(
+            names=["tenant-a-ops"]
+        )
+
+    def test_duplicate_rules_still_fail_state_present(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, name="tenant-a-ops", rules=DUPLICATE_RULES)
+
+        module.fail_json.assert_called_once()
+        assert "Duplicate rule" in module.fail_json.call_args[1]["msg"]
+        get_system.assert_not_called()
+
+    # ----- built-in policies
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["readonly", "ReadOnly", "  readonly ", " READONLY"]
+    )
+    def test_builtin_policy_the_array_holds_is_not_deleted(self, check_mode, name):
+        """Known by the stored name, so blanks around the name do not pass"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Built-in policy {0} cannot be modified or deleted.".format(name)
+        )
+        blade.get_management_access_policies_members.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["management", "ops_admin", "Array_Admin"])
+    def test_builtin_policy_the_array_does_not_hold_is_absent(self, check_mode, name):
+        """A removal of what is not there is ok, whatever its name"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_builtin_policy_is_still_not_changed(self, check_mode):
+        """state=present is refused before the array is contacted, as before"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, name="ReadOnly", enabled=False
+        )
+
+        module.fail_json.assert_called_once_with(
+            msg="Built-in policy ReadOnly cannot be modified or deleted."
+        )
+        get_system.assert_not_called()
+
+    # ----- an array without management access policies
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.18"])
+    @pytest.mark.parametrize("name", ["tenant-a-ops", "nosuch", "readonly"])
+    def test_array_without_such_policies_has_none_to_remove(
+        self, check_mode, api_version, name
+    ):
+        """Below REST 2.19 the removal is ok and no policy request is sent"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            api_version=api_version,
+            check_mode=check_mode,
+            state="absent",
+            name=name,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_old_array_with_a_context_cannot_say_what_another_array_holds(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            api_version="2.18",
+            state="absent",
+            name="tenant-a-ops",
+            context="fb2",
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "requires 2.19+" in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+    def test_old_array_still_refuses_state_present(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, api_version="2.18", name="tenant-a-ops")
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "requires 2.19+" in module.fail_json.call_args[1]["msg"]
+
+    # ----- the fleet
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("name", ["tenant-a-ops", "nosuch"])
+    def test_context_outside_the_fleet_fails_with_its_own_message(
+        self, check_mode, state, name
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state=state, name=name, context="fb9"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array fb9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_another_refused_read_keeps_its_message(self, state):
+        blade = _reading_array()
+        blade.get_management_access_policies = Mock(
+            return_value=_refused(NOT_PERMITTED)
+        )
+
+        module, get_system = _removal(
+            blade, state=state, name="tenant-a-ops", context="fb2"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read policy tenant-a-ops. Error: Operation not permitted."
+        )
+
+    def test_removal_with_a_context_sends_every_request_to_that_array(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, state="absent", name="Tenant-A-Ops", context="fb2"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [call[0] for call in blade.mock_calls] == [
+            "get_management_access_policies",
+            "get_management_access_policies_members",
+            "delete_management_access_policies",
+        ]
+        for call in blade.mock_calls:
+            assert call[2]["context_names"] == ["fb2"]
+        blade.delete_management_access_policies.assert_called_once_with(
+            names=["tenant-a-ops"], context_names=["fb2"]
+        )
+
+    def test_removal_without_a_context_names_no_array(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, state="absent", name="tenant-a-ops")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert len(blade.mock_calls) == 3
+        for call in blade.mock_calls:
+            assert "context_names" not in call[2]

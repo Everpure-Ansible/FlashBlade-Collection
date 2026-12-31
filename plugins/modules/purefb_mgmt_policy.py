@@ -43,11 +43,17 @@ options:
     - A task manages one policy. The array reads a comma as the separator
       of a list of names and C(*) as a wildcard, so a name that holds
       either is refused.
+    - With I(state=absent) a name that is empty or holds a comma or C(*)
+      names no policy. The task reports no change, with a warning, and
+      nothing is removed.
     type: str
     required: true
   state:
     description:
     - Whether the policy should exist.
+    - I(state=absent) reports no change for a policy that does not exist,
+      also on an array that has no management access policies. The other
+      options are not used.
     - A policy that still has members is not deleted. Detach it from its
       admins and directory service roles with
       M(everpure.flashblade.purefb_mgmt_role) first. An API client keeps
@@ -231,6 +237,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -358,7 +366,8 @@ def _get_policy(module, blade, ctx_kwargs):
     does not exist."), so only that error reads as None. Any other failed
     read fails the task with the array's message instead of being taken
     for an absent policy: an administrator confined to a realm, for
-    example, may not read management access policies at all.
+    example, may not read management access policies at all. A context
+    that names no array of the fleet is reported as such.
     """
     res = blade.get_management_access_policies(
         names=[module.params["name"]], **ctx_kwargs
@@ -370,7 +379,8 @@ def _get_policy(module, blade, ctx_kwargs):
     if _does_not_exist(error):
         return None
     module.fail_json(
-        msg="Failed to read policy {0}. Error: {1}".format(module.params["name"], error)
+        msg=context_not_in_fleet(res, module.params.get("context"))
+        or "Failed to read policy {0}. Error: {1}".format(module.params["name"], error)
     )
 
 
@@ -387,12 +397,15 @@ def _get_current_rules(module, blade, ctx_kwargs):
     return list(res.items)
 
 
-def _members_attached(module, blade, ctx_kwargs):
+def _members_attached(module, blade, ctx_kwargs, name=None):
     """The members the policy is attached to, an empty list when it has
     none. A failed read fails the task, so that the delete guard never
-    takes it for "no members"."""
+    takes it for "no members".
+
+    ``name`` is the policy as the array stores it, when the caller has read
+    it. The members are read under the name of the task otherwise."""
     res = blade.get_management_access_policies_members(
-        policy_names=[module.params["name"]], **ctx_kwargs
+        policy_names=[name or module.params["name"]], **ctx_kwargs
     )
     if res.status_code != 200:
         module.fail_json(
@@ -528,8 +541,34 @@ def _resolve_array_scopes(module, blade, ctx_kwargs, current_rules):
         scope["name"] = stored[key]
 
 
-def delete_policy(module, blade, ctx_kwargs):
-    members = _members_attached(module, blade, ctx_kwargs)
+def _stored_name(module, existing):
+    """The name of the policy as the array returned it, for a removal.
+
+    The array finds a policy without regard to letter case and to blanks
+    around the name, so the name of the task can differ from the stored one.
+    """
+    stored = getattr(existing, "name", None)
+    if isinstance(stored, str) and stored:
+        return stored
+    return module.params["name"]
+
+
+def delete_policy(module, blade, ctx_kwargs, existing):
+    """Guarded delete of ``existing``, the policy the array returned.
+
+    A built-in policy and a policy that still has members are not deleted.
+    The built-in policy is known by the name the array stores, so a missing
+    policy of such a name is absent like any other. The members are read
+    and the policy is deleted under the stored name.
+    """
+    stored = _stored_name(module, existing)
+    if stored.lower() in BUILTIN_POLICIES:
+        module.fail_json(
+            msg=("Built-in policy {0} cannot be modified or deleted.").format(
+                module.params["name"]
+            )
+        )
+    members = _members_attached(module, blade, ctx_kwargs, stored)
     if members:
         # Only an admin or a directory service role can be detached. An API
         # client holds its policies for as long as it exists.
@@ -546,9 +585,7 @@ def delete_policy(module, blade, ctx_kwargs):
             ).format(", ".join(sorted(api_clients)))
         module.fail_json(msg=msg)
     if not module.check_mode:
-        res = blade.delete_management_access_policies(
-            names=[module.params["name"]], **ctx_kwargs
-        )
+        res = blade.delete_management_access_policies(names=[stored], **ctx_kwargs)
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete policy {0}. Error: {1}".format(
@@ -869,25 +906,36 @@ def main():
 
     state = module.params["state"]
     name = module.params["name"]
-    _check_one_name(module)
-    # Policy names are case-insensitive/case-preserving on the array, so
-    # the guard must match case variants (e.g. "Readonly") too.
-    is_builtin = name.lower() in BUILTIN_POLICIES
-    mutating = (
-        module.params["enabled"] is not None
-        or module.params["aggregation_strategy"] is not None
-        or module.params["rules"] is not None
-        or state == "absent"
-    )
-    if is_builtin and mutating:
-        module.fail_json(
-            msg=("Built-in policy {0} cannot be modified or deleted.").format(name)
+    # No policy has a name that is empty or holds a comma or *. For
+    # state=absent such a policy is absent, which is settled before the
+    # array is contacted. A task that creates or changes is refused below.
+    absent_unless_one_object_name(module, ["name"])
+    if state == "present":
+        _check_one_name(module)
+        # Policy names are case-insensitive/case-preserving on the array, so
+        # the guard must match case variants (e.g. "Readonly") too. A removal
+        # is refused in delete_policy(), once the policy is known to exist.
+        is_builtin = name.lower() in BUILTIN_POLICIES
+        mutating = (
+            module.params["enabled"] is not None
+            or module.params["aggregation_strategy"] is not None
+            or module.params["rules"] is not None
         )
-    _validate_rules(module)
+        if is_builtin and mutating:
+            module.fail_json(
+                msg=("Built-in policy {0} cannot be modified or deleted.").format(name)
+            )
+        # The rules decide nothing for a removal.
+        _validate_rules(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_POLICY_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params.get("context"):
+            # An array without management access policies holds none to
+            # remove. With a context the policy would be on another array,
+            # which cannot be asked through this one.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version {0} does not support management "
@@ -922,7 +970,7 @@ def main():
     if state == "absent":
         if existing is None:
             module.exit_json(changed=False)
-        delete_policy(module, blade, ctx_kwargs)
+        delete_policy(module, blade, ctx_kwargs, existing)
     else:
         if existing is None:
             create_policy(module, blade, ctx_kwargs)

@@ -8,8 +8,9 @@ bugfixes:
   - purefb_banner - a ``context`` that names an array that is not in the fleet fails with a message that says so.
   - purefb_banner - ``state=present`` with an empty ``banner`` fails in check mode as well, before the array is contacted.
   - purefb_bladename - a ``context`` that names an array that is not in the fleet fails with a message that says so.
-  - purefb_certgrp - ``state=present`` in check mode fails for a certificate that does not exist, instead of reporting a change.
+  - purefb_certgrp - ``state=present`` in check mode warns about a certificate to add that does not exist.
   - purefb_server - a ``dns`` entry given with white space around it is no longer sent again on every run.
+  - purefb_server - a ``dns`` list that names more than one DNS configuration is refused with a message, in check mode as well, instead of ending in a traceback.
   - purefb_virtualhost - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
   - purefb_virtualhost - a ``servers`` entry given with white space around it is the attached server and is no longer attached and then detached.
-  - purefb_virtualhost - check mode fails for a server that does not exist and would be attached to an existing virtual host, instead of reporting a change.
+  - purefb_virtualhost - check mode warns about a server that does not exist and would be attached to an existing virtual host.

@@ -125,9 +125,9 @@ options:
         - A service account cannot be a member. The array attaches no
           management authentication policy to it, so the task fails, in
           check mode too.
-        - Member names are compared without regard to letter case, as the
-          array does, so a member written in another letter case than the
-          array stores is the same member.
+        - Member names are compared without regard to letter case and to
+          blanks around them, as the array does, so a member written in
+          another letter case than the array stores is the same member.
         - This is the name of one member. A name that holds a comma or
           C(*), which the array reads as a list of names and as a pattern,
           is refused.
@@ -239,6 +239,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -292,10 +293,11 @@ def _validate_methods(module):
 def _member_key(member_type, member_name):
     """Key a member is compared by.
 
-    The array matches member names without regard to letter case and
-    returns the stored spelling, so the spelling of the task is no drift.
+    The array matches member names without regard to letter case and to
+    blanks around them and returns the stored spelling, so the spelling of
+    the task is no drift.
     """
-    return (member_type, member_name.lower())
+    return (member_type, member_name.strip().lower())
 
 
 def _check_one_name(module):
@@ -348,7 +350,7 @@ def _validate_members(module):
                 msg=(
                     "Duplicate member in members: {0} and {1} are the same "
                     "{2}. Member names are compared without regard to "
-                    "letter case."
+                    "letter case and to blanks around them."
                 ).format(seen[key], member["name"], member["type"])
             )
         seen[key] = member["name"]
@@ -547,7 +549,9 @@ def _find_member_conflicts(module, blade, members, ctx_kwargs):
         attachment = _get_member_current_policy(
             module, blade, member_type, member_name, ctx_kwargs
         )
-        if attachment and attachment[0] != module.params["name"]:
+        # The policy of the task is found by the array without regard to
+        # letter case and to blanks around the name, so it is compared so.
+        if attachment and not same_object_name(attachment[0], module.params["name"]):
             conflicts.append((member_type, member_name) + attachment)
     return conflicts
 

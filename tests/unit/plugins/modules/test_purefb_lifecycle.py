@@ -12,7 +12,7 @@ import multiprocessing
 import ctypes
 from fnmatch import fnmatch
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -834,9 +834,10 @@ class TestCreate:
             assert call["context_names"] == ["array2"], method
 
     def test_context_is_left_out_before_fleets(self):
+        """The name of the array itself: the task is carried out on it"""
         array = _Array()
         module = _run(
-            array, api_version="2.16", keep_current_for="7d", context="array2"
+            array, api_version="2.16", keep_current_for="7d", context="array1"
         )
         assert _changed(module) is True
         array.blade.get_fleets.assert_not_called()
@@ -2826,3 +2827,145 @@ class TestContextOnEveryRequest:
         assert array.writes() == writes
         sent = self._contexts(array)
         assert sent == [None] * (writes + 2)
+
+
+class TestContextOnAnArrayWithoutFleets:
+    """Below REST 2.17 an array has no fleets and no request carries a context.
+
+    Every request of the task is carried out on the array that receives it.
+    A context that names that array asks for just that. A context that names
+    another array fails the task, whatever its state and in check mode,
+    before the bucket is read and before anything is written.
+    """
+
+    TASKS = TestContextOnEveryRequest.TASKS
+    NO_FLEET = (
+        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+        "array array1 (REST API version {1}) has no fleets, which start with "
+        "REST API version 2.17."
+    )
+
+    @staticmethod
+    def _run(task, context, api_version="2.16", check_mode=False):
+        array = _Array(rules={"bkt/rule1": {"keep_previous_version_for": 2 * DAY}})
+        module = _run(
+            array,
+            check_mode=check_mode,
+            api_version=api_version,
+            context=context,
+            **task
+        )
+        return module, array
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            lifecycle.fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize("task,writes", TASKS)
+    def test_context_that_names_another_array_fails_before_any_request(
+        self, task, writes, context, api_version, check_mode
+    ):
+        module, array = self._run(task, context, api_version, check_mode)
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format(context, api_version)
+        )
+        assert array.writes() == 0
+        # the bucket was not read: only the name of the array
+        assert array.blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize("task,writes", TASKS)
+    def test_context_that_names_the_array_itself_is_carried_out_on_it(
+        self, task, writes, context, check_mode
+    ):
+        """What the same task sends without a context, after one read of
+        the name of the array."""
+        module, array = self._run(task, context, check_mode=check_mode)
+        plain, twin = self._run(task, "", check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args == plain.exit_json.call_args
+        assert module.warn.call_args_list == plain.warn.call_args_list
+        assert array.blade.mock_calls == [call.get_arrays()] + twin.blade.mock_calls
+        assert array.writes() == (0 if check_mode else writes)
+        assert twin.blade.get_arrays.call_count == 0
+        assert set(TestContextOnEveryRequest._contexts(array)) == {None}
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
+    @pytest.mark.parametrize("task,writes", TASKS)
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(
+        self, task, writes, api_version
+    ):
+        module, array = self._run(task, "", api_version)
+        module.fail_json.assert_not_called()
+        assert array.blade.get_arrays.call_count == 0
+        assert array.writes() == writes
+        assert set(TestContextOnEveryRequest._contexts(array)) == {None}
+
+    @pytest.mark.parametrize("api_version", ["2.17", "2.24", "2.30"])
+    @pytest.mark.parametrize("task,writes", TASKS)
+    def test_array_with_fleets_is_left_to_answer_for_the_context(
+        self, task, writes, api_version
+    ):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        module, array = self._run(task, "array2", api_version)
+        module.fail_json.assert_not_called()
+        assert array.blade.get_arrays.call_count == 0
+        assert array.writes() == writes
+        sent = TestContextOnEveryRequest._contexts(array)
+        assert sent == [["array2"]] * len(sent)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "answer, detail",
+        [
+            (_response(403, error=REFUSED), REFUSED),
+            (_response(), "The array returned no name."),
+        ],
+        ids=["refused", "empty"],
+    )
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, answer, detail, state, check_mode
+    ):
+        array = _Array(rules={"bkt/rule1": {"keep_previous_version_for": 2 * DAY}})
+        array.blade.get_arrays = Mock(return_value=answer)
+        module = _run(
+            array,
+            check_mode=check_mode,
+            api_version="2.16",
+            state=state,
+            keep_current_for="7d",
+            context="array2",
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read the name of the array, which context array2 is "
+            "compared with. Error: " + detail
+        )
+        assert array.writes() == 0
+        assert array.blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_name_that_is_no_rule_is_settled_before_the_context(self, state):
+        """Unchanged: what the names of the task alone decide comes before
+        the array is contacted."""
+        array = _Array()
+        _run(
+            array,
+            api_version="2.16",
+            state=state,
+            name="rule1,rule2",
+            keep_current_for="7d",
+            context="array2",
+        )
+        array.login.assert_not_called()
+        assert array.blade.mock_calls == []

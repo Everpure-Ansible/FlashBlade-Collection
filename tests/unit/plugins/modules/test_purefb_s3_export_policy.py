@@ -12,7 +12,7 @@ import importlib
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -2255,3 +2255,546 @@ class TestPurefbS3ExportPolicyAbsent:
         assert _failure(module) == (
             "Failed to delete S3 export policy pol. Error: Policy is in use."
         )
+
+
+RULE_EXISTS = "Rule already exists."
+NO_RULE = "Rule does not exist."
+MANY_RULE_NAMES = "Cannot process more than one name at a time."
+RULE_NAME = (
+    "S3ExportPolicyRule name must be between 1 and 63 characters (alphanumeric) "
+    "in length and begin and end with a letter or number. The name must include "
+    "at least one letter."
+)
+RULE_WRITES = WRITES[3:]
+
+
+class _Rules:
+    """The rules of one policy, as the array holds them.
+
+    In a request the name of a rule is matched without regard to letter
+    case and to the blanks around it, and a rule keeps the name it was
+    created under. A comma in a name is read as a separator of names, and
+    a request for more than one rule is refused. A new rule is refused when
+    the policy holds a rule of that name or when the name holds a character
+    that the name of a rule cannot have, such as a *.
+    """
+
+    def __init__(self, *rules):
+        self.rules = list(rules)
+
+    def names(self):
+        return [rule.name for rule in self.rules]
+
+    def held(self, name):
+        for rule in self.rules:
+            if rule.name.lower() == name.strip().lower():
+                return rule
+        return None
+
+    def get(self, **kwargs):
+        return _found(*self.rules)
+
+    def post(self, names=None, rule=None, **kwargs):
+        if "," in names[0]:
+            return _refused(MANY_RULE_NAMES)
+        name = names[0].strip()
+        if not name.replace("-", "").replace("_", "").isalnum():
+            return _refused(RULE_NAME)
+        if self.held(name):
+            return _refused(RULE_EXISTS)
+        self.rules.append(_rule(name, rule["effect"], rule["resources"] or ()))
+        return _found()
+
+    def patch(self, names=None, rule=None, **kwargs):
+        if "," in names[0]:
+            return _refused(MANY_RULE_NAMES)
+        held = self.held(names[0])
+        if held is None:
+            return _refused(NO_RULE)
+        held.effect = rule["effect"]
+        held.resources = list(rule["resources"] or ())
+        return _found()
+
+    def delete(self, names=None, **kwargs):
+        if len(names) > 1 or "," in names[0]:
+            return _refused(MANY_RULE_NAMES)
+        held = [self.held(name) for name in names]
+        if None in held:
+            return _refused(NO_RULE)
+        self.rules = [rule for rule in self.rules if rule not in held]
+        return _found()
+
+
+def _task_rule(name, effect="allow", resources=("*",)):
+    """A rule as a task gives it."""
+    return {
+        "name": name,
+        "actions": ["pure:S3Access"],
+        "effect": effect,
+        "resources": list(resources),
+    }
+
+
+def _run_rules(rules, held, check_mode=False, policies=("pol1",), **params):
+    """Run main() for policy pol1 against an array that holds its rules.
+
+    Returns the module, the client and the calls of get_system().
+    """
+    full = {
+        "name": "pol1",
+        "state": "present",
+        "enabled": None,
+        "rename": None,
+        "rules": rules,
+        "context": "",
+    }
+    full.update(params)
+    module = Mock()
+    module.params = full
+    module.check_mode = check_mode
+    module.exit_json = Mock(side_effect=SystemExit)
+    module.fail_json = Mock(side_effect=SystemExit)
+
+    blade = Mock()
+    blade.get_fleets.return_value = _found()
+    blade.get_s3_export_policies.side_effect = _array(
+        [_policy(name) for name in policies]
+    )
+    for call_name in WRITES[:3]:
+        getattr(blade, call_name).return_value = _found()
+    blade.get_s3_export_policies_rules.side_effect = held.get
+    blade.post_s3_export_policies_rules.side_effect = held.post
+    blade.patch_s3_export_policies_rules.side_effect = held.patch
+    blade.delete_s3_export_policies_rules.side_effect = held.delete
+
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(MOD + ".LooseVersion") as loose, patch(
+        MOD + ".get_error_message", _error_text
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MOD + ".S3ExportPolicyPost", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MOD + ".S3ExportPolicyPatch", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MOD + ".S3ExportPolicyRulePost", side_effect=lambda **kwargs: kwargs
+    ):
+        loose.return_value.__gt__ = Mock(return_value=False)
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, blade, get_system
+
+
+class TestPurefbS3ExportPolicyRuleNames:
+    """A rule of the task is the rule of the policy that has its name, as
+    the array matches names; a name that is no name of one rule is refused"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("one_object_name", "same_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_stored_rule_name(self):
+        held = {"rule1": {}, "Rule2": {}}
+        assert s3ep._stored_rule_name("rule1", held) == "rule1"
+        assert s3ep._stored_rule_name("RULE1", held) == "rule1"
+        assert s3ep._stored_rule_name(" rule2 ", held) == "Rule2"
+        assert s3ep._stored_rule_name("rule3", held) is None
+        assert s3ep._stored_rule_name("", held) is None
+        assert s3ep._stored_rule_name("rule1,Rule2", held) is None
+        assert s3ep._stored_rule_name("rule*", held) is None
+
+    # ---------------- a rule the policy holds ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["RULE1", "Rule1", " rule1 ", "rule1\n", " RULE1"])
+    def test_rule_named_in_another_way_with_the_same_fields_is_unchanged(
+        self, name, check_mode
+    ):
+        held = _Rules(_rule("rule1"), _rule("rule2", "deny", ["finance-*"]))
+        module, blade, get_system = _run_rules(
+            [_task_rule(name), _task_rule("rule2", "deny", ["finance-*"])],
+            held,
+            check_mode=check_mode,
+        )
+
+        assert _changed(module) is False
+        assert _writes(blade) == []
+        assert held.names() == ["rule1", "rule2"]
+
+    @pytest.mark.parametrize("name", ["RULE1", " rule1 ", "rule1"])
+    def test_rule_named_in_another_way_is_changed_under_its_stored_name(self, name):
+        held = _Rules(_rule("rule1"), _rule("rule2", "deny", ["finance-*"]))
+        module, blade, get_system = _run_rules(
+            [
+                _task_rule(name, "deny", ["hr-*"]),
+                _task_rule("rule2", "deny", ["finance-*"]),
+            ],
+            held,
+        )
+
+        assert _changed(module) is True
+        assert _writes(blade) == ["patch_s3_export_policies_rules"]
+        blade.patch_s3_export_policies_rules.assert_called_once_with(
+            names=["rule1"],
+            policy_names=["pol1"],
+            rule={
+                "actions": ["pure:S3Access"],
+                "effect": "deny",
+                "resources": ["hr-*"],
+            },
+        )
+        assert held.names() == ["rule1", "rule2"]
+        assert held.held("rule1").resources == ["hr-*"]
+
+    @pytest.mark.parametrize("name", ["RULE1", " rule1 "])
+    def test_changed_rule_in_check_mode_writes_nothing(self, name):
+        held = _Rules(_rule("rule1"))
+        module, blade, get_system = _run_rules(
+            [_task_rule(name, "deny")], held, check_mode=True
+        )
+
+        assert _changed(module) is True
+        assert _writes(blade) == []
+        assert held.held("rule1").effect == "allow"
+
+    def test_name_as_the_array_holds_it_is_used(self):
+        held = _Rules(_rule("Rule1"))
+        module, blade, get_system = _run_rules([_task_rule("rule1", "deny")], held)
+
+        assert _changed(module) is True
+        request = blade.patch_s3_export_policies_rules.call_args[1]
+        assert request["names"] == ["Rule1"]
+        assert held.names() == ["Rule1"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["RULE1", " rule1 "])
+    def test_rule_named_in_another_way_is_not_among_the_rules_removed(
+        self, name, check_mode
+    ):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules(
+            [_task_rule(name)], held, check_mode=check_mode
+        )
+
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+            assert held.names() == ["rule1", "rule2"]
+        else:
+            assert _writes(blade) == ["delete_s3_export_policies_rules"]
+            blade.delete_s3_export_policies_rules.assert_called_once_with(
+                names=["rule2"], policy_names=["pol1"]
+            )
+            assert held.names() == ["rule1"]
+
+    def test_two_entries_for_one_rule_are_one_rule_and_the_last_counts(self):
+        """As for two entries with the very same name"""
+        for first in ("rule1", "RULE1"):
+            held = _Rules(_rule("rule1"))
+            module, blade, get_system = _run_rules(
+                [_task_rule(first, "allow"), _task_rule("Rule1", "deny")], held
+            )
+
+            assert _changed(module) is True
+            assert _writes(blade) == ["patch_s3_export_policies_rules"]
+            assert held.held("rule1").effect == "deny"
+
+    # ---------------- unchanged ----------------
+
+    def test_rules_named_as_stored_are_added_changed_and_removed_as_before(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules(
+            [_task_rule("rule1", "deny"), _task_rule("rule3", "allow", ["hr-*"])],
+            held,
+        )
+
+        assert _changed(module) is True
+        assert [
+            request for request in blade.mock_calls if request[0] in RULE_WRITES
+        ] == [
+            call.post_s3_export_policies_rules(
+                names=["rule3"],
+                policy_names=["pol1"],
+                rule={
+                    "actions": ["pure:S3Access"],
+                    "effect": "allow",
+                    "resources": ["hr-*"],
+                },
+            ),
+            call.patch_s3_export_policies_rules(
+                names=["rule1"],
+                policy_names=["pol1"],
+                rule={
+                    "actions": ["pure:S3Access"],
+                    "effect": "deny",
+                    "resources": ["*"],
+                },
+            ),
+            call.delete_s3_export_policies_rules(
+                names=["rule2"], policy_names=["pol1"]
+            ),
+        ]
+        assert held.names() == ["rule1", "rule3"]
+
+    def test_new_rule_is_added_under_the_name_of_the_task(self):
+        held = _Rules(_rule("rule1"))
+        module, blade, get_system = _run_rules(
+            [_task_rule("rule1"), _task_rule("Rule2")], held
+        )
+
+        assert _changed(module) is True
+        assert blade.post_s3_export_policies_rules.call_args[1]["names"] == ["Rule2"]
+        assert held.names() == ["rule1", "Rule2"]
+
+    def test_empty_list_removes_the_rule(self):
+        """Unchanged: rules not in the list are removed, so an empty list
+        leaves the policy without a rule; without the option nothing is read"""
+        held = _Rules(_rule("rule1"))
+        module, blade, get_system = _run_rules([], held)
+
+        assert _changed(module) is True
+        blade.delete_s3_export_policies_rules.assert_called_once_with(
+            names=["rule1"], policy_names=["pol1"]
+        )
+        assert held.names() == []
+
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules(None, held)
+
+        assert _changed(module) is False
+        blade.get_s3_export_policies_rules.assert_not_called()
+        assert held.names() == ["rule1", "rule2"]
+
+    @pytest.mark.parametrize("name", ["", "  "])
+    def test_empty_rule_name_is_left_to_the_array(self, name):
+        held = _Rules(_rule("rule1"))
+        module, blade, get_system = _run_rules([_task_rule(name)], held)
+
+        assert _failure(module) == (
+            "Failed to add rule {0} to S3 export policy pol1. Error: {1}".format(
+                name, RULE_NAME
+            )
+        )
+        assert held.names() == ["rule1"]
+
+    # ---------------- a name that is no name of one rule ----------------
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("policies", [("pol1",), ()])
+    @pytest.mark.parametrize(
+        "name,message",
+        [
+            (
+                "rule1,rule2",
+                "rules name rule1,rule2 holds a comma, which the array reads as "
+                "a separator of names. Give the name of one rule.",
+            ),
+            (
+                "rule1,",
+                "rules name rule1, holds a comma, which the array reads as a "
+                "separator of names. Give the name of one rule.",
+            ),
+            (
+                "rule*",
+                "rules name rule* holds a *, which the array reads as a pattern. "
+                "Give the name of one rule.",
+            ),
+            (
+                "*",
+                "rules name * holds a *, which the array reads as a pattern. "
+                "Give the name of one rule.",
+            ),
+            (
+                "rule1\trule2",
+                "rules name 'rule1\\trule2' holds a control character. Give the "
+                "name of one rule.",
+            ),
+        ],
+    )
+    def test_rule_name_of_no_rule_fails_before_the_array_is_contacted(
+        self, name, message, policies, check_mode
+    ):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules(
+            [_task_rule("rule1"), _task_rule(name)],
+            held,
+            check_mode=check_mode,
+            policies=policies,
+        )
+
+        assert _failure(module) == message
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert held.names() == ["rule1", "rule2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["rule1,rule2", "rule*"])
+    def test_state_absent_does_not_look_at_rules(self, name, check_mode):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules(
+            [_task_rule(name)], held, check_mode=check_mode, state="absent"
+        )
+
+        assert _changed(module) is True
+        assert _writes(blade) == ([] if check_mode else ["delete_s3_export_policies"])
+
+
+class TestPurefbS3ExportPolicyRulesRemovedOneByOne:
+    """The array takes one rule per request: the rules that a task does not
+    list are removed with a request each"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rules_not_listed_are_removed_with_a_request_each(self, check_mode):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("Rule3"))
+        module, blade, get_system = _run_rules(
+            [_task_rule("rule1")], held, check_mode=check_mode
+        )
+
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+            assert held.names() == ["rule1", "rule2", "Rule3"]
+        else:
+            assert blade.delete_s3_export_policies_rules.call_args_list == [
+                call(names=["rule2"], policy_names=["pol1"]),
+                call(names=["Rule3"], policy_names=["pol1"]),
+            ]
+            assert held.names() == ["rule1"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_empty_list_removes_every_rule(self, check_mode):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))
+        module, blade, get_system = _run_rules([], held, check_mode=check_mode)
+
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+            assert held.names() == ["rule1", "rule2", "rule3"]
+        else:
+            assert _writes(blade) == ["delete_s3_export_policies_rules"] * 3
+            assert held.names() == []
+
+    def test_second_run_finds_nothing_to_remove(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))
+        _run_rules([_task_rule("rule1")], held)
+        module, blade, get_system = _run_rules([_task_rule("rule1")], held)
+
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    def test_one_rule_to_remove_is_the_request_as_before(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module, blade, get_system = _run_rules([_task_rule("rule1")], held)
+
+        assert _changed(module) is True
+        blade.delete_s3_export_policies_rules.assert_called_once_with(
+            names=["rule2"], policy_names=["pol1"]
+        )
+
+    def test_added_and_changed_rules_come_before_the_removals(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))
+        module, blade, get_system = _run_rules(
+            [_task_rule("rule1", "deny"), _task_rule("rule4")], held
+        )
+
+        assert _changed(module) is True
+        assert _writes(blade) == [
+            "post_s3_export_policies_rules",
+            "patch_s3_export_policies_rules",
+            "delete_s3_export_policies_rules",
+            "delete_s3_export_policies_rules",
+        ]
+        assert held.names() == ["rule1", "rule4"]
+
+    def test_removal_the_array_refuses_names_the_rule(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))
+        module = Mock()
+        module.params = {"name": "pol1", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.get_s3_export_policies_rules.side_effect = held.get
+        blade.delete_s3_export_policies_rules.side_effect = [
+            _found(),
+            _refused("Operation not permitted."),
+        ]
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                _reconcile_rules(module, blade, [_task_rule("rule1")])
+
+        assert _failure(module) == (
+            "Failed to remove rules ['rule3'] from S3 export policy pol1. Error: "
+            "Operation not permitted. Rules removed before it: rule2. Rules not "
+            "removed: rule3."
+        )
+        assert blade.delete_s3_export_policies_rules.call_count == 2
+
+    @pytest.mark.parametrize(
+        "refused_at, removed, left, error",
+        [
+            (1, "none", "rule2, Rule3, rule4", "Operation not permitted."),
+            (2, "rule2", "Rule3, rule4", "Operation not permitted"),
+            (3, "rule2, Rule3", "rule4", "Operation not permitted."),
+        ],
+    )
+    def test_refused_removal_says_which_rules_were_and_were_not_removed(
+        self, refused_at, removed, left, error
+    ):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("Rule3"), _rule("rule4"))
+        module = Mock()
+        module.params = {"name": "pol1", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.get_s3_export_policies_rules.side_effect = held.get
+        blade.delete_s3_export_policies_rules.side_effect = [_found()] * (
+            refused_at - 1
+        ) + [_refused(error)]
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                _reconcile_rules(module, blade, [_task_rule("rule1")])
+
+        assert _failure(module) == (
+            "Failed to remove rules ['{0}'] from S3 export policy pol1. Error: "
+            "Operation not permitted. Rules removed before it: {1}. Rules not "
+            "removed: {2}.".format(left.split(", ")[0], removed, left)
+        )
+        # nothing is sent after the refusal
+        assert blade.delete_s3_export_policies_rules.call_count == refused_at
+
+    def test_refused_removal_of_the_only_rule_fails_as_before(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module = Mock()
+        module.params = {"name": "pol1", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.get_s3_export_policies_rules.side_effect = held.get
+        blade.delete_s3_export_policies_rules.return_value = _refused(
+            "Operation not permitted."
+        )
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                _reconcile_rules(module, blade, [_task_rule("rule1")])
+
+        assert _failure(module) == (
+            "Failed to remove rules ['rule2'] from S3 export policy pol1. Error: "
+            "Operation not permitted."
+        )
+        blade.delete_s3_export_policies_rules.assert_called_once_with(
+            names=["rule2"], policy_names=["pol1"]
+        )
+
+    def test_every_removal_carries_the_context(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))
+        module, blade, get_system = _run_rules([], held, context="array2")
+
+        assert _changed(module) is True
+        assert blade.delete_s3_export_policies_rules.call_args_list == [
+            call(names=[name], policy_names=["pol1"], context_names=["array2"])
+            for name in ("rule1", "rule2", "rule3")
+        ]

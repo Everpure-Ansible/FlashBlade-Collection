@@ -3728,10 +3728,12 @@ class TestPurefbMgmtRoleOneName:
 
     @patch(GEM)
     @patch(LOOSE)
-    def test_handle_attach_policy_with_star_is_left_to_the_array(
+    def test_handle_attach_policy_with_star_is_not_attached(
         self, mock_loose_version, mock_gem
     ):
-        """Test an entry with a * is sent as it is written and the array answers"""
+        """Test an entry with a * that reaches the attach is not sent when
+        the array answers that no such policy exists. main() refuses the
+        entry before the array is contacted."""
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         # The array reads no pattern in a policy name on attach.
         mock_gem.return_value = POLICY_MISSING
@@ -3741,17 +3743,19 @@ class TestPurefbMgmtRoleOneName:
         mock_blade = Mock()
         mock_blade.get_admins.return_value = _ok([Mock()])
         mock_blade.get_management_access_policies_admins.return_value = _ok([])
+        mock_blade.get_management_access_policies.return_value = _err()
         mock_blade.post_management_access_policies_admins.return_value = _err()
 
         _run(_handle_attach, mock_module, mock_blade, "2.30", {}, "admin")
 
-        mock_blade.post_management_access_policies_admins.assert_called_once_with(
-            member_names=["svc-automation"], policy_names=["tenant-*"]
+        mock_blade.get_management_access_policies.assert_called_once_with(
+            names=["tenant-*"]
         )
+        mock_blade.post_management_access_policies_admins.assert_not_called()
         mock_module.fail_json.assert_called_once_with(
             msg=(
-                "Failed to attach policies ['tenant-*'] to admin svc-automation. "
-                "Error: Management access policy does not exist."
+                "Cannot attach management access policy tenant-* to admin "
+                "svc-automation: the policy does not exist."
             )
         )
 
@@ -4010,6 +4014,7 @@ def _reading_array(
     attached=ATTACHED,
     rules=(),
     fleet=("fb1", "fb2"),
+    policies=ATTACHED + ("tenant-d-ops", "tenant-e-ops"),
 ):
     """A client that reads names as the array does and accepts every removal.
 
@@ -4020,12 +4025,14 @@ def _reading_array(
     the array does not know, a pattern without a match and an empty name
     are each refused with their own message, and so is a context that names
     no array of ``fleet``. Every admin and role mapping holds ``attached``.
+    The array has the management access policies ``policies``.
     """
     blade = Mock()
     stored_roles = dict((name.lower(), _role_obj(name, "id-" + name)) for name in roles)
     stored_roles["viewer"] = _role_obj("viewer", "id-viewer", pure_defined=True)
     stored_admins = dict((name.lower(), _named(name)) for name in admins)
     stored_ds_roles = dict((name.lower(), _named(name)) for name in ds_roles)
+    stored_policies = dict((name.lower(), _named(name)) for name in policies)
 
     def read(stored, missing, no_match, pattern=True):
         def get(names=None, context_names=None):
@@ -4072,6 +4079,9 @@ def _reading_array(
         stored_roles, ROLE_MISSING, "Management access policy role was not found."
     )
     blade.get_management_access_policies_rules = Mock(side_effect=get_rules)
+    blade.get_management_access_policies = read(
+        stored_policies, POLICY_MISSING, "Management access policy was not found."
+    )
     blade.get_admins = read(stored_admins, ADMIN_MISSING, PATTERN_ADMIN)
     blade.get_directory_services_roles = read(
         stored_ds_roles, DS_ROLE_MISSING, DS_ROLE_MISSING, pattern=False
@@ -4772,3 +4782,564 @@ class TestAttachNamesOnePolicyEach:
 
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- permissions of an existing role ----------------
+
+INVALID_RESOURCE = (
+    "Invalid resource format. Expected format is a fully qualified resource "
+    "path starting with 'purestorage.com', followed by a version number and a "
+    "resource type (e.g., 'purestorage.com/v2/file-systems')"
+)
+PERMISSION_WRITES = (
+    "post_management_access_policies_roles_permissions",
+    "patch_management_access_policies_roles_permissions",
+    "delete_management_access_policies_roles_permissions",
+)
+
+
+def _permission(resource, actions=("get",)):
+    """A permission as the array stores it: the fully-qualified resource in
+    lower case, under a name of its own."""
+    perm = Mock()
+    perm.name = "backup-operator." + resource
+    perm.resource = RESOURCE_PREFIX + resource
+    perm.actions = list(actions)
+    return perm
+
+
+def _role_array(held, refused=()):
+    """The reading array whose role holds the permissions ``held``.
+
+    A permission is added for a resource of the array, in any letter case,
+    and refused for any other, as for one in ``refused`` or with blanks."""
+    blade = _reading_array()
+    blade.get_management_access_policies_roles_permissions.return_value = _ok(
+        list(held)
+    )
+
+    def post(permission=None, role_names=None, **kwargs):
+        resource = permission["resource"]
+        if resource != resource.strip() or resource.lower() in refused:
+            return _refused(INVALID_RESOURCE)
+        return _ok([])
+
+    blade.post_management_access_policies_roles_permissions = Mock(side_effect=post)
+    blade.patch_management_access_policies_roles_permissions.return_value = _ok([])
+    blade.delete_management_access_policies_roles_permissions.return_value = _ok([])
+    return blade
+
+
+def _role_task(blade, permissions, check_mode=False):
+    """Run main() for object=role with a permissions list."""
+    with patch(
+        MOD + ".ManagementAccessPolicyRolePermissionPost",
+        side_effect=lambda **kwargs: kwargs,
+    ), patch(
+        MOD + ".ManagementAccessPolicyRolePermissionPatch",
+        side_effect=lambda **kwargs: kwargs,
+    ):
+        return _removal(
+            blade,
+            check_mode=check_mode,
+            **_task("role", "name", "backup-operator", permissions=permissions)
+        )[0]
+
+
+def _permission_writes(blade):
+    """The permission writes a blade received, in order: the verb and the
+    resource or the permission name it carries."""
+    sent = []
+    for name, _args, kwargs in blade.mock_calls:
+        if name not in PERMISSION_WRITES:
+            continue
+        verb = name.split("_")[0]
+        if verb == "post":
+            sent.append((verb, kwargs["permission"]["resource"]))
+        else:
+            sent.append((verb, kwargs["names"][0]))
+    return sent
+
+
+class TestPermissionsOfTheRoleAsTheArrayStoresThem:
+    """A permission the task lists in another spelling is the one the role
+    holds, and a permission is removed only after the others are settled."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "resource",
+        [
+            "File-Systems",
+            "FILE-SYSTEMS",
+            " file-systems ",
+            "file-systems\n",
+            "purestorage.com/v2/File-Systems",
+            " PureStorage.com/V2/file-systems ",
+        ],
+    )
+    def test_held_permission_in_another_spelling_is_no_change(
+        self, resource, check_mode
+    ):
+        blade = _role_array([_permission("file-systems")])
+
+        module = _role_task(
+            blade, [{"resource": resource, "actions": ["get"]}], check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _permission_writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("resource", ["File-Systems", " file-systems "])
+    def test_actions_of_a_held_permission_are_changed_in_place(
+        self, resource, check_mode
+    ):
+        blade = _role_array([_permission("file-systems")])
+
+        module = _role_task(
+            blade, [{"resource": resource, "actions": ["get", "post"]}], check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _permission_writes(blade) == (
+            [] if check_mode else [("patch", "backup-operator.file-systems")]
+        )
+
+    def test_permissions_are_added_and_changed_before_others_are_removed(self):
+        blade = _role_array(
+            [_permission("arrays"), _permission("buckets"), _permission("certificates")]
+        )
+
+        module = _role_task(
+            blade,
+            [
+                {"resource": "buckets", "actions": ["get", "post"]},
+                {"resource": "file-systems", "actions": ["get"]},
+            ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _permission_writes(blade) == [
+            ("post", RESOURCE_PREFIX + "file-systems"),
+            ("patch", "backup-operator.buckets"),
+            ("delete", "backup-operator.arrays"),
+            ("delete", "backup-operator.certificates"),
+        ]
+
+    def test_refused_permission_leaves_the_role_as_it_was(self):
+        resource = RESOURCE_PREFIX + "no-such-resource"
+        blade = _role_array([_permission("arrays")], refused=[resource])
+
+        module = _role_task(
+            blade, [{"resource": "no-such-resource", "actions": ["get"]}]
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to add permission on {0} to role backup-operator. "
+            "Error: {1}".format(resource, INVALID_RESOURCE)
+        )
+        assert _permission_writes(blade) == [("post", resource)]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "resource, sent",
+        [
+            (" file-systems ", RESOURCE_PREFIX + "file-systems"),
+            ("File-Systems\n", RESOURCE_PREFIX + "File-Systems"),
+            (
+                " PureStorage.com/v2/file-systems ",
+                "PureStorage.com/v2/file-systems",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("role", ["backup-operator", "new-role"])
+    def test_new_permission_is_sent_without_the_blanks_around_it(
+        self, role, resource, sent, check_mode
+    ):
+        """For a role that exists and for a new one, in check mode as for real"""
+        blade = _role_array([_permission("arrays")])
+        blade.post_management_access_policies_roles.return_value = _ok([])
+        task = _task(
+            "role",
+            "name",
+            role,
+            permissions=[
+                {"resource": "arrays", "actions": ["get"]},
+                {"resource": resource, "actions": ["get"]},
+            ],
+        )
+
+        with patch(
+            MOD + ".ManagementAccessPolicyRolePermissionPost",
+            side_effect=lambda **kwargs: kwargs,
+        ):
+            module, get_system = _removal(blade, check_mode=check_mode, **task)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _permission_writes(blade)[-1] == ("post", sent)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "resources",
+        [["file-systems", "File-Systems"], ["file-systems", " file-systems "]],
+    )
+    def test_one_resource_written_twice_is_a_duplicate_for_a_new_role(
+        self, resources, check_mode
+    ):
+        blade = _role_array([])
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(
+                "role",
+                "name",
+                "new-role",
+                permissions=[
+                    {"resource": resource, "actions": ["get"]} for resource in resources
+                ],
+            )
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Duplicate resource {0}".format(_normalize_resource(resources[1]))
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "resources",
+        [
+            ["file-systems", "File-Systems"],
+            ["file-systems", " file-systems "],
+            ["File-Systems", "purestorage.com/v2/file-systems"],
+        ],
+    )
+    def test_one_resource_written_twice_is_a_duplicate(self, resources, check_mode):
+        blade = _role_array([_permission("file-systems")])
+
+        module = _role_task(
+            blade,
+            [{"resource": resource, "actions": ["get"]} for resource in resources],
+            check_mode,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Duplicate resource {0}".format(_normalize_resource(resources[1]))
+        )
+        assert _permission_writes(blade) == []
+
+    def test_new_permission_is_sent_as_the_task_gives_it(self):
+        blade = _role_array([_permission("arrays")])
+
+        module = _role_task(
+            blade,
+            [
+                {"resource": "arrays", "actions": ["get"]},
+                {"resource": "File-System-Snapshots", "actions": ["GET"]},
+            ],
+        )
+
+        module.fail_json.assert_not_called()
+        blade.post_management_access_policies_roles_permissions.assert_called_once_with(
+            permission={
+                "actions": ["get"],
+                "resource": RESOURCE_PREFIX + "File-System-Snapshots",
+            },
+            role_names=["backup-operator"],
+        )
+        assert _permission_writes(blade) == [
+            ("post", RESOURCE_PREFIX + "File-System-Snapshots")
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_list_removes_the_permissions_of_the_named_role(self, check_mode):
+        blade = _role_array([_permission("arrays"), _permission("buckets")])
+
+        module = _role_task(blade, [], check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert sorted(_permission_writes(blade)) == (
+            []
+            if check_mode
+            else [
+                ("delete", "backup-operator.arrays"),
+                ("delete", "backup-operator.buckets"),
+            ]
+        )
+        blade.get_management_access_policies_roles_permissions.assert_called_once_with(
+            role_names=["backup-operator"]
+        )
+
+
+# ---------------- an attach names policies the array has ----------------
+
+NO_SUCH_POLICY = (
+    "Cannot attach management access policy {0} to {1} {2}: the policy does "
+    "not exist."
+)
+ATTACH_SUBJECTS = [
+    (
+        "admin_attach",
+        "admin",
+        "alice",
+        "post_management_access_policies_admins",
+    ),
+    (
+        "ds_attach",
+        "ds_role",
+        "tenant-a-admins",
+        "post_management_access_policies_directory_services_roles",
+    ),
+]
+
+
+ONE_POLICY_MISSING = (
+    "Management access policy {0} does not exist. The attach to {1} {2} fails "
+    "in a real run unless the policy exists by then."
+)
+POLICIES_MISSING = (
+    "Management access policies {0} do not exist. The attach to {1} {2} fails "
+    "in a real run unless they exist by then."
+)
+
+
+class TestAttachOfAPolicyTheArrayDoesNotHave:
+    """state=present attaches policies that exist. One that the array does
+    not have fails a real run before the attach. Check mode, where an
+    earlier task has not created the policy yet, reports the change with
+    one warning."""
+
+    @pytest.mark.parametrize(
+        "policies, missing",
+        [
+            (["no-such-policy"], "no-such-policy"),
+            (["tenant-d-ops", "no-such-policy"], "no-such-policy"),
+            (["tenant-a-ops", "tenant-d-ops, no-such-policy"], "no-such-policy"),
+            (["zz-missing", "aa-missing"], "aa-missing"),
+        ],
+    )
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_missing_policy_fails_a_real_run_before_the_attach(
+        self, obj, option, subject, post, policies, missing
+    ):
+        """No policy of the task is attached, the ones that exist included"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, **_task(obj, option, subject, state="present", policies=policies)
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=NO_SUCH_POLICY.format(missing, option, subject)
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "policies, read, warning",
+        [
+            (["no-such-policy"], ["no-such-policy"], ONE_POLICY_MISSING),
+            (
+                ["tenant-d-ops", "no-such-policy"],
+                ["no-such-policy", "tenant-d-ops"],
+                ONE_POLICY_MISSING,
+            ),
+            (
+                ["tenant-a-ops", "tenant-d-ops, no-such-policy"],
+                ["no-such-policy", "tenant-d-ops"],
+                ONE_POLICY_MISSING,
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_missing_policy_is_a_change_with_one_warning_in_check_mode(
+        self, obj, option, subject, post, policies, read, warning
+    ):
+        """The policy may be created by an earlier task of the same run,
+        which has created nothing in check mode"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=True,
+            **_task(obj, option, subject, state="present", policies=policies)
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once_with(
+            warning.format("no-such-policy", option, subject)
+        )
+        assert blade.get_management_access_policies.call_args_list == [
+            ((), {"names": [name]}) for name in read
+        ]
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_several_missing_policies_share_the_one_warning(
+        self, obj, option, subject, post
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=True,
+            **_task(
+                obj,
+                option,
+                subject,
+                state="present",
+                policies=["zz-missing", "tenant-d-ops", "aa-missing"],
+            )
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once_with(
+            POLICIES_MISSING.format("aa-missing, zz-missing", option, subject)
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_policies_that_exist_give_no_warning(
+        self, obj, option, subject, post, check_mode
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, subject, state="present", policies=["tenant-d-ops"])
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_policies_to_attach_are_read_one_by_one(
+        self, obj, option, subject, post, check_mode
+    ):
+        """Only the policies the subject does not hold are read"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(
+                obj,
+                option,
+                subject,
+                state="present",
+                policies=["tenant-e-ops", "TENANT-A-OPS", " Tenant-D-Ops "],
+            )
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.get_management_access_policies.call_args_list == [
+            ((), {"names": ["Tenant-D-Ops"]}),
+            ((), {"names": ["tenant-e-ops"]}),
+        ]
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            getattr(blade, post).assert_called_once_with(
+                member_names=[subject], policy_names=["Tenant-D-Ops", "tenant-e-ops"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_is_read_on_the_array_of_the_context(self, check_mode):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(
+                "admin_attach",
+                "admin",
+                "alice",
+                state="present",
+                policies=["no-such-policy"],
+                context="fb2",
+            )
+        )
+
+        blade.get_management_access_policies.assert_called_once_with(
+            names=["no-such-policy"], context_names=["fb2"]
+        )
+        if check_mode:
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_called_once_with(
+                ONE_POLICY_MISSING.format("no-such-policy", "admin", "alice")
+            )
+        else:
+            module.exit_json.assert_not_called()
+            module.fail_json.assert_called_once_with(
+                msg=NO_SUCH_POLICY.format("no-such-policy", "admin", "alice")
+            )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_refused_policy_read_leaves_the_answer_to_the_array(
+        self, obj, option, subject, post, check_mode
+    ):
+        """A read that the array refuses says nothing about the policy"""
+        blade = _reading_array()
+        blade.get_management_access_policies = Mock(return_value=_refused(REFUSED))
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, subject, state="present", policies=["tenant-d-ops"])
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            getattr(blade, post).assert_called_once_with(
+                member_names=[subject], policy_names=["tenant-d-ops"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_no_policy_is_read_when_nothing_is_attached(
+        self, obj, option, subject, post, state, check_mode
+    ):
+        """A policy the subject holds, and a detach, need no such read"""
+        blade = _reading_array()
+        policies = ["tenant-a-ops"]
+        if state == "absent":
+            policies.append("no-such-policy")
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, subject, state=state, policies=policies)
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=state == "absent")
+        blade.get_management_access_policies.assert_not_called()

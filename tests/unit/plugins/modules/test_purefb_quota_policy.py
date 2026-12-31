@@ -12,9 +12,9 @@ import re
 import sys
 import multiprocessing
 import ctypes
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from fnmatch import fnmatchcase
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -717,15 +717,18 @@ class TestPurefbQuotaPolicyMain:
             "The policy was created"
         )
 
-    def test_main_create_claimed_file_system_reports_policy_created(self):
-        module = _module(_base_params(file_systems=["fs1"]))
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_main_create_claimed_file_system_fails_before_the_create(self, check_mode):
+        """A file system that has another quota policy cannot take the new
+        one: found before the policy is created, in check mode as well."""
+        module = _module(_base_params(file_systems=["fs1"]), check_mode)
         blade = _blade(attached="other")
         _run(module, blade)
-        blade.post_user_group_quota_policies.assert_called_once()
-        blade.post_user_group_quota_policies_file_systems.assert_not_called()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "already attached to quota policy other" in msg
-        assert "The policy was created" in msg
+        assert _failure(module) == (
+            "File system fs1 is already attached to quota policy other; a "
+            "file system can have only one quota policy."
+        )
+        _assert_no_writes(blade)
 
     def test_main_create_rule_refusal_reports_policy_created(self):
         module = _module(_base_params(rules=[_rule_param("user", "1G", id=1)]))
@@ -2178,3 +2181,509 @@ class TestPurefbQuotaPolicyRealm:
         assert realm_policy.enabled is False
         for call in blade.get_user_group_quota_policies.call_args_list:
             assert call[1]["names"] != ["rz::qp2"]
+
+
+NO_FILE_SYSTEM = "File system does not exist."
+HAS_A_POLICY = "File system already has a quota policy."
+BAD_NAME = "Invalid policy name."
+SDK_MODELS = (
+    "UserGroupQuotaPolicy",
+    "UserGroupQuotaPolicyPost",
+    "UserGroupQuotaPolicyRulePatch",
+    "UserGroupQuotaPolicyRulePost",
+    "UserGroupQuotaSubject",
+)
+
+
+class _QuotaArray:
+    """A stand-in array with the quota policies p1 and p2, which changes with
+    what it is sent.
+
+    p1 has a rule for user 1001 and is attached to fsA, p2 has a rule for user
+    2002 and is attached to fsB; fsC has no quota policy. A policy is read by
+    name as Purity//FB 4.8.8 reads one: a comma separates names, an empty
+    entry is dropped, the policies of a list are answered in another order
+    than the list has, a list with a name that does not exist is refused,
+    and * is no pattern. Letter case and white space around a name do not
+    matter. The attachments of a file system are read with * as a pattern,
+    as file systems are. A write takes one name.
+    """
+
+    def __init__(self):
+        self.policies = [_array_policy("p1"), _array_policy("p2")]
+        self.rules = dict(
+            (policy.id, [_policy_rule(policy, uid, limit * GIB)])
+            for policy, uid, limit in zip(self.policies, (1001, 2002), (10, 20))
+        )
+        self.members = {"p1-id": ["fsA"], "p2-id": ["fsB"]}
+        self.file_systems = ["fsA", "fsB", "fsC"]
+        blade = Mock()
+        blade.get_fleets.return_value = _response(200, [])
+        for name in (
+            "get_user_group_quota_policies",
+            "get_user_group_quota_policies_rules",
+            "get_user_group_quota_policies_members",
+            "get_file_systems_user_group_quota_policies",
+        ) + WRITE_METHODS:
+            getattr(blade, name).side_effect = getattr(self, "_" + name)
+        self.blade = blade
+
+    def holds(self):
+        """What the array holds: per policy enabled, rule users, file systems."""
+        return dict(
+            (
+                policy.name,
+                (
+                    policy.enabled,
+                    sorted(rule.subject.id for rule in self.rules[policy.id]),
+                    sorted(self.members[policy.id]),
+                ),
+            )
+            for policy in self.policies
+        )
+
+    def written(self):
+        return [
+            request[0]
+            for request in self.blade.mock_calls
+            if request[0] in WRITE_METHODS
+        ]
+
+    def _policy(self, name):
+        """The policy a write addresses by one name, or None."""
+        for policy in self.policies:
+            if policy.name.lower() == name.strip().lower():
+                return policy
+        return None
+
+    def _file_system(self, name):
+        for file_system in self.file_systems:
+            if file_system.lower() == name.strip().lower():
+                return file_system
+        return None
+
+    def _get_user_group_quota_policies(self, names, **kwargs):
+        parts = [part.strip() for part in names[0].split(",") if part.strip()]
+        if not parts:
+            return _response(400, message=NO_NAME)
+        found = [self._policy(part) for part in parts]
+        if None in found:
+            return _no_policy()
+        return _response(200, list(reversed(found)))
+
+    def _get_user_group_quota_policies_rules(self, filter, **kwargs):
+        return _response(200, list(self.rules[filter.split("'")[1]]))
+
+    def _get_user_group_quota_policies_members(self, policy_ids, **kwargs):
+        return _response(200, [_member(name) for name in self.members[policy_ids[0]]])
+
+    def _get_file_systems_user_group_quota_policies(self, member_names, **kwargs):
+        found = []
+        for part in [part.strip() for part in member_names[0].split(",")]:
+            hits = [
+                name
+                for name in self.file_systems
+                if part and fnmatchcase(name.lower(), part.lower())
+            ]
+            if not hits:
+                return _response(400, message=NO_FILE_SYSTEM)
+            found.extend(hits)
+        return _response(
+            200,
+            [
+                _attached(policy.name)
+                for name in found
+                for policy in self.policies
+                if name in self.members[policy.id]
+            ],
+        )
+
+    def _post_user_group_quota_policies(self, names, policy, **kwargs):
+        name = names[0]
+        if "," in name or "*" in name or not name.strip() or self._policy(name):
+            return _response(400, message=BAD_NAME)
+        created = _array_policy(name, getattr(policy, "enabled", True))
+        self.policies.append(created)
+        self.rules[created.id] = []
+        self.members[created.id] = []
+        return _response(200, [created])
+
+    def _patch_user_group_quota_policies(self, names, policy, **kwargs):
+        found = self._policy(names[0])
+        if found is None:
+            return _no_policy()
+        if isinstance(getattr(policy, "enabled", None), bool):
+            found.enabled = policy.enabled
+        if isinstance(getattr(policy, "name", None), str):
+            found.name = policy.name
+        return _response(200, [found])
+
+    def _delete_user_group_quota_policies(self, ids, **kwargs):
+        self.policies = [policy for policy in self.policies if policy.id != ids[0]]
+        return _response(200)
+
+    def _post_user_group_quota_policies_rules(self, policy_names, rule, **kwargs):
+        found = self._policy(policy_names[0])
+        if found is None:
+            return _no_policy()
+        self.rules[found.id].append(
+            _policy_rule(found, rule.subject.id, rule.quota_limit)
+        )
+        return _response(200)
+
+    def _patch_user_group_quota_policies_rules(self, ids, rule, **kwargs):
+        for rules in self.rules.values():
+            for known in rules:
+                if known.id == ids[0]:
+                    known.quota_limit = rule.quota_limit
+        return _response(200)
+
+    def _delete_user_group_quota_policies_rules(self, ids, policy_names, **kwargs):
+        for key in self.rules:
+            self.rules[key] = [rule for rule in self.rules[key] if rule.id != ids[0]]
+        return _response(200)
+
+    def _post_user_group_quota_policies_file_systems(
+        self, policy_names, member_names, **kwargs
+    ):
+        policy = self._policy(policy_names[0])
+        file_system = self._file_system(member_names[0])
+        if policy is None or file_system is None:
+            return _response(400, message=NO_FILE_SYSTEM)
+        if [members for members in self.members.values() if file_system in members]:
+            return _response(400, message=HAS_A_POLICY)
+        self.members[policy.id].append(file_system)
+        return _response(200)
+
+    def _delete_user_group_quota_policies_file_systems(
+        self, policy_names, member_names, **kwargs
+    ):
+        policy = self._policy(policy_names[0])
+        file_system = self._file_system(member_names[0])
+        if policy is None or file_system not in self.members[policy.id]:
+            return _response(400, message=NO_FILE_SYSTEM)
+        self.members[policy.id].remove(file_system)
+        return _response(200)
+
+
+def _task(array, check_mode=False, **params):
+    """Run a task against the stand-in array; returns the module and what
+    stood in for get_system."""
+    module = _module(_base_params(**params), check_mode)
+    with ExitStack() as stack:
+        for model in SDK_MODELS:
+            stack.enter_context(patch(MODULE + "." + model, side_effect=_Body))
+        stand_ins = _run(module, array.blade)
+    return module, stand_ins["get_system"]
+
+
+P1 = (True, [1001], ["fsA"])
+P2 = (True, [2002], ["fsB"])
+UNTOUCHED = {"p1": P1, "p2": P2}
+# options of a task that change a policy, and what p1 holds after them
+CHANGES = [
+    ({"enabled": False}, (False, [1001], ["fsA"])),
+    ({"rules": []}, (True, [], ["fsA"])),
+    ({"file_systems": []}, (True, [1001], [])),
+    ({"file_systems": ["fsA", "fsC"]}, (True, [1001], ["fsA", "fsC"])),
+    ({"rules": [], "file_systems": [], "enabled": False}, (False, [], [])),
+]
+
+
+class TestPresentActsOnThePolicyOfTheTask:
+    """A task that changes a quota policy changes the policy it names."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    # ---- name
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options, after", CHANGES + [({"rename": "p9"}, P1)])
+    @pytest.mark.parametrize(
+        "name, returned",
+        [("p1,p2", "p2"), ("p2,p1", "p1"), ("p1, p2", "p2"), ("p1,p2,", "p2")],
+    )
+    def test_list_of_names_changes_none_of_its_policies(
+        self, name, returned, options, after, check_mode
+    ):
+        """The array answers a list with its policies, the first of which
+        is not the one the task names."""
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name=name, **options)
+        assert _failure(module) == (
+            "Quota policy {0} was returned for the name {1!r}, which is not "
+            "the name of one policy: the array reads a comma as a separator "
+            "of names. Nothing was changed.".format(returned, name)
+        )
+        assert array.blade.mock_calls == [
+            call.get_fleets(),
+            call.get_user_group_quota_policies(names=[name]),
+        ]
+        assert array.holds() == UNTOUCHED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options, after", CHANGES)
+    @pytest.mark.parametrize("name", ["p1", "P1", " p1 ", "p1,", ",p1"])
+    def test_one_name_changes_that_policy_as_before(
+        self, name, options, after, check_mode
+    ):
+        """Unchanged: letter case, white space and a comma before or after
+        one name still address that policy, under the name the array has."""
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name=name, **options)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert array.holds() == (UNTOUCHED if check_mode else {"p1": after, "p2": P2})
+        for request in array.blade.mock_calls:
+            if request[0] in WRITE_METHODS:
+                names = request[2].get("names") or request[2].get("policy_names")
+                assert names in (["p1"], None)
+
+    @pytest.mark.parametrize("name", ["p*", "p1*", "*", "p1,gone", "gone,gone2"])
+    def test_name_the_array_finds_no_policy_for_is_left_to_the_create(self, name):
+        """Unchanged: such a read is refused, so the task goes on to create
+        the policy and the array refuses the name."""
+        array = _QuotaArray()
+        module, login = _task(array, name=name, enabled=False)
+        assert _failure(module) == (
+            "Failed to create quota policy {0}. Error: {1}".format(name, BAD_NAME)
+        )
+        assert array.holds() == UNTOUCHED
+
+    # ---- rename
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["gone", "p1"])
+    @pytest.mark.parametrize(
+        "rename", ["p2,", ",p2", "p1,p2", "p*", "*", "realm1::p*", "realm1,realm2::p2"]
+    )
+    def test_new_name_that_is_a_list_or_a_pattern_is_refused_before_the_login(
+        self, rename, name, check_mode
+    ):
+        array = _QuotaArray()
+        module, login = _task(
+            array, check_mode, name=name, rename=rename, enabled=False, rules=[]
+        )
+        assert _failure(module) == (
+            "Cannot rename quota policy {0} to {1}: the new name is not the "
+            "name of one policy. The array reads a comma as a separator of "
+            "names and * as a pattern.".format(name, rename)
+        )
+        login.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("rename", ["p2", "P2", " p2 "])
+    def test_rename_of_an_earlier_run_is_still_taken_as_applied(
+        self, rename, check_mode
+    ):
+        """Unchanged: the policy called name is gone and one policy has the
+        new name, so the options are applied to that policy."""
+        array = _QuotaArray()
+        module, login = _task(
+            array, check_mode, name="gone", rename=rename, enabled=False
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        after = dict(UNTOUCHED, p2=(False, [2002], ["fsB"]))
+        assert array.holds() == (UNTOUCHED if check_mode else after)
+
+    @pytest.mark.parametrize("rename", ["p2,", "p*"])
+    def test_removal_does_not_look_at_the_new_name(self, rename):
+        array = _QuotaArray()
+        array.members["p1-id"] = []
+        module, login = _task(array, name="p1", rename=rename, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert sorted(array.holds()) == ["p2"]
+
+    # ---- file_systems
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entries, reason",
+        [
+            (["fsA,fsC"], "comma"),
+            (["fsA,"], "comma"),
+            (["fs*"], "comma"),
+            (["fsC", "*"], "comma"),
+            ([""], "empty"),
+            (["fsA", "  "], "empty"),
+            (["realm1::"], "empty"),
+            (["::fsA"], "empty"),
+            (["realm1,realm2::fsA"], "comma"),
+            (["fsA\nfsC"], "control"),
+        ],
+    )
+    def test_entry_that_is_no_name_is_refused_before_the_login(
+        self, entries, reason, check_mode
+    ):
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name="p1", file_systems=entries)
+        bad = entries[-1]
+        assert _failure(module) == (
+            "file_systems entry {0!r} is not the name of one file system: {1}. "
+            "Give each file system as an entry of its own.".format(
+                bad,
+                {
+                    "comma": "the array reads a comma as a separator of names "
+                    "and * as a pattern",
+                    "empty": "no file system and no realm has an empty name",
+                    "control": "it holds a control character",
+                }[reason],
+            )
+        )
+        login.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("entries", [["fsA,fsC"], ["fs*"], [""]])
+    def test_removal_does_not_look_at_the_file_systems(self, entries):
+        array = _QuotaArray()
+        module, login = _task(array, name="p1", file_systems=entries, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert sorted(array.holds()) == ["p2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("entries", [[" fsA "], ["fsA", " fsA "], ["\tfsA"]])
+    def test_padded_entry_is_the_file_system_that_is_attached(
+        self, entries, check_mode
+    ):
+        """The array ignores white space around a name: nothing to attach,
+        and the file system is not detached."""
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name="p1", file_systems=entries)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert array.written() == []
+        array.blade.get_file_systems_user_group_quota_policies.assert_not_called()
+        assert array.holds() == UNTOUCHED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_padded_entry_is_attached_under_its_name(self, check_mode):
+        array = _QuotaArray()
+        module, login = _task(
+            array, check_mode, name="p1", file_systems=[" fsA ", " fsC "]
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        array.blade.get_file_systems_user_group_quota_policies.assert_called_once_with(
+            member_names=["fsC"]
+        )
+        if check_mode:
+            assert array.written() == []
+            return
+        assert array.written() == ["post_user_group_quota_policies_file_systems"]
+        array.blade.post_user_group_quota_policies_file_systems.assert_called_once_with(
+            policy_names=["p1"], member_names=["fsC"]
+        )
+        assert array.holds() == {"p1": (True, [1001], ["fsA", "fsC"]), "p2": P2}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_empty_lists_still_clear_the_policy_of_the_task_only(self, check_mode):
+        """Unchanged, as documented: rules and file_systems are the complete
+        lists, so an empty list removes every rule and every attachment of
+        the policy, and an option that is left out changes nothing."""
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name="p1", rules=[], file_systems=[])
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert array.holds() == (
+            UNTOUCHED if check_mode else {"p1": (True, [], []), "p2": P2}
+        )
+        left_out = _QuotaArray()
+        module, login = _task(left_out, check_mode, name="p1")
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert left_out.holds() == UNTOUCHED
+
+    # ---- create
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entries, taken, other", [(["fsB"], "fsB", "p2"), (["fsC", "fsA"], "fsA", "p1")]
+    )
+    def test_create_fails_before_anything_is_written_for_a_claimed_file_system(
+        self, entries, taken, other, check_mode
+    ):
+        """Check mode used to report a change, and a real run created the
+        policy before it failed."""
+        array = _QuotaArray()
+        module, login = _task(
+            array,
+            check_mode,
+            name="p3",
+            rules=[_rule_param("user", "1G", id=1)],
+            file_systems=entries,
+        )
+        assert _failure(module) == (
+            "File system {0} is already attached to quota policy {1}; a file "
+            "system can have only one quota policy.".format(taken, other)
+        )
+        assert array.written() == []
+        assert array.holds() == UNTOUCHED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_create_fails_before_anything_is_written_for_a_missing_file_system(
+        self, check_mode
+    ):
+        array = _QuotaArray()
+        module, login = _task(array, check_mode, name="p3", file_systems=["nofs"])
+        assert _failure(module) == (
+            "Failed to get the quota policy of file system nofs. Error: "
+            + NO_FILE_SYSTEM
+        )
+        assert array.written() == []
+        assert array.holds() == UNTOUCHED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_create_reads_the_file_systems_once_and_then_writes(self, check_mode):
+        array = _QuotaArray()
+        module, login = _task(
+            array,
+            check_mode,
+            name="p3",
+            rules=[_rule_param("user", "1G", id=7)],
+            file_systems=["fsC"],
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        requests = [request[0] for request in array.blade.mock_calls]
+        assert requests[:3] == [
+            "get_fleets",
+            "get_user_group_quota_policies",
+            "get_file_systems_user_group_quota_policies",
+        ]
+        assert requests.count("get_file_systems_user_group_quota_policies") == 1
+        if check_mode:
+            assert array.written() == []
+            assert array.holds() == UNTOUCHED
+            return
+        assert array.written() == [
+            "post_user_group_quota_policies",
+            "post_user_group_quota_policies_rules",
+            "post_user_group_quota_policies_file_systems",
+        ]
+        assert array.holds() == dict(UNTOUCHED, p3=(True, [7], ["fsC"]))
+
+    def test_create_attach_refusal_still_says_that_the_policy_was_created(self):
+        """Unchanged: what only the array can refuse is reported after the
+        policy was created, with what to do about it."""
+        array = _QuotaArray()
+        array.blade.post_user_group_quota_policies_file_systems.side_effect = None
+        array.blade.post_user_group_quota_policies_file_systems.return_value = (
+            _response(400, message="refused")
+        )
+        module, login = _task(array, name="p3", file_systems=["fsC"])
+        assert _failure(module) == (
+            "Failed to attach quota policy p3 to file system fsC. Error: "
+            "refused The policy was created; fix the attachment and re-run."
+        )
+
+    def test_options_say_which_names_are_refused(self):
+        text = " ".join(sys.modules[MODULE].DOCUMENTATION.split())
+        assert "a name that lists several names fails the task" in text
+        assert "A new name that holds a comma or a C(*)" in text
+        assert "An entry that is empty or holds a comma or a C(*)" in text
+        assert "Blanks around an entry are ignored" in text

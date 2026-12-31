@@ -4219,3 +4219,108 @@ class TestBuiltinGuardReadsNamesAsTheArray:
         )
         assert _writes(blade) == []
         blade.get_management_access_policies_members.assert_not_called()
+
+
+# ---------------- a new policy without rules below REST 2.26 ----------------
+
+NO_RULES_BELOW_2_26 = (
+    "Policy tenant-a-ops cannot be created without rules: FlashBlade REST "
+    "versions below 2.26 require exactly one rule per management access policy."
+)
+
+
+class TestNewPolicyNeedsItsRuleBelowRuleEndpoints:
+    """Below REST 2.26 the array creates a policy only with its one rule, so
+    a new policy with the rules left out is refused before the POST, and
+    check mode reports no change that the real run cannot make."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.19", "2.21", "2.25"])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"enabled": False},
+            {"aggregation_strategy": "least-common-permission"},
+        ],
+    )
+    def test_new_policy_without_rules_is_refused(self, params, api_version, check_mode):
+        blade = _blade()
+        module = _module(check_mode=check_mode, name="tenant-a-ops", **params)
+
+        _main(module, blade, api_version)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=NO_RULES_BELOW_2_26)
+        assert _writes(blade) == []
+        assert [entry[0] for entry in blade.method_calls] == [
+            "get_management_access_policies"
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.19", "2.25"])
+    def test_new_policy_with_its_rule_is_created_as_before(
+        self, api_version, check_mode
+    ):
+        blade = _blade()
+        module = _module(
+            check_mode=check_mode, name="tenant-a-ops", rules=[_rule_spec("viewer")]
+        )
+
+        _main(module, blade, api_version)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == (
+            [] if check_mode else ["post_management_access_policies"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.26", "2.30"])
+    def test_new_policy_without_rules_is_created_from_2_26(
+        self, api_version, check_mode
+    ):
+        blade = _blade()
+        module = _module(check_mode=check_mode, name="tenant-a-ops")
+
+        with patch(MOD + ".ManagementAccessPolicyPost") as post_model:
+            _main(module, blade, api_version)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == ["post_management_access_policies"]
+            post_model.assert_called_once_with(enabled=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params, changed", [({}, False), ({"enabled": False}, True)]
+    )
+    def test_existing_policy_is_changed_without_rules_as_before(
+        self, params, changed, check_mode
+    ):
+        blade = _blade(
+            policy=_stored_policy(rules=[_inline_rule("viewer", "arrays", "fb1")])
+        )
+        module = _module(check_mode=check_mode, name="tenant-a-ops", **params)
+
+        _main(module, blade, "2.21")
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        assert _writes(blade) == (
+            ["patch_management_access_policies"] if changed and not check_mode else []
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_of_a_missing_policy_is_not_held_to_the_rule(self, check_mode):
+        blade = _blade()
+        module = _module(check_mode=check_mode, name="tenant-a-ops", state="absent")
+
+        _main(module, blade, "2.21")
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []

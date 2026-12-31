@@ -176,6 +176,9 @@ options:
     - For a remote user (I(ad_user=true)) the list is applied only together
       with I(authorization_model=static) and may be empty. A remote user
       addressed without I(ad_user) is refused.
+    - An entry is the name of one policy. An entry that holds a C(*), which
+      the array reads as a pattern, is never sent to the array. The task
+      fails instead, before it changes anything.
     - Mutually exclusive with I(role).
     - Requires Purity//FB 4.6.1 or higher (REST 2.19).
     type: list
@@ -587,6 +590,29 @@ def policy_references(module):
     return [ReferenceWritable(name=name) for name in requested_policy_names(module)]
 
 
+def refuse_policy_pattern(module):
+    """Fail a task that is about to send a policy name that holds a *.
+
+    The array reads * in a policy name as a pattern. No policy has such a
+    name, so the entry can only fail or reach policies the task does not
+    name, and with them access it does not name. It is called where the
+    policies of the task go to the array, before the first write of the
+    task and before check mode is answered: the body of a new account, the
+    policies of an existing local user or service account, and those of a
+    remote user that is or becomes statically authorized. A task that does
+    not send its policies is left as it is.
+    """
+    for policy in requested_policy_names(module):
+        if "*" in policy:
+            module.fail_json(
+                msg=(
+                    "management_access_policies entry {0} must be the name of "
+                    "one management access policy: the array reads * as a "
+                    "pattern."
+                ).format(policy)
+            )
+
+
 def policy_change(module, user):
     """Return the policies to attach to and to detach from the admin.
 
@@ -811,6 +837,7 @@ def set_authorization_model(module, blade, user):
                 )
         return True
     if current == STATIC:
+        refuse_policy_pattern(module)
         to_add, to_remove = policy_change(module, user)
         if not to_add and not to_remove:
             return False
@@ -825,6 +852,7 @@ def set_authorization_model(module, blade, user):
             "does not allow on a statically authorized user. Remove them first "
             "(state absent clears both).".format(name)
         )
+    refuse_policy_pattern(module)
     if not module.check_mode:
         res = blade.patch_admins(
             names=[name],
@@ -904,6 +932,8 @@ def create_local_user(module, blade, user):
     lock_changed = policy_changed = False
     api_token = "No API token created"
     if not user:
+        # The policies of the task go into the body of the new account.
+        refuse_policy_pattern(module)
         changed = True
         if not module.check_mode:
             res = blade.post_admins(
@@ -923,6 +953,12 @@ def create_local_user(module, blade, user):
         check_admin_type(module, user)
         if module.params["password"] and not module.params["old_password"]:
             module.exit_json(changed=changed, user_info=api_token)
+        if module.params["name"] != "pureuser" and getattr(user, "is_local", False):
+            # The policies of this account are compared with those of the
+            # task and attached below. A pattern among them ends the task
+            # here, before the password, token or key of the account is
+            # changed.
+            refuse_policy_pattern(module)
         if (
             module.params["password"]
             and module.params["old_password"]

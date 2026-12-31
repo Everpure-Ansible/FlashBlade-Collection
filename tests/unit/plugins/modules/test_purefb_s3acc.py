@@ -179,6 +179,10 @@ def _blade(account=None, exports=None):
         200, [_export(server) for server in (exports or [])]
     )
     blade.get_fleets.return_value = _response(200, [])
+    # the array answers a read of the arrays with itself
+    array = Mock()
+    array.name = "array1"
+    blade.get_arrays.return_value = _response(200, [array])
     blade.post_object_store_accounts.return_value = _response(200)
     blade.patch_object_store_accounts.return_value = _response(200)
     blade.delete_object_store_accounts.return_value = _response(200)
@@ -2481,9 +2485,8 @@ class TestPurefbS3accAbsent:
 
         module.warn.assert_not_called()
         blade.delete_object_store_accounts.assert_not_called()
-        if "," in name or not name:
-            assert "name" in _fail_msg(module)
-            get_system.assert_not_called()
+        assert "name" in _fail_msg(module)
+        get_system.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["none", "realm1::none", "norealm::acme"])
@@ -2627,7 +2630,7 @@ class TestPurefbS3accAbsent:
         blade.get_object_store_accounts.return_value = _response(
             400, message=NOT_IN_FLEET
         )
-        module, get_system = _removal(blade, api="2.16", context="array9")
+        module, get_system = _removal(blade, api="2.16", context="array1")
 
         blade.get_object_store_accounts.assert_called_once_with(names=["acme"])
         assert _fail_msg(module) == (
@@ -2666,3 +2669,320 @@ class TestPurefbS3accAbsent:
         for request in blade.mock_calls:
             assert "context_names" not in request[2]
         blade.delete_object_store_accounts.assert_called_once_with(names=["acme"])
+
+
+PATTERN_NAME = (
+    "name {0} names more than one object: the array reads * as a pattern. "
+    "Give one name."
+)
+
+
+def _present(blade, check_mode=False, api="2.30", **overrides):
+    """Run a task with state=present; return the module and get_system."""
+    return _removal(blade, check_mode=check_mode, api=api, state="present", **overrides)
+
+
+class TestPurefbS3accPresentOneAccount:
+    """state=present names one account: a pattern is refused before the
+    array is contacted"""
+
+    def test_module_runs_with_the_name_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].one_object_name is real_common.one_object_name
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name,shown",
+        [
+            ("acme*", "acme*"),
+            ("acm*", "acm*"),
+            ("*", "*"),
+            (" acme* ", "acme*"),
+            ("realm1::acm*", "realm1::acm*"),
+            ("realm*::acme", "realm*::acme"),
+        ],
+    )
+    def test_pattern_fails_before_the_array_is_contacted(self, name, shown, check_mode):
+        blade = _array("acme", "other", "realm1::acme")
+        module, get_system = _present(
+            blade, check_mode=check_mode, name=name, quota="1G"
+        )
+
+        assert _fail_msg(module) == PATTERN_NAME.format(shown)
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["acme*", "acm*", "*"])
+    def test_pattern_with_one_match_does_not_stand_for_that_account(
+        self, name, check_mode
+    ):
+        """The array answers a read of such a name with the account that
+        fits; its settings are not compared and nothing is changed"""
+        blade = _array("acme")
+        module, get_system = _present(
+            blade, check_mode=check_mode, name=name, quota="1G", hard_limit=True
+        )
+
+        assert _fail_msg(module) == PATTERN_NAME.format(name)
+        blade.get_object_store_accounts.assert_not_called()
+        blade.patch_object_store_accounts.assert_not_called()
+        blade.post_object_store_accounts.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["acme*", "*"])
+    def test_pattern_whose_match_has_the_settings_is_not_reported_unchanged(
+        self, name, check_mode
+    ):
+        blade = _array("acme")
+        module, get_system = _present(blade, check_mode=check_mode, name=name)
+
+        assert _fail_msg(module) == PATTERN_NAME.format(name)
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_control_character_fails_before_the_array_is_contacted(self, check_mode):
+        blade = _array("acme")
+        module, get_system = _present(blade, check_mode=check_mode, name="ac\tme")
+
+        assert _fail_msg(module) == (
+            "name 'ac\\tme' is not the name of one object: it holds a control "
+            "character. Give one name."
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_a_list_is_still_refused_as_a_list(self):
+        module, get_system = _present(_array("acme"), name="acme,acm*")
+
+        assert _fail_msg(module) == (
+            "name acme,acm* names more than one object: the array reads a comma "
+            "as a separator of names. Give one name."
+        )
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["acme", " acme ", "acme\n", "ACME"])
+    def test_one_name_is_read_and_changed_as_before(self, name, check_mode):
+        blade = _array("acme")
+        module, get_system = _present(
+            blade, check_mode=check_mode, name=name, quota="1G"
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_object_store_accounts.assert_called_once_with(names=["acme"])
+        if check_mode:
+            blade.patch_object_store_accounts.assert_not_called()
+        else:
+            blade.patch_object_store_accounts.assert_called_once()
+            request = blade.patch_object_store_accounts.call_args[1]
+            assert request["names"] == ["acme"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_account_is_created_under_its_one_name(self, check_mode):
+        blade = _array("other")
+        module, get_system = _present(blade, check_mode=check_mode, name="acme")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.post_object_store_accounts.assert_not_called()
+        else:
+            blade.post_object_store_accounts.assert_called_once_with(names=["acme"])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_server_with_a_star_is_left_to_the_array(self, check_mode):
+        """Unchanged: the array does not read the name of a server as a
+        pattern and answers that it has no such server"""
+        blade = _array()
+        blade.get_servers.return_value = _response(
+            400, message="Server does not exist."
+        )
+        blade.post_object_store_accounts.return_value = _response(
+            400, message="Server does not exist."
+        )
+        module, get_system = _present(
+            blade, check_mode=check_mode, account_exports=[{"server": "fb-0*"}]
+        )
+
+        assert "Server does not exist." in _fail_msg(module)
+        if check_mode:
+            blade.get_servers.assert_called_once_with(names=["fb-0*"])
+            blade.post_object_store_accounts.assert_not_called()
+        else:
+            blade.post_object_store_accounts.assert_called_once()
+
+    def test_existing_account_server_with_a_star_only_warns(self):
+        """Unchanged: account_exports of an existing account is compared"""
+        blade = _array("acme")
+        blade.get_object_store_account_exports.return_value = _response(
+            200, [_export("fb-01")]
+        )
+        module, get_system = _present(blade, account_exports=[{"server": "fb-0*"}])
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert "account_exports only applies when an account is created" in (
+            _only_warning(module)
+        )
+
+
+NO_FLEET = (
+    "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+    "array array1 (REST API version {1}) has no fleets, which start with "
+    "REST API version 2.17."
+)
+# a task, the accounts the array holds and whether the task changes something
+CONTEXT_TASKS = [
+    (dict(state="present", quota="1G"), (), True),
+    (dict(state="present", quota="1G"), ("acme",), True),
+    (dict(state="present"), ("acme",), False),
+    (dict(state="absent"), ("acme",), True),
+    (dict(state="absent"), (), False),
+]
+ACCOUNT_WRITES = (
+    "post_object_store_accounts",
+    "patch_object_store_accounts",
+    "delete_object_store_accounts",
+)
+
+
+def _account_writes(blade):
+    return [request[0] for request in blade.mock_calls if request[0] in ACCOUNT_WRITES]
+
+
+class TestPurefbS3accContextWithoutFleets:
+    """Below REST 2.17 an array has no fleets and no request carries a context.
+
+    Every request of the task is carried out on the array that receives it.
+    A context that names that array asks for just that. A context that names
+    another array fails the task, whatever its state and in check mode,
+    before the account is read and before anything is written.
+    """
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize("task,held,changed", CONTEXT_TASKS)
+    def test_context_that_names_another_array_fails_before_any_request(
+        self, task, held, changed, context, api, check_mode
+    ):
+        blade = _array(*held)
+        module, get_system = _removal(
+            blade, check_mode=check_mode, api=api, context=context, **task
+        )
+
+        assert _fail_msg(module) == NO_FLEET.format(context, api)
+        # the account was not read: only the name of the array
+        assert blade.mock_calls == [call.get_arrays()]
+        assert sorted(blade.accounts) == sorted(held)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize("task,held,changed", CONTEXT_TASKS)
+    def test_context_that_names_the_array_itself_is_carried_out_on_it(
+        self, task, held, changed, context, check_mode
+    ):
+        """What the same task sends without a context, after one read of
+        the name of the array."""
+        blade = _array(*held)
+        module, get_system = _removal(
+            blade, check_mode=check_mode, api="2.16", context=context, **task
+        )
+        twin = _array(*held)
+        plain, get_system = _removal(twin, check_mode=check_mode, api="2.16", **task)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        assert module.exit_json.call_args == plain.exit_json.call_args
+        assert blade.mock_calls == [call.get_arrays()] + twin.mock_calls
+        assert twin.get_arrays.call_count == 0
+        assert _account_writes(blade) == _account_writes(twin)
+        assert bool(_account_writes(blade)) is (changed and not check_mode)
+        for request in blade.mock_calls:
+            assert "context_names" not in request[2]
+
+    @pytest.mark.parametrize("api", ["2.15", "2.16", "2.17", "2.30"])
+    @pytest.mark.parametrize("task,held,changed", CONTEXT_TASKS)
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(
+        self, task, held, changed, api
+    ):
+        blade = _array(*held)
+        module, get_system = _removal(blade, api=api, **task)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        assert blade.get_arrays.call_count == 0
+        for request in blade.mock_calls:
+            assert "context_names" not in request[2]
+
+    @pytest.mark.parametrize("api", ["2.17", "2.24", "2.30"])
+    @pytest.mark.parametrize("task,held,changed", CONTEXT_TASKS)
+    def test_array_with_fleets_is_left_to_answer_for_the_context(
+        self, task, held, changed, api
+    ):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        blade = _array(*held)
+        module, get_system = _removal(blade, api=api, context="array2", **task)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        assert blade.get_arrays.call_count == 0
+        assert blade.mock_calls
+        for request in blade.mock_calls:
+            assert request[2]["context_names"] == ["array2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [
+            (_response(403, message=NOT_PERMITTED), NOT_PERMITTED),
+            (_response(200, []), "The array returned no name."),
+        ],
+    )
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, answer, reason, state, check_mode
+    ):
+        blade = _array("acme")
+        blade.get_arrays.return_value = answer
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            api="2.16",
+            state=state,
+            quota="1G",
+            context="array2",
+        )
+
+        assert _fail_msg(module) == (
+            "Failed to read the name of the array, which context array2 is "
+            "compared with. Error: " + reason
+        )
+        assert _account_writes(blade) == []
+        blade.get_object_store_accounts.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_name_that_is_no_account_is_settled_before_the_context(self, state):
+        """What the name of the task alone decides comes before the array
+        is contacted."""
+        blade = _array("acme")
+        module, get_system = _removal(
+            blade, api="2.16", state=state, name="acme*", context="array2"
+        )
+
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        if state == "absent":
+            module.exit_json.assert_called_once_with(changed=False)
+        else:
+            assert _fail_msg(module) == PATTERN_NAME.format("acme*")

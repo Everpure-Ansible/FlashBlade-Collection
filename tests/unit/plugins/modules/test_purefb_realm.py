@@ -129,6 +129,17 @@ def _find(names, wanted):
     return None
 
 
+def _matches(names, wanted):
+    """The names a read of policies by name answers with: the array reads *
+    as a pattern and matches names without regard to case."""
+    if "*" in wanted:
+        return [
+            name for name in names if fnmatch.fnmatchcase(name.lower(), wanted.lower())
+        ]
+    found = _find(names, wanted)
+    return [found] if found else []
+
+
 def _prefix(name):
     return name.rpartition("::")[0]
 
@@ -430,10 +441,12 @@ class _Array:
         refused = self._refused("get_qos_policies")
         if refused:
             return _err(refused)
-        policy = _find(self.qos_policies, names[0])
-        if policy is None or self.realm_admin:
+        policies = _matches(self.qos_policies, names[0])
+        if not policies or self.realm_admin:
+            if "*" in names[0]:
+                return _err("QoS Policy was not found.")
             return _err("QoS Policy does not exist.")
-        return _ok([_Item(name=policy)])
+        return _ok([_Item(name=policy) for policy in policies])
 
     def get_qos_policies_members(self, member_types=None, member_names=None, **kwargs):
         refused = self._refused("get_qos_policies_members")
@@ -497,10 +510,12 @@ class _Array:
         refused = self._refused("get_tls_policies")
         if refused:
             return _err(refused)
-        policy = _find(self.tls_policies, names[0])
-        if policy is None:
+        policies = _matches(self.tls_policies, names[0])
+        if not policies:
+            if "*" in names[0]:
+                return _err("TLS Policy was not found.")
             return _err("TLS Policy does not exist.")
-        return _ok([_Item(name=policy)])
+        return _ok([_Item(name=policy) for policy in policies])
 
     def get_realms_defaults(self, realm_names=None, **kwargs):
         refused = self._refused("get_realms_defaults")
@@ -1745,7 +1760,7 @@ class TestPurefbRealmAbsentIsIdempotent:
         module = _run(array, check_mode=check_mode, name=name, eradicate=True)
         assert _warnings(module) == []
         assert array.writes in ([], [("create", name)])
-        if "," in name or "::" in name:
+        if "," in name or "::" in name or "*" in name:
             assert "is not a" in _failure(module)
             module.get_system.assert_not_called()
         else:
@@ -1802,6 +1817,8 @@ class TestPurefbRealmAbsentIsIdempotent:
             ("rename", "tenant2,tenant3"),
             ("rename", "tenant1::inner"),
             ("rename", "tenant*"),
+            ("qos_policy", "g*"),
+            ("default_inbound_tls_policy", "s*"),
             ("qos_policy", "gold,silver"),
             ("default_object_server", "one,two"),
             ("default_inbound_tls_policy", "one,two"),
@@ -1843,3 +1860,192 @@ class TestPurefbRealmAbsentIsIdempotent:
         assert _warnings(module) == []
         assert module.blade.mock_calls == []
         assert array.writes == []
+
+
+PATTERN = (
+    "{0} {1} is not a name: the array reads * as a pattern that can match "
+    "several names. Give one name."
+)
+# Tasks whose pattern the array answers with a realm or a policy the task
+# does not name: the state of the array and the options of the task
+PATTERN_TASKS = {
+    "rename": (
+        dict(realms=("tenant1", "tenant2")),
+        dict(name="tenant*", rename="tenant9"),
+    ),
+    "recover": (
+        dict(realms=(), destroyed=("tenant1", "tenant2")),
+        dict(name="tenant*"),
+    ),
+    "detach the QoS policy": (
+        dict(realms=("tenant1", "tenant2"), qos={"tenant1": "gold"}),
+        dict(name="tenant*", qos_policy=""),
+    ),
+    "replace the QoS policy": (
+        dict(realms=("tenant1", "tenant2"), qos={"tenant1": "gold"}),
+        dict(name="tenant*", qos_policy="silver"),
+    ),
+    "set the default server": (
+        dict(realms=("tenant1", "tenant2"), servers=("tenant1::s3",)),
+        dict(name="tenant*", default_object_server="s3"),
+    ),
+    "clear the default server": (
+        dict(
+            realms=("tenant1", "tenant2"),
+            servers=("tenant1::s3",),
+            defaults={"tenant1": "tenant1::s3"},
+        ),
+        dict(name="tenant*", default_object_server=""),
+    ),
+    "set the TLS policy": (
+        dict(realms=("tenant1", "tenant2"), tls_policies=("tenant1::strict",)),
+        dict(name="tenant*", default_inbound_tls_policy="strict"),
+    ),
+    "clear the TLS policy": (
+        dict(
+            realms=("tenant1", "tenant2"),
+            tls_policies=("tenant1::strict",),
+            tls={"tenant1": "tenant1::strict"},
+        ),
+        dict(name="tenant*", default_inbound_tls_policy=""),
+    ),
+    "one match": (
+        dict(realms=("tenant1", "other"), qos={"tenant1": "gold"}),
+        dict(name="tenant*", qos_policy=""),
+    ),
+    "rename that an earlier run made": (
+        dict(realms=("tenant1", "tenant2"), qos={"tenant1": "gold"}),
+        dict(name="gone", rename="tenant*", qos_policy=""),
+    ),
+    "attach a QoS policy": (
+        dict(realms=("tenant1",)),
+        dict(qos_policy="g*"),
+    ),
+    "replace with a QoS policy": (
+        dict(realms=("tenant1",), qos={"tenant1": "silver"}),
+        dict(qos_policy="g*"),
+    ),
+    "set a TLS policy": (
+        dict(realms=("tenant1",), tls_policies=("tenant1::strict",)),
+        dict(default_inbound_tls_policy="s*"),
+    ),
+    "set a qualified TLS policy": (
+        dict(realms=("tenant1",), tls_policies=("tenant1::strict",)),
+        dict(default_inbound_tls_policy="tenant1::*"),
+    ),
+}
+
+
+def _pattern_option(options):
+    """The option of the task that holds the pattern"""
+    return [option for option, value in options.items() if "*" in value][0]
+
+
+class TestPurefbRealmPresentNamesOneRealm:
+    """state=present changes the realm, and attaches the policy, the task
+    names: a value the array reads as a pattern is refused before the array
+    is contacted"""
+
+    def test_what_the_array_does_with_a_pattern_for_a_policy(self):
+        array = _Array(
+            qos_policies=("gold", "silver", "grey"),
+            tls_policies=("tenant1::strict", "tenant1::soft", "tenant2::strict"),
+        )
+        blade = array.blade()
+
+        def qos(value):
+            return [item.name for item in blade.get_qos_policies(names=[value]).items]
+
+        def tls(value):
+            return [item.name for item in blade.get_tls_policies(names=[value]).items]
+
+        assert qos("g*") == ["gold", "grey"]
+        assert qos("GOLD") == ["gold"]
+        assert tls("tenant1::s*") == ["tenant1::strict", "tenant1::soft"]
+        assert tls("tenant1::STRICT") == ["tenant1::strict"]
+        answer = blade.get_qos_policies(names=["zz*"])
+        assert answer.errors[0].message == "QoS Policy was not found."
+        answer = blade.get_tls_policies(names=["tenant1::zz*"])
+        assert answer.errors[0].message == "TLS Policy was not found."
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", sorted(PATTERN_TASKS))
+    def test_pattern_is_refused_before_the_array_is_contacted(self, task, check_mode):
+        state, options = PATTERN_TASKS[task]
+        array = _Array(**state)
+        before = (dict(array.qos), dict(array.defaults), sorted(array.realms))
+        module = _run(array, check_mode=check_mode, **options)
+        option = _pattern_option(options)
+        assert _failure(module) == PATTERN.format(option, options[option])
+        assert _warnings(module) == []
+        module.get_system.assert_not_called()
+        assert module.blade.mock_calls == []
+        assert array.writes == []
+        assert (dict(array.qos), dict(array.defaults), sorted(array.realms)) == before
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "option", ["name", "rename", "qos_policy", "default_inbound_tls_policy"]
+    )
+    @pytest.mark.parametrize("value", ["*", "zz*", "*1", "ten*nt1", " tenant1* "])
+    def test_every_form_of_a_pattern_is_refused(self, value, option, check_mode):
+        array = _Array()
+        module = _run(array, check_mode=check_mode, **{option: value})
+        assert _failure(module) == PATTERN.format(option, value)
+        module.get_system.assert_not_called()
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_pattern_for_the_default_server_is_left_to_the_read(self, check_mode):
+        # a server is read by its name alone, so no other server is taken
+        array = _Array(servers=("tenant1::s3",))
+        module = _run(array, check_mode=check_mode, default_object_server="s*")
+        assert _failure(module) == "Server tenant1::s* does not exist in realm tenant1."
+        module.get_system.assert_called_once()
+        assert array.writes == []
+
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            (dict(name="tenant1,tenant*"), "name tenant1,tenant* is not a name: the"),
+            (dict(name="tenant*::inner"), "name tenant*::inner is not a realm name"),
+            (dict(rename="tenant*::inner"), "rename tenant*::inner is not a realm"),
+            (dict(name="tenant*", rename="a,b"), "rename a,b is not a name: the array"),
+            (dict(qos_policy="g*,silver"), "qos_policy g*,silver is not a name: the"),
+        ],
+    )
+    def test_refusals_of_a_list_and_a_separator_keep_their_words(
+        self, options, message
+    ):
+        module = _run(_Array(), **options)
+        assert message in _failure(module)
+        assert "pattern" not in _failure(module)
+        module.get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_task_without_a_pattern_sends_what_it_sent(self, check_mode):
+        array = _Array(
+            realms=("Tenant1", "tenant2"),
+            qos={"tenant1": "silver"},
+            servers=("Tenant1::s3",),
+            tls_policies=("Tenant1::strict",),
+        )
+        module = _run(
+            array,
+            check_mode=check_mode,
+            name=" TENANT1 ",
+            rename="tenant9",
+            qos_policy="GOLD",
+            default_object_server="s3",
+            default_inbound_tls_policy="tenant1::strict",
+        )
+        assert _changed(module) is True
+        assert _warnings(module) == []
+        written = [
+            ("rename", "Tenant1", "tenant9"),
+            ("detach", "tenant9", "silver"),
+            ("attach", "tenant9", "gold"),
+            ("default", "tenant9", "tenant9::s3"),
+            ("tls", "tenant9", "tenant9::strict"),
+        ]
+        assert array.writes == ([] if check_mode else written)

@@ -46,8 +46,8 @@ options:
     - A realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
     - A task manages one account. Blanks around the name are ignored. With
-      I(state=present) an empty name and a comma-separated list of names are
-      refused.
+      I(state=present) an empty name, a comma-separated list of names and a
+      name with a C(*), which the array reads as a pattern, are refused.
     type: str
     required: true
   quota:
@@ -149,6 +149,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -239,8 +242,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 PUBLIC_API_VERSION = "2.12"
@@ -288,6 +293,29 @@ def _one_name(module, option, value):
         module.fail_json(
             msg="{0} {1} names more than one object: the array reads a comma as "
             "a separator of names. Give one name.".format(option, name)
+        )
+    return name
+
+
+def _one_account_name(module):
+    """Return the name of the account of the task; fail on a pattern.
+
+    The array reads * in the name of an account as a pattern and answers a
+    read with every account that matches. The first of them would be taken
+    for the account of the task and compared with its settings, while the
+    array refuses a change under such a name. No account has a name that
+    holds a * or a control character, so neither is sent.
+    """
+    name = _one_name(module, "name", module.params["name"])
+    if one_object_name(name) is None:
+        if "*" in name:
+            module.fail_json(
+                msg="name {0} names more than one object: the array reads * as "
+                "a pattern. Give one name.".format(name)
+            )
+        module.fail_json(
+            msg="name {0!r} is not the name of one object: it holds a control "
+            "character. Give one name.".format(name)
         )
     return name
 
@@ -855,9 +883,12 @@ def main():
     # No account has a name that is empty or holds a comma or a *: a task
     # that removes such a name ends here, before the array is contacted.
     absent_unless_one_object_name(module, _name_parts(module.params["name"]))
-    module.params["name"] = _one_name(module, "name", module.params["name"])
+    module.params["name"] = _one_account_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    # An array without fleets carries out every request itself: a context
+    # that names another array fails the task, whatever its state.
+    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]

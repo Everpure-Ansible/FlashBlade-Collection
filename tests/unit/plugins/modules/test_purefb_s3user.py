@@ -11,7 +11,7 @@ import sys
 import importlib
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -993,7 +993,9 @@ class TestUsers:
         )
 
     def test_context_is_not_sent_below_rest_2_17(self):
+        """Such an array carries the task out itself: the context is its name"""
         array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
+        array.blade.get_arrays.return_value = _ok([_named("fb2")])
         module = _module(state="remove_key", key_name=KEY_A, context="fb2")
         _run(module, array, api_version="2.16")
         assert _changed(module) is True
@@ -1371,6 +1373,7 @@ class TestDisabledNewKey:
     @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
     def test_disable_carries_no_context_below_rest_2_17(self, users):
         array = _Array(users=users)
+        array.blade.get_arrays.return_value = _ok([_named("fb2")])
         module = _module(access_key=True, enable_key=False, context="fb2")
         _run(module, array, api_version="2.16")
         assert _changed(module) is True
@@ -3344,3 +3347,341 @@ class TestRemovingTasks:
         assert _changed(module) is True
         for request in array.blade.mock_calls:
             assert "context_names" not in request[2]
+
+
+FULL = "pure:policy/full-access"
+
+
+class _ArrayIgnoringBlanks(_Array):
+    """The array of _Array, which also ignores the blanks around a name.
+
+    The array does so in a read by name and in the requests that attach a
+    policy to a user and look an attachment up.
+    """
+
+    @staticmethod
+    def _find(names, wanted):
+        return _Array._find(names, wanted.strip())
+
+    def _attachment(self, kwargs):
+        named = dict(
+            member_names=[kwargs["member_names"][0].strip()],
+            policy_names=[kwargs["policy_names"][0].strip()],
+        )
+        return _Array._attachment(self, named)
+
+
+class _ArrayWithDefaultPolicy(_ArrayIgnoringBlanks):
+    """An array of a release that gives a new user the full-access policy."""
+
+    def _post_object_store_users(self, **kwargs):
+        res = _Array._post_object_store_users(self, **kwargs)
+        if res.status_code == 200:
+            self.attached.add((kwargs["names"][0], FULL))
+        return res
+
+
+class TestPolicyEntriesWithBlanks:
+    """An entry of policy given with blanks around it is the policy it names."""
+
+    READ = "pure:policy/object-read"
+    ATTACH = "post_object_store_access_policies_object_store_users"
+    DETACH = "delete_object_store_access_policies_object_store_users"
+
+    def _array(self, users=(), kind=_ArrayIgnoringBlanks):
+        return kind(
+            accounts=["acc1"], users=users, policies=[FULL, self.READ, "acc1/pol1"]
+        )
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            " pure:policy/full-access ",
+            "pure:policy/full-access ",
+            "\tPURE:policy/Full-Access\n",
+        ],
+    )
+    def test_new_user_keeps_the_full_access_policy_the_task_lists(self, entry):
+        array = self._array()
+        module = _module(policy=[entry])
+        _run(module, array)
+
+        assert _changed(module) is True
+        assert array.attached == set([("acc1/user1", FULL)])
+        getattr(array.blade, self.DETACH).assert_not_called()
+        getattr(array.blade, self.ATTACH).assert_called_once_with(
+            member_names=["acc1/user1"], policy_names=[entry.strip()]
+        )
+
+    @pytest.mark.parametrize("entry", [" pure:policy/full-access ", FULL])
+    def test_policy_the_array_gave_the_new_user_is_kept_when_the_task_lists_it(
+        self, entry
+    ):
+        array = self._array(kind=_ArrayWithDefaultPolicy)
+        module = _module(policy=[entry, " acc1/pol1 "])
+        _run(module, array)
+
+        assert _changed(module) is True
+        assert array.attached == set(
+            [("acc1/user1", FULL), ("acc1/user1", "acc1/pol1")]
+        )
+        getattr(array.blade, self.DETACH).assert_not_called()
+
+    @pytest.mark.parametrize(
+        "entry", [" pure:policy/object-read ", "pure:policy/object-read"]
+    )
+    def test_policy_the_array_gave_the_new_user_is_dropped_when_it_is_not_listed(
+        self, entry
+    ):
+        """Unchanged: a task that lists its policies leaves the user with them"""
+        array = self._array(kind=_ArrayWithDefaultPolicy)
+        module = _module(policy=[entry])
+        _run(module, array)
+
+        assert _changed(module) is True
+        assert array.attached == set([("acc1/user1", self.READ)])
+        getattr(array.blade, self.ATTACH).assert_called_once_with(
+            member_names=["acc1/user1"], policy_names=[self.READ]
+        )
+        getattr(array.blade, self.DETACH).assert_called_once_with(
+            member_names=["acc1/user1"], policy_names=[FULL]
+        )
+
+    @pytest.mark.parametrize("entry", [" pure:policy/full-access ", FULL])
+    def test_check_mode_reports_the_change_and_writes_nothing(self, entry):
+        array = self._array()
+        module = _module(check_mode=True, policy=[entry])
+        _run(module, array)
+
+        assert _changed(module) is True
+        _no_writes(array.blade)
+        array.blade.get_object_store_access_policies.assert_called_once_with(
+            names=[FULL]
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_entry_an_existing_user_holds_is_not_read_again(self, check_mode):
+        array = self._array(users=["acc1/user1"])
+        array.attached = set([("acc1/user1", FULL)])
+        module = _module(check_mode=check_mode, policy=[" pure:policy/full-access "])
+        _run(module, array)
+
+        assert _changed(module) is False
+        array.blade.get_object_store_access_policies.assert_not_called()
+        _no_writes(array.blade)
+        assert array.attached == set([("acc1/user1", FULL)])
+
+    def test_same_policy_with_and_without_blanks_is_attached_once(self):
+        array = self._array()
+        module = _module(policy=[" acc1/pol1 ", "acc1/pol1"])
+        _run(module, array)
+
+        assert _changed(module) is True
+        assert array.attached == set([("acc1/user1", "acc1/pol1")])
+        getattr(array.blade, self.ATTACH).assert_called_once_with(
+            member_names=["acc1/user1"], policy_names=["acc1/pol1"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entry,message",
+        [
+            ("  ", "policy must not hold an empty entry."),
+            (
+                " acc1/pol1,pure:policy/object-read ",
+                "policy entry  acc1/pol1,pure:policy/object-read  names more than "
+                "one object.",
+            ),
+            (" pure:policy/* ", "policy entry  pure:policy/*  names more than one"),
+        ],
+    )
+    def test_refused_entry_is_shown_as_given(self, entry, message, check_mode):
+        """Unchanged: such an entry fails before the array is contacted"""
+        array = self._array()
+        module = _module(check_mode=check_mode, policy=[self.READ, entry])
+        ansible_module, get_system = _run_task(module, array)
+
+        assert message in _failure(module)
+        get_system.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("state", ["absent", "remove_key", "keystate"])
+    def test_other_states_do_not_look_at_policy(self, state):
+        array = self._array(users=["acc1/user1"])
+        array.keys[KEY_A] = _key(KEY_A, "acc1/user1")
+        module = _module(state=state, key_name=KEY_A, policy=[" acc1/pol1 ", " , "])
+        _run(module, array)
+
+        assert _changed(module) is (state != "keystate")
+        assert module.params["policy"] == [" acc1/pol1 ", " , "]
+        array.blade.get_object_store_access_policies.assert_not_called()
+
+
+NO_FLEET = (
+    "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+    "array array1 (REST API version {1}) has no fleets, which start with "
+    "REST API version 2.17."
+)
+# a task and whether it changes the array of _scopes()
+CONTEXT_TASKS = [
+    (dict(state="present", name="user9"), True),
+    (dict(state="present", name="user9", access_key=True, enable_key=False), True),
+    (dict(state="present", access_key=True, multiple_keys=True), True),
+    (dict(state="present"), False),
+    (dict(state="keystate", key_name=KEY_A, enable_key=False), True),
+    (dict(state="keystate", key_name=KEY_A), False),
+    (dict(state="absent"), True),
+    (dict(state="absent", name="user9"), False),
+    (dict(state="remove_key", key_name=KEY_A), True),
+    (dict(state="remove_key", key_name=KEY_NONE), False),
+]
+USER_WRITES = (
+    "post_object_store_users",
+    "delete_object_store_users",
+    "post_object_store_access_keys",
+    "patch_object_store_access_keys",
+    "delete_object_store_access_keys",
+    "post_object_store_access_policies_object_store_users",
+    "delete_object_store_access_policies_object_store_users",
+)
+
+
+def _lone():
+    """The array of _scopes(), which answers a read of the arrays with itself."""
+    array = _scopes()
+    array.blade.get_arrays.return_value = _ok([_named("array1")])
+    return array
+
+
+def _user_writes(array):
+    return [
+        request[0] for request in array.blade.mock_calls if request[0] in USER_WRITES
+    ]
+
+
+class TestContextOnAnArrayWithoutFleets:
+    """Below REST 2.17 an array has no fleets and no request carries a context.
+
+    Every request of the task is carried out on the array that receives it.
+    A context that names that array asks for just that. A context that names
+    another array fails the task, whatever its state and in check mode,
+    before the account is read and before anything is written.
+    """
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
+    def test_context_that_names_another_array_fails_before_any_request(
+        self, task, changed, context, api_version, check_mode
+    ):
+        array = _lone()
+        module = _module(check_mode=check_mode, context=context, **task)
+        _run_task(module, array, api_version=api_version)
+
+        assert _failure(module) == NO_FLEET.format(context, api_version)
+        # neither the account nor the user was read: only the name of the array
+        assert array.blade.mock_calls == [call.get_arrays()]
+        _untouched(array)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
+    def test_context_that_names_the_array_itself_is_carried_out_on_it(
+        self, task, changed, context, check_mode
+    ):
+        """What the same task sends without a context, after one read of
+        the name of the array."""
+        array = _lone()
+        module = _module(check_mode=check_mode, context=context, **task)
+        _run_task(module, array, api_version="2.16")
+        twin = _lone()
+        plain = _module(check_mode=check_mode, **task)
+        _run_task(plain, twin, api_version="2.16")
+
+        assert _changed(module) is changed
+        assert module.exit_json.call_args == plain.exit_json.call_args
+        assert array.blade.mock_calls == [call.get_arrays()] + twin.blade.mock_calls
+        assert twin.blade.get_arrays.call_count == 0
+        assert _user_writes(array) == _user_writes(twin)
+        assert bool(_user_writes(array)) is (changed and not check_mode)
+        for request in array.blade.mock_calls:
+            assert "context_names" not in request[2]
+        assert array.users == twin.users
+        assert sorted(array.keys) == sorted(twin.keys)
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
+    @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(
+        self, task, changed, api_version
+    ):
+        array = _lone()
+        module = _module(**task)
+        _run_task(module, array, api_version=api_version)
+
+        assert _changed(module) is changed
+        assert array.blade.get_arrays.call_count == 0
+        for request in array.blade.mock_calls:
+            assert "context_names" not in request[2]
+
+    @pytest.mark.parametrize("api_version", ["2.17", "2.24", "2.30"])
+    @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
+    def test_array_with_fleets_is_left_to_answer_for_the_context(
+        self, task, changed, api_version
+    ):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        array = _lone()
+        module = _module(context="array2", **task)
+        _run_task(module, array, api_version=api_version)
+
+        assert _changed(module) is changed
+        assert array.blade.get_arrays.call_count == 0
+        assert array.blade.mock_calls
+        for request in array.blade.mock_calls:
+            assert request[2]["context_names"] == ["array2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "keystate", "absent", "remove_key"])
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [(_error(REFUSED), REFUSED), (_ok([]), "The array returned no name.")],
+    )
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, answer, reason, state, check_mode
+    ):
+        array = _lone()
+        array.blade.get_arrays.return_value = answer
+        module = _module(
+            check_mode=check_mode, state=state, key_name=KEY_A, context="array2"
+        )
+        _run_task(module, array, api_version="2.16")
+
+        assert _failure(module) == (
+            "Failed to read the name of the array, which context array2 is "
+            "compared with. Error: " + reason
+        )
+        assert array.blade.mock_calls == [call.get_arrays()]
+        _untouched(array)
+
+    @pytest.mark.parametrize("state", ["present", "keystate", "absent", "remove_key"])
+    def test_name_that_is_no_user_is_settled_before_the_context(self, state):
+        """What the names of the task alone decide comes before the array
+        is contacted."""
+        array = _lone()
+        module = _module(state=state, name="user*", key_name=KEY_A, context="array2")
+        ansible_module, get_system = _run_task(module, array, api_version="2.16")
+
+        get_system.assert_not_called()
+        assert array.blade.mock_calls == []
+        if state in ("absent", "remove_key"):
+            module.exit_json.assert_called_once_with(changed=False)
+        else:
+            assert "name names more than one object (user*)" in _failure(module)

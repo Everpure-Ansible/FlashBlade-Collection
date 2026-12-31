@@ -2743,3 +2743,182 @@ class TestRemovalOfARemoteUser:
             "Error: " + NOT_PERMITTED
         )
         module.exit_json.assert_not_called()
+
+
+ONE_POLICY_ENTRY = (
+    "management_access_policies entry {0} must be the name of one management "
+    "access policy: the array reads * as a pattern."
+)
+# The accounts a task can give management access policies to
+POLICY_TASKS = [
+    ("existing local user", {}, "local"),
+    ("new local user", {"password": "a-password"}, None),
+    ("new service account", {"admin_type": "service-account"}, None),
+    ("existing service account", {"admin_type": "service-account"}, "service"),
+    (
+        "remote user made static",
+        {"ad_user": True, "authorization_model": "static"},
+        "dynamic",
+    ),
+    (
+        "static remote user",
+        {"ad_user": True, "authorization_model": "static"},
+        "static",
+    ),
+    ("pureuser", {"name": "pureuser"}, "pureuser"),
+]
+
+
+def _policy_array(kind):
+    """A stand-in array that holds the account of a POLICY_TASKS entry and
+    accepts every attach and detach"""
+    admins = {
+        None: [],
+        "local": [_user(role="readonly")],
+        "service": [_user(role="readonly", admin_type="service-account")],
+        "dynamic": [_remote_user(policies=["readonly"])],
+        "static": [_remote_user(policies=["readonly"], authorization_model="static")],
+        "pureuser": [_user(role="array_admin", name="pureuser")],
+    }[kind]
+    blade = _array(admins=admins)
+    for method in (
+        "post_admins",
+        "post_management_access_policies_admins",
+        "delete_management_access_policies_admins",
+    ):
+        getattr(blade, method).return_value = _answer(200)
+    return blade
+
+
+class TestPoliciesNameOnePolicyEach:
+    """state=present gives an account the management access policies the
+    task names: an entry with a * names none and is refused"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "policies, refused",
+        [
+            (["*"], "*"),
+            (["read*"], "read*"),
+            (["readonly", "*admin"], "*admin"),
+            ([" * "], " * "),
+            (["ops_admin,*"], "ops_admin,*"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "label, params, kind", POLICY_TASKS, ids=[task[0] for task in POLICY_TASKS]
+    )
+    def test_pattern_in_policies_is_refused_before_the_array_is_contacted(
+        self, label, params, kind, policies, refused, check_mode
+    ):
+        blade = _policy_array(kind)
+
+        module, get_system = _task(
+            blade, check_mode=check_mode, management_access_policies=policies, **params
+        )
+
+        module.fail_json.assert_called_once_with(msg=ONE_POLICY_ENTRY.format(refused))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_validate_account_params_refuses_a_pattern(self):
+        module = _module(management_access_policies=["readonly", "r*"])
+        assert _fails(validate_account_params, module) == ONE_POLICY_ENTRY.format("r*")
+
+    @pytest.mark.parametrize("policies", [["readonly"], ["tenant-a-ops", "Readonly"]])
+    def test_validate_account_params_passes_names(self, policies):
+        module = _module(management_access_policies=policies)
+        assert _fails(validate_account_params, module) is None
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_does_not_look_at_the_policies(self, check_mode):
+        blade = _policy_array("local")
+
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            management_access_policies=["*"],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [entry[0] for entry in _writes(blade)] == (
+            [] if check_mode else ["delete_admins"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_named_policies_are_attached_and_detached_as_before(self, check_mode):
+        blade = _policy_array("local")
+
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            management_access_policies=["ops_admin", "Tenant-A-Ops"],
+        )
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == [
+                call.post_management_access_policies_admins(
+                    member_names=["qa-admin"],
+                    policy_names=["Tenant-A-Ops", "ops_admin"],
+                ),
+                call.delete_management_access_policies_admins(
+                    member_names=["qa-admin"], policy_names=["readonly"]
+                ),
+            ]
+
+    def test_comma_in_an_entry_is_sent_as_the_task_gives_it(self):
+        blade = _policy_array("local")
+
+        module, get_system = _task(
+            blade, management_access_policies=["readonly,ops_admin"]
+        )
+
+        module.fail_json.assert_not_called()
+        blade.post_management_access_policies_admins.assert_called_once_with(
+            member_names=["qa-admin"], policy_names=["readonly,ops_admin"]
+        )
+
+
+class TestSecretOptions:
+    """The options that hold a secret are kept out of logs and results"""
+
+    def test_secret_options_are_not_logged(self):
+        module = _module(state="absent", name="")
+        with patch(MODULE + ".purefb_argument_spec", return_value={}), patch(
+            MODULE + ".AnsibleModule", return_value=module
+        ) as ansible_module, patch(MODULE + ".get_system") as get_system:
+            try:
+                main()
+            except SystemExit:
+                pass
+        get_system.assert_not_called()
+        spec = ansible_module.call_args[0][0]
+        not_logged = sorted(option for option, rule in spec.items() if "no_log" in rule)
+        assert not_logged == ["old_password", "password", "public_key"]
+        for option in not_logged:
+            assert spec[option]["no_log"] is True
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refusal_of_a_pattern_shows_no_secret(self, check_mode):
+        blade = _policy_array("local")
+
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            password="a-password",
+            old_password="an-old-password",
+            management_access_policies=["*"],
+        )
+
+        message = module.fail_json.call_args[1]["msg"]
+        assert "a-password" not in message
+        assert "an-old-password" not in message
+        module.warn.assert_not_called()

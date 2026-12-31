@@ -176,6 +176,8 @@ options:
     - For a remote user (I(ad_user=true)) the list is applied only together
       with I(authorization_model=static) and may be empty. A remote user
       addressed without I(ad_user) is refused.
+    - An entry is the name of one policy. An entry that holds a C(*), which
+      the array reads as a pattern, is refused.
     - Mutually exclusive with I(role).
     - Requires Purity//FB 4.6.1 or higher (REST 2.19).
     type: list
@@ -651,15 +653,28 @@ def converge_policies(module, blade, user):
 
 
 def validate_account_params(module):
-    """Fail early on option combinations the array refuses.
+    """Fail early on option values and combinations the array refuses.
 
-    A service account has no password or SSH key. A remote user takes a
-    policy list only when it is made statically authorized, and a static
-    remote user may hold neither an API token nor a public key.
+    A management access policy is named by its one name, never by a
+    pattern. A service account has no password or SSH key. A remote user
+    takes a policy list only when it is made statically authorized, and a
+    static remote user may hold neither an API token nor a public key.
     """
     params = module.params
     policies = params["management_access_policies"]
     model = params["authorization_model"]
+    for policy in policies or []:
+        if "*" in policy:
+            # The array reads * in a policy name as a pattern. No policy has
+            # such a name, so the entry can only fail or reach policies the
+            # task does not name, and with them access it does not name.
+            module.fail_json(
+                msg=(
+                    "management_access_policies entry {0} must be the name of "
+                    "one management access policy: the array reads * as a "
+                    "pattern."
+                ).format(policy)
+            )
     if params["admin_type"] == SERVICE_ACCOUNT:
         if params["ad_user"]:
             module.fail_json(

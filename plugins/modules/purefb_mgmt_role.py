@@ -95,6 +95,8 @@ options:
     - Declarative list of permissions on the role. Setting this list adds
       missing entries and removes any not listed. Identity key is
       I(resource); changing I(actions) on an existing resource is a PATCH.
+    - Permissions are added and changed before others are removed, so a
+      permission that the array refuses leaves the role as it was.
     - Omit (or set to C(null)) to leave the current permission list
       untouched.
     - Provide an empty list to remove every permission from the role.
@@ -110,6 +112,8 @@ options:
         - Target API resource. Accepted as either the short name (e.g.
           C(file-system-snapshots)) or the fully-qualified form
           (e.g. C(purestorage.com/v2/file-system-snapshots)).
+        - Compared with the permissions the role holds without regard to
+          letter case. Blanks around it are ignored.
         type: str
         required: true
       actions:
@@ -163,6 +167,8 @@ options:
       for it.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
+    - A policy to attach must exist. One that the array does not have fails
+      the task before anything is attached, in check mode too.
     - Required for I(object=admin_attach) and I(object=ds_attach).
     type: list
     elements: str
@@ -286,10 +292,26 @@ def _ctx(module, api_version):
 
 
 def _normalize_resource(resource):
-    """Accept both short and fully-qualified resource names."""
-    if resource.startswith(RESOURCE_PREFIX):
+    """Accept both short and fully-qualified resource names.
+
+    Blanks around the resource are dropped: the array refuses a resource
+    that holds them. The letter case of the task is kept.
+    """
+    resource = str(resource).strip()
+    if resource.lower().startswith(RESOURCE_PREFIX):
         return resource
     return RESOURCE_PREFIX + resource
+
+
+def _resource_key(resource):
+    """Key the resource of a permission is compared by.
+
+    The array takes a resource in any letter case and stores the
+    fully-qualified form in lower case. A resource that a task writes in
+    another letter case, with blanks around it or in the short form is the
+    same resource.
+    """
+    return _normalize_resource(resource).lower()
 
 
 def _normalize_actions(module, actions):
@@ -459,11 +481,13 @@ def _create_role(module, blade, ctx_kwargs):
     for perm in module.params["permissions"] or []:
         actions = _normalize_actions(module, perm["actions"])
         resource = _normalize_resource(perm["resource"])
-        if resource in seen_resources:
+        # One resource in two spellings is the same resource, as for the
+        # permissions of an existing role.
+        if _resource_key(resource) in seen_resources:
             module.fail_json(
                 msg="Duplicate resource {0} in permissions".format(resource)
             )
-        seen_resources.add(resource)
+        seen_resources.add(_resource_key(resource))
         validated.append((resource, actions))
 
     if module.check_mode:
@@ -507,29 +531,32 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
     if desired is None:
         return False
 
-    desired_by_resource = {}
+    # Keyed by _resource_key(): the permission a task lists in another
+    # letter case or with blanks around the resource is the one the role
+    # holds. A permission to add is sent in the letter case of the task.
+    desired_by_key = {}
     for perm in desired:
         resource = _normalize_resource(perm["resource"])
         actions = _normalize_actions(module, perm["actions"])
-        if resource in desired_by_resource:
+        key = _resource_key(perm["resource"])
+        if key in desired_by_key:
             module.fail_json(
                 msg="Duplicate resource {0} in permissions".format(resource)
             )
-        desired_by_resource[resource] = actions
+        desired_by_key[key] = (resource, actions)
 
     current = _get_permissions(module, blade, ctx_kwargs)
-    current_by_resource = {perm.resource: perm for perm in current}
+    current_by_key = {_resource_key(perm.resource): perm for perm in current}
 
-    to_remove = set(current_by_resource) - set(desired_by_resource)
-    to_add = set(desired_by_resource) - set(current_by_resource)
-    to_check = set(desired_by_resource) & set(current_by_resource)
+    to_remove = sorted(set(current_by_key) - set(desired_by_key))
+    to_add = sorted(set(desired_by_key) - set(current_by_key))
     to_patch = []
-    for resource in to_check:
+    for key in sorted(set(desired_by_key) & set(current_by_key)):
         current_actions = sorted(
-            [a.lower() for a in list(current_by_resource[resource].actions or [])]
+            [a.lower() for a in list(current_by_key[key].actions or [])]
         )
-        if current_actions != desired_by_resource[resource]:
-            to_patch.append(resource)
+        if current_actions != desired_by_key[key][1]:
+            to_patch.append(key)
 
     if not to_remove and not to_add and not to_patch:
         return False
@@ -537,23 +564,13 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
     if module.check_mode:
         return True
 
-    for resource in to_remove:
-        perm_name = current_by_resource[resource].name
-        res = blade.delete_management_access_policies_roles_permissions(
-            names=[perm_name],
-            **ctx_kwargs,
-        )
-        if res.status_code != 200:
-            module.fail_json(
-                msg=(
-                    "Failed to remove permission {0} from role {1}. Error: {2}"
-                ).format(perm_name, module.params["name"], get_error_message(res))
-            )
-
-    for resource in to_add:
+    # Add and update before removing: a permission that the array refuses
+    # fails the task while the role still holds what it held.
+    for key in to_add:
+        resource, actions = desired_by_key[key]
         res = blade.post_management_access_policies_roles_permissions(
             permission=ManagementAccessPolicyRolePermissionPost(
-                actions=desired_by_resource[resource], resource=resource
+                actions=actions, resource=resource
             ),
             role_names=[module.params["name"]],
             **ctx_kwargs,
@@ -565,11 +582,11 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
                 )
             )
 
-    for resource in to_patch:
-        perm_name = current_by_resource[resource].name
+    for key in to_patch:
+        perm_name = current_by_key[key].name
         res = blade.patch_management_access_policies_roles_permissions(
             permission=ManagementAccessPolicyRolePermissionPatch(
-                actions=desired_by_resource[resource]
+                actions=desired_by_key[key][1]
             ),
             names=[perm_name],
             **ctx_kwargs,
@@ -579,6 +596,19 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
                 msg=("Failed to update permission {0} on role {1}. Error: {2}").format(
                     perm_name, module.params["name"], get_error_message(res)
                 )
+            )
+
+    for key in to_remove:
+        perm_name = current_by_key[key].name
+        res = blade.delete_management_access_policies_roles_permissions(
+            names=[perm_name],
+            **ctx_kwargs,
+        )
+        if res.status_code != 200:
+            module.fail_json(
+                msg=(
+                    "Failed to remove permission {0} from role {1}. Error: {2}"
+                ).format(perm_name, module.params["name"], get_error_message(res))
             )
 
     return True
@@ -747,6 +777,33 @@ def _refuse_pattern_to_attach(module):
             )
 
 
+def _fail_if_policy_missing(module, blade, ctx_kwargs, kind, names):
+    """Fail an attach of a policy that the array does not have.
+
+    The array refuses such an attach, but only once it is sent, so check
+    mode would report a change that the real run cannot make. Each policy
+    to attach is read by its name first, in check mode too, and a policy
+    that does not exist fails the task before anything is sent.
+
+    Only a definite answer fails the task. A read that is refused or fails
+    says nothing about the policy and leaves the decision to the array.
+    """
+    subject = module.params["admin"] if kind == "admin" else module.params["ds_role"]
+    for name in names:
+        res = blade.get_management_access_policies(names=[name], **ctx_kwargs)
+        if res.status_code == 200:
+            missing = not list(res.items)
+        else:
+            missing = "does not exist" in str(get_error_message(res)).lower()
+        if missing:
+            module.fail_json(
+                msg=(
+                    "Cannot attach management access policy {0} to {1} {2}: "
+                    "the policy does not exist."
+                ).format(name, kind, subject)
+            )
+
+
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     if LooseVersion(MIN_ATTACH_API_VERSION) > LooseVersion(api_version):
         if module.params["state"] == "absent" and not module.params.get("context"):
@@ -839,6 +896,7 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
 
     if not to_add and not to_remove:
         module.exit_json(changed=False)
+    _fail_if_policy_missing(module, blade, ctx_kwargs, kind, sorted(to_add))
     if module.check_mode:
         module.exit_json(changed=True)
 

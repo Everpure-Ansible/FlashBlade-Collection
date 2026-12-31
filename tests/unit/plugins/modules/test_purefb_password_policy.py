@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -659,3 +661,197 @@ class TestPurefbPasswordPolicy:
             pass
         mock_blade.patch_password_policies.assert_not_called()
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- max_login and lockout are enabled and disabled together ----------------
+
+PAIRED_RULES = (
+    "max_login and lockout can only be disabled (0) or enabled together: "
+    "supply both in the same task, both 0 or both greater than 0"
+)
+# The lockout rules of a policy as the array reports them
+BOTH_ENABLED = {"max_login_attempts": 10, "lockout_duration": 3600000}
+BOTH_DISABLED = {"max_login_attempts": None, "lockout_duration": None}
+
+
+def _policy_task(current, check_mode=False, **params):
+    """Run main() for a task against an array that holds ``current`` and
+    accepts every change. Returns the module, the client and the login."""
+    module = _mock_module(**params)
+    module.check_mode = check_mode
+    blade = Mock()
+    blade.get_password_policies.return_value = Mock(status_code=200, items=[current])
+    blade.patch_password_policies.return_value = Mock(status_code=200)
+    with patch(MODULE_PATH + ".AnsibleModule", return_value=module), patch(
+        MODULE_PATH + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MODULE_PATH + ".get_rest_api_version", return_value="2.30"
+    ), patch(
+        MODULE_PATH + ".LooseVersion",
+        side_effect=lambda v: tuple(int(p) for p in v.split(".")),
+    ), patch(
+        MODULE_PATH + ".PasswordPolicy", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MODULE_PATH + ".HAS_PYPURECLIENT", True
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, blade, get_system
+
+
+class TestLockoutRulesChangeTogether:
+    """The array enables and disables max_login and lockout only together.
+    A task that would move one of them alone is refused before the PATCH, in
+    check mode as in a real run."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"max_login": 0, "lockout": 300},
+            {"max_login": 5, "lockout": 0},
+            {"max_login": 0, "lockout": 300, "min_password": 12},
+        ],
+    )
+    def test_one_of_the_two_at_zero_is_refused_before_the_array_is_contacted(
+        self, params, check_mode
+    ):
+        module, blade, get_system = _policy_task(
+            _mock_policy(), check_mode=check_mode, **params
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=PAIRED_RULES)
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "current, params",
+        [
+            (BOTH_ENABLED, {"max_login": 0}),
+            (BOTH_ENABLED, {"lockout": 0}),
+            (BOTH_ENABLED, {"lockout": 0, "min_password": 12}),
+            (BOTH_DISABLED, {"max_login": 5}),
+            (BOTH_DISABLED, {"lockout": 300}),
+            (BOTH_DISABLED, {"lockout": 300, "enabled": False}),
+        ],
+    )
+    def test_one_rule_moved_alone_is_refused_before_the_patch(
+        self, current, params, check_mode
+    ):
+        module, blade, get_system = _policy_task(
+            _mock_policy(**current), check_mode=check_mode, **params
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=PAIRED_RULES)
+        blade.patch_password_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "current, params, sent",
+        [
+            (
+                BOTH_ENABLED,
+                {"max_login": 0, "lockout": 0},
+                {"max_login_attempts": 0, "lockout_duration": 0},
+            ),
+            (
+                BOTH_DISABLED,
+                {"max_login": 5, "lockout": 300},
+                {"max_login_attempts": 5, "lockout_duration": 300000},
+            ),
+            (BOTH_ENABLED, {"max_login": 5}, {"max_login_attempts": 5}),
+            (BOTH_ENABLED, {"lockout": 300}, {"lockout_duration": 300000}),
+            (
+                BOTH_ENABLED,
+                {"max_login": 5, "lockout": 300, "min_password": 12},
+                {
+                    "max_login_attempts": 5,
+                    "lockout_duration": 300000,
+                    "min_password_length": 12,
+                },
+            ),
+            (BOTH_DISABLED, {"min_password": 12}, {"min_password_length": 12}),
+        ],
+    )
+    def test_both_rules_together_and_a_change_of_value_are_sent_as_before(
+        self, current, params, sent, check_mode
+    ):
+        module, blade, get_system = _policy_task(
+            _mock_policy(**current), check_mode=check_mode, **params
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_password_policies.assert_not_called()
+        else:
+            blade.patch_password_policies.assert_called_once_with(
+                names=["management"], policy=sent
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "current, params",
+        [
+            (BOTH_DISABLED, {"max_login": 0}),
+            (BOTH_DISABLED, {"lockout": 0}),
+            (BOTH_DISABLED, {"max_login": 0, "lockout": 0}),
+            (BOTH_ENABLED, {"max_login": 10}),
+            (BOTH_ENABLED, {"max_login": 10, "lockout": 3600}),
+            (BOTH_ENABLED, {}),
+        ],
+    )
+    def test_task_that_moves_no_rule_is_no_change(self, current, params, check_mode):
+        module, blade, get_system = _policy_task(
+            _mock_policy(**current), check_mode=check_mode, **params
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.patch_password_policies.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "current, params, sent",
+        [
+            (
+                {"max_login_attempts": 10, "lockout_duration": None},
+                {"lockout": 300},
+                {"lockout_duration": 300000},
+            ),
+            (
+                {"max_login_attempts": 10, "lockout_duration": None},
+                {"max_login": 0},
+                {"max_login_attempts": 0},
+            ),
+            (
+                {"max_login_attempts": None, "lockout_duration": 3600000},
+                {"max_login": 5},
+                {"max_login_attempts": 5},
+            ),
+        ],
+    )
+    def test_task_that_ends_with_both_rules_alike_is_sent(self, current, params, sent):
+        """A policy that holds one rule only: the task that enables the
+        other, or disables that one, leaves both alike and is sent"""
+        module, blade, get_system = _policy_task(_mock_policy(**current), **params)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.patch_password_policies.assert_called_once_with(
+            names=["management"], policy=sent
+        )
+
+    def test_range_failure_comes_before_the_failure_of_the_pair(self):
+        module, blade, get_system = _policy_task(
+            _mock_policy(), max_login=0, lockout=7776001
+        )
+
+        module.fail_json.assert_called_once_with(
+            msg="lockout must be between 0 and 7776000"
+        )
+        get_system.assert_not_called()

@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -108,6 +110,38 @@ def _response(status_code=200, items=None):
     return response
 
 
+MISSING_HOLD = "Error on case-42: Legal Hold does not exist."
+
+
+def _refused(message=None, status_code=400):
+    """An answer of the array that is not 200, with its message if it has one."""
+    response = Mock(spec=["status_code", "errors"])
+    response.status_code = status_code
+    response.errors = []
+    if message is not None:
+        error = Mock(spec=["message"])
+        error.message = message
+        response.errors = [error]
+    return response
+
+
+def _error_text(response, default="Unknown error"):
+    """What get_error_message returns: the first message of an answer."""
+    for error in getattr(response, "errors", None) or []:
+        if getattr(error, "message", None):
+            return error.message
+    return default
+
+
+@pytest.fixture(autouse=True)
+def array_messages():
+    """Stand in for get_error_message, which lives in the mocked module_utils."""
+    with patch(
+        "plugins.modules.purefb_legal_hold.get_error_message", side_effect=_error_text
+    ):
+        yield
+
+
 def _hold(name="case-42", description="", realms=None):
     hold = Mock(spec=["name", "description", "realms"])
     hold.name = name
@@ -142,8 +176,9 @@ def _blade(hold=None, entities=None):
     blade = Mock()
     blade.get_versions.return_value.items = ["2.17", "2.30"]
     blade.get_file_systems.return_value = _response(200, [Mock()])
-    blade.get_legal_holds.return_value = _response(
-        200 if hold is not None else 400, [hold] if hold is not None else []
+    # the array answers a name it does not have with an error that says so
+    blade.get_legal_holds.return_value = (
+        _response(200, [hold]) if hold is not None else _refused(MISSING_HOLD)
     )
     blade.get_legal_holds_held_entities.return_value = _response(200, entities or [])
     blade.post_legal_holds.return_value = _response(200)
@@ -185,7 +220,7 @@ class TestPurefbLegalHoldHelpers:
         module = Mock()
         module.params = _base_params()
         blade = Mock()
-        blade.get_legal_holds.return_value = _response(400)
+        blade.get_legal_holds.return_value = _refused(MISSING_HOLD)
 
         assert _get_hold(module, blade) is None
 
@@ -1020,19 +1055,24 @@ class TestPurefbLegalHoldMain:
         module = _module(_base_params(file_system="ghost", path="/", release=True))
         mock_ansible_module.return_value = module
         blade = _blade(hold=_hold())
-        blade.get_file_systems.return_value = _response(400)
+        # the read of the path names the file system the array does not have
+        blade.get_legal_holds_held_entities.side_effect = lambda **kwargs: (
+            _refused("File system does not exist.")
+            if "file_system_names" in kwargs
+            else _response(200, [])
+        )
         mock_get_system.return_value = blade
 
         _run()
 
-        blade.get_file_systems.assert_called_once_with(names=["ghost"])
-        blade.get_legal_holds_held_entities.assert_not_called()
+        # a file system that does not exist holds no path: nothing to release
+        blade.get_file_systems.assert_not_called()
+        blade.get_legal_holds_held_entities.assert_any_call(
+            names=["case-42"], file_system_names=["ghost"], paths=["/"]
+        )
         blade.patch_legal_holds_held_entities.assert_not_called()
-        module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "Failed to read file system ghost for legal hold case-42" in msg
-        assert "held entities" not in msg
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
 
     @patch("plugins.modules.purefb_legal_hold.LooseVersion")
     @patch("plugins.modules.purefb_legal_hold.get_system")
@@ -1045,17 +1085,15 @@ class TestPurefbLegalHoldMain:
         module = _module(_base_params(file_system="ghost", path="/", state="absent"))
         mock_ansible_module.return_value = module
         blade = _blade(hold=None)
-        blade.get_file_systems.return_value = _response(400)
+        blade.get_file_systems.return_value = _refused("File system does not exist.")
         mock_get_system.return_value = blade
 
         _run()
 
-        # the file system is validated even when there is no hold to release
-        blade.get_file_systems.assert_called_once_with(names=["ghost"])
-        module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "Failed to read file system ghost for legal hold case-42" in msg
+        # there is no hold to release: the file system is not asked for
+        blade.get_file_systems.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
     @patch("plugins.modules.purefb_legal_hold.LooseVersion")
     @patch("plugins.modules.purefb_legal_hold.get_system")
@@ -1592,10 +1630,11 @@ class TestPurefbLegalHoldRealmMain:
                     blade,
                 )
 
+                # released under the names the array returned
                 module.fail_json.assert_not_called()
                 blade.patch_legal_holds_held_entities.assert_called_once_with(
-                    names=[name],
-                    file_system_names=[given],
+                    names=[name.lower()],
+                    file_system_names=[stored],
                     paths=["/case-42"],
                     released=True,
                     recursive=False,
@@ -1716,7 +1755,8 @@ class TestPurefbLegalHoldRealmMain:
         blade.post_legal_holds.assert_not_called()
         blade.post_legal_holds_held_entities.assert_not_called()
 
-    def test_release_scope_mismatch_refused(self):
+    def test_release_scope_mismatch_is_no_change(self):
+        # a hold is never applied to a file system of another scope
         blade = _blade(hold=_hold(name=REALM_HOLD))
 
         module, get_system = _run_main(
@@ -1726,22 +1766,20 @@ class TestPurefbLegalHoldRealmMain:
             blade,
         )
 
-        module.fail_json.assert_called_once()
-        assert SCOPE_MSG in module.fail_json.call_args[1]["msg"]
-        module.exit_json.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
         get_system.assert_not_called()
         blade.patch_legal_holds_held_entities.assert_not_called()
 
-    def test_state_absent_with_path_scope_mismatch_refused(self):
+    def test_state_absent_with_path_scope_mismatch_is_no_change(self):
         blade = _blade(hold=_hold())
 
         module, get_system = _run_main(
             _base_params(file_system=REALM_FS, path="/", state="absent"), blade
         )
 
-        module.fail_json.assert_called_once()
-        assert SCOPE_MSG in module.fail_json.call_args[1]["msg"]
-        module.exit_json.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
         get_system.assert_not_called()
         blade.delete_legal_holds.assert_not_called()
 
@@ -1952,3 +1990,448 @@ class TestPurefbLegalHoldRealmMain:
         blade.get_realms.assert_not_called()
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- a task that removes what is not there ----------------
+
+MOD = "plugins.modules.purefb_legal_hold"
+NO_NAME = (
+    "{0} {1!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "{0} {1!r} is not the name of one object: it is empty. Nothing was removed."
+)
+MISSING_PATH = (
+    "Can't list legal hold entities on the given path because the path does "
+    "not exist."
+)
+# the three tasks that remove: the hold, and the hold from a path in two forms
+REMOVALS = [
+    {"state": "absent"},
+    {"state": "absent", "file_system": "evidence", "path": "/case-42"},
+    {"release": True, "file_system": "evidence", "path": "/case-42"},
+]
+RELEASES = REMOVALS[1:]
+WRITES = (
+    "post_legal_holds",
+    "patch_legal_holds",
+    "delete_legal_holds",
+    "post_legal_holds_held_entities",
+    "patch_legal_holds_held_entities",
+)
+
+
+def _written(blade):
+    """Names of the changing requests a run sent."""
+    return [call[0] for call in blade.method_calls if call[0] in WRITES]
+
+
+def _held_on(blade, answer):
+    """Answer the read of one path with answer, the read of the hold with
+    no path: what the array holds is read again for the result."""
+    blade.get_legal_holds_held_entities.side_effect = lambda **kwargs: (
+        answer if "file_system_names" in kwargs else _response(200, [])
+    )
+
+
+class TestRemovalNamesOfNoObject:
+    """A task that removes, state=absent or release=true, with a name that no
+    legal hold or file system can have reports no change, with one warning,
+    before the array is contacted."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", REMOVALS)
+    @pytest.mark.parametrize(
+        "name", ["case-42,case-43", "case-42,", ",case-42", "case-4*", "*"]
+    )
+    def test_list_or_pattern_as_name_ends_the_task_unchanged(
+        self, name, task, check_mode
+    ):
+        """A pattern that fits one hold was read as that hold, and a name
+        with a comma before or after it as the name without it."""
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        module, get_system = _run_main(
+            _base_params(name=name, **task), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(NO_NAME.format("name", name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", REMOVALS)
+    @pytest.mark.parametrize(
+        "name, option, shown",
+        [
+            ("", "name", ""),
+            ("   ", "name", "   "),
+            ("realm1::", "name", ""),
+            ("realm1::  ", "name", "  "),
+            ("::case-42", "the realm of name", ""),
+            ("::", "the realm of name", ""),
+        ],
+    )
+    def test_empty_name_or_part_of_it_ends_the_task_unchanged(
+        self, name, option, shown, task, check_mode
+    ):
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        module, get_system = _run_main(
+            _base_params(name=name, **task), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(EMPTY_NAME.format(option, shown))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize(
+        "file_system, option, said",
+        [
+            ("evidence,evidence2", "file_system", NO_NAME),
+            ("evid*", "file_system", NO_NAME),
+            ("evidence,", "file_system", NO_NAME),
+            ("", "file_system", EMPTY_NAME),
+            ("  ", "file_system", EMPTY_NAME),
+        ],
+    )
+    def test_file_system_that_is_no_name_ends_the_task_unchanged(
+        self, file_system, option, said, how, check_mode
+    ):
+        """The hold itself is kept: the task names a path to release."""
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        module, get_system = _run_main(
+            _base_params(file_system=file_system, path="/case-42", **how),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(said.format(option, file_system))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize(
+        "file_system, option",
+        [("realm1::", "file_system"), ("::evidence", "the realm of file_system")],
+    )
+    def test_file_system_with_an_empty_part_ends_the_task_unchanged(
+        self, file_system, option, how
+    ):
+        blade = _blade(hold=_hold(name=REALM_HOLD))
+        module, get_system = _run_main(
+            _base_params(name=REALM_HOLD, file_system=file_system, path="/", **how),
+            blade,
+        )
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(EMPTY_NAME.format(option, ""))
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["case-4*", "case-42,case-43"])
+    def test_only_a_task_that_removes_is_settled_by_its_name(self, name):
+        """A task that creates is left to the array, as before."""
+        blade = _blade(hold=None)
+        module, get_system = _run_main(_base_params(name=name), blade)
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        blade.post_legal_holds.assert_called_once()
+
+
+class TestRemovalOfWhatCannotBeThere:
+    """A task that removes reports no change, without a warning, where the
+    task itself shows that there is nothing to remove. Values that a removal
+    does not use are not judged."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", REMOVALS)
+    @pytest.mark.parametrize("name", ["h" * 64, "realm1::" + "h" * 64])
+    def test_name_longer_than_a_hold_can_have_is_no_change(
+        self, name, task, check_mode
+    ):
+        blade = _blade(hold=_hold(name=name))
+        params = _base_params(name=name, **task)
+        if "::" in name and "file_system" in params:
+            params["file_system"] = REALM_FS
+        module, get_system = _run_main(params, blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_description_is_not_judged_when_the_hold_is_deleted(self, check_mode):
+        blade = _blade(hold=_hold())
+        module, get_system = _run_main(
+            _base_params(state="absent", description="d" * 128),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _written(blade) == ([] if check_mode else ["delete_legal_holds"])
+
+    @pytest.mark.parametrize("task", RELEASES)
+    def test_description_is_not_judged_when_a_path_is_released(self, task):
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        module, get_system = _run_main(
+            _base_params(description="d" * 128, **task), blade
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert _written(blade) == ["patch_legal_holds_held_entities"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize("path", ["case-42", "", " /case-42"])
+    def test_path_that_is_not_absolute_is_no_change(self, path, how, check_mode):
+        """No such path is held. With state=absent and an empty path the
+        hold itself was deleted."""
+        blade = _blade(hold=_hold())
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path, **how),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_release_without_a_path_still_fails(self):
+        blade = _blade(hold=_hold())
+        module, get_system = _run_main(_base_params(release=True), blade)
+        assert module.fail_json.call_args[1]["msg"] == (
+            "release=true requires file_system and path"
+        )
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize(
+        "name, file_system",
+        [
+            (REALM_HOLD, "evidence"),
+            ("case-42", REALM_FS),
+            (REALM_HOLD, "realm2::evidence"),
+        ],
+    )
+    def test_hold_and_file_system_of_two_scopes_is_no_change(
+        self, name, file_system, how, check_mode
+    ):
+        """A hold is applied to a file system of its own realm only, so the
+        path is not held."""
+        blade = _blade(hold=_hold(name=name))
+        module, get_system = _run_main(
+            _base_params(name=name, file_system=file_system, path="/", **how),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", REMOVALS)
+    def test_array_without_legal_holds_is_no_change(self, task, check_mode):
+        """An array older than legal holds has none to remove."""
+        blade = _blade(hold=None)
+        module, get_system = _run_main(
+            _base_params(**task),
+            blade,
+            check_mode=check_mode,
+            loose_gt=Mock(return_value=True),
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+
+    def test_array_without_legal_holds_still_fails_a_task_that_creates(self):
+        blade = _blade(hold=None)
+        module, get_system = _run_main(
+            _base_params(), blade, loose_gt=Mock(return_value=True)
+        )
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+
+class TestReleaseOfWhatIsNotThere:
+    """A release reports no change for a hold, a file system or a path that
+    does not exist; a read that was refused still fails."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", RELEASES)
+    def test_missing_hold_is_no_change_and_reads_nothing_else(self, task, check_mode):
+        blade = _blade(hold=None)
+        blade.get_file_systems.return_value = _refused("File system does not exist.")
+        module, get_system = _run_main(
+            _base_params(**task), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_file_systems.assert_not_called()
+        blade.get_legal_holds_held_entities.assert_not_called()
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", RELEASES)
+    @pytest.mark.parametrize("message", ["File system does not exist.", MISSING_PATH])
+    def test_missing_file_system_or_path_is_no_change(self, message, task, check_mode):
+        blade = _blade(hold=_hold())
+        _held_on(blade, _refused(message))
+        module, get_system = _run_main(
+            _base_params(**task), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["legal_hold"]["name"] == "case-42"
+        blade.get_file_systems.assert_not_called()
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("task", RELEASES)
+    def test_refused_read_of_the_path_still_fails(self, task):
+        blade = _blade(hold=_hold())
+        _held_on(blade, _refused("Operation not permitted.", 403))
+        module, get_system = _run_main(_base_params(**task), blade)
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read held entities for legal hold case-42 at "
+            "evidence:/case-42. Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_path_still_fails_a_task_that_applies(self, check_mode):
+        blade = _blade(hold=_hold())
+        _held_on(blade, _refused(MISSING_PATH))
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path="/case-42"),
+            blade,
+            check_mode=check_mode,
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read held entities for legal hold case-42 at "
+            "evidence:/case-42. Error: " + MISSING_PATH
+        )
+        assert _written(blade) == []
+
+    def test_release_the_array_refuses_still_fails(self):
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        blade.patch_legal_holds_held_entities.return_value = _refused(
+            "Operation not permitted.", 403
+        )
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path="/case-42", release=True), blade
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to release legal hold case-42 from evidence:/case-42. "
+            "Error: Operation not permitted."
+        )
+
+
+class TestHoldReadThatWasRefused:
+    """Only the answer that the hold does not exist means absent. Any other
+    answer with status 400 was taken for a hold that is not there."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", REMOVALS + [{}, {"description": "new"}])
+    @pytest.mark.parametrize(
+        "message, said",
+        [
+            ("Missing or invalid parameter.", "Missing or invalid parameter."),
+            (None, "Unknown error"),
+        ],
+    )
+    def test_another_answer_with_status_400_fails(
+        self, message, said, task, check_mode
+    ):
+        blade = _blade(hold=None)
+        blade.get_legal_holds.return_value = _refused(message)
+        module, get_system = _run_main(
+            _base_params(**task), blade, check_mode=check_mode
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read legal hold case-42. Error: " + said
+        )
+        module.exit_json.assert_not_called()
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Error on case-42: Legal Hold does not exist.",
+            "Error on case-4*: Legal Hold was not found.",
+        ],
+    )
+    def test_the_answers_for_a_missing_hold_mean_absent(self, message):
+        module = _module(_base_params())
+        blade = Mock()
+        blade.get_legal_holds.return_value = _refused(message)
+        assert _get_hold(module, blade) is None
+        module.fail_json.assert_not_called()
+
+    def test_hold_that_is_in_use_still_fails(self):
+        """The removal is refused while a path is held, in check mode too."""
+        for check_mode in (True, False):
+            blade = _blade(hold=_hold(), entities=[_entity()])
+            module, get_system = _run_main(
+                _base_params(state="absent"), blade, check_mode=check_mode
+            )
+            assert "is still applied to 1 path(s): evidence:/case-42" in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            assert _written(blade) == []
+
+
+class TestRemovalUnderTheStoredNames:
+    """The array finds a name in any letter case and with blanks around it;
+    what is removed is named as the array returned it."""
+
+    @pytest.mark.parametrize("name", [" case-42 ", "CASE-42", "Case-42"])
+    def test_hold_is_deleted_under_the_name_the_array_has(self, name):
+        blade = _blade(hold=_hold(name="case-42"))
+        module, get_system = _run_main(_base_params(name=name, state="absent"), blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_legal_holds.assert_called_once_with(names=[name.strip()])
+        blade.delete_legal_holds.assert_called_once_with(names=["case-42"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("task", [{"state": "absent"}, {"release": True}])
+    def test_path_is_released_under_the_names_the_array_has(self, task):
+        blade = _blade(
+            hold=_hold(name=REALM_HOLD),
+            entities=[_entity(file_system=REALM_FS, path="/case-42")],
+        )
+        module, get_system = _run_main(
+            _base_params(
+                name="REALM1::Case-42",
+                file_system=" Realm1::EVIDENCE ",
+                path="/case-42/",
+                recursive=True,
+                **task
+            ),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        blade.patch_legal_holds_held_entities.assert_called_once_with(
+            names=[REALM_HOLD],
+            file_system_names=[REALM_FS],
+            paths=["/case-42"],
+            released=True,
+            recursive=True,
+        )
+        assert module.exit_json.call_args[1]["changed"] is True

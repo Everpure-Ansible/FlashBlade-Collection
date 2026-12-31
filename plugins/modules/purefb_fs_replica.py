@@ -42,7 +42,11 @@ options:
         without the realm is a different file system at the array level.
       - This is the name of one file system. A I(name), I(target_array),
         I(target_fs) or I(policy) that holds a C(*) or a comma, which the
-        array reads as a pattern or as a list of names, is refused.
+        array reads as a pattern or as a list of names, is refused with
+        I(state=present).
+      - With I(state=absent) a I(name), I(target_array) or I(policy) that
+        cannot be the name of one object names nothing that is there. The
+        task reports no change, with a warning, and removes nothing.
     required: true
     type: str
   state:
@@ -51,6 +55,10 @@ options:
       - With I(state=absent) and I(policy) set, the policy is removed from
         the replica link. Without I(policy) the replica link itself is
         deleted (requires REST 2.10 or higher).
+      - I(state=absent) reports no change when the file system, the replica
+        link or the policy does not exist, or when the policy is not
+        attached to the replica link. I(target_fs), I(link_type) and
+        I(remote_default_exports) are not used.
     required: false
     default: present
     type: str
@@ -65,6 +73,11 @@ options:
       - The name of the array is not case sensitive.
       - When the local filesystem replicates to several arrays (fan-out),
         this selects the replica link the module acts on.
+      - Required with I(state=absent) for a file system that has replica
+        links to more than one array. Without it the task removes the only
+        replica link of the file system, or the policy from the only
+        replica link that has it, and fails, removing nothing, when there
+        are several.
       - An existing replica link is found by the name or the management
         address of its array whatever the status of the array connection.
     required: false
@@ -222,6 +235,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -256,6 +270,11 @@ def _check_names(module):
     systems, replica links or policies. It is refused before anything is
     read. The array ignores blanks around a name; they are removed here
     because target_array is compared in the module.
+
+    A task that removes does not use target_fs, so it is not looked at for
+    state=absent. The other names of such a task are settled before this is
+    called: a value that cannot be the name of one object ends the task
+    unchanged.
     """
     options = ("name", "target_array", "target_fs", "policy")
     for option in options:
@@ -264,6 +283,8 @@ def _check_names(module):
     if not module.params["name"]:
         module.fail_json(msg="name is empty; it takes the name of one file system.")
     for option in options:
+        if option == "target_fs" and module.params["state"] == "absent":
+            continue
         value = module.params[option]
         if value and ("*" in value or "," in value):
             module.fail_json(
@@ -299,14 +320,9 @@ def get_local_fs(module, blade):
     return items[0] if items else None
 
 
-def get_local_rl(module, blade):
-    """Return the Filesystem Replica Link to act on, or None.
-
-    A filesystem can replicate to several arrays (fan-out). When target_array
-    is given, only the link to that array counts; otherwise the first link
-    is used, as before.
-    """
-    links = _items(
+def _local_links(module, blade):
+    """Return the Filesystem Replica Links of the file system."""
+    return _items(
         module,
         blade.get_file_system_replica_links(
             local_file_system_names=[module.params["name"]]
@@ -314,11 +330,26 @@ def get_local_rl(module, blade):
         "the replica links of file system {0}".format(module.params["name"]),
         absent_ok=True,
     )
+
+
+def get_local_rl(module, blade):
+    """Return the Filesystem Replica Link to act on, or None.
+
+    A filesystem can replicate to several arrays (fan-out). When target_array
+    is given, only the link to that array counts; otherwise the first link
+    is used, as before.
+    """
+    links = _local_links(module, blade)
     if not links:
         return None
-    target = module.params["target_array"]
-    if not target:
+    if not module.params["target_array"]:
         return links[0]
+    return _link_to_target(module, blade, links)
+
+
+def _link_to_target(module, blade, links):
+    """Return the link to target_array among the links, or None."""
+    target = module.params["target_array"]
     for link in links:
         if _same_name(link.remote.name, target):
             return link
@@ -331,6 +362,33 @@ def get_local_rl(module, blade):
             if _same_name(link.remote.name, remote_name):
                 return link
     return None
+
+
+def _links_to_remove(module, blade):
+    """Return the replica links that a removing task can mean.
+
+    With target_array that is the link to that array, or no link. Without
+    it every link of the file system is one: the task names none of them,
+    so the first link is never taken for the others.
+    """
+    links = _local_links(module, blade)
+    if links and module.params["target_array"]:
+        link = _link_to_target(module, blade, links)
+        return [link] if link else []
+    return links
+
+
+def _several_links_message(module, links, policy=None):
+    """Say that the task does not name one of several replica links."""
+    return (
+        "File system {0} has replica links to more than one array ({1}){2}. "
+        "Name the array of the replica link to manage with the target_array "
+        "parameter.".format(
+            module.params["name"],
+            ", ".join(link.remote.name for link in links),
+            " that have policy {0}".format(policy) if policy else "",
+        )
+    )
 
 
 def _rl_has_policy(module, blade, link):
@@ -352,16 +410,24 @@ def _rl_has_policy(module, blade, link):
     )
 
 
-def _check_policy(module, blade):
-    """Fail unless policy is the name of a snapshot policy the array has."""
+def _get_policy(module, blade):
+    """Return the snapshot policy that policy names, or None."""
     policy = module.params["policy"]
-    if not _items(
+    items = _items(
         module,
         blade.get_policies(names=[policy]),
         "policy {0}".format(policy),
         absent_ok=True,
-    ):
-        module.fail_json(msg="Selected policy {0} does not exist.".format(policy))
+    )
+    return items[0] if items else None
+
+
+def _check_policy(module, blade):
+    """Fail unless policy is the name of a snapshot policy the array has."""
+    if not _get_policy(module, blade):
+        module.fail_json(
+            msg="Selected policy {0} does not exist.".format(module.params["policy"])
+        )
 
 
 def _array_connections(module, blade):
@@ -533,37 +599,54 @@ def add_rl_policy(module, blade, link):
     module.exit_json(changed=changed)
 
 
-def delete_rl_policy(module, blade, link):
-    """Delete Policy from Filesystem Replica Link"""
-    changed = False
-    remote_name = link.remote.name
-    if _rl_has_policy(module, blade, link):
-        changed = True
-        if not module.check_mode:
-            res = blade.delete_file_system_replica_links_policies(
-                policy_names=[module.params["policy"]],
-                local_file_system_names=[module.params["name"]],
-                remote_names=[remote_name],
-            )
-            if res.status_code != 200:
-                module.fail_json(
-                    msg="Failed to remove policy {0} from replica link {1}. Error: {2}".format(
-                        module.params["policy"],
-                        module.params["name"],
-                        get_error_message(res),
-                    )
+def delete_rl_policy(module, blade, local_fs, links):
+    """Delete Policy from Filesystem Replica Link
+
+    Nothing is removed, and nothing changes, where the policy cannot be on
+    a link: there is no link, the link is a partial-replica link, which
+    carries no policy, the policy does not exist, or it is not attached.
+    The policy is removed from the one link that has it, under the names
+    the array has for the file system and the policy. A policy on several
+    links, none of them named by target_array, is left on all of them.
+    """
+    links = [
+        link for link in links if getattr(link, "link_type", None) != PARTIAL_REPLICA
+    ]
+    policy = _get_policy(module, blade) if links else None
+    if policy:
+        links = [link for link in links if _rl_has_policy(module, blade, link)]
+    if not policy or not links:
+        module.exit_json(changed=False)
+    if len(links) > 1:
+        module.fail_json(msg=_several_links_message(module, links, policy.name))
+    if not module.check_mode:
+        res = blade.delete_file_system_replica_links_policies(
+            policy_names=[policy.name],
+            local_file_system_names=[local_fs.name],
+            remote_names=[links[0].remote.name],
+        )
+        if res.status_code != 200:
+            module.fail_json(
+                msg="Failed to remove policy {0} from replica link {1}. Error: {2}".format(
+                    module.params["policy"],
+                    module.params["name"],
+                    get_error_message(res),
                 )
-    module.exit_json(changed=changed)
+            )
+    module.exit_json(changed=True)
 
 
-def delete_rl(module, blade, link):
-    """Delete filesystem replica link"""
+def delete_rl(module, blade, local_fs, link):
+    """Delete filesystem replica link
+
+    The link is removed under the name the array has for the file system.
+    """
     changed = True
     remote_name = link.remote.name
     remote_fs = link.remote_file_system.name
     if not module.check_mode:
         res = blade.delete_file_system_replica_links(
-            local_file_system_names=[module.params["name"]],
+            local_file_system_names=[local_fs.name],
             remote_file_system_names=[remote_fs],
             remote_names=[remote_name],
             cancel_in_progress_transfers=module.params["in_progress"],
@@ -603,13 +686,48 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    _check_names(module)
     state = module.params["state"]
+    replicate_now = module.params["replicate_now"]
+    if replicate_now and state == "absent":
+        module.fail_json(msg="replicate_now cannot be combined with state=absent")
+    # No file system, array or policy has a name that is empty or holds a
+    # comma, * or a control character: for state=absent what such a name
+    # stands for is absent, which is settled before the array is contacted.
+    # An empty target_array or policy is an option that is not given.
+    absent_unless_one_object_name(module, ["name"])
+    absent_unless_one_object_name(module, ["target_array", "policy"], skip_empty=True)
+    _check_names(module)
     policy = module.params["policy"]
     link_type = module.params["link_type"]
-    replicate_now = module.params["replicate_now"]
     blade = get_system(module)
     versions = get_rest_api_version(blade)
+
+    if state == "absent":
+        # A removal uses neither link_type nor remote_default_exports, so
+        # they are not judged, and what is not there is not removed.
+        local_fs = get_local_fs(module, blade)
+        if not local_fs:
+            module.exit_json(changed=False)
+        links = _links_to_remove(module, blade)
+        if policy:
+            delete_rl_policy(module, blade, local_fs, links)
+        if not links:
+            module.exit_json(changed=False)
+        if len(links) > 1:
+            module.fail_json(msg=_several_links_message(module, links))
+        link = links[0]
+        if getattr(link, "link_type", None) == PARTIAL_REPLICA:
+            module.fail_json(
+                msg="Replica link from {0} to {1} is partial-replica and cannot be deleted; "
+                "destroy and eradicate the replica filesystem {2} on {1} instead".format(
+                    module.params["name"],
+                    link.remote.name,
+                    link.remote_file_system.name,
+                )
+            )
+        if LooseVersion(DELETE_RL_API_VERSION) > LooseVersion(versions):
+            module.fail_json(msg="Deleting a replica link requires REST 2.10 or higher")
+        delete_rl(module, blade, local_fs, link)
 
     # Version and combination gates come first so that nothing is written on
     # an array that cannot honour the request.
@@ -631,8 +749,6 @@ def main():
                 REMOTE_EXPORTS_API_VERSION
             )
         )
-    if replicate_now and state == "absent":
-        module.fail_json(msg="replicate_now cannot be combined with state=absent")
     if link_type == PARTIAL_REPLICA and policy:
         module.fail_json(msg="Policies cannot be attached to partial-replica links")
 
@@ -689,21 +805,6 @@ def main():
         create_rl(module, blade)
     elif state == "present" and local_replica_link and policy:
         add_rl_policy(module, blade, local_replica_link)
-    elif state == "absent" and local_replica_link and policy:
-        delete_rl_policy(module, blade, local_replica_link)
-    elif state == "absent" and local_replica_link:
-        if partial_link:
-            module.fail_json(
-                msg="Replica link from {0} to {1} is partial-replica and cannot be deleted; "
-                "destroy and eradicate the replica filesystem {2} on {1} instead".format(
-                    module.params["name"],
-                    local_replica_link.remote.name,
-                    local_replica_link.remote_file_system.name,
-                )
-            )
-        if LooseVersion(DELETE_RL_API_VERSION) > LooseVersion(versions):
-            module.fail_json(msg="Deleting a replica link requires REST 2.10 or higher")
-        delete_rl(module, blade, local_replica_link)
 
     module.exit_json(changed=False)
 

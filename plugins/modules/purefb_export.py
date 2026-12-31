@@ -31,6 +31,12 @@ description:
     - A file system has one export of each protocol on a server. A file
       system created with its default exports has them on the default
       server, under the name of the file system.
+    - I(state=absent) reports no change for an export that is not there,
+      also when its file system or its server does not exist or when the
+      names of the task cannot be the names of an export, a file system and
+      a server. A I(name), I(filesystem) or I(server) that is empty or holds
+      a comma or a C(*) ends such a task with a warning. I(rename) and the
+      policies are not used.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -51,8 +57,9 @@ options:
       - Name of server to assign export to
       - Required for a file system in a realm, a server of the same realm,
         C(realm::server). The default server is not in a realm.
-      - The module fails, in check mode as well, when I(filesystem) and
-        I(server) are not in the same realm or not both outside of any realm.
+      - With I(state=present) the module fails, in check mode as well, when
+        I(filesystem) and I(server) are not in the same realm or not both
+        outside of any realm.
     type: str
     default: "_array_server"
   filesystem:
@@ -123,7 +130,8 @@ options:
     description:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
-      and the context name to be a member of the same fleet.
+      and the context name to be a member of the same fleet. The task fails
+      for an array that is not in the fleet.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -234,8 +242,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 MIN_API_VERSION = "2.17"
@@ -302,9 +313,10 @@ def _check_names(module):
     array creates one only where both are in the same realm or both outside
     of any realm. A task that mixes the scopes, for instance a file system in
     a realm with the default server, names an export that cannot exist. It is
-    refused for every state, in check mode as well, instead of reporting a
-    change the array refuses, or no change while the export that was meant
-    stays as it is. The export name itself carries no realm.
+    refused for state=present, in check mode as well, instead of reporting a
+    change the array refuses. The export name itself carries no realm.
+    state=absent does not come here: an export that cannot exist is absent,
+    and the array is asked for the export as the task names it.
 
     The file system and the server of an export are one object each. The
     array reads a comma as the separator of a list of names and an asterisk
@@ -618,21 +630,30 @@ def get_export(module, blade, name=None):
     in a name ends the quoted text of the filter, so the answer can hold
     another export. Only the export that has the name, the file system and
     the server asked for is returned.
+
+    The array does not read a filter with a quote left over. For
+    state=absent a name that holds a quote is left out of the filter, as in
+    _exports_on_server, and compared here only, so the export of that name
+    is found if there is one and reported absent if there is none.
+
+    An array that is not in the fleet, named in context, fails the task
+    for every state.
     """
     name = name or module.params["name"]
-    filter_string = (
-        "export_name='"
-        + name
-        + "' and policy_type='"
-        + module.params["type"]
-        + "' and member.name='"
-        + module.params["filesystem"]
-        + "' and server.name='"
-        + module.params["server"]
-        + "'"
+    wanted = (
+        ("export_name", name),
+        ("policy_type", module.params["type"]),
+        ("member.name", module.params["filesystem"]),
+        ("server.name", module.params["server"]),
     )
+    if module.params["state"] == "absent":
+        wanted = [pair for pair in wanted if "'" not in pair[1]]
+    filter_string = " and ".join("{0}='{1}'".format(*pair) for pair in wanted)
     res = blade.get_file_system_exports(filter=filter_string, **_context_kwargs(module))
     if res.status_code != 200:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         # an export that cannot be read is not an export that is absent
         module.fail_json(
             msg="Failed to read export {0} of file system {1}. Error: {2}".format(
@@ -985,10 +1006,16 @@ def modify_export(module, blade, export):
 
 
 def delete_export(module, blade, export):
-    """Delete Filesystem Export"""
+    """Delete Filesystem Export
+
+    The export is removed under the name the array returned for it, on the
+    array it was read from: the fleet member that context names.
+    """
     changed = True
     if not module.check_mode:
-        res = blade.delete_file_system_exports(names=[export])
+        res = blade.delete_file_system_exports(
+            names=[export], **_context_kwargs(module)
+        )
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete export {0}. Error: {1}".format(
@@ -1018,8 +1045,17 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
-    _check_names(module)
-    if state == "present":
+    # No export, file system or server has a name that is empty or holds a
+    # comma, * or a control character: for state=absent such an export is
+    # absent, which is settled before the array is contacted. The array
+    # ignores blanks around a name; the module compares the names, so they
+    # are removed.
+    absent_unless_one_object_name(module, ["name", "filesystem", "server"])
+    if state == "absent":
+        for option in ("name", "filesystem", "server"):
+            module.params[option] = one_object_name(module.params[option])
+    else:
+        _check_names(module)
         _check_rename(module)
         _check_policies(module)
     blade = get_system(module)
@@ -1032,7 +1068,10 @@ def main():
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
             module.params["context"] = list(blade.get_arrays().items)[0].name
-    _check_server(module, blade)
+    if state == "present":
+        # state=absent does not ask for the server: the array answers the
+        # lookup of an export on a server it does not have with no export
+        _check_server(module, blade)
     export = get_export(module, blade)
 
     if state == "present" and not export and not module.params["rename"]:

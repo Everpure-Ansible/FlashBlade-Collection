@@ -40,12 +40,18 @@ options:
   name:
     description:
     - Name of the telemetry target.
+    - With I(state=absent) a value that cannot be the name of one target,
+      because it is empty or holds a comma or C(*), removes nothing. The
+      task reports no change and a warning.
     type: str
     required: true
   state:
     description:
     - Create or update the target (C(present)), delete it (C(absent)) or run
       the array connectivity test for it (C(test)).
+    - I(state=absent) reports a target that does not exist as unchanged, also
+      on an array whose REST API version has no telemetry targets, and does
+      not check the other options.
     - I(state=test) checks TCP connectivity to the receiver and delivers one
       dummy metric (C(dummy_metric_milliseconds)) to it; both results are
       returned in C(test_response).
@@ -290,6 +296,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -297,8 +305,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 
-# py-pure-client exposes the telemetry target methods from FB_2_29 only,
-# although the REST path itself is older.
+# The telemetry target endpoint exists from REST 2.29, where py-pure-client
+# has its methods too. An array on an older REST version has no targets.
 MIN_REQUIRED_API_VERSION = "2.29"
 MAX_RESOURCE_ATTRIBUTES = 10
 # The array answers a bare "Unexpected error" to any other character in an
@@ -356,26 +364,40 @@ def _attribute_models(attributes):
 
 
 def _get_target(module, blade, name):
-    """Return the target called name, or None when it does not exist."""
+    """Return the target called name, or None when it does not exist.
+
+    Only the array's "does not exist" says that the target is not there.
+    Any other refusal says nothing about the target and fails the task with
+    the message of the array; a context that names no array of the fleet is
+    reported as that.
+    """
     res = blade.get_telemetry_targets(names=[name], **_context_kwargs(module))
     if res.status_code == 200:
         items = list(res.items)
         if items:
             return items[0]
+        return None
+    if "does not exist" not in str(get_error_message(res, "")).lower():
+        module.fail_json(
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to read telemetry target {0}. Error: {1}".format(
+                name, get_error_message(res)
+            )
+        )
     return None
 
 
-def delete_target(module, blade):
-    """Delete the target."""
+def delete_target(module, blade, target):
+    """Delete the target the read returned, under the name the array stores."""
     changed = True
     if not module.check_mode:
         res = blade.delete_telemetry_targets(
-            names=[module.params["name"]], **_context_kwargs(module)
+            names=[target.name], **_context_kwargs(module)
         )
         if res.status_code != 200:
             error = get_error_message(res)
             msg = "Failed to delete telemetry target {0}. Error: {1}".format(
-                module.params["name"], error
+                target.name, error
             )
             if "polic" in str(error).lower():
                 msg += (
@@ -499,49 +521,18 @@ def test_target(module, blade):
     module.exit_json(changed=False, test_response=test_response)
 
 
-def main():
-    argument_spec = purefb_argument_spec()
-    argument_spec.update(
-        dict(
-            name=dict(type="str", required=True),
-            state=dict(
-                type="str", default="present", choices=["absent", "present", "test"]
-            ),
-            endpoint=dict(type="str"),
-            transport=dict(type="str", choices=TRANSPORTS),
-            vendor=dict(type="str", choices=VENDORS),
-            source=dict(type="str"),
-            enabled=dict(type="bool"),
-            target_api_token=dict(type="str", no_log=True),
-            ca_certificate=dict(type="str"),
-            ca_certificate_group=dict(type="str"),
-            client_certificate=dict(type="str"),
-            resource_attributes=dict(
-                type="list",
-                elements="dict",
-                options=dict(
-                    key=dict(type="str", required=True, no_log=False),
-                    value=dict(type="str", required=True),
-                ),
-            ),
-            rename=dict(type="str"),
-            context=dict(type="str", default=""),
+def _check_values(module):
+    """Fail for option values that a task which creates, changes or tests a
+    target cannot be run with."""
+    if (
+        module.params["ca_certificate"] is not None
+        and module.params["ca_certificate_group"] is not None
+    ):
+        module.fail_json(
+            msg="parameters are mutually exclusive: "
+            "ca_certificate|ca_certificate_group"
         )
-    )
-
-    mutually_exclusive = [["ca_certificate", "ca_certificate_group"]]
-
-    module = AnsibleModule(
-        argument_spec,
-        mutually_exclusive=mutually_exclusive,
-        supports_check_mode=True,
-    )
-
-    if not HAS_PYPURECLIENT:
-        module.fail_json(msg="py-pure-client sdk is required for this module")
-
-    state = module.params["state"]
-    if state == "test" and module.params["context"]:
+    if module.params["state"] == "test" and module.params["context"]:
         module.fail_json(
             msg="context is not supported with state=test; "
             "the telemetry target test is not fleet-aware"
@@ -572,9 +563,56 @@ def main():
             "a network interface, give a different one instead"
         )
 
+
+def main():
+    argument_spec = purefb_argument_spec()
+    argument_spec.update(
+        dict(
+            name=dict(type="str", required=True),
+            state=dict(
+                type="str", default="present", choices=["absent", "present", "test"]
+            ),
+            endpoint=dict(type="str"),
+            transport=dict(type="str", choices=TRANSPORTS),
+            vendor=dict(type="str", choices=VENDORS),
+            source=dict(type="str"),
+            enabled=dict(type="bool"),
+            target_api_token=dict(type="str", no_log=True),
+            ca_certificate=dict(type="str"),
+            ca_certificate_group=dict(type="str"),
+            client_certificate=dict(type="str"),
+            resource_attributes=dict(
+                type="list",
+                elements="dict",
+                options=dict(
+                    key=dict(type="str", required=True, no_log=False),
+                    value=dict(type="str", required=True),
+                ),
+            ),
+            rename=dict(type="str"),
+            context=dict(type="str", default=""),
+        )
+    )
+
+    module = AnsibleModule(argument_spec, supports_check_mode=True)
+
+    if not HAS_PYPURECLIENT:
+        module.fail_json(msg="py-pure-client sdk is required for this module")
+
+    # A removal of something that no target can be called removes nothing.
+    absent_unless_one_object_name(module, ["name"])
+
+    state = module.params["state"]
+    if state != "absent":
+        # None of these values decides anything for a removal.
+        _check_values(module)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # Such an array has no telemetry targets.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -586,7 +624,7 @@ def main():
 
     if state == "absent":
         if target:
-            delete_target(module, blade)
+            delete_target(module, blade, target)
         module.exit_json(changed=False)
     if state == "test":
         if not target:

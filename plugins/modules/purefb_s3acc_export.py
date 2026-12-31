@@ -31,6 +31,11 @@ description:
   With I(state=present) an empty name and a name that holds a comma or an
   asterisk, which the array reads as a list of names or as a pattern, are
   refused. Blanks around a name are ignored.
+- I(state=absent) reports no change for an export that is not there. It
+  reports no change, with a warning, for an export that cannot be there,
+  which is one whose I(account) or I(server) is empty or holds a comma, an
+  asterisk or a quote, or whose I(account) and I(server) are not in the
+  same realm or not both outside of any realm.
 - A new object store account is created by the array with a default export
   on its default object store server (normally C(_array_server)) bound to
   the built-in C(_s3_export_allow_everything) policy. On that server this
@@ -69,7 +74,7 @@ options:
     - Name of the server the account will be exported on.
     - For an account in a realm use a server of the same realm,
       C(realm::server).
-    - The module fails for every I(state), in check mode as well, when
+    - With I(state=present) the module fails, in check mode as well, when
       I(account) and I(server) are not in the same realm or not both outside
       of any realm. The array never creates such an export.
     type: str
@@ -171,6 +176,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -226,6 +233,44 @@ def _strip_names(module):
             module.params[option] = value.strip()
 
 
+def _name_parts(module):
+    """Return the parts of the account and the server of the task.
+
+    Each part comes under the label a warning gives it. A name in a realm
+    is realm::name, and each part has to be a name: an empty part is hidden
+    by the other one when the whole name is looked at.
+    """
+    parts = {}
+    for option in ("account", "server"):
+        realm, separator, name = module.params[option].rpartition("::")
+        if separator:
+            parts["realm in {0}".format(option)] = realm
+        parts[option] = name
+    return parts
+
+
+def _absent_unless_filter_text(module):
+    """End a removing task whose account or server cannot stand in a filter.
+
+    The export is looked up with a filter that holds the account and the
+    server as quoted text. A quote ends that text and a backslash escapes
+    what follows it, so the array refuses the filter or reads it as another
+    one. No account and no server has such a name: the export is not there
+    and the task reports no change, before the array is contacted.
+    """
+    if module.params["state"] != "absent":
+        return
+    for option in ("account", "server"):
+        value = module.params[option]
+        if "'" in value or "\\" in value:
+            module.warn(
+                "{0} {1!r} is not the name of one object: it holds a quote or a "
+                "backslash. Nothing was removed.".format(option, value)
+            )
+            module.exit_json(changed=False)
+            return
+
+
 def _check_names(module):
     """Fail on names that cannot address an account export.
 
@@ -256,16 +301,17 @@ def _check_names(module):
 
 
 def _check_scope(module):
-    """Fail on an account and a server that are not in the same scope.
+    """Settle a task whose account and server are not in the same scope.
 
     An export is in the realm of its account and of its server. The array
     creates one only where both are in the same realm or both outside of any
     realm, so a task that mixes the scopes names an export that cannot
     exist.
 
-    Such a task is refused for every state before the array is contacted, in
-    check mode as well, instead of reporting a create the array refuses, or
-    no change while the export that was meant stays as it is.
+    This is decided before the array is contacted, in check mode as well.
+    A task that creates or changes the export is refused, instead of
+    reporting a create the array refuses. A task that removes it reports no
+    change, with a warning that says why no such export is there.
     """
     account = module.params["account"]
     server = module.params["server"]
@@ -277,6 +323,14 @@ def _check_scope(module):
         "in realm {0}".format(realm) if realm else "not in a realm"
         for realm in (account_realm, server_realm)
     ]
+    if module.params["state"] == "absent":
+        module.warn(
+            "Object store account {0} is {1} and server {2} is {3}: no account "
+            "export has an account and a server of different scopes. Nothing "
+            "was removed.".format(account, scopes[0], server, scopes[1])
+        )
+        module.exit_json(changed=False)
+        return
     msg = (
         "Object store account {0} is {1} and server {2} is {3}. The account "
         "and the server of an account export must be in the same realm, or "
@@ -363,6 +417,8 @@ def _get_export(module, blade):
     a name ends the quoted text of the filter, so the answer can hold the
     export of another account or server. Only the export of the account and
     the server the task names is returned.
+
+    A context that names no array of the fleet is reported as that.
     """
     filter_string = "member.name='{0}' and server.name='{1}'".format(
         module.params["account"], module.params["server"]
@@ -371,6 +427,9 @@ def _get_export(module, blade):
         filter=filter_string, **_context_kwargs(module)
     )
     if res.status_code != 200:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         module.fail_json(
             msg="Failed to get account export for account {0} on server {1}. Error: {2}".format(
                 module.params["account"],
@@ -503,6 +562,10 @@ def main():
     # check mode and a real run give the same answer.
     present = module.params["state"] == "present"
     _strip_names(module)
+    # An export that cannot be there is not there: a task that removes it
+    # ends here without a change.
+    absent_unless_one_object_name(module, _name_parts(module))
+    _absent_unless_filter_text(module)
     if present:
         _check_names(module)
     _check_scope(module)
@@ -512,6 +575,10 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if not present and not module.params["context"]:
+            # An array older than account exports holds none. With a context
+            # the export is on another array, which this one cannot ask.
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)

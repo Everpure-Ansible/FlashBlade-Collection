@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -81,6 +84,26 @@ from plugins.modules.purefb_ssh_ca_policy import (
 )
 
 MODULE = "plugins.modules.purefb_ssh_ca_policy"
+NO_POLICY = "SSH Certificate Authority Policy does not exist."
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+@pytest.fixture(autouse=True)
+def real_context_not_in_fleet():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MODULE + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
+
+
+def _error_message(response, default="Unknown error"):
+    """Stand-in for module_utils.common.get_error_message"""
+    errors = getattr(response, "errors", None) or []
+    return errors[0].message if errors else default
 
 
 class _Version:
@@ -126,10 +149,15 @@ def _make_module(params=None, check_mode=False):
     return module
 
 
-def _resp(status=200, items=None):
+def _resp(status=200, items=None, message=None):
     response = Mock()
     response.status_code = status
     response.items = items if items is not None else []
+    response.errors = []
+    if message is not None:
+        error = Mock(spec=["message"])
+        error.message = message
+        response.errors = [error]
     return response
 
 
@@ -189,7 +217,9 @@ def _run_main(params, blade, api_version="2.30", check_mode=False):
     module = _make_module(params, check_mode)
     with patch(MODULE + ".AnsibleModule", return_value=module), patch(
         MODULE + ".get_system", return_value=blade
-    ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
+    ) as module.get_system_mock, patch(
+        MODULE + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MODULE + ".LooseVersion", _Version
     ), patch(
         MODULE + ".HAS_PYPURECLIENT", True
@@ -959,3 +989,235 @@ class TestPurefbSshCaPolicy:
         blade.delete_ssh_certificate_authority_policies.return_value = _resp(400)
         module = _run_main(_base_params(state="absent"), blade)
         assert "Failed to delete SSH CA policy ssh-ca" in _fail_msg(module)
+
+
+NO_NAMES = [
+    "ssh-ca,ssh-ca-2",
+    "ssh-ca,",
+    ",ssh-ca",
+    "ssh-ca*",
+    "ssh-*",
+    "*",
+    "",
+    "  ",
+    "ssh-ca\nssh-ca-2",
+]
+
+
+def _calls_with_context(blade):
+    """The context_names of every request the stand-in array received"""
+    return [kwargs.get("context_names") for _name, _args, kwargs in blade.mock_calls]
+
+
+class TestAbsentNamesOnePolicy:
+    """state=absent deletes the policy the task names, and no other"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", NO_NAMES)
+    def test_name_of_no_policy_ends_the_removal_unchanged(
+        self, name, check_mode, context
+    ):
+        # the stand-in answers every read with a policy, as the array answers
+        # a list or a pattern that matches one
+        blade = _blade(existing=_policy())
+        module = _run_main(
+            _base_params(state="absent", name=name, context=context),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith(
+            "name {0!r} is not the name of one object: ".format(name)
+        )
+        assert warning.endswith("Nothing was removed.")
+        module.get_system_mock.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["ssh-ca,ssh-ca-2", "ssh-*", ""])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(name=name), blade, check_mode=True)
+        module.warn.assert_not_called()
+        module.get_system_mock.assert_called_once()
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(names=[name])
+        ]
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["no-such-policy", "realm1::ssh-ca"])
+    def test_missing_policy_is_absent_without_a_warning(self, name, check_mode):
+        blade = _blade()
+        blade.get_ssh_certificate_authority_policies.return_value = _resp(
+            400, message=NO_POLICY
+        )
+        with patch(MODULE + ".get_error_message", _error_message):
+            module = _run_main(
+                _base_params(state="absent", name=name), blade, check_mode=check_mode
+            )
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(names=[name])
+        ]
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [" ssh-ca ", "SSH-CA", "Ssh-Ca\n"])
+    def test_policy_is_deleted_under_the_name_the_array_returned(
+        self, name, check_mode, context
+    ):
+        blade = _blade(existing=_policy(name="ssh-ca"))
+        module = _run_main(
+            _base_params(state="absent", name=name, context=context),
+            blade,
+            check_mode=check_mode,
+        )
+        ctx = {"context_names": [context]} if context else {}
+        expected = [
+            call.get_ssh_certificate_authority_policies(names=[name.strip()], **ctx),
+            call.get_ssh_certificate_authority_policies_members(
+                policy_names=["ssh-ca"], **ctx
+            ),
+        ]
+        if not check_mode:
+            expected.append(
+                call.delete_ssh_certificate_authority_policies(names=["ssh-ca"], **ctx)
+            )
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_with_members_is_refused_under_its_stored_name(self, check_mode):
+        blade = _blade(
+            existing=_policy(name="ssh-ca"), members=[_member("alice", "admins")]
+        )
+        module = _run_main(
+            _base_params(state="absent", name=" SSH-CA "), blade, check_mode=check_mode
+        )
+        assert _fail_msg(module).startswith("SSH CA policy ssh-ca has attached members")
+        blade.delete_ssh_certificate_authority_policies.assert_not_called()
+        blade.delete_ssh_certificate_authority_policies_admins.assert_not_called()
+        blade.delete_ssh_certificate_authority_policies_arrays.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_fails_the_removal_with_the_message_of_the_array(
+        self, check_mode
+    ):
+        blade = _blade()
+        blade.get_ssh_certificate_authority_policies.return_value = _resp(
+            403, message="Operation not permitted."
+        )
+        with patch(MODULE + ".get_error_message", _error_message):
+            module = _run_main(
+                _base_params(state="absent"), blade, check_mode=check_mode
+            )
+        assert _fail_msg(module) == (
+            "Failed to read SSH CA policy ssh-ca. Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        blade.delete_ssh_certificate_authority_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"state": "absent"},
+            {"state": "present"},
+            {
+                "state": "present",
+                "signing_authority": "ca-key",
+                "signing_authority_type": "public_key",
+                "admins": ["alice"],
+                "array": True,
+            },
+        ],
+    )
+    def test_context_that_is_not_in_the_fleet_fails_in_every_state(
+        self, params, check_mode
+    ):
+        blade = _blade()
+        blade.get_ssh_certificate_authority_policies.return_value = _resp(
+            400, message=NOT_IN_FLEET
+        )
+        with patch(MODULE + ".get_error_message", _error_message):
+            module = _run_main(
+                _base_params(context="array9", **params), blade, check_mode=check_mode
+            )
+        assert _fail_msg(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(
+                names=["ssh-ca"], context_names=["array9"]
+            )
+        ]
+        module.exit_json.assert_not_called()
+
+    def test_fleet_message_without_a_context_is_an_ordinary_refused_read(self):
+        blade = _blade()
+        blade.get_ssh_certificate_authority_policies.return_value = _resp(
+            400, message=NOT_IN_FLEET
+        )
+        with patch(MODULE + ".get_error_message", _error_message):
+            module = _run_main(_base_params(state="absent"), blade)
+        assert _fail_msg(module) == (
+            "Failed to read SSH CA policy ssh-ca. Error: Cannot find array in fleet"
+        )
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    @pytest.mark.parametrize(
+        "params,existing,members",
+        [
+            ({"state": "absent"}, True, []),
+            (
+                {
+                    "signing_authority": "ca-key",
+                    "signing_authority_type": "public_key",
+                    "admins": ["alice"],
+                    "array": True,
+                },
+                False,
+                [],
+            ),
+            (
+                {"enabled": False, "admins": ["alice"], "array": False},
+                True,
+                [("bob", "admins"), ("myblade", "arrays")],
+            ),
+        ],
+    )
+    def test_every_request_of_a_task_goes_to_the_array_of_its_context(
+        self, params, existing, members, context
+    ):
+        """With a context every request carries it, reads and writes alike;
+        without one none does."""
+        blade = _blade(
+            existing=_policy() if existing else None,
+            members=[_member(name, kind) for name, kind in members],
+        )
+        module = _run_main(_base_params(context=context, **params), blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        writes = [
+            name
+            for name, _args, _kwargs in blade.mock_calls
+            if name.startswith(("post_", "patch_", "delete_"))
+        ]
+        assert writes
+        expected = [context] if context else None
+        assert _calls_with_context(blade) == [expected] * len(blade.mock_calls)

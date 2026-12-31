@@ -881,6 +881,11 @@ def create_bucket(module, blade):
     """Create bucket"""
     changed = True
     api_version = get_rest_api_version(blade)
+    if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):
+        # A real run reads default_retention before it creates the bucket.
+        # It is read here as well, so that check mode fails for a value
+        # that a real run refuses instead of reporting a change.
+        _retention_to_ms(module, module.params["default_retention"])
     if not module.check_mode:
         if LooseVersion(VSO_VERSION) <= LooseVersion(api_version):
             if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):

@@ -2070,3 +2070,380 @@ class TestPurefbEvictionPolicyContext:
             contexts = _request_contexts(blade)
             assert len(contexts) >= 3
             assert contexts == [None] * len(contexts)
+
+
+# ---------------- file systems are attached to and detached from one policy ----------------
+
+SEVERAL_POLICIES = (
+    "Cannot attach or detach the file systems of data eviction policy {0}: "
+    "{1} is not the name of one policy. The array reads a comma as a "
+    "separator of names and * as a pattern, and file_systems is the list of "
+    "the file systems of one policy."
+)
+NO_FILE_SYSTEM = (
+    "file_systems entry '{0}' is not the name of a file system: {1}. Data "
+    "eviction policy {2} is attached to file systems by their names."
+)
+# Names the array reads as more than one policy.
+SEVERAL_NAMES = [
+    "edge_cache,site_b",
+    " edge_cache , site_b ",
+    "edge_cache,,site_b",
+    "site_b,edge_cache,",
+    "edge*",
+    "*",
+    "edge_cache,site*",
+    "tenant1::edge_cache,tenant1::site_b",
+    "tenant1::edge*",
+]
+# One name with a comma at either end, which the array reads as that name.
+ONE_NAME_AND_A_COMMA = ["edge_cache,", ",edge_cache", " edge_cache , "]
+# An entry of file_systems that is no name of a file system, and why.
+NO_FILE_SYSTEMS = [
+    ("fs*", "the array reads * as a pattern"),
+    ("*", "the array reads * as a pattern"),
+    ("fs_a,fs*", "the array reads * as a pattern"),
+    ("", "it is empty"),
+    ("   ", "it is empty"),
+    (",", "it is empty"),
+    (" , ", "it is empty"),
+    ("fs_a\nfs_b", "it holds a control character"),
+]
+
+
+def _members_array(policies):
+    """A blade that reads policies and their file systems as the array does.
+
+    policies maps the name of each policy to the file systems it is
+    attached to. Both reads take a comma as the separator of a list of
+    names and * as a pattern, so a read for such a name answers with the
+    file systems of every policy it stands for.
+    """
+    blade = _array([_policy(name=name) for name in policies])
+
+    def _get_members(policy_names=None, **kwargs):
+        wanted = [name.strip().lower() for name in ",".join(policy_names).split(",")]
+        return _response(
+            items=[
+                _member(name, fs_name)
+                for name in policies
+                if [item for item in wanted if item and fnmatch.fnmatchcase(name, item)]
+                for fs_name in policies[name]
+            ]
+        )
+
+    blade.get_data_eviction_policies_file_systems.side_effect = _get_members
+    return blade
+
+
+def _two_policies():
+    return _members_array({"edge_cache": ["fs_a", "fs_b"], "site_b": ["fs_c"]})
+
+
+def _attached(blade):
+    """The file systems a run attached the policy to, with the policy named"""
+    return [
+        (kwargs["policy_names"], kwargs["member_names"])
+        for _args, kwargs in blade.post_data_eviction_policies_file_systems.call_args_list
+    ]
+
+
+def _detached(blade):
+    """The file systems a run detached the policy from, with the policy named"""
+    return [
+        (kwargs["policy_names"], kwargs["member_names"])
+        for _args, kwargs in blade.delete_data_eviction_policies_file_systems.call_args_list
+    ]
+
+
+class TestPurefbEvictionPolicyFileSystemsOfOnePolicy:
+    """A task with file_systems names one policy and file systems by name.
+
+    The file systems are attached and detached under the name of the task.
+    A name the array reads as a list of names or as a pattern stands for
+    other policies as well, whose file systems the task does not list, so
+    such a task fails before the array is contacted, in check mode too.
+    """
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("file_systems", [[], ["fs_a"], ["fs_new"]])
+    @pytest.mark.parametrize("name", SEVERAL_NAMES)
+    def test_name_that_stands_for_several_policies_fails_before_the_array(
+        self, name, file_systems, check_mode
+    ):
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(name=name, file_systems=file_systems),
+            blade,
+            check_mode=check_mode,
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=SEVERAL_POLICIES.format(name, "name")
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["edge_cache", "gone"])
+    @pytest.mark.parametrize("rename", ["edge_cache,site_b", "site*", "*"])
+    def test_new_name_that_stands_for_several_policies_fails_before_the_array(
+        self, rename, name, check_mode
+    ):
+        """The new name is the name the file systems are attached under
+        once the rename has been applied"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(name=name, rename=rename, file_systems=[]),
+            blade,
+            check_mode=check_mode,
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=SEVERAL_POLICIES.format(rename, "rename")
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["edge_cache,site_b", "edge*"])
+    def test_such_a_name_without_file_systems_is_left_to_the_array(self, name):
+        """Unchanged: no file system is attached or detached, and the
+        change is sent under the name as given"""
+        blade = _two_policies()
+        module, get_system = _run_array(_base_params(name=name, enabled=False), blade)
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        blade.patch_data_eviction_policies.assert_called_once()
+        assert blade.patch_data_eviction_policies.call_args[1]["names"] == [name]
+        assert _attached(blade) == []
+        assert _detached(blade) == []
+
+    @pytest.mark.parametrize("name", ONE_NAME_AND_A_COMMA)
+    def test_one_name_with_a_comma_at_either_end_is_sent_as_before(self, name):
+        """Unchanged: such a name stands for one policy"""
+        blade = _two_policies()
+        module, _get_system = _run_array(
+            _base_params(name=name, file_systems=["fs_a", "fs_new"]), blade
+        )
+        module.fail_json.assert_not_called()
+        assert _attached(blade) == [([name], ["fs_new"])]
+        assert _detached(blade) == [([name], ["fs_b"])]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removing_task_does_not_read_file_systems(self, check_mode):
+        """Unchanged: a delete does not use the list"""
+        blade = _two_policies()
+        module, _get_system = _run_array(
+            _base_params(state="absent", file_systems=["*", ""]),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.delete_data_eviction_policies.call_count == (
+            0 if check_mode else 1
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removing_task_for_several_names_still_ends_unchanged(self, check_mode):
+        """Unchanged: no policy has such a name, so there is none to delete"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(state="absent", name="edge_cache,site_b", file_systems=[]),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        get_system.assert_not_called()
+
+    # ---------------- the entries of file_systems ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "file_systems",
+        [
+            [" fs_a ", "fs_b"],
+            ["fs_a", "fs_b  "],
+            ["fs_a,fs_b"],
+            ["fs_a, fs_b"],
+            ["fs_a,", ",fs_b"],
+            [" FS_A ,", "fs_b", "fs_a"],
+        ],
+    )
+    def test_attached_file_system_is_found_under_every_form_of_its_name(
+        self, file_systems, check_mode
+    ):
+        """An attached file system is not attached again and then detached"""
+        blade = _two_policies()
+        module, _get_system = _run_array(
+            _base_params(file_systems=file_systems), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["policy"]["file_systems"] == ["fs_a", "fs_b"]
+
+    @pytest.mark.parametrize(
+        "file_systems, attached, detached",
+        [
+            ([" fs_a ", " fs_new "], ["fs_new"], ["fs_b"]),
+            (["fs_a,fs_new"], ["fs_new"], ["fs_b"]),
+            (["fs_b,", "fs_x, fs_y"], ["fs_x", "fs_y"], ["fs_a"]),
+            ([" fs_new"], ["fs_new"], ["fs_a", "fs_b"]),
+        ],
+    )
+    def test_file_systems_are_attached_and_detached_by_their_names(
+        self, file_systems, attached, detached
+    ):
+        for check_mode in (True, False):
+            blade = _two_policies()
+            module, _get_system = _run_array(
+                _base_params(file_systems=file_systems), blade, check_mode=check_mode
+            )
+            module.fail_json.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is True
+            if check_mode:
+                assert _writes(blade) == []
+                continue
+            assert _attached(blade) == [(["edge_cache"], [name]) for name in attached]
+            assert _detached(blade) == [(["edge_cache"], [name]) for name in detached]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("others", [[], ["fs_a"], ["fs_a", "fs_b"]])
+    @pytest.mark.parametrize("entry, reason", NO_FILE_SYSTEMS)
+    def test_entry_that_is_no_file_system_fails_before_the_array(
+        self, entry, reason, others, check_mode
+    ):
+        """Such an entry is never dropped: a list that holds nothing else
+        would then detach the policy from every file system"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(file_systems=others + [entry]), blade, check_mode=check_mode
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=NO_FILE_SYSTEM.format(entry, reason, "edge_cache")
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_list_still_detaches_every_file_system(self, check_mode):
+        """Unchanged: an empty list is what the option documents for it"""
+        blade = _two_policies()
+        module, _get_system = _run_array(
+            _base_params(file_systems=[]), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert _attached(blade) == []
+        assert _detached(blade) == (
+            []
+            if check_mode
+            else [(["edge_cache"], ["fs_a"]), (["edge_cache"], ["fs_b"])]
+        )
+
+    def test_new_policy_is_attached_to_the_names_of_the_entries(self):
+        blade = _two_policies()
+        module, _get_system = _run_array(
+            _base_params(
+                name="new_cache",
+                keep_size="100G",
+                file_systems=[" fs_x ", "fs_y,fs_z", "fs_x"],
+            ),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        blade.post_data_eviction_policies.assert_called_once()
+        assert _attached(blade) == [
+            (["new_cache"], [name]) for name in ("fs_x", "fs_y", "fs_z")
+        ]
+        assert _detached(blade) == []
+
+    def test_names_of_an_entry_are_each_held_to_the_realm_of_the_policy(self):
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a"]})
+        module, _get_system = _run_array(
+            _base_params(
+                name=REALM_POLICY, file_systems=["tenant1::fs_a, tenant1::fs_b"]
+            ),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        assert _attached(blade) == [([REALM_POLICY], ["tenant1::fs_b"])]
+        assert _detached(blade) == []
+
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a"]})
+        module, _get_system = _run_array(
+            _base_params(name=REALM_POLICY, file_systems=["tenant1::fs_a,fs_b"]),
+            blade,
+        )
+        module.exit_json.assert_not_called()
+        assert "File system fs_b is not in realm tenant1" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "file_systems",
+        [
+            ["tenant1:: fs_a", "tenant1::fs_b"],
+            ["tenant1 ::fs_a", "tenant1::fs_b"],
+            [" tenant1 :: fs_a , tenant1 ::fs_b "],
+            ["TENANT1 :: FS_A", "tenant1::fs_b"],
+        ],
+    )
+    def test_attached_file_system_of_a_realm_is_found_with_blanks_in_its_name(
+        self, file_systems, check_mode
+    ):
+        """The realm and the name after it are each taken without the blanks
+        around them, so the file system is not attached again and detached"""
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a", "tenant1::fs_b"]})
+        module, _get_system = _run_array(
+            _base_params(name=REALM_POLICY, file_systems=file_systems),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["policy"]["file_systems"] == ["tenant1::fs_a", "tenant1::fs_b"]
+
+    def test_file_system_of_a_realm_is_attached_under_its_name_without_blanks(self):
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a", "tenant1::fs_b"]})
+        module, _get_system = _run_array(
+            _base_params(
+                name=REALM_POLICY,
+                file_systems=["tenant1:: fs_a", "tenant1 :: fs_new"],
+            ),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert _attached(blade) == [([REALM_POLICY], ["tenant1::fs_new"])]
+        assert _detached(blade) == [([REALM_POLICY], ["tenant1::fs_b"])]
+
+    @pytest.mark.parametrize(
+        "name, entry",
+        [
+            (REALM_POLICY, "tenant1::"),
+            (REALM_POLICY, "tenant1::  "),
+            ("edge_cache", "::fs_new"),
+            ("edge_cache", " :: fs_new"),
+        ],
+    )
+    def test_entry_with_an_empty_part_is_sent_as_before(self, name, entry):
+        """Unchanged: such an entry is left to the array, as it is given
+        apart from the blanks around it"""
+        blade = _members_array({name: []})
+        module, _get_system = _run_array(
+            _base_params(name=name, file_systems=[entry]), blade
+        )
+        module.fail_json.assert_not_called()
+        assert _attached(blade) == [([name], [entry.strip()])]
+        assert _detached(blade) == []

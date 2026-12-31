@@ -64,6 +64,10 @@ options:
     - Name of the SSH CA policy.
     - SSH CA policies are array-level objects. The array refuses a policy
       name in the C(realm::name) form.
+    - A task manages one policy. The array reads a comma as the separator
+      of a list of names and C(*) as a pattern, so with I(state=present) a
+      name that is empty, lists several names or holds a C(*) or a control
+      character such as a line break is refused.
     type: str
     required: true
   state:
@@ -114,6 +118,10 @@ options:
       admin not listed here.
     - Omit (or set to C(null)) to leave the current admin attachments
       untouched. Provide an empty list to detach every admin.
+    - Admin names are compared without regard to case and to blanks around
+      them, as the array does.
+    - An entry is the name of one admin. An entry that holds a C(*), which
+      the array reads as a pattern, is refused.
     type: list
     elements: str
   array:
@@ -275,22 +283,79 @@ def _validate_principals(module):
             )
 
 
+def _check_one_name(module):
+    """Fail when ``name`` is not the name of one policy.
+
+    The array reads a comma as the separator of a list of names and * as a
+    pattern, and answers a read with every policy that matches. The first
+    of them would be compared with the task, the members of all of them
+    taken for its members, and the name would go on to the requests that
+    change the policy and attach or detach members. No policy has a name
+    that is empty or holds a comma, * or a control character, so a name
+    that is empty, lists several names or holds a * or a control character
+    is refused before the array is asked.
+
+    One name with a comma before or after it is left as the task gives it.
+    The array drops an empty entry of a list, so such a list names that one
+    policy and no other.
+    """
+    name = module.params["name"]
+    if one_object_name(name) is not None:
+        return
+    entries = [entry for entry in name.split(",") if entry.strip()]
+    if len(entries) == 1 and one_object_name(entries[0]) is not None:
+        return
+    if not name.strip():
+        reason = "it is empty"
+    elif "," in name or "*" in name:
+        reason = (
+            "the array reads a comma as the separator of a list of names and "
+            "* as a pattern"
+        )
+    else:
+        reason = "it holds a control character"
+    module.fail_json(
+        msg=(
+            "name {0!r} is not the name of one SSH CA policy: {1}. A task "
+            "manages one policy."
+        ).format(name, reason)
+    )
+
+
+def _admin_key(admin):
+    """Key an admin name is compared by.
+
+    The array resolves admin names without regard to case and to blanks
+    around them and reports the stored spelling, so the spelling of the
+    task is no difference.
+    """
+    return admin.strip().lower()
+
+
 def _validate_admins(module):
     admins = module.params["admins"]
     if not admins:
         return
-    # The array resolves admin names without regard to case.
-    if len(set(admin.lower() for admin in admins)) != len(admins):
+    if len(set(_admin_key(admin) for admin in admins)) != len(admins):
         module.fail_json(
             msg=(
                 "Duplicate admin name in admins. Admin names are compared "
-                "without regard to case."
+                "without regard to case and to blanks around them."
             )
         )
     for admin in admins:
-        if not admin:
+        if not admin.strip():
             module.fail_json(msg="admins may not contain an empty name")
-        if admin.lower() in PROTECTED_ADMINS:
+        if "*" in admin:
+            # The array would answer the lookup of such an entry with every
+            # admin of the pattern, and the attach would name the pattern.
+            module.fail_json(
+                msg=(
+                    "admins entry {0} is not the name of one admin: the array "
+                    "reads * as a pattern."
+                ).format(admin)
+            )
+        if _admin_key(admin) in PROTECTED_ADMINS:
             module.fail_json(
                 msg=(
                     "Admin {0} is exempt from SSH certificate authority "
@@ -393,17 +458,17 @@ def _desired_member_changes(module, blade, current):
     to_remove = set()
 
     if module.params["admins"] is not None:
-        # The array resolves admin names without regard to case and reports
-        # the stored spelling, so the two sides are matched on lowered names.
-        # An admin to attach keeps the spelling of the task, an admin to
-        # detach the spelling of the array.
-        desired = set(admin.lower() for admin in module.params["admins"])
+        # The array resolves admin names without regard to case and to blanks
+        # around them and reports the stored spelling, so the two sides are
+        # matched on _admin_key(). An admin to attach keeps the spelling of
+        # the task, an admin to detach the spelling of the array.
+        desired = set(_admin_key(admin) for admin in module.params["admins"])
         current_admins = set(member for member in current if member[0] == "admin")
         attached = set(member[1].lower() for member in current_admins)
         to_add |= set(
             ("admin", admin)
             for admin in module.params["admins"]
-            if admin.lower() not in attached
+            if _admin_key(admin) not in attached
         )
         to_remove |= set(
             member
@@ -713,6 +778,7 @@ def main():
 
     state = module.params["state"]
     if state == "present":
+        _check_one_name(module)
         _validate_principals(module)
         _validate_admins(module)
 
@@ -720,7 +786,8 @@ def main():
     # character, and the array reads such a name as a list or a pattern of
     # names. For state=absent that policy is absent, which is settled before
     # the array is contacted, and any other name is read without the white
-    # space around it. state=present is left alone.
+    # space around it. A task that creates or changes is refused above for a
+    # name that lists several names or holds a * or a control character.
     absent_unless_one_object_name(module, ["name"])
     if state == "absent":
         module.params["name"] = one_object_name(module.params["name"])

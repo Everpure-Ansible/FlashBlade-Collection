@@ -88,6 +88,11 @@ options:
       name:
         description:
         - Name of the rule. Used as the idempotency key.
+        - A rule of the policy is found by its name without regard to letter
+          case and to blanks around the name, as the array matches names. It
+          is changed under the name the array holds.
+        - A name that holds a comma or a C(*), which the array reads as a
+          list of names or as a pattern, is refused.
         type: str
         required: true
       actions:
@@ -204,6 +209,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -288,6 +295,54 @@ def _check_one_name(module, option):
                 "Give the name of one S3 export policy."
             ).format(option, value)
         )
+
+
+def _check_rule_names(module):
+    """Fail when the name of a rule of the task holds a comma, a * or a
+    control character.
+
+    The rules of the task are compared with the rules of the policy by
+    name, and the rules that the task does not list are removed. The array
+    reads a comma in the name of a rule as a separator of names and has no
+    rule with a * in its name, so such a name never matches a rule of the
+    policy: the task would ask for a rule the array cannot hold and for the
+    removal of the rules it has. The names of the task alone decide this,
+    so it is settled before the array is contacted and check mode agrees
+    with a real run. An empty name is left to the array.
+    """
+    for rule in module.params["rules"] or []:
+        name = rule.get("name")
+        if not name or not name.strip() or one_object_name(name) is not None:
+            continue
+        if "," in name:
+            reason = "holds a comma, which the array reads as a separator of names"
+        elif "*" in name:
+            reason = "holds a *, which the array reads as a pattern"
+        else:
+            name = repr(name)
+            reason = "holds a control character"
+        module.fail_json(
+            msg="rules name {0} {1}. Give the name of one rule.".format(name, reason)
+        )
+
+
+def _stored_rule_name(name, current_by_name):
+    """Return the name under which the policy holds the rule called name.
+
+    The array matches the name of a rule without regard to letter case and
+    to the blanks around it, and holds the name as it was first given. A
+    rule of the task is the rule of the policy that has the same name in
+    that sense: it is compared with it and changed under the name the
+    array holds. It is not sent as a new rule, which the array refuses,
+    and it is not among the rules to remove. None for a rule the policy
+    does not hold.
+    """
+    if name in current_by_name:
+        return name
+    for stored in current_by_name:
+        if same_object_name(stored, name):
+            return stored
+    return None
 
 
 def _resolve_rename(module):
@@ -395,7 +450,11 @@ def _reconcile_rules(module, blade, desired_rules):
     current_by_name = {
         getattr(r, "name", None): _normalize_existing_rule(r) for r in current_rules
     }
-    desired_by_name = {r["name"]: _normalize_rule(r) for r in desired_rules}
+    desired_by_name = {}
+    for rule in desired_rules:
+        # a rule the policy holds goes by the name the array returned for it
+        name = _stored_rule_name(rule["name"], current_by_name) or rule["name"]
+        desired_by_name[name] = dict(_normalize_rule(rule), name=name)
 
     to_add = [n for n in desired_by_name if n not in current_by_name]
     to_remove = [n for n in current_by_name if n not in desired_by_name]
@@ -449,18 +508,29 @@ def _reconcile_rules(module, blade, desired_rules):
                 )
             )
 
-    if to_remove:
+    removed = []
+    for name in to_remove:
+        # the array takes the name of one rule per request
         res = blade.delete_s3_export_policies_rules(
-            names=to_remove,
+            names=[name],
             policy_names=[module.params["name"]],
             **_context_kwargs(module),
         )
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to remove rules {0} from S3 export policy {1}. Error: {2}".format(
-                    to_remove, module.params["name"], get_error_message(res)
-                )
+            msg = "Failed to remove rules {0} from S3 export policy {1}. Error: {2}".format(
+                [name], module.params["name"], get_error_message(res)
             )
+            if len(to_remove) > 1:
+                # each removal is a request of its own: say how far they got
+                msg = (
+                    "{0}. Rules removed before it: {1}. Rules not removed: {2}.".format(
+                        str(msg).rstrip("."),
+                        ", ".join(removed) or "none",
+                        ", ".join(to_remove[len(removed) :]),
+                    )
+                )
+            module.fail_json(msg=msg)
+        removed.append(name)
 
     return True
 
@@ -587,6 +657,9 @@ def main():
     if state == "absent":
         # the array ignores the blanks around a name
         module.params["name"] = module.params["name"].strip()
+    else:
+        # rules belongs to state=present only: with state=absent it is ignored
+        _check_rule_names(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

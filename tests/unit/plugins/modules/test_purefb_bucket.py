@@ -1252,7 +1252,7 @@ class TestAccountByName:
         assert array.writes == []
         assert array.bucket("foo").quota_limit == 2 * GIB
 
-    @pytest.mark.parametrize("account", ["bar,", ",bar", "bar,bar"])
+    @pytest.mark.parametrize("account", [" bar ", "BAR", " Bar"])
     def test_account_the_array_finds_under_another_spelling_is_the_owner(self, account):
         array = _twins()
         module = _module(account=account, quota="3G")
@@ -1277,14 +1277,14 @@ class TestAccountByName:
         )
         module = _module(
             check_mode=check_mode,
-            account="ba*",
+            account="baz",
             state=state,
             eradicate=eradicate,
             quota="3G",
         )
         _run(module, array)
         assert _failure(module) == (
-            "Bucket foo belongs to Object Store Account bar, not ba*."
+            "Bucket foo belongs to Object Store Account bar, not baz."
         )
         assert array.writes == []
         after = array.bucket("foo")
@@ -1402,16 +1402,91 @@ class TestNames:
         assert array.client.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_list_of_account_names_is_refused(self, check_mode):
-        array = self._array()
-        module = _module(check_mode=check_mode, account="bar,other", quota="3G")
+    @pytest.mark.parametrize("state,eradicate,destroyed", PRESENT_ADDRESSED)
+    @pytest.mark.parametrize(
+        "name,account",
+        [
+            ("foo", "bar,other"),
+            ("foo", "other,bar"),
+            ("foo", "bar,"),
+            ("foo", ",bar"),
+            ("foo", "bar,bar"),
+            ("tenant1::foo", "tenant1::bar,"),
+        ],
+    )
+    def test_list_of_account_names_is_refused(
+        self, name, account, state, eradicate, destroyed, check_mode
+    ):
+        # "bar," and ",bar" are read as the account bar, which owns the bucket
+        array = self._array(destroyed)
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state=state,
+            eradicate=eradicate,
+            quota="3G",
+        )
         _run(module, array)
         assert _failure(module) == (
-            "Object Store Account bar,other matches 2 objects. The name of one "
-            "Object Store Account is needed."
+            "Object Store Account {0} is a list of names: a comma separates "
+            "names, and a bucket belongs to one account.".format(account)
         )
         module.warn.assert_not_called()
-        assert array.writes == []
+        # decided from the name: the array is not even asked
+        array.login.assert_not_called()
+        assert array.client.mock_calls == []
+        for bucket in array.buckets.values():
+            assert bucket.destroyed is destroyed
+            assert bucket.quota_limit in (GIB, 2 * GIB)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state,eradicate,destroyed", PRESENT_ADDRESSED)
+    @pytest.mark.parametrize(
+        "name,account",
+        [
+            ("foo", "ba*"),
+            ("foo", "*"),
+            ("foo", "b*r"),
+            ("baz", "oth*"),
+            ("tenant1::foo", "tenant1::b*"),
+        ],
+    )
+    def test_pattern_as_account_name_is_refused(
+        self, name, account, state, eradicate, destroyed, check_mode
+    ):
+        # each pattern is read as the one account that owns the bucket
+        array = self._array(destroyed)
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            account=account,
+            state=state,
+            eradicate=eradicate,
+            quota="3G",
+        )
+        _run(module, array)
+        assert _failure(module) == (
+            "Object Store Account {0} is a pattern: the array reads * as any "
+            "characters, and a bucket belongs to one account.".format(account)
+        )
+        module.warn.assert_not_called()
+        array.login.assert_not_called()
+        assert array.client.mock_calls == []
+        for bucket in array.buckets.values():
+            assert bucket.destroyed is destroyed
+            assert bucket.quota_limit in (GIB, 2 * GIB)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("account", ["bar,", "bar*", "new*"])
+    def test_bucket_of_an_account_list_or_pattern_is_not_created(
+        self, account, check_mode
+    ):
+        array = _Array(accounts=[_account("bar")])
+        module = _module(check_mode=check_mode, name="new", account=account)
+        _run(module, array)
+        assert "Object Store Account {0} is a ".format(account) in _failure(module)
+        assert array.client.mock_calls == []
 
     @pytest.mark.parametrize(
         "name,account",

@@ -44,6 +44,9 @@ options:
   account:
     description:
       - Object Store Account for Bucket.
+      - A bucket belongs to one account. An account name with a C(*) or a
+        comma, which the array reads as a pattern or as a list of names, is
+        refused.
       - An account in a realm is named C(realm::account).
       - The task fails, and nothing is changed, when I(name) and I(account)
         are not in the same realm or when the bucket exists and belongs to
@@ -502,7 +505,7 @@ def _nothing_to_remove(module, msg):
 
 
 def _check_one_name(module):
-    """Fail when name is a list of bucket names or a pattern.
+    """Fail when name or account is a list of names or a pattern.
 
     The array reads a comma as the separator of a list of names. A read
     answers with every bucket of the list, but a bucket is changed,
@@ -515,8 +518,15 @@ def _check_one_name(module):
     checks of the realm and of the account rely on, so a pattern is refused
     before the array is asked as well.
 
+    The account is named the same way. A read of an account name that is a
+    pattern, or that has a comma at either end, answers with the one account
+    it stands for, and the bucket of that account would be changed or
+    recovered although the task does not name the account. Such an account
+    name is refused before the array is asked as well.
+
     A task with state absent never gets here with such a name: main() has
-    ended it without a change, because no bucket has that name.
+    ended it without a change, because no bucket and no account has that
+    name.
     """
     name = module.params["name"]
     if "," in name:
@@ -528,6 +538,17 @@ def _check_one_name(module):
         module.fail_json(
             msg="Bucket {0} is a pattern: the array reads * as any characters, "
             "and a task manages one bucket.".format(name)
+        )
+    account = module.params["account"]
+    if "," in account:
+        module.fail_json(
+            msg="Object Store Account {0} is a list of names: a comma separates "
+            "names, and a bucket belongs to one account.".format(account)
+        )
+    if "*" in account:
+        module.fail_json(
+            msg="Object Store Account {0} is a pattern: the array reads * as any "
+            "characters, and a bucket belongs to one account.".format(account)
         )
 
 

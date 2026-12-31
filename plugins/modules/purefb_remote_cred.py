@@ -51,9 +51,13 @@ options:
       that is given by its management address. The module cannot tell these
       from a target that does not exist, so it reports no change for them as
       well. Nothing is deleted.
-    - A I(target) that exists but is not connected fails the task in either
-      state. So does a I(target) that is not the name of one target, because
-      it is empty or holds a comma or C(*).
+    - With C(present) a I(target) that exists but is not connected fails the
+      task. With C(absent) the credential of such a target is deleted when
+      the array shows it, and the task reports no change when it does not.
+    - A I(name) or I(target) that is empty or holds a comma or C(*) is the
+      name of no credential and of no target. With C(absent) there is
+      nothing to delete, so the task reports no change with a warning. With
+      C(present) the task fails.
     default: present
     choices: [ absent, present ]
     type: str
@@ -63,8 +67,9 @@ options:
     - For a credential in a realm use C(realm::name). The same name without
       the realm prefix is a different credential, at the array level.
     - A task manages one credential. A name that holds a comma or C(*) is
-      refused, because the array reads a comma as the separator of a list of
-      names and C(*) as a pattern.
+      refused with I(state=present), because the array reads a comma as the
+      separator of a list of names and C(*) as a pattern. With
+      I(state=absent) see I(state).
     required: true
     type: str
   access_key:
@@ -163,8 +168,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -191,8 +199,9 @@ def _check_name(module):
     In a read the array takes a comma for the separator of a list of names
     and * for a pattern, so such a name answers with several credentials, of
     this target or of another one, and the first of them would be taken for
-    the credential of the task. A credential is created, changed and deleted
-    one name at a time, so the name is refused before the array is asked.
+    the credential of the task. A credential is created and changed one name
+    at a time, so the name is refused before the array is asked. A task that
+    deletes does not come here, see _names_of_removal().
     """
     name = module.params["name"]
     if "," in name or "*" in name:
@@ -201,6 +210,42 @@ def _check_name(module):
             "the array reads a comma as the separator of a list of names and "
             "* as a pattern.".format(name)
         )
+
+
+def _names_of_removal(module):
+    """End state absent with no change for a name no object can have
+
+    No credential and no target has a name that is empty or that the array
+    reads as a list of names or as a pattern, so there is nothing to delete:
+    the task ends unchanged with a warning, before the array is asked. The
+    parts of a realm::name name are looked at one by one.
+
+    Otherwise the task goes on with the names without the blanks around
+    them, which the array ignores.
+    """
+    realm, separator, name = module.params["name"].rpartition("::")
+    parts = {"name": name}
+    if separator:
+        parts = {"realm of name": realm, "name": name}
+    parts["target"] = module.params["target"]
+    absent_unless_one_object_name(module, parts)
+    name = one_object_name(name)
+    if separator:
+        name = one_object_name(realm) + separator + name
+    module.params["name"] = name
+    module.params["target"] = one_object_name(module.params["target"])
+
+
+def _fail_read(module, res, what):
+    """Fail the task with the array's answer to a read
+
+    A read that is refused because the array named in context is not in
+    the fleet says so.
+    """
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to get {0}. Error: {1}".format(what, get_error_message(res))
+    )
 
 
 def _items(module, res, what, absent_ok=False):
@@ -215,7 +260,7 @@ def _items(module, res, what, absent_ok=False):
         return list(res.items)
     error = get_error_message(res)
     if not (absent_ok and "does not exist" in str(error).lower()):
-        module.fail_json(msg="Failed to get {0}. Error: {1}".format(what, error))
+        _fail_read(module, res, what)
     return []
 
 
@@ -241,7 +286,7 @@ def _does_not_exist(module, res, what):
         return False
     error = get_error_message(res)
     if "does not exist" not in str(error).lower():
-        module.fail_json(msg="Failed to get {0}. Error: {1}".format(what, error))
+        _fail_read(module, res, what)
     return True
 
 
@@ -255,9 +300,8 @@ def _exit_when_target_is_missing(module, blade):
     this returns and the task fails as it does for state present, so a
     credential that the array shows is never reported as absent.
 
-    A name that is empty or holds a comma or * is not asked for: the array
-    would read a list of names or a pattern, which is no answer about one
-    target.
+    The target is the name of one target here: a task with another name
+    has ended before, see _names_of_removal().
 
     The array gives a realm-scoped administrator the same three answers for
     a target that is not shared with its realm, and for a connected array
@@ -265,8 +309,6 @@ def _exit_when_target_is_missing(module, blade):
     The module cannot tell these apart; the state option says so.
     """
     target = module.params["target"]
-    if not target.strip() or "," in target or "*" in target:
-        return
     kwargs = _context_kwargs(module, blade)
     if not _does_not_exist(
         module,
@@ -314,16 +356,17 @@ def _fail_not_connected(module):
 
 
 def get_connected(module, blade):
-    """Return the name of the connected array or target, and whether it exists
+    """Return the name of the array or target, and whether it is connected
 
     The name the array stores is returned, so that a target given in another
     letter case, or a connected array given by its management address, is
-    addressed by its own name. The name is None when nothing connected
-    matches. The second value is then True when an array connection matches
-    that is not in a connected state: such a connection exists, which a read
-    by name cannot tell for one given by its management address.
+    addressed by its own name. When nothing connected matches, the second
+    value is False and the name is that of the array connection or target
+    that matches in another state, or None when none does. A credential is
+    created and changed for a connected target only; a credential that the
+    array holds for one in another state can still be deleted.
     """
-    exists = False
+    found = None
     api_version = get_rest_api_version(blade)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -342,7 +385,7 @@ def get_connected(module, blade):
         ):
             if target.status in CONNECTED:
                 return remote, True
-            exists = True
+            found = found or remote
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
@@ -351,12 +394,11 @@ def get_connected(module, blade):
     else:
         connected_targets = blade.get_targets()
     for target in _items(module, connected_targets, "targets"):
-        if (
-            _same_name(target.name, module.params["target"])
-            and target.status in CONNECTED
-        ):
-            return target.name, True
-    return None, exists
+        if _same_name(target.name, module.params["target"]):
+            if target.status in CONNECTED:
+                return target.name, True
+            found = found or target.name
+    return found, False
 
 
 def get_remote_cred(module, blade):
@@ -458,12 +500,14 @@ def update_credential(module, blade, current_cred):
     module.exit_json(changed=changed)
 
 
-def delete_credential(module, blade):
-    """Delete remote credential"""
+def delete_credential(module, blade, current_cred):
+    """Delete remote credential, under the name the array stores for it"""
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
-        remote_cred = module.params["target"] + "/" + module.params["name"]
+        remote_cred = getattr(current_cred, "name", None) or (
+            module.params["target"] + "/" + module.params["name"]
+        )
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
             and module.params["context"]
@@ -505,7 +549,11 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    _check_name(module)
+    state = module.params["state"]
+    if state == "absent":
+        _names_of_removal(module)
+    else:
+        _check_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -516,23 +564,27 @@ def main():
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
             module.params["context"] = list(blade.get_arrays().items)[0].name
-    target, exists = get_connected(module, blade)
+    target, connected = get_connected(module, blade)
 
-    if not target:
-        if module.params["state"] == "absent" and not exists:
+    if not connected:
+        if state == "present":
+            _fail_not_connected(module)
+        if not target:
             _exit_when_target_is_missing(module, blade)
-        _fail_not_connected(module)
+            _fail_not_connected(module)
+        # state absent goes on for a target that exists in another state:
+        # a credential the array shows for it is deleted, none is no change
     # The credential is addressed by the name the array stores for its target
     module.params["target"] = target
 
     remote_cred = get_remote_cred(module, blade)
 
-    if module.params["state"] == "present" and not remote_cred:
+    if state == "present" and not remote_cred:
         create_credential(module, blade)
-    elif module.params["state"] == "present":
+    elif state == "present":
         update_credential(module, blade, remote_cred)
-    elif module.params["state"] == "absent" and remote_cred:
-        delete_credential(module, blade)
+    elif state == "absent" and remote_cred:
+        delete_credential(module, blade, remote_cred)
 
     module.exit_json(changed=False)
 

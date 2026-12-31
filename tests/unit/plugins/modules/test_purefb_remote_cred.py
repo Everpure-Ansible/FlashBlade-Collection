@@ -74,6 +74,11 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
+
+# What the module says about a fleet context is the collection's own text.
+from plugins.module_utils.common import (
+    context_not_in_fleet as real_context_not_in_fleet,
+)
 from plugins.modules import purefb_remote_cred
 from plugins.modules.purefb_remote_cred import main
 
@@ -84,6 +89,7 @@ ONE_NAME = "Cannot process more than one name at a time."
 NOT_PERMITTED = "Operation not permitted."
 NO_TARGET = "Target does not exist."
 NO_CONNECTION = "Array connection does not exist."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
 SECRET = "fakeRemoteSecretNotReal000000000000000000000"
@@ -262,15 +268,20 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
 
 
 def _run(module, blade, api_version="2.30", has_sdk=True):
-    """Run main() with the module and blade mocks; return the AnsibleModule mock."""
+    """Run main() with the module and blade mocks; return the AnsibleModule mock.
+
+    The stand-in for the login to the array is kept as module.login.
+    """
     with patch(MOD + ".AnsibleModule", return_value=module) as ansible_module, patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".purefb_argument_spec", return_value={}), patch(
+    ) as module.login, patch(MOD + ".purefb_argument_spec", return_value={}), patch(
         MOD + ".HAS_PYPURECLIENT", has_sdk
     ), patch(
         MOD + ".get_rest_api_version", return_value=api_version
     ), patch(
         MOD + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MOD + ".context_not_in_fleet", real_context_not_in_fleet, create=True
     ), patch(
         MOD + ".ObjectStoreRemoteCredentialsPost", side_effect=lambda **kw: kw
     ), patch(
@@ -651,23 +662,56 @@ class TestAbsentWithoutTarget:
                 "Error: Operation not permitted."
             )
 
-    def test_target_that_is_not_one_name_still_fails(self):
-        """A list, a pattern or an empty name is not asked for by name."""
+    def test_target_that_is_not_one_name_is_unchanged_with_a_warning(self):
+        """A list, a pattern or an empty name is the name of no target, so
+        there is no credential to delete: the array is not asked."""
         blade = _blade(creds=[("target1/cred1", KEY)])
-        for target in ("target8,target9", "target1,target9", "target9*", "*", " ", ""):
+        for target, reason in (
+            ("target8,target9", LIST_OR_PATTERN),
+            ("target1,target9", LIST_OR_PATTERN),
+            ("target1,", LIST_OR_PATTERN),
+            ("target9*", LIST_OR_PATTERN),
+            ("target1*", LIST_OR_PATTERN),
+            ("*", LIST_OR_PATTERN),
+            (" ", "it is empty"),
+            ("", "it is empty"),
+        ):
             for check_mode in (True, False):
                 module = _apply(
                     blade, target=target, state="absent", check_mode=check_mode
                 )
+                assert _unchanged_message(module) is None
+                module.warn.assert_called_once_with(
+                    "target {0!r} is not the name of one object: {1}. "
+                    "Nothing was removed.".format(target, reason)
+                )
+                module.login.assert_not_called()
+        _not_asked(blade)
+        assert _stored(blade) == {"target1/cred1": KEY}
+
+    def test_target_that_is_not_one_name_still_fails_for_present(self):
+        blade = _blade(creds=[("target1/cred1", KEY)])
+        for target in ("target1,target9", "target1*", " ", ""):
+            for check_mode in (True, False):
+                module = _apply(blade, target=target, check_mode=check_mode)
                 assert _failure(module) == (
                     "Selected target {0} is not connected, "
                     "or is not visible to this user.".format(target)
                 )
-        assert blade.get_array_connections.call_args_list == [call()] * 12
-        assert blade.get_targets.call_args_list == [call()] * 12
-        blade.get_object_store_remote_credentials.assert_not_called()
+                module.warn.assert_not_called()
         _no_writes(blade)
         assert _stored(blade) == {"target1/cred1": KEY}
+
+    def test_blanks_around_the_target_are_ignored(self):
+        """The array ignores them, so the credential of that target is deleted."""
+        blade = _blade(creds=[("target1/cred1", KEY), ("target2/cred1", KEY)])
+        module = _apply(blade, target=" Target1 ", name=" cred1 ", state="absent")
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.delete_object_store_remote_credentials.assert_called_once_with(
+            names=["target1/cred1"]
+        )
+        assert _stored(blade) == {"target2/cred1": KEY}
 
     def test_needs_no_keys(self):
         blade = _blade()
@@ -729,23 +773,95 @@ class TestAbsentWithoutTarget:
             )
         _no_writes(blade)
 
-    def test_array_connection_that_is_not_connected_still_fails(self):
-        """It exists: its credentials cannot be told to be absent."""
-        blade = _blade(
-            creds=[("arrayb/cred1", KEY)],
-            connections=[("arrayb", "10.10.10.30", "incompatible")],
-        )
+    def test_credential_of_an_array_connection_that_is_not_connected_is_deleted(self):
+        """The connection exists, so its credential is read and deleted."""
         for target in ("arrayb", "ARRAYB", "10.10.10.30"):
+            blade = _blade(
+                creds=[("arrayb/cred1", KEY), ("target1/cred1", KEY)],
+                connections=[("arrayb", "10.10.10.30", "incompatible")],
+            )
+            module = _apply(blade, target=target, state="absent", check_mode=True)
+            assert _changed(module) is True
+            _no_writes(blade)
+            module = _apply(blade, target=target, state="absent")
+            assert _changed(module) is True
+            blade.delete_object_store_remote_credentials.assert_called_once_with(
+                names=["arrayb/cred1"]
+            )
+            assert _stored(blade) == {"target1/cred1": KEY}
+            module = _apply(blade, target=target, state="absent")
+            assert _unchanged_message(module) is None
+
+    def test_credential_of_a_target_that_is_not_connected_is_deleted(self):
+        for target in ("target3", "Target3", " target3 "):
+            blade = _blade(
+                creds=[("target3/cred1", KEY), ("target1/cred1", KEY)],
+                targets=TARGETS + (("target3", "unhealthy"),),
+            )
+            module = _apply(blade, target=target, state="absent", check_mode=True)
+            assert _changed(module) is True
+            _no_writes(blade)
+            module = _apply(blade, target=target, state="absent")
+            assert _changed(module) is True
+            blade.delete_object_store_remote_credentials.assert_called_once_with(
+                names=["target3/cred1"]
+            )
+            assert _stored(blade) == {"target1/cred1": KEY}
+
+    def test_target_that_is_not_connected_without_the_credential_is_unchanged(self):
+        """Nothing to delete is no failure, whatever the state of the target."""
+        blade = _blade(
+            creds=[("target1/cred1", KEY), ("arrayb/cred2", KEY)],
+            connections=[("arrayb", "10.10.10.30", "incompatible")],
+            targets=TARGETS + (("target3", "unhealthy"),),
+        )
+        for target in ("arrayb", "10.10.10.30", "target3"):
             for check_mode in (True, False):
                 module = _apply(
                     blade, target=target, state="absent", check_mode=check_mode
                 )
-                assert _failure(module) == (
-                    "Selected target {0} is not connected, "
-                    "or is not visible to this user.".format(target)
-                )
+                assert _unchanged_message(module) is None
+                module.warn.assert_not_called()
         _no_writes(blade)
-        assert _stored(blade) == {"arrayb/cred1": KEY}
+        assert _stored(blade) == {"target1/cred1": KEY, "arrayb/cred2": KEY}
+
+    def test_target_that_is_not_connected_is_not_asked_for_by_name(self):
+        blade = _blade(targets=TARGETS + (("target3", "unhealthy"),))
+        _apply(blade, target="target3", state="absent")
+        assert blade.get_array_connections.call_args_list == [call()]
+        assert blade.get_targets.call_args_list == [call()]
+        blade.get_object_store_remote_credentials.assert_called_once_with(
+            names=["target3/cred1"]
+        )
+
+    def test_refused_delete_for_a_target_that_is_not_connected(self):
+        """The array decides whether such a credential can be deleted."""
+        blade = _blade(
+            creds=[("arrayb/cred1", KEY)],
+            connections=[("arrayb", "10.10.10.30", "incompatible")],
+        )
+        blade.delete_object_store_remote_credentials.side_effect = lambda **kw: _error(
+            NOT_PERMITTED
+        )
+        module = _apply(blade, target="arrayb", state="absent")
+        assert _failure(module) == (
+            "Failed to delete remote credential arrayb/cred1. "
+            "Error: Operation not permitted."
+        )
+
+    def test_target_that_is_not_connected_still_fails_for_present(self):
+        blade = _blade(
+            creds=[("target3/cred1", OTHER_KEY)],
+            targets=TARGETS + (("target3", "unhealthy"),),
+        )
+        for check_mode in (True, False):
+            module = _apply(blade, target="target3", check_mode=check_mode)
+            assert _failure(module) == (
+                "Selected target target3 is not connected, "
+                "or is not visible to this user."
+            )
+        _no_writes(blade)
+        blade.get_object_store_remote_credentials.assert_not_called()
 
     def test_array_connection_that_is_not_connected_is_not_asked_for_again(self):
         blade = _blade(connections=[("arrayb", "10.10.10.30", "incompatible")])
@@ -823,8 +939,10 @@ class TestAbsentWithoutTarget:
         assert "no array connection and no target of that name" in state
         assert "and no such credential" in state
         assert "names the target" in state
-        assert "not connected fails the task in either state" in state
+        assert "With C(present) a I(target) that exists but is not connected" in state
+        assert "is deleted when the array shows it" in state
         assert "is empty or holds a comma or C(*)" in state
+        assert "reports no change with a warning" in state
 
     def test_state_documents_what_a_realm_scoped_administrator_is_answered(self):
         documentation = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)
@@ -872,19 +990,75 @@ class TestOneName:
         assert read(names=["target1/nope*"]).errors[0].message == NO_MATCH
         assert read(names=["target1/nope,target1/cred1"]).errors[0].message == ABSENT
 
-    def test_list_of_names_is_refused_for_absent(self):
+    @staticmethod
+    def _no_name(option, value, reason=LIST_OR_PATTERN):
+        return (
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(option, value, reason)
+        )
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_list_of_names_deletes_nothing(self):
+        """No credential has such a name: state absent has nothing to delete
+        and the array is not asked, in check mode as in a real run."""
         blade = _blade(creds=self.CREDS)
-        module = _apply(blade, name=self.LIST, state="absent")
-        assert _failure(module) == self._refusal(self.LIST)
+        for name in (self.LIST, "cred1,cred2", "cred1,", ",cred1", "cred1,nope"):
+            for check_mode in (True, False):
+                module = _apply(blade, name=name, state="absent", check_mode=check_mode)
+                assert _unchanged_message(module) is None
+                module.warn.assert_called_once_with(self._no_name("name", name))
+                module.login.assert_not_called()
         _not_asked(blade)
         assert _stored(blade) == dict(self.CREDS)
 
-    def test_list_of_names_is_refused_in_check_mode(self):
-        """Check mode does not predict a change the array refuses."""
+    def test_list_of_names_in_a_realm_deletes_nothing(self):
+        """The parts of realm::name are looked at one by one."""
         blade = _blade(creds=self.CREDS)
-        module = _apply(blade, name=self.LIST, state="absent", check_mode=True)
-        assert _failure(module) == self._refusal(self.LIST)
+        for name, option, part in (
+            ("realm1::cred1,cred2", "name", "cred1,cred2"),
+            ("realm1,realm2::cred1", "realm of name", "realm1,realm2"),
+            ("realm*::cred1", "realm of name", "realm*"),
+        ):
+            for check_mode in (True, False):
+                module = _apply(blade, name=name, state="absent", check_mode=check_mode)
+                assert _unchanged_message(module) is None
+                module.warn.assert_called_once_with(self._no_name(option, part))
         _not_asked(blade)
+        assert _stored(blade) == dict(self.CREDS)
+
+    def test_name_with_an_empty_part_deletes_nothing(self):
+        blade = _blade(creds=self.CREDS)
+        for name, option, part in (
+            ("", "name", ""),
+            ("  ", "name", "  "),
+            ("realm1::", "name", ""),
+            ("realm1:: ", "name", " "),
+            ("::cred1", "realm of name", ""),
+        ):
+            for check_mode in (True, False):
+                module = _apply(blade, name=name, state="absent", check_mode=check_mode)
+                assert _unchanged_message(module) is None
+                module.warn.assert_called_once_with(
+                    self._no_name(option, part, "it is empty")
+                )
+        _not_asked(blade)
+        assert _stored(blade) == dict(self.CREDS)
+
+    def test_name_in_another_letter_case_is_deleted_under_the_stored_name(self):
+        blade = _blade(creds=self.CREDS)
+        module = _apply(blade, name=" Realm1::CRED1 ", state="absent")
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.delete_object_store_remote_credentials.assert_called_once_with(
+            names=["target1/realm1::cred1"]
+        )
+        stored = dict(self.CREDS)
+        del stored["target1/realm1::cred1"]
+        assert _stored(blade) == stored
 
     def test_list_of_names_is_not_compared_by_its_first_credential(self):
         """target1/cred1 has the key of the task, target2/cred1 has not."""
@@ -906,12 +1080,20 @@ class TestOneName:
         assert _failure(module) == self._refusal("cred1,cred2")
         _not_asked(blade)
 
-    def test_pattern_is_refused_for_absent(self):
+    def test_pattern_deletes_nothing(self):
+        """Also a pattern that matches one credential names none."""
         blade = _blade(creds=self.CREDS)
-        for name in ("*", "cred*", "realm1::*"):
+        for name, part in (
+            ("*", "*"),
+            ("cred*", "cred*"),
+            ("cred2*", "cred2*"),
+            ("realm1::*", "*"),
+        ):
             for check_mode in (True, False):
                 module = _apply(blade, name=name, state="absent", check_mode=check_mode)
-                assert _failure(module) == self._refusal(name)
+                assert _unchanged_message(module) is None
+                module.warn.assert_called_once_with(self._no_name("name", part))
+                module.login.assert_not_called()
         _not_asked(blade)
         assert _stored(blade) == dict(self.CREDS)
 
@@ -922,10 +1104,19 @@ class TestOneName:
         _not_asked(blade)
         assert _stored(blade) == dict(self.CREDS)
 
-    def test_pattern_without_a_match_is_refused_not_absent(self):
+    def test_pattern_without_a_match_deletes_nothing(self):
         blade = _blade(creds=self.CREDS)
         module = _apply(blade, name="nope*", state="absent")
-        assert _failure(module) == self._refusal("nope*")
+        assert _unchanged_message(module) is None
+        module.warn.assert_called_once_with(self._no_name("name", "nope*"))
+        _not_asked(blade)
+
+    def test_only_a_removing_task_is_settled_by_its_name(self):
+        blade = _blade(creds=self.CREDS)
+        for name in (self.LIST, "cred*", "*"):
+            module = _apply(blade, name=name, check_mode=True)
+            assert _failure(module) == self._refusal(name)
+            module.warn.assert_not_called()
         _not_asked(blade)
 
     def test_name_documents_the_refusal(self):
@@ -934,6 +1125,7 @@ class TestOneName:
         assert "A task manages one credential" in description
         assert "comma" in description
         assert "C(*)" in description
+        assert "refused with I(state=present)" in description
 
 
 class TestRealm:
@@ -1256,16 +1448,50 @@ class TestRefusedReads:
         _no_writes(blade)
 
     def test_fleet_context_the_array_does_not_know(self):
+        """It fails in every state and names the array that is not in the fleet."""
+        for state in ("absent", "present"):
+            for check_mode in (True, False):
+                blade = _blade(creds=[("target1/cred1", KEY)])
+                blade.get_array_connections.side_effect = lambda **kw: _error(
+                    "Cannot find array in fleet"
+                )
+                module = _apply(
+                    blade, state=state, context="fb-west", check_mode=check_mode
+                )
+                assert _failure(module) == (
+                    "Array fb-west named in context is not in the fleet. "
+                    "Error: Cannot find array in fleet"
+                )
+                blade.get_array_connections.assert_called_once_with(
+                    context_names=["fb-west"]
+                )
+                _no_writes(blade)
+
+    def test_fleet_context_the_array_does_not_know_on_a_later_read(self):
+        for refused in (
+            "get_targets",
+            "get_object_store_remote_credentials",
+        ):
+            blade = _blade(creds=[("target1/cred1", KEY)])
+            getattr(blade, refused).side_effect = lambda **kw: _error(
+                "Cannot find array in fleet"
+            )
+            module = _apply(blade, state="absent", context="fb-west")
+            assert _failure(module) == (
+                "Array fb-west named in context is not in the fleet. "
+                "Error: Cannot find array in fleet"
+            )
+            _no_writes(blade)
+
+    def test_that_answer_without_a_context_keeps_its_message(self):
         blade = _blade(creds=[("target1/cred1", KEY)])
         blade.get_array_connections.side_effect = lambda **kw: _error(
             "Cannot find array in fleet"
         )
-        module = _apply(blade, state="absent", context="fb-west", check_mode=True)
+        module = _apply(blade, state="absent")
         assert _failure(module) == (
             "Failed to get array connections. Error: Cannot find array in fleet"
         )
-        blade.get_array_connections.assert_called_once_with(context_names=["fb-west"])
-        _no_writes(blade)
 
     def test_only_does_not_exist_means_absent(self):
         blade = _blade()

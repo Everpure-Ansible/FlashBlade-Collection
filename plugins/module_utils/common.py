@@ -196,6 +196,114 @@ def context_not_in_fleet(response, context):
     return ""
 
 
+def one_object_name(value):
+    """Return a value as the name of one object, or None when it cannot be
+    one.
+
+    The array ignores white space around a name. In a read it takes a comma
+    in a name as a separator of names and, for most objects, ``*`` as a
+    pattern, so such a value can be answered with objects the task does not
+    name. A removing request refuses a pattern for nearly every object, but
+    it drops an empty entry of a list, so ``name,`` removes ``name``, and
+    for some objects it removes the first or every name of a list. No
+    object has a name that holds a comma or ``*``, or an empty name.
+
+    Args:
+        value: Value of an option, as the task gives it
+
+    Returns:
+        str: The value without the white space around it, or None for a
+        value that is None, no string, empty, white space only, or that
+        holds a comma or ``*``
+    """
+    if not isinstance(value, str):
+        return None
+    name = value.strip()
+    if not name or "," in name or "*" in name:
+        return None
+    return name
+
+
+def absent_unless_one_object_name(module, options, skip_empty=False):
+    """End a removing task without a change when a value cannot be the name
+    of one object.
+
+    A task that only removes something reports ok for what is not there.
+    The object a value names is not there when no object can have that
+    name, see ``one_object_name()``. For the first such value the task ends
+    with ``changed=False`` after one warning that names the option, shows
+    the value as given and says that nothing was removed.
+
+    The values alone decide this and nothing is read, so this is called
+    before the array is contacted and before check mode is looked at:
+    check mode and a real run agree. A task that creates or changes
+    something is not for this function.
+
+    Args:
+        module: Ansible module object of the task
+        options: Names of the options to check, whose values are taken
+            from module.params, or a mapping of option name to value for a
+            value that is not used as module.params holds it, such as a
+            name with its realm or one entry of a list. A value is one
+            string. An option that is None is not given and is not checked.
+        skip_empty: True when an empty string means that the option is not
+            given, as for an option that addresses a default object or
+            nothing when it is empty. By default an empty string is the
+            name of no object and ends the task. A value of white space
+            only ends the task either way.
+
+    Returns:
+        None, when every value given is the name of one object
+    """
+    if isinstance(options, dict):
+        given = list(options.items())
+    else:
+        given = [(option, module.params[option]) for option in options]
+    for option, value in given:
+        if value is None or (skip_empty and value == ""):
+            continue
+        if one_object_name(value) is not None:
+            continue
+        if not isinstance(value, str):
+            reason = "it is not a string"
+        elif not value.strip():
+            reason = "it is empty"
+        else:
+            reason = (
+                "the array reads a comma as a separator of names and * as a pattern"
+            )
+        module.warn(
+            "{0} '{1}' is not the name of one object: {2}. "
+            "Nothing was removed.".format(option, value, reason)
+        )
+        module.exit_json(changed=False)
+        return
+
+
+def same_object_name(first, second):
+    """Say whether two names are the name of the same object.
+
+    The array matches a name without regard to letter case and to white
+    space around it, and returns the name as it is stored. Some removing
+    requests refuse a name in another letter case although the read found
+    the object, so an object is removed under the stored name: this finds
+    the item of that name among the items a read returned.
+
+    Args:
+        first: A name, as the task gives it or as the array returns it
+        second: The name to compare it with
+
+    Returns:
+        bool: True when both are the same name, letter case and white space
+        around them aside. A name that is None or empty is the same as
+        nothing.
+    """
+    if first is None or second is None:
+        return False
+    name = str(first).strip().lower()
+    return bool(name) and name == str(second).strip().lower()
+
+
 def get_filesystem(module, blade):
     """Get filesystem from FlashBlade.
 

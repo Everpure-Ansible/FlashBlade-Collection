@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import base64
+import fnmatch
 import os
 import re
 import stat
@@ -77,6 +78,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
+from plugins.module_utils import common as real_common
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_keytabs import (
     main,
@@ -93,7 +95,16 @@ REALM_PREFIX = "realm1::srv1::kt"
 ARRAY_PREFIX = "kt"
 SERVER_PREFIX = "srv1::kt"
 NOT_FOUND = "Keytab does not exist."
+NO_MATCH = "Keytab was not found."
+NO_NAME = "Missing or invalid parameter."
 SERVER_NOT_FOUND = "Server does not exist."
+LIST_OR_PATTERN = (
+    "name '{0}' is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name '{0}' is not the name of one object: it is empty. Nothing was removed."
+)
 UNEXPECTED = "Unexpected error."
 posix_only = pytest.mark.skipif(os.name != "posix", reason="file modes are POSIX")
 
@@ -195,10 +206,13 @@ def _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, REALM_SERVER), accou
     file, numbered after the slots the prefix already has, and answers with
     the uploaded file, which the SDK saves in its temporary directory
     (blade.tmp). A download answers with a keytab file of the named slots.
-    Names match without regard to case, a name that holds a comma is a list
-    of names and a missing name answers 400. A delete takes one name. The
-    keytabs of the default server are stored under the plain prefix, also
-    when the prefix names it, and are not found under a name that names it.
+    Names match without regard to case and to blanks around them, a name
+    that holds a comma is a list of names, whose empty entries are dropped,
+    and a missing name answers 400. In a read a name that holds * is a
+    pattern, which answers 400 when it matches nothing. A delete takes one
+    name, as it is stored, and no pattern. The keytabs of the default server
+    are stored under the plain prefix, also when the prefix names it, and
+    are not found under a name that names it.
 
     A read of servers returns the stored names. A server the array does not
     have answers 400 for the whole read, as Purity//FB 4.8.8 does. With the
@@ -233,13 +247,28 @@ def _blade(tmp_path, servers=(DEFAULT_SERVER, ARRAY_SERVER, REALM_SERVER), accou
         return None
 
     def _each(names):
-        return [name for element in names for name in element.split(",")]
+        each = [name.strip() for element in names for name in element.split(",")]
+        return [name for name in each if name]
 
     def _get_keytabs(**kwargs):
         if "keytabs" in blade.quirks:
             return _error(*blade.quirks["keytabs"])
         if kwargs.get("names") is not None:
-            named = [_find(name) for name in _each(kwargs["names"])]
+            named = []
+            for name in _each(kwargs["names"]):
+                if "*" in name:
+                    matched = [
+                        slot
+                        for slot in slots.values()
+                        if fnmatch.fnmatchcase(slot.name.lower(), name.lower())
+                    ]
+                    if not matched:
+                        return _error(400, NO_MATCH)
+                    named.extend(matched)
+                else:
+                    named.append(_find(name))
+            if not named:
+                return _error(400, NO_NAME)
             return _error(400, NOT_FOUND) if None in named else _response(named)
         found = list(slots.values())
         if kwargs.get("filter") and not blade.quirks.get("loose_filter"):
@@ -344,7 +373,9 @@ def _run(blade, check_mode=False, api_version="2.30", sdk=True, **params):
     module = _module(check_mode=check_mode, **params)
     with patch(MOD + ".AnsibleModule", return_value=module) as ansible_module, patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
         MOD + ".HAS_PYPURECLIENT", sdk
@@ -360,6 +391,7 @@ def _run(blade, check_mode=False, api_version="2.30", sdk=True, **params):
         with pytest.raises(SystemExit):
             main()
     module.ansible_module = ansible_module
+    module.get_system = get_system
     return module
 
 
@@ -385,6 +417,26 @@ def _failure(module):
     """The message of a task that failed."""
     module.exit_json.assert_not_called()
     return module.fail_json.call_args[1]["msg"]
+
+
+def _ended_unchanged(module):
+    """The warning of a task that ended without a change and without the array."""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    module.get_system.assert_not_called()
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
+@pytest.fixture(autouse=True)
+def _real_name_helpers():
+    """module_utils is mocked: the module gets the name helpers themselves."""
+    with patch.multiple(
+        MOD,
+        absent_unless_one_object_name=real_common.absent_unless_one_object_name,
+        one_object_name=real_common.one_object_name,
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -948,31 +1000,101 @@ class TestAbsent:
         blade.delete_keytabs.assert_called_once_with(names=["realm1::srv1::kt.2"])
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["KT.1,kt.2", "kt.9,kt.2", "kt.1,nosrv::kt.1"])
-    def test_name_that_names_several_keytabs_is_refused(
-        self, tmp_path, check_mode, name
-    ):
-        """The array reads a comma as a list and deletes one keytab in a request.
+    @pytest.mark.parametrize(
+        "name",
+        [
+            # a list of keytabs that exist, of one that does not, of one name
+            "KT.1,kt.2",
+            "kt.9,kt.2",
+            "kt.1,nosrv::kt.1",
+            "KT.1,",
+            ",kt.1",
+            " kt.1 , ",
+            # a pattern that matches one keytab, several, every one and none
+            "KT.1*",
+            "realm1::srv1::kt.1*",
+            "*::srv1::kt.2",
+            "kt.*",
+            "*",
+            "nokt*",
+            "kt.1*,kt.2",
+        ],
+    )
+    def test_list_or_pattern_is_the_name_of_no_keytab(self, tmp_path, check_mode, name):
+        """No keytab has such a name: nothing is removed and nothing is read.
 
-        It answers "does not exist" for a list with one name that is gone,
-        which is not taken for the absence of the other keytab.
+        The array would answer a read of it with every keytab of the list or
+        of the pattern, also with exactly one, which is not the keytab the
+        task names.
         """
         blade = self._array(tmp_path)
+        blade.reset_mock()
         module = _run(blade, check_mode=check_mode, state="absent", name=name)
+        assert _ended_unchanged(module) == LIST_OR_PATTERN.format(name)
+        assert blade.mock_calls == []
+        assert len(blade.slots) == 6
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    def test_empty_name_is_the_name_of_no_keytab(self, tmp_path, check_mode, name):
+        blade = self._array(tmp_path)
+        blade.reset_mock()
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+        assert _ended_unchanged(module) == EMPTY_NAME.format(name)
+        assert blade.mock_calls == []
+        assert len(blade.slots) == 6
+
+    @pytest.mark.parametrize(
+        "name,read,stored",
+        [
+            (" kt.1", "kt.1", "kt.1"),
+            ("kt.1 ", "kt.1", "kt.1"),
+            ("  KT.2  ", "KT.2", "kt.2"),
+            (" realm1::srv1::kt.1 ", "realm1::srv1::kt.1", "realm1::srv1::kt.1"),
+            (" _array_server::kt.1 ", "kt.1", "kt.1"),
+        ],
+    )
+    def test_blanks_around_the_name_are_not_part_of_it(
+        self, tmp_path, name, read, stored
+    ):
+        """The keytab is read without them and deleted under its stored name"""
+        blade = self._array(tmp_path)
+        module = _run(blade, check_mode=True, state="absent", name=name)
+        assert _changed(module) is True
+        blade.delete_keytabs.assert_not_called()
+        module = _run(blade, state="absent", name=name)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.get_keytabs.assert_called_with(names=[read])
+        blade.delete_keytabs.assert_called_once_with(names=[stored])
+        assert _changed(_run(blade, state="absent", name=name)) is False
+        assert stored not in blade.slots and len(blade.slots) == 5
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_read_answered_with_several_keytabs_deletes_none(
+        self, tmp_path, check_mode
+    ):
+        """The task does not say which of them to delete"""
+        blade = self._array(tmp_path)
+        blade.get_keytabs.side_effect = None
+        blade.get_keytabs.return_value = _response(
+            [blade.slots["kt.1"], blade.slots["kt.2"]]
+        )
+        module = _run(blade, check_mode=check_mode, state="absent", name="kt.1")
         assert _failure(module) == (
-            name + " names more than one keytab. "
+            "kt.1 names more than one keytab. "
             "state=absent deletes one keytab: name one."
         )
         blade.delete_keytabs.assert_not_called()
         assert len(blade.slots) == 6
 
-    def test_name_ending_in_a_comma_is_one_name(self, tmp_path):
+    @pytest.mark.parametrize("name", ["kt.1", "KT.1", "kt.9", "nosrv::kt.1"])
+    def test_name_of_one_keytab_gets_no_warning(self, tmp_path, name):
         blade = self._array(tmp_path)
-        blade.get_keytabs.side_effect = None
-        blade.get_keytabs.return_value = _response([blade.slots["kt.1"]])
-        module = _run(blade, state="absent", name="KT.1,")
-        assert _changed(module) is True
-        blade.delete_keytabs.assert_called_once_with(names=["kt.1"])
+        module = _run(blade, state="absent", name=name)
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
+        blade.get_keytabs.assert_called_with(names=[name])
 
     def test_default_server_named_in_the_name_is_the_plain_name(self, tmp_path):
         """The array does not find kt.1 as _array_server::kt.1"""
@@ -1063,6 +1185,18 @@ class TestExport:
         download_file = module.exit_json.call_args[1]["download_file"]
         with open(download_file, "rb") as exported:
             assert exported.read() == _keytab(ENTRY_A, ENTRY_Z)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["kt.*", "kt.1,", "nokt*", ""])
+    def test_name_is_read_as_given_for_an_export(self, tmp_path, check_mode, name):
+        """Only state=absent settles a list, a pattern or an empty name itself"""
+        blade = self._array(tmp_path)
+        blade.get_keytabs.reset_mock()
+        module = _run(blade, check_mode=check_mode, state="export", name=name)
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
+        blade.get_keytabs.assert_called_once_with(names=[name])
 
     @posix_only
     def test_exported_file_is_private(self, tmp_path):
@@ -1231,6 +1365,29 @@ class TestRotate:
 
 class TestMain:
     """Argument handling"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        """Not with the stand-ins that replace module_utils in this file"""
+        module_under_test = sys.modules[MOD]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(module_under_test, helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("state", ["import", "export", "rotate"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, tmp_path, state):
+        """A list or a pattern ends no task that is not state=absent"""
+        blade = _blade(tmp_path, accounts=["account1"])
+        path = _keytab_file(tmp_path, _keytab(ENTRY_Z))
+        module = _run(
+            blade,
+            check_mode=True,
+            state=state,
+            name="kt.1,kt*",
+            prefix=ARRAY_PREFIX,
+            keytab_file=path,
+            filetype="binary",
+        )
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
 
     def test_sdk_is_required(self, tmp_path):
         blade = _blade(tmp_path)

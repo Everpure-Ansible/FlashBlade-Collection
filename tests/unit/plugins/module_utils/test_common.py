@@ -15,12 +15,15 @@ from plugins.module_utils.common import (
     _findstr,
     poll_until,
     remove_duplicates,
+    absent_unless_one_object_name,
     context_not_in_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
     human_to_bytes,
     human_to_real,
+    one_object_name,
+    same_object_name,
     wait_for,
 )
 
@@ -436,6 +439,274 @@ class TestContextNotInFleet:
         """Without a context there is no array to name."""
         response = refused(400, "Cannot find array in fleet")
         assert context_not_in_fleet(response, context) == ""
+
+
+# Values that are the name of one object, with the name they give
+ONE_NAME = [
+    ("fs1", "fs1"),
+    ("FS1", "FS1"),
+    ("realm1::fs1", "realm1::fs1"),
+    ("account1/bucket1", "account1/bucket1"),
+    ("policy1.1", "policy1.1"),
+    ("my fs", "my fs"),
+    (" fs1", "fs1"),
+    ("fs1 ", "fs1"),
+    ("  fs1  ", "fs1"),
+    ("\tfs1\n", "fs1"),
+]
+# Values the array reads as a list of names or as a pattern
+LIST_OR_PATTERN = [
+    "fs1,fs2",
+    "fs1, fs2",
+    "fs1,",
+    ",fs1",
+    " fs1 , ",
+    ",",
+    "fs1,fs2,fs3",
+    "fs*",
+    "*",
+    "*fs1",
+    "f*1",
+    "realm1::*",
+    "account*/bucket1",
+    "account1/bucket*",
+    "fs*,fs2",
+]
+# Values that hold no name
+EMPTY = ["", " ", "   ", "\t", "\n"]
+LIST_OR_PATTERN_REASON = (
+    "the array reads a comma as a separator of names and * as a pattern"
+)
+
+
+def removing_module(check_mode=False, **params):
+    """Mock module of a removing task; exit_json ends it as AnsibleModule does."""
+    module = Mock()
+    module.params = params
+    module.check_mode = check_mode
+    module.exit_json.side_effect = SystemExit("exit_json called")
+    module.fail_json.side_effect = SystemExit("fail_json called")
+    return module
+
+
+def ended_unchanged(module, options, **kwargs):
+    """Run the check for a task it must end; returns the one warning."""
+    with pytest.raises(SystemExit, match="exit_json called"):
+        absent_unless_one_object_name(module, options, **kwargs)
+    module.exit_json.assert_called_once_with(changed=False)
+    module.fail_json.assert_not_called()
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
+class TestOneObjectName:
+    """The values that can be the name of one object."""
+
+    @pytest.mark.parametrize("value,name", ONE_NAME)
+    def test_name_is_returned_without_white_space_around_it(self, value, name):
+        """Letter case and blanks inside a name are kept as given."""
+        assert one_object_name(value) == name
+
+    @pytest.mark.parametrize("value", LIST_OR_PATTERN)
+    def test_list_or_pattern_is_no_name(self, value):
+        """A comma or * anywhere: the array would not read one name."""
+        assert one_object_name(value) is None
+
+    @pytest.mark.parametrize("value", EMPTY)
+    def test_empty_value_is_no_name(self, value):
+        """Nothing is left without the white space around it."""
+        assert one_object_name(value) is None
+
+    @pytest.mark.parametrize("value", [None, 5, True, ["fs1"], {"name": "fs1"}])
+    def test_value_that_is_no_string_is_no_name(self, value):
+        """An option that is not given, or a value that is not one string."""
+        assert one_object_name(value) is None
+
+
+class TestAbsentUnlessOneObjectName:
+    """A removing task for a value that no object can have as its name."""
+
+    @pytest.mark.parametrize("value,name", ONE_NAME)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_of_one_object_goes_on(self, value, name, check_mode):
+        """The task is left alone: nothing is called on the module."""
+        module = removing_module(check_mode=check_mode, name=value)
+        assert absent_unless_one_object_name(module, ["name"]) is None
+        assert module.mock_calls == []
+        assert module.params == {"name": value}
+
+    @pytest.mark.parametrize("value", LIST_OR_PATTERN)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_list_or_pattern_ends_the_task_unchanged(self, value, check_mode):
+        """One warning with the option and the value as given, then ok."""
+        module = removing_module(check_mode=check_mode, name=value)
+        assert ended_unchanged(module, ["name"]) == (
+            "name '{0}' is not the name of one object: {1}. "
+            "Nothing was removed.".format(value, LIST_OR_PATTERN_REASON)
+        )
+        assert [name for name, args, kwargs in module.mock_calls] == [
+            "warn",
+            "exit_json",
+        ]
+
+    @pytest.mark.parametrize("value", EMPTY)
+    def test_empty_value_ends_the_task_unchanged(self, value):
+        """Nothing is left without the white space around it."""
+        module = removing_module(name=value)
+        assert ended_unchanged(module, ["name"]) == (
+            "name '{0}' is not the name of one object: it is empty. "
+            "Nothing was removed.".format(value)
+        )
+
+    @pytest.mark.parametrize("value", [value for value in EMPTY if value])
+    def test_white_space_only_is_not_skipped_as_empty(self, value):
+        """Only the empty string itself can stand for an option not given."""
+        module = removing_module(name=value)
+        assert ended_unchanged(module, ["name"], skip_empty=True) == (
+            "name '{0}' is not the name of one object: it is empty. "
+            "Nothing was removed.".format(value)
+        )
+
+    def test_empty_string_is_not_given_when_it_is_skipped(self):
+        """For an option whose empty value addresses a default or nothing."""
+        module = removing_module(name="fs1", context="")
+        assert (
+            absent_unless_one_object_name(module, ["name", "context"], skip_empty=True)
+            is None
+        )
+        assert module.mock_calls == []
+
+    def test_empty_string_ends_the_task_by_default(self):
+        module = removing_module(name="fs1", context="")
+        warning = ended_unchanged(module, ["name", "context"])
+        assert warning.startswith("context '' is not the name of one object: ")
+
+    def test_option_that_is_none_is_not_given(self):
+        module = removing_module(name="fs1", policy=None, realm=None)
+        assert (
+            absent_unless_one_object_name(module, ["name", "policy", "realm"]) is None
+        )
+        assert module.mock_calls == []
+
+    def test_only_the_options_named_are_checked(self):
+        module = removing_module(name="fs1", rules="rule1,rule2", pattern="*")
+        assert absent_unless_one_object_name(module, ["name"]) is None
+        assert module.mock_calls == []
+
+    def test_first_value_that_is_no_name_is_the_one_reported(self):
+        """One warning, also when several values are no name."""
+        module = removing_module(name="fs1", policy="p1,p2", realm="r*")
+        warning = ended_unchanged(module, ["name", "policy", "realm"])
+        assert warning.startswith("policy 'p1,p2' is not the name of one object: ")
+        module = removing_module(name="fs1", policy="p1,p2", realm="r*")
+        warning = ended_unchanged(module, ["realm", "policy", "name"])
+        assert warning.startswith("realm 'r*' is not the name of one object: ")
+
+    def test_mapping_gives_the_values_to_check(self):
+        """A value that the task holds in another form than module.params."""
+        module = removing_module(name="fs1", realm="realm1", members=["a", "b,c"])
+        assert (
+            absent_unless_one_object_name(
+                module, {"name": "realm1::fs1", "members": "a"}
+            )
+            is None
+        )
+        assert module.mock_calls == []
+        warning = ended_unchanged(module, {"name": "realm1::fs1", "members": "b,c"})
+        assert warning.startswith("members 'b,c' is not the name of one object: ")
+
+    def test_mapping_value_that_is_none_is_not_given(self):
+        module = removing_module()
+        assert absent_unless_one_object_name(module, {"name": None}) is None
+        assert absent_unless_one_object_name(module, {"name": ""}, skip_empty=True) is (
+            None
+        )
+        assert module.mock_calls == []
+
+    def test_value_that_is_no_string_ends_the_task_unchanged(self):
+        """A list is not checked entry by entry: the caller names each entry."""
+        module = removing_module(members=["a", "b"])
+        assert ended_unchanged(module, ["members"]) == (
+            "members '['a', 'b']' is not the name of one object: it is not a "
+            "string. Nothing was removed."
+        )
+
+    def test_option_that_the_task_does_not_have_is_an_error(self):
+        """A misspelled option name does not pass as an option not given."""
+        module = removing_module(name="fs1")
+        with pytest.raises(KeyError):
+            absent_unless_one_object_name(module, ["nmae"])
+
+    def test_nothing_follows_an_exit_that_returns(self):
+        """One warning and one result, also for a module that does not exit."""
+        module = Mock()
+        module.params = {"name": "a,b", "policy": "p*"}
+        assert absent_unless_one_object_name(module, ["name", "policy"]) is None
+        module.warn.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_no_client_is_needed(self):
+        """Only the module is used: the array is not contacted."""
+        module = Mock(spec=["params", "warn", "exit_json"])
+        module.params = {"name": "fs*"}
+        module.exit_json.side_effect = SystemExit("exit_json called")
+        with pytest.raises(SystemExit):
+            absent_unless_one_object_name(module, ["name"])
+
+
+class TestSameObjectName:
+    """Names that the array takes for the same object."""
+
+    @pytest.mark.parametrize(
+        "given,stored",
+        [
+            ("fs1", "fs1"),
+            ("FS1", "fs1"),
+            ("fs1", "Fs1"),
+            (" fs1 ", "fs1"),
+            ("fs1", "\tFS1\n"),
+            ("Realm1::FS1", "realm1::fs1"),
+            ("account1/Bucket1", "ACCOUNT1/bucket1"),
+        ],
+    )
+    def test_same_name(self, given, stored):
+        """Letter case and white space around a name aside."""
+        assert same_object_name(given, stored) is True
+        assert same_object_name(stored, given) is True
+
+    @pytest.mark.parametrize(
+        "given,stored",
+        [
+            ("fs1", "fs2"),
+            ("fs1", "fs11"),
+            ("fs1", "realm1::fs1"),
+            ("fs 1", "fs1"),
+            ("fs1", "fs1,"),
+            ("fs1", "fs*"),
+            ("fs1", "*"),
+        ],
+    )
+    def test_another_name(self, given, stored):
+        """No list and no pattern is read into either name."""
+        assert same_object_name(given, stored) is False
+        assert same_object_name(stored, given) is False
+
+    @pytest.mark.parametrize(
+        "given,stored",
+        [(None, None), (None, "fs1"), ("", ""), (" ", ""), ("", "fs1"), (" ", " ")],
+    )
+    def test_no_name_is_the_same_as_nothing(self, given, stored):
+        """An item without a name is never the object a task names."""
+        assert same_object_name(given, stored) is False
+        assert same_object_name(stored, given) is False
+
+    def test_stored_item_is_found_among_the_items_of_a_read(self):
+        """The use it is made for: the item to remove under its stored name."""
+        items = [Mock(), Mock(), Mock()]
+        for item, name in zip(items, ["fs10", "FS1", "fs2"]):
+            item.name = name
+        found = [item for item in items if same_object_name(item.name, " fs1 ")]
+        assert [item.name for item in found] == ["FS1"]
 
 
 class TestGetFilesystem:

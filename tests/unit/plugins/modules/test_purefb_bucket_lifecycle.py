@@ -105,6 +105,16 @@ MANY_BUCKETS = "Cannot specify more than one bucket at a time."
 REFUSED = "Operation not permitted."
 # What every request answers for a context that names no array of the fleet
 NOT_IN_FLEET = "Cannot find array in fleet"
+# What state=present says about a value that is not the name of one bucket or
+# of one rule
+ONE_BUCKET = (
+    "bucket {0} holds a comma or a *, which the array reads as a separator of "
+    "names and as a pattern. Give the name of one bucket."
+)
+ONE_RULE = (
+    "name {0} holds a comma, which the array reads as a separator of names. "
+    "Give the name of one lifecycle rule."
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1009,9 +1019,10 @@ def _array(buckets, scope=None, realms=()):
     buckets it matches in a read, and for the bucket it matches in a
     request that writes when that is exactly one. A rule name is read
     whatever its letter case, so a read answers with every rule of the
-    bucket whose name differs from it by letter case alone, and * is no
-    pattern in it. A rule is deleted under its own spelling only, and one
-    rule at a time; a delete removes the rule from ``buckets``.
+    bucket whose name differs from it by letter case alone, and a * in it
+    is a character like any other, never a pattern. A rule is deleted under
+    its own spelling only, and one rule at a time; a delete removes the rule
+    from ``buckets``.
 
     ``scope`` is the realm of a realm-scoped administrator: a bucket
     outside of it is answered like a missing one and its realm is listed as
@@ -1084,8 +1095,6 @@ def _array(buckets, scope=None, realms=()):
         for stored in found:
             rules = buckets[stored]
             for name in elements(names):
-                if "*" in name:
-                    continue
                 items.extend(
                     rules[key] for key in sorted(rules) if key.lower() == name.lower()
                 )
@@ -1753,14 +1762,14 @@ class TestAbsentNames:
     """
 
     @staticmethod
-    def _unchanged(module, blade, warning, buckets):
+    def _unchanged(module, blade, warning, buckets, before=None):
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
         module.warn.assert_called_once_with(warning)
         # decided from the task: no login, and the array is not even asked
         module.login.assert_not_called()
         assert blade.mock_calls == []
-        assert _rule_names(buckets) == _rule_names(_two_buckets())
+        assert _rule_names(buckets) == (before or _rule_names(_two_buckets()))
 
     def test_module_runs_with_the_name_helpers_of_the_collection(self):
         real_common = sys.modules["plugins.module_utils.common"]
@@ -1802,22 +1811,25 @@ class TestAbsentNames:
             ("rule1,rule2", "pattern"),
             ("rule1,", "pattern"),
             (",rule1", "pattern"),
-            ("rule*", "pattern"),
-            ("*", "pattern"),
+            ("rule*,", "pattern"),
+            ("rule*,rule1", "pattern"),
             ("", "empty"),
             ("  ", "empty"),
             ("rule1\nrule2", "control"),
         ],
     )
     def test_name_of_no_rule_ends_the_removal_unchanged(self, name, why, check_mode):
+        # "rule*," is read as the rule named rule*, which the bucket holds
         buckets = _two_buckets()
+        buckets["logs"].update(_rules("rule*"))
+        before = _rule_names(buckets)
         blade = _array(buckets)
         module = _module(
             _base_params(bucket="logs", name=name, state="absent"),
             check_mode=check_mode,
         )
         _run(module, blade)
-        self._unchanged(module, blade, _no_name("name", name, why), buckets)
+        self._unchanged(module, blade, _no_name("name", name, why), buckets, before)
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
@@ -1844,25 +1856,42 @@ class TestAbsentNames:
     def test_bucket_is_judged_before_the_rule(self):
         buckets = _two_buckets()
         blade = _array(buckets)
-        module = _module(_base_params(bucket="logs*", name="rule*", state="absent"))
+        module = _module(_base_params(bucket="logs*", name="rule1,", state="absent"))
         _run(module, blade)
         self._unchanged(module, blade, _no_name("bucket", "logs*"), buckets)
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
-        "params", [{"bucket": "logs*"}, {"bucket": "logs,"}, {"name": "rule1,"}]
+        "params,message",
+        [
+            ({"bucket": "logs*"}, ONE_BUCKET.format("logs*")),
+            ({"bucket": "log*"}, ONE_BUCKET.format("log*")),
+            ({"bucket": "zz*"}, ONE_BUCKET.format("zz*")),
+            ({"bucket": "logs,"}, ONE_BUCKET.format("logs,")),
+            ({"bucket": ",logs"}, ONE_BUCKET.format(",logs")),
+            ({"bucket": "logs,bkt"}, ONE_BUCKET.format("logs,bkt")),
+            ({"name": "rule1,"}, ONE_RULE.format("rule1,")),
+            ({"name": ",rule1"}, ONE_RULE.format(",rule1")),
+            ({"name": "rule8,rule9"}, ONE_RULE.format("rule8,rule9")),
+        ],
     )
-    def test_only_a_removing_task_is_settled_by_its_names(self, params, check_mode):
+    def test_only_a_removing_task_is_settled_by_its_names(
+        self, params, message, check_mode
+    ):
+        # logs* and "logs," are read as the bucket logs, "rule1," as its rule
+        # rule1, and a request that writes acts on what they are read as
         buckets = _two_buckets()
         blade = _array(buckets)
         module = _module(
-            _base_params(keep_previous_for="2d", **params), check_mode=check_mode
+            _base_params(keep_previous_for="9d", **params), check_mode=check_mode
         )
         _run(module, blade)
-        # state=present goes to the array as it always did
+        # state=present is refused, from the task alone
+        module.fail_json.assert_called_once_with(msg=message)
+        module.exit_json.assert_not_called()
         module.warn.assert_not_called()
-        module.login.assert_called_once()
-        blade.get_buckets.assert_called_once()
+        module.login.assert_not_called()
+        assert blade.mock_calls == []
         assert _rule_names(buckets) == _rule_names(_two_buckets())
 
 
@@ -1922,6 +1951,75 @@ class TestAbsentRule:
         module.warn.assert_not_called()
         assert _no_rule_written(blade)
         assert _rule_names(buckets) == _rule_names(_two_buckets())
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["rule*", " rule* "])
+    def test_rule_whose_name_holds_an_asterisk_is_deleted_and_no_other(
+        self, name, check_mode
+    ):
+        # a * in the name of a rule is a character of it, not a pattern
+        buckets = _two_buckets()
+        buckets["logs"].update(_rules("rule*"))
+        blade = _array(buckets)
+        params = _base_params(bucket="logs", name=name, state="absent")
+        module = _module(params, check_mode=check_mode)
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_not_called()
+        if check_mode:
+            assert _no_rule_written(blade)
+            assert sorted(buckets["logs"]) == ["RULE1", "rule*", "rule1", "rule2"]
+            return
+        blade.delete_buckets_lifecycle_policies_rules.assert_called_once_with(
+            bucket_names=["logs"], names=["rule*"]
+        )
+        assert sorted(buckets["logs"]) == ["RULE1", "rule1", "rule2"]
+        again = _module(dict(params))
+        _run(again, blade)
+        again.exit_json.assert_called_once_with(changed=False)
+        again.warn.assert_not_called()
+        assert sorted(buckets["logs"]) == ["RULE1", "rule1", "rule2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["rule*", "RULE*", "*", "r*1"])
+    def test_asterisk_in_a_rule_name_matches_no_other_rule(self, name, check_mode):
+        buckets = _two_buckets()
+        blade = _array(buckets)
+        module = _module(
+            _base_params(bucket="logs", name=name, state="absent"),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.get_buckets_lifecycle_policies_rules.assert_called_once_with(
+            bucket_names=["logs"], names=[name]
+        )
+        assert _no_rule_written(blade)
+        assert _rule_names(buckets) == _rule_names(_two_buckets())
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_state_present_takes_an_asterisk_in_a_rule_name_as_it_did(self, check_mode):
+        buckets = _two_buckets()
+        blade = _array(buckets)
+        module = _module(
+            _base_params(bucket="logs", name="rule*", keep_previous_for="2d"),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _no_rule_written(blade)
+            return
+        assert blade.post_buckets_lifecycle_policies_rules.call_count == 1
+        sent = blade.post_buckets_lifecycle_policies_rules.call_args[1]
+        assert (sent["bucket_names"], sent["names"]) == (["logs"], ["rule*"])
 
     def test_refused_read_of_the_rule_is_not_a_missing_rule(self):
         buckets = _two_buckets()
@@ -2182,14 +2280,13 @@ class TestBucketRead:
             msg="Failed to read bucket logs. Error: Unknown error"
         )
 
-    def test_pattern_without_a_match_is_reported_for_state_present(self):
+    def test_pattern_is_not_read_for_state_present(self):
         blade = _array(_two_buckets())
         module = _module(_base_params(bucket="zz*", keep_previous_for="2d"))
         _run(module, blade)
 
-        module.fail_json.assert_called_once_with(
-            msg="Failed to read bucket zz*. Error: " + NO_BUCKET_MATCH
-        )
+        module.fail_json.assert_called_once_with(msg=ONE_BUCKET.format("zz*"))
+        blade.get_buckets.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("state", ["present", "absent"])

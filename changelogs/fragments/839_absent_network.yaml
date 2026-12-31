@@ -1,0 +1,16 @@
+bugfixes:
+  - purefb_lag - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+    character reports no change, with a warning, and deletes no LAG.
+  - purefb_lag - ``state=absent`` deletes the LAG under the name the array stores.
+  - purefb_network - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+    character reports no change, with a warning, and deletes no interface.
+  - purefb_server - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+    character reports no change, with a warning, and deletes no server.
+  - purefb_server - ``state=absent`` reports no change on an array without servers (REST below 2.16).
+  - purefb_server - ``state=absent`` no longer fails on ``local_directory_service`` or
+    ``create_local_directory_service`` below REST 2.24.
+  - purefb_server - ``state=absent`` deletes the server under the name the array stores.
+  - purefb_subnet - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+    character reports no change, with a warning, and deletes no subnet.
+  - purefb_subnet - ``state=absent`` with a ``name`` that has a realm prefix reports no change.
+  - purefb_subnet - ``state=absent`` no longer needs the ``netaddr`` library.

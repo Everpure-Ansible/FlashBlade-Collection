@@ -2899,6 +2899,75 @@ class TestAbsentNamesNoUserCanHave:
         assert _warnings(module)[0].startswith("local_directory_service '*'")
 
     @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", ["myserver_local", REALM_LDS, "nolds"])
+    @pytest.mark.parametrize("name", ["myrealm::alice", "::alice", "a::b::c"])
+    def test_realm_prefix_in_name_ends_the_removal_unchanged(
+        self, name, lds, check_mode
+    ):
+        """No user has such a name, so there is none to delete"""
+        users = [("myserver_local", "alice"), (REALM_LDS, "alice")]
+        blade = _keeping_array(lds=["myserver_local", REALM_LDS], users=users)
+        module, get_system = _run_with_login(
+            _absent(name=name, local_directory_service=lds),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == [
+            "name {0!r} is not the name of a local user: a local user is "
+            "named without a realm prefix, the realm is part of "
+            "local_directory_service. Nothing was removed.".format(name)
+        ]
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert _left(blade) == sorted(users)
+
+    @pytest.mark.parametrize(
+        "name, lds, start",
+        [
+            ("myrealm::alice", "*", "local_directory_service '*'"),
+            ("myrealm::alice,bob", REALM_LDS, "name 'myrealm::alice,bob'"),
+            ("myrealm::ali*", REALM_LDS, "name 'myrealm::ali*'"),
+        ],
+    )
+    def test_one_warning_for_a_realm_prefix_next_to_another_reason(
+        self, name, lds, start
+    ):
+        blade = _keeping_array(lds=["myserver_local", REALM_LDS])
+        module = _run(_absent(name=name, local_directory_service=lds), blade)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        assert len(_warnings(module)) == 1
+        assert _warnings(module)[0].startswith(start + " is not the name of one object")
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_prefix_in_name_is_left_to_the_array_when_not_removing(
+        self, check_mode
+    ):
+        blade = _keeping_array(
+            lds=["myserver_local", REALM_LDS], groups={REALM_LDS: ["staff"]}
+        )
+        module, get_system = _run_with_login(
+            _base_params(
+                name="myrealm::alice",
+                local_directory_service=REALM_LDS,
+                primary_group="staff",
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _warnings(module) == []
+        get_system.assert_called_once()
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["myrealm::alice"],
+            filter="local_directory_service.name='{0}'".format(REALM_LDS),
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["alice,bob", "ali*", "*", ""])
     def test_only_a_removing_task_is_settled_by_its_name(self, name, check_mode):
         blade = _keeping_array(groups={"myserver_local": ["staff"]})

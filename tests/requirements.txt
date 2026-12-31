@@ -3,6 +3,10 @@ pytest-cov>=4.0.0
 pytest-mock>=3.10.0
 ansible-core>=2.16.0
 
+# required by purefb_subnet; tests/unit/plugins/modules/test_purefb_subnet.py
+# checks its refusals against the library itself and skips that test without it
+netaddr
+
 # required by tests/unit/test_sdk_contract.py, which validates module
 # code against the real SDK models rather than a MagicMock
 py-pure-client >= 1.101.0

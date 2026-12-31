@@ -79,6 +79,11 @@ options:
       name.
     - A server uses one DNS configuration. A list that names more than one
       is refused for I(state=present).
+    - An empty list (C([])) on an existing server asks the array to remove
+      the DNS configuration from the server. When the server has one, the
+      task reports a change and sends the empty list. Leave the option out
+      to keep the DNS configuration the server has. On a server that is
+      created an empty list is the same as leaving the option out.
     type: list
     elements: str
   directory_service:
@@ -146,7 +151,7 @@ EXAMPLES = r"""
 - name: Add server and create its own local directory service
   everpure.flashblade.purefb_server:
     name: myserver
-    create_local_directory_service: myserver_local
+    create_local_directory_service: myserver-local
     fb_url: 10.10.10.2
     api_token: T-68618f31-0c9e-4e57-aa44-5306a2cf10e3
 

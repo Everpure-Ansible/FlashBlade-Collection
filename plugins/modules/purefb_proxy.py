@@ -54,7 +54,7 @@ extends_documentation_fragment:
 """
 
 EXAMPLES = r"""
-- name: Delete exisitng proxy settings
+- name: Delete existing proxy settings
   everpure.flashblade.purefb_proxy:
     state: absent
     fb_url: 10.10.10.2

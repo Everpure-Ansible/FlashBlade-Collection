@@ -45,7 +45,8 @@ options:
     - No user and no LDS has a name that is empty or holds a comma, a C(*)
       or a control character such as a line break. With I(state=absent) the
       task reports no change for such a I(name) or
-      I(local_directory_service), with a warning, and deletes nothing.
+      I(local_directory_service), with a warning, and deletes nothing. The
+      same holds for a I(name) that holds C(::), which no user has either.
     type: str
     required: true
   state:
@@ -282,6 +283,27 @@ def _lds_filter(local_ds_name, extra=None):
     if extra:
         expr = "({0}) and ({1})".format(expr, extra)
     return expr
+
+
+def _absent_unless_user_name(module):
+    """End a removing task without a change when no user can have its name.
+
+    No LDS and no user has a name that is empty or holds a comma, * or a
+    control character, and no user has a name with a realm prefix: a user
+    is placed by its LDS and the array finds no user under a name with a
+    colon. Such a user is absent. That is settled from the task alone,
+    before the array is contacted, so check mode and a real run agree, and
+    it is said in one warning. A task that does not remove is left alone.
+    """
+    absent_unless_one_object_name(module, ["local_directory_service", "name"])
+    name = module.params["name"]
+    if module.params["state"] == "absent" and "::" in name:
+        module.warn(
+            "name {0!r} is not the name of a local user: a local user is "
+            "named without a realm prefix, the realm is part of "
+            "local_directory_service. Nothing was removed.".format(name)
+        )
+        module.exit_json(changed=False)
 
 
 def _check_names(module):
@@ -816,9 +838,10 @@ def main():
 
     state = module.params["state"]
     # No LDS and no user has a name that is empty or holds a comma, * or a
-    # control character: for state=absent such a user is absent, which is
-    # settled before the array is contacted. state=present is left alone.
-    absent_unless_one_object_name(module, ["local_directory_service", "name"])
+    # control character, and no user has a name with a realm prefix: for
+    # state=absent such a user is absent, which is settled before the array
+    # is contacted. state=present is left alone.
+    _absent_unless_user_name(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

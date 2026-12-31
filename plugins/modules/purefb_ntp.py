@@ -63,7 +63,7 @@ extends_documentation_fragment:
 """
 
 EXAMPLES = r"""
-- name: Delete exisitng NTP server entries
+- name: Delete existing NTP server entries
   everpure.flashblade.purefb_ntp:
     state: absent
     fb_url: 10.10.10.2

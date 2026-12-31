@@ -260,7 +260,7 @@ class _Array:
         keys=(),
         policies=(),
         policy_owner=True,
-        realms=("rz",),
+        realms=("realm1",),
         hidden=(),
     ):
         self.accounts = list(accounts)
@@ -525,11 +525,14 @@ def _no_writes(blade):
 
 
 def _twins():
-    """The same access key ID outside any realm and in realm rz."""
+    """The same access key ID outside any realm and in realm realm1."""
     return _Array(
-        accounts=["acc1", "rz::acc1"],
-        users=["acc1/user1", "rz::acc1/user1"],
-        keys=[_key(KEY_A, "acc1/user1"), _key("rz::" + KEY_A, "rz::acc1/user1")],
+        accounts=["acc1", "realm1::acc1"],
+        users=["acc1/user1", "realm1::acc1/user1"],
+        keys=[
+            _key(KEY_A, "acc1/user1"),
+            _key("realm1::" + KEY_A, "realm1::acc1/user1"),
+        ],
     )
 
 
@@ -590,11 +593,11 @@ class TestUsers:
         _no_writes(array.blade)
 
     def test_create_user_in_a_realm_account(self):
-        array = _Array(accounts=["rz::acc1"])
-        module = _module(account="rz::acc1")
+        array = _Array(accounts=["realm1::acc1"])
+        module = _module(account="realm1::acc1")
         _run(module, array)
         assert _changed(module) is True
-        assert array.users == ["rz::acc1/user1"]
+        assert array.users == ["realm1::acc1/user1"]
 
     def test_create_user_failure_reports_the_array_message(self):
         array = _Array()
@@ -687,18 +690,20 @@ class TestUsers:
         assert _warnings(module) == []
 
     def test_create_in_a_realm_with_the_realm_form_of_a_policy(self):
-        array = _Array(accounts=["rz::acc1"], policies=["rz::acc1/pol1"])
-        module = _module(account="rz::acc1", policy=["rz::acc1/pol1"])
+        array = _Array(accounts=["realm1::acc1"], policies=["realm1::acc1/pol1"])
+        module = _module(account="realm1::acc1", policy=["realm1::acc1/pol1"])
         _run(module, array)
         assert _changed(module) is True
-        assert array.attached == set([("rz::acc1/user1", "rz::acc1/pol1")])
+        assert array.attached == set([("realm1::acc1/user1", "realm1::acc1/pol1")])
 
     def test_create_with_a_shipped_policy_in_a_realm(self):
-        array = _Array(accounts=["rz::acc1"], policies=["pure:policy/object-read"])
-        module = _module(account="rz::acc1", policy=["pure:policy/object-read"])
+        array = _Array(accounts=["realm1::acc1"], policies=["pure:policy/object-read"])
+        module = _module(account="realm1::acc1", policy=["pure:policy/object-read"])
         _run(module, array)
         assert _changed(module) is True
-        assert array.attached == set([("rz::acc1/user1", "pure:policy/object-read")])
+        assert array.attached == set(
+            [("realm1::acc1/user1", "pure:policy/object-read")]
+        )
 
     def test_default_full_access_is_dropped_for_an_explicit_list(self):
         array = _Array(policies=["pure:policy/object-read"])
@@ -1617,21 +1622,21 @@ class TestRealmKeyNames:
     def test_keystate_with_a_bare_id_reaches_the_realm_key(self):
         array = _twins()
         module = _module(
-            account="rz::acc1", state="keystate", key_name=KEY_A, enable_key=False
+            account="realm1::acc1", state="keystate", key_name=KEY_A, enable_key=False
         )
         _run(module, array)
         assert _changed(module) is True
-        assert array.enabled("rz::" + KEY_A) is False
+        assert array.enabled("realm1::" + KEY_A) is False
         assert array.enabled(KEY_A) is True
         array.blade.patch_object_store_access_keys.assert_called_once_with(
-            names=["rz::" + KEY_A], object_store_access_key={"enabled": False}
+            names=["realm1::" + KEY_A], object_store_access_key={"enabled": False}
         )
 
     def test_keystate_with_a_bare_id_check_mode(self):
         array = _twins()
         module = _module(
             check_mode=True,
-            account="rz::acc1",
+            account="realm1::acc1",
             state="keystate",
             key_name=KEY_A,
             enable_key=False,
@@ -1639,34 +1644,34 @@ class TestRealmKeyNames:
         _run(module, array)
         assert _changed(module) is True
         array.blade.get_object_store_access_keys.assert_called_once_with(
-            names=["rz::" + KEY_A]
+            names=["realm1::" + KEY_A]
         )
         _no_writes(array.blade)
 
     def test_remove_key_with_a_bare_id_removes_the_realm_key(self):
         array = _twins()
-        module = _module(account="rz::acc1", state="remove_key", key_name=KEY_A)
+        module = _module(account="realm1::acc1", state="remove_key", key_name=KEY_A)
         _run(module, array)
         assert _changed(module) is True
-        assert array.keys_of("rz::acc1/user1") == []
+        assert array.keys_of("realm1::acc1/user1") == []
         assert array.keys_of("acc1/user1") == [KEY_A]
         array.blade.delete_object_store_access_keys.assert_called_once_with(
-            names=["rz::" + KEY_A]
+            names=["realm1::" + KEY_A]
         )
 
     def test_bare_id_without_an_array_level_namesake(self):
         array = _Array(
-            accounts=["rz::acc1"],
-            users=["rz::acc1/user1"],
-            keys=[_key("rz::" + KEY_A, "rz::acc1/user1")],
+            accounts=["realm1::acc1"],
+            users=["realm1::acc1/user1"],
+            keys=[_key("realm1::" + KEY_A, "realm1::acc1/user1")],
         )
         module = _module(
-            account="rz::acc1", state="keystate", key_name=KEY_A, enable_key=False
+            account="realm1::acc1", state="keystate", key_name=KEY_A, enable_key=False
         )
         _run(module, array)
         assert _changed(module) is True
-        assert array.enabled("rz::" + KEY_A) is False
-        module = _module(account="rz::acc1", state="remove_key", key_name=KEY_A)
+        assert array.enabled("realm1::" + KEY_A) is False
+        module = _module(account="realm1::acc1", state="remove_key", key_name=KEY_A)
         _run(module, array)
         assert _changed(module) is True
         assert array.keys == {}
@@ -1674,25 +1679,25 @@ class TestRealmKeyNames:
     def test_full_key_name_still_works(self):
         array = _twins()
         module = _module(
-            account="rz::acc1",
+            account="realm1::acc1",
             state="keystate",
-            key_name="rz::" + KEY_A,
+            key_name="realm1::" + KEY_A,
             enable_key=False,
         )
         _run(module, array)
         assert _changed(module) is True
-        assert array.enabled("rz::" + KEY_A) is False
+        assert array.enabled("realm1::" + KEY_A) is False
         assert array.enabled(KEY_A) is True
 
     def test_realm_prefix_is_matched_without_regard_to_case(self):
         array = _twins()
         module = _module(
-            account="rz::acc1", state="remove_key", key_name="RZ::" + KEY_A
+            account="realm1::acc1", state="remove_key", key_name="REALM1::" + KEY_A
         )
         _run(module, array)
         assert _changed(module) is True
-        assert module.params["key_name"] == "rz::" + KEY_A
-        assert array.keys_of("rz::acc1/user1") == []
+        assert module.params["key_name"] == "realm1::" + KEY_A
+        assert array.keys_of("realm1::acc1/user1") == []
 
     def test_array_level_user_keeps_the_bare_id(self):
         array = _twins()
@@ -1700,75 +1705,81 @@ class TestRealmKeyNames:
         _run(module, array)
         assert _changed(module) is True
         assert array.enabled(KEY_A) is False
-        assert array.enabled("rz::" + KEY_A) is True
+        assert array.enabled("realm1::" + KEY_A) is True
 
     def test_realm_key_name_is_refused_for_an_array_level_user(self):
         array = _twins()
         for check_mode in (False, True):
             module = _module(
-                check_mode=check_mode, state="keystate", key_name="rz::" + KEY_A
+                check_mode=check_mode, state="keystate", key_name="realm1::" + KEY_A
             )
             _run(module, array)
             message = _failure(module)
             assert "cannot belong to object store user acc1/user1" in message
             assert "not in a realm" in message
         array.blade.get_object_store_access_keys.assert_not_called()
-        assert array.keys_of("rz::acc1/user1") == ["rz::" + KEY_A]
+        assert array.keys_of("realm1::acc1/user1") == ["realm1::" + KEY_A]
         _no_writes(array.blade)
 
     def test_key_name_of_another_realm_is_refused(self):
         array = _twins()
         module = _module(
             check_mode=True,
-            account="rz::acc1",
+            account="realm1::acc1",
             state="keystate",
             key_name="other::" + KEY_A,
         )
         _run(module, array)
         message = _failure(module)
-        assert "cannot belong to object store user rz::acc1/user1" in message
-        assert "rz::<access key ID>" in message
+        assert "cannot belong to object store user realm1::acc1/user1" in message
+        assert "realm1::<access key ID>" in message
         array.blade.get_object_store_access_keys.assert_not_called()
 
     def test_key_name_is_ignored_for_other_states(self):
         array = _Array(users=["acc1/user1"])
-        module = _module(key_name="rz::" + KEY_A)
+        module = _module(key_name="realm1::" + KEY_A)
         _run(module, array)
         assert _changed(module) is False
-        assert module.params["key_name"] == "rz::" + KEY_A
+        assert module.params["key_name"] == "realm1::" + KEY_A
 
     def test_new_realm_user_imports_a_bare_id_into_the_realm(self):
-        array = _Array(accounts=["rz::acc1"])
-        module = _module(account="rz::acc1", imported_key=KEY_A, imported_secret=SECRET)
+        array = _Array(accounts=["realm1::acc1"])
+        module = _module(
+            account="realm1::acc1", imported_key=KEY_A, imported_secret=SECRET
+        )
         _run(module, array)
         assert _changed(module) is True
         array.blade.post_object_store_access_keys.assert_called_once_with(
-            names=["rz::" + KEY_A],
+            names=["realm1::" + KEY_A],
             object_store_access_key={
-                "user": {"name": "rz::acc1/user1"},
+                "user": {"name": "realm1::acc1/user1"},
                 "secret_access_key": SECRET,
             },
         )
-        assert array.keys_of("rz::acc1/user1") == ["rz::" + KEY_A]
+        assert array.keys_of("realm1::acc1/user1") == ["realm1::" + KEY_A]
 
     def test_existing_realm_user_imports_an_id_that_exists_outside_the_realm(self):
         array = _Array(
-            accounts=["acc1", "rz::acc1"],
-            users=["acc1/user1", "rz::acc1/user1"],
+            accounts=["acc1", "realm1::acc1"],
+            users=["acc1/user1", "realm1::acc1/user1"],
             keys=[_key(KEY_A, "acc1/user1")],
         )
-        module = _module(account="rz::acc1", imported_key=KEY_A, imported_secret=SECRET)
+        module = _module(
+            account="realm1::acc1", imported_key=KEY_A, imported_secret=SECRET
+        )
         _run(module, array)
         assert _changed(module) is True
         assert _warnings(module) == []
-        assert array.keys_of("rz::acc1/user1") == ["rz::" + KEY_A]
+        assert array.keys_of("realm1::acc1/user1") == ["realm1::" + KEY_A]
         assert array.keys_of("acc1/user1") == [KEY_A]
 
     def test_realm_import_is_idempotent_with_either_form(self):
         array = _twins()
-        for imported_key in (KEY_A, "rz::" + KEY_A):
+        for imported_key in (KEY_A, "realm1::" + KEY_A):
             module = _module(
-                account="rz::acc1", imported_key=imported_key, imported_secret=SECRET
+                account="realm1::acc1",
+                imported_key=imported_key,
+                imported_secret=SECRET,
             )
             _run(module, array)
             assert _changed(module) is False
@@ -1777,8 +1788,8 @@ class TestRealmKeyNames:
 
     def test_import_of_a_key_of_another_scope_is_refused(self):
         cases = (
-            ("acc1", "rz::" + KEY_B, "not in a realm"),
-            ("rz::acc1", "other::" + KEY_B, "rz::<access key ID>"),
+            ("acc1", "realm1::" + KEY_B, "not in a realm"),
+            ("realm1::acc1", "other::" + KEY_B, "realm1::<access key ID>"),
         )
         for name in ("user1", "user9"):
             for account, imported_key, reason in cases:
@@ -1800,14 +1811,14 @@ class TestRealmKeyNames:
     def test_ignored_imported_key_is_not_checked(self):
         array = _Array()
         module = _module(
-            access_key=True, imported_key="rz::" + KEY_A, imported_secret=SECRET
+            access_key=True, imported_key="realm1::" + KEY_A, imported_secret=SECRET
         )
         _run(module, array)
         assert _changed(module) is True
         assert array.keys_of("acc1/user1") == ["PSFBIGENERATED0001"]
 
     def test_new_user_cannot_import_a_key_another_user_holds(self):
-        for account in ("acc1", "rz::acc1"):
+        for account in ("acc1", "realm1::acc1"):
             for check_mode in (False, True):
                 array = _twins()
                 module = _module(
@@ -1856,7 +1867,7 @@ class TestOneName:
         array = _twins()
         key_name = KEY_A + "," + KEY_A
         module = _module(
-            check_mode=True, account="rz::acc1", state="keystate", key_name=key_name
+            check_mode=True, account="realm1::acc1", state="keystate", key_name=key_name
         )
         _run(module, array)
         assert "key_name names more than one object" in _failure(module)
@@ -1920,11 +1931,11 @@ class TestOneName:
             (dict(state="keystate", key_name=" "), "key_name must not be empty."),
             (dict(state="remove_key", key_name=None), "key_name must not be empty."),
             (
-                dict(account="rz::acc1", state="keystate", key_name=""),
+                dict(account="realm1::acc1", state="keystate", key_name=""),
                 "key_name must not be empty.",
             ),
             (
-                dict(account="rz::acc1", state="keystate", key_name="rz::"),
+                dict(account="realm1::acc1", state="keystate", key_name="realm1::"),
                 "key_name must hold an access key ID.",
             ),
         )
@@ -1971,9 +1982,9 @@ class TestPolicies:
 
     def _array(self, users=()):
         return _Array(
-            accounts=["acc1", "acc2", "rz::acc1"],
+            accounts=["acc1", "acc2", "realm1::acc1"],
             users=users,
-            policies=[self.READ, "acc1/pol1", "acc2/pol1", "rz::acc1/pol1"],
+            policies=[self.READ, "acc1/pol1", "acc2/pol1", "realm1::acc1/pol1"],
         )
 
     def _refused(self, message, account="acc1", users=(), **overrides):
@@ -1994,9 +2005,9 @@ class TestPolicies:
             policy=["acc1/nope"],
         )
         self._refused(
-            "Access policy rz::acc1/nope does not exist. Nothing was changed.",
-            account="rz::acc1",
-            policy=["rz::acc1/nope"],
+            "Access policy realm1::acc1/nope does not exist. Nothing was changed.",
+            account="realm1::acc1",
+            policy=["realm1::acc1/nope"],
         )
 
     def test_one_unknown_policy_stops_the_whole_task(self):
@@ -2009,10 +2020,10 @@ class TestPolicies:
 
     def test_unknown_policy_names_the_realm_form(self):
         hint = "A policy of an account in a realm is named realm::account/policy."
-        self._refused(hint, account="rz::acc1", policy=["acc9/pol1"])
+        self._refused(hint, account="realm1::acc1", policy=["acc9/pol1"])
         for account, policy in (
-            ("rz::acc1", "rz::acc1/nope"),
-            ("rz::acc1", "pure:policy/nope"),
+            ("realm1::acc1", "realm1::acc1/nope"),
+            ("realm1::acc1", "pure:policy/nope"),
             ("acc1", "acc1/nope"),
         ):
             array = self._array()
@@ -2030,14 +2041,14 @@ class TestPolicies:
     def test_policy_outside_the_realm_of_the_user_is_refused(self):
         self._refused(
             "Access policy acc1/pol1 cannot be attached to object store user "
-            "rz::acc1/user1: it belongs to object store account acc1.",
-            account="rz::acc1",
+            "realm1::acc1/user1: it belongs to object store account acc1.",
+            account="realm1::acc1",
             policy=["acc1/pol1"],
         )
         self._refused(
-            "Access policy rz::acc1/pol1 cannot be attached to object store user "
-            "acc1/user1: it belongs to object store account rz::acc1.",
-            policy=[self.READ, "rz::acc1/pol1"],
+            "Access policy realm1::acc1/pol1 cannot be attached to object store user "
+            "acc1/user1: it belongs to object store account realm1::acc1.",
+            policy=[self.READ, "realm1::acc1/pol1"],
         )
 
     def test_existing_user_gets_the_same_check(self):
@@ -2203,13 +2214,13 @@ class TestPolicies:
         )
 
     def test_rollback_removes_only_the_user_the_task_created(self):
-        array = self._array(users=["acc1/user2", "acc2/user1", "rz::acc1/user1"])
+        array = self._array(users=["acc1/user2", "acc2/user1", "realm1::acc1/user1"])
         array.attached.add(("acc1/user2", self.READ))
         array.refuse["post_object_store_access_policies_object_store_users"] = REFUSED
         module = _module(policy=[self.READ])
         _run(module, array)
         assert REFUSED in _failure(module)
-        assert array.users == ["acc1/user2", "acc2/user1", "rz::acc1/user1"]
+        assert array.users == ["acc1/user2", "acc2/user1", "realm1::acc1/user1"]
         assert array.attached == set([("acc1/user2", self.READ)])
         array.blade.delete_object_store_users.assert_called_once_with(
             ids=["id-of-acc1/user1"]
@@ -2400,7 +2411,7 @@ class TestMissingAccount:
     """A removing state without the account is no change; the rest fails."""
 
     def test_absent_without_the_account_is_unchanged(self):
-        for account in ("acc1", "rz::acc1"):
+        for account in ("acc1", "realm1::acc1"):
             for check_mode in (False, True):
                 array = _Array(accounts=[])
                 module = _module(check_mode=check_mode, account=account, state="absent")
@@ -2414,7 +2425,7 @@ class TestMissingAccount:
                 _no_writes(array.blade)
 
     def test_remove_key_without_the_account_is_unchanged(self):
-        for account in ("acc1", "rz::acc1"):
+        for account in ("acc1", "realm1::acc1"):
             for check_mode in (False, True):
                 array = _Array(accounts=[], keys=[_key(KEY_A, "acc2/user1")])
                 module = _module(
@@ -2503,8 +2514,8 @@ class TestMissingAccount:
         array.blade.get_realms.assert_not_called()
         # the account exists: the user decides, the realm is not read
         for state in ("absent", "remove_key"):
-            array = _Array(accounts=["rz::acc1"], hidden=["rz"], realms=[])
-            module = _module(account="rz::acc1", state=state, key_name=KEY_A)
+            array = _Array(accounts=["realm1::acc1"], hidden=["realm1"], realms=[])
+            module = _module(account="realm1::acc1", state=state, key_name=KEY_A)
             _run(module, array)
             assert _changed(module) is False
             array.blade.get_realms.assert_not_called()
@@ -2564,12 +2575,12 @@ class TestKeyFacts:
     """s3user_info carries the key name and the access key ID."""
 
     def test_generated_key_of_a_realm_user(self):
-        array = _Array(accounts=["rz::acc1"])
-        module = _module(account="rz::acc1", access_key=True)
+        array = _Array(accounts=["realm1::acc1"])
+        module = _module(account="realm1::acc1", access_key=True)
         _run(module, array)
         facts = _facts(module)["fb_s3user"]
-        assert facts["user"] == "rz::acc1/user1"
-        assert facts["access_id"] == "rz::PSFBIGENERATED0001"
+        assert facts["user"] == "realm1::acc1/user1"
+        assert facts["access_id"] == "realm1::PSFBIGENERATED0001"
         assert facts["access_key_id"] == "PSFBIGENERATED0001"
         assert facts["access_key"] == SECRET
 
@@ -2583,14 +2594,14 @@ class TestKeyFacts:
 
     def test_second_key_of_an_existing_realm_user(self):
         array = _Array(
-            accounts=["rz::acc1"],
-            users=["rz::acc1/user1"],
-            keys=[_key("rz::" + KEY_A, "rz::acc1/user1")],
+            accounts=["realm1::acc1"],
+            users=["realm1::acc1/user1"],
+            keys=[_key("realm1::" + KEY_A, "realm1::acc1/user1")],
         )
-        module = _module(account="rz::acc1", access_key=True, multiple_keys=True)
+        module = _module(account="realm1::acc1", access_key=True, multiple_keys=True)
         _run(module, array)
         facts = _facts(module)["fb_s3user"]
-        assert facts["access_id"] == "rz::PSFBIGENERATED0001"
+        assert facts["access_id"] == "realm1::PSFBIGENERATED0001"
         assert facts["access_key_id"] == "PSFBIGENERATED0001"
 
     def test_access_key_id_falls_back_to_the_name(self):
@@ -2607,13 +2618,13 @@ class TestKeyFacts:
         }
 
     def test_returned_id_is_accepted_as_key_name(self):
-        array = _Array(accounts=["rz::acc1"])
-        module = _module(account="rz::acc1", access_key=True)
+        array = _Array(accounts=["realm1::acc1"])
+        module = _module(account="realm1::acc1", access_key=True)
         _run(module, array)
         facts = _facts(module)["fb_s3user"]
         for key_name in (facts["access_key_id"], facts["access_id"]):
             module = _module(
-                account="rz::acc1",
+                account="realm1::acc1",
                 state="keystate",
                 key_name=key_name,
                 enable_key=False,
@@ -2725,13 +2736,13 @@ class TestCheckedReads:
                 array.refuse["get_realms"] = REFUSED
                 module = _module(
                     check_mode=check_mode,
-                    account="rz::acc1",
+                    account="realm1::acc1",
                     state=state,
                     key_name=KEY_A,
                 )
                 _run(module, array)
                 assert _failure(module) == (
-                    "Failed to read realm rz. Error: " + REFUSED
+                    "Failed to read realm realm1. Error: " + REFUSED
                 )
                 _no_writes(array.blade)
 
@@ -2768,12 +2779,12 @@ class TestHelpers:
 
     def test_realm_of(self):
         assert purefb_s3user._realm_of("acc1") == ""
-        assert purefb_s3user._realm_of("rz::acc1") == "rz"
+        assert purefb_s3user._realm_of("realm1::acc1") == "realm1"
         assert purefb_s3user._realm_of("") == ""
         assert purefb_s3user._realm_of(None) == ""
 
     def test_same_name(self):
-        assert purefb_s3user._same_name("RZ::Acc1/User1", "rz::acc1/user1")
+        assert purefb_s3user._same_name("REALM1::Acc1/User1", "realm1::acc1/user1")
         assert not purefb_s3user._same_name("acc1/user1", "acc1/user2")
         assert not purefb_s3user._same_name(None, "acc1/user1")
         assert purefb_s3user._same_name(None, "")
@@ -2784,7 +2795,7 @@ class TestHelpers:
         assert purefb_s3user._owner(orphan) is None
 
     def test_one_name(self):
-        module = _module(account="rz::acc1", key_name="rz::" + KEY_A)
+        module = _module(account="realm1::acc1", key_name="realm1::" + KEY_A)
         for option in ("name", "account", "key_name"):
             purefb_s3user._one_name(module, option)
         module.fail_json.assert_not_called()
@@ -2804,15 +2815,15 @@ class TestHelpers:
             assert _failure(module).startswith(message)
 
     def test_qualify_key(self):
-        module = _module(account="rz::acc1", key_name=KEY_A)
+        module = _module(account="realm1::acc1", key_name=KEY_A)
         purefb_s3user._qualify_key(module, "key_name")
-        assert module.params["key_name"] == "rz::" + KEY_A
+        assert module.params["key_name"] == "realm1::" + KEY_A
         module = _module(account="acc1", key_name=KEY_A)
         purefb_s3user._qualify_key(module, "key_name")
         assert module.params["key_name"] == KEY_A
-        module = _module(account="rz::acc1", imported_key="Rz::" + KEY_A)
+        module = _module(account="realm1::acc1", imported_key="Realm1::" + KEY_A)
         purefb_s3user._qualify_key(module, "imported_key")
-        assert module.params["imported_key"] == "rz::" + KEY_A
+        assert module.params["imported_key"] == "realm1::" + KEY_A
         module.fail_json.assert_not_called()
 
     @patch(MOD + ".LooseVersion", RealLooseVersion)

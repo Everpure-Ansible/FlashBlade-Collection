@@ -75,7 +75,7 @@ options:
     version_added: "1.9.0"
   target_rule:
     description:
-    - Name of the rule to copy the exisitng rule to.
+    - Name of the rule to copy the existing rule to.
     - If not defined the existing rule name is used.
     type: str
     version_added: "1.9.0"
@@ -668,7 +668,7 @@ EXAMPLES = r"""
     state: absent
     fb_url: 10.10.10.2
     api_token: T-9f276a18-50ab-446e-8a0c-666a3529a1b6
-- name: Copy an object store access policy rule to another exisitng policy
+- name: Copy an object store access policy rule to another existing policy
   everpure.flashblade.purefb_policy:
     name: test_os_policy_rule
     policy_type: access

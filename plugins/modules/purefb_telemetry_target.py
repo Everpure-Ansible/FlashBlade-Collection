@@ -40,6 +40,8 @@ options:
   name:
     description:
     - Name of the telemetry target.
+    - I(state=present) creates or changes one target. A value that lists
+      several targets, separated by commas, is refused.
     - With I(state=absent) a value that cannot be the name of one target,
       because it is empty or holds a comma or C(*), removes nothing. The
       task reports no change and a warning.
@@ -54,7 +56,8 @@ options:
       not check the other options.
     - I(state=test) checks TCP connectivity to the receiver and delivers one
       dummy metric (C(dummy_metric_milliseconds)) to it; both results are
-      returned in C(test_response).
+      returned in C(test_response). In check mode the test is not run and
+      C(test_response) is empty.
     type: str
     default: present
     choices: [ absent, present, test ]
@@ -243,6 +246,7 @@ test_response:
   description:
   - Results of the array tests for the target, one entry per check
     (TCP connectivity and OTLP metric delivery).
+  - Empty in check mode, where no test is run.
   returned: when I(state=test)
   type: list
   elements: dict
@@ -495,7 +499,18 @@ def update_target(module, blade, target):
 
 
 def test_target(module, blade):
-    """Run the array connectivity test for the target and report it."""
+    """Run the array connectivity test for the target and report it.
+
+    The test delivers a metric to the receiver, so it is not run in check
+    mode.
+    """
+    if module.check_mode:
+        module.exit_json(
+            changed=False,
+            test_response=[],
+            msg="Telemetry target {0} was not tested: check mode sends no test "
+            "metric.".format(module.params["name"]),
+        )
     res = blade.get_telemetry_targets_test(names=[module.params["name"]])
     if res.status_code != 200:
         module.fail_json(
@@ -519,6 +534,25 @@ def test_target(module, blade):
             }
         )
     module.exit_json(changed=False, test_response=test_response)
+
+
+def _refuse_several_targets(module):
+    """Fail a task that creates or changes a target for a name that lists
+    several targets.
+
+    In a request the array reads a comma as a separator of names, so such a
+    name is answered with every target of the list, while the task creates
+    or changes one target. It is refused before the array is contacted, in
+    check mode as well. A name with a comma before or after it names one
+    target and is left to the array.
+    """
+    name = module.params["name"]
+    names = set(part.strip().lower() for part in name.split(",") if part.strip())
+    if len(names) > 1:
+        module.fail_json(
+            msg="name must be the name of one telemetry target: in {0} the "
+            "array reads a comma as a separator of names.".format(name)
+        )
 
 
 def _check_values(module):
@@ -603,6 +637,9 @@ def main():
     absent_unless_one_object_name(module, ["name"])
 
     state = module.params["state"]
+    if state == "present":
+        # A task that creates or changes names one target.
+        _refuse_several_targets(module)
     if state != "absent":
         # None of these values decides anything for a removal.
         _check_values(module)

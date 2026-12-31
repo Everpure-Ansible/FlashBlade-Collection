@@ -98,8 +98,9 @@ options:
       creation and replaced as a whole when it differs on update.
     - Below REST 2.26 the array requires exactly one rule per policy, so a
       policy is created with one rule and its rule list cannot be emptied;
-      the module refuses an empty list there. From REST 2.26 a policy may
-      hold any number of rules, including none.
+      the module refuses an empty list there, and a new policy without
+      I(rules). From REST 2.26 a policy may hold any number of rules,
+      including none.
     type: list
     elements: dict
     suboptions:
@@ -977,6 +978,22 @@ def main():
         module.fail_json(
             msg=(
                 "Policy {0} cannot be left without rules: FlashBlade REST "
+                "versions below {1} require exactly one rule per management "
+                "access policy."
+            ).format(name, MIN_RULE_API_VERSION)
+        )
+    if (
+        state == "present"
+        and rules is None
+        and existing is None
+        and LooseVersion(MIN_RULE_API_VERSION) > LooseVersion(api_version)
+    ):
+        # The same rule of the array, for a policy that is created with the
+        # rules left out: the POST would carry no rule and be refused, while
+        # check mode reported a change.
+        module.fail_json(
+            msg=(
+                "Policy {0} cannot be created without rules: FlashBlade REST "
                 "versions below {1} require exactly one rule per management "
                 "access policy."
             ).format(name, MIN_RULE_API_VERSION)

@@ -1,0 +1,16 @@
+bugfixes:
+  - purefb_telemetry_target - ``state=present`` refuses a ``name`` that lists several targets, instead of changing the first target the array returns.
+  - purefb_telemetry_target - ``state=test`` sends no test in check mode.
+  - purefb_snmp_agent - the ``community`` string is no longer shown in the invocation of a verbose run or in the logs.
+  - purefb_software - messages name a ``bundle_source`` by its scheme, host and path, without the user-info and the query string of the URL.
+  - purefb_support_diagnostics - ``state=run`` in check mode reports the run in progress and no change, as a real run does.
+  - purefb_audits - a ``context`` that names an array that is not in the fleet fails with a message that says so.
+  - purefb_banner - a ``context`` that names an array that is not in the fleet fails with a message that says so.
+  - purefb_banner - ``state=present`` with an empty ``banner`` fails in check mode as well, before the array is contacted.
+  - purefb_bladename - a ``context`` that names an array that is not in the fleet fails with a message that says so.
+  - purefb_certgrp - ``state=present`` in check mode warns about a certificate to add that does not exist.
+  - purefb_server - a ``dns`` entry given with white space around it is no longer sent again on every run.
+  - purefb_server - a ``dns`` list that names more than one DNS configuration is refused with a message, in check mode as well, instead of ending in a traceback.
+  - purefb_virtualhost - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_virtualhost - a ``servers`` entry given with white space around it is the attached server and is no longer attached and then detached.
+  - purefb_virtualhost - check mode warns about a server that does not exist and would be attached to an existing virtual host.

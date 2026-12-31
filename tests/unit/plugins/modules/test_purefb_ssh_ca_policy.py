@@ -1044,14 +1044,13 @@ class TestAbsentNamesOnePolicy:
 
     @pytest.mark.parametrize("name", ["ssh-ca,ssh-ca-2", "ssh-*", ""])
     def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        """state=present is not ended as unchanged: it is refused"""
         blade = _blade(existing=_policy())
         module = _run_main(_base_params(name=name), blade, check_mode=True)
         module.warn.assert_not_called()
-        module.get_system_mock.assert_called_once()
-        assert blade.mock_calls == [
-            call.get_ssh_certificate_authority_policies(names=[name])
-        ]
-        module.exit_json.assert_called_once_with(changed=False)
+        module.exit_json.assert_not_called()
+        assert "is not the name of one SSH CA policy" in _fail_msg(module)
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["no-such-policy", "realm1::ssh-ca"])
@@ -1221,3 +1220,253 @@ class TestAbsentNamesOnePolicy:
         assert writes
         expected = [context] if context else None
         assert _calls_with_context(blade) == [expected] * len(blade.mock_calls)
+
+
+ONE_POLICY_NAME = (
+    "name {0!r} is not the name of one SSH CA policy: {1}. A task manages one policy."
+)
+LIST_OR_PATTERN = (
+    "the array reads a comma as the separator of a list of names and * as a pattern"
+)
+NO_NAME_REASONS = [
+    ("ssh-ca,ssh-ca-2", LIST_OR_PATTERN),
+    ("ssh-ca,ssh-ca-2,", LIST_OR_PATTERN),
+    (",ssh-ca, ssh-ca-2", LIST_OR_PATTERN),
+    ("ssh-ca,*", LIST_OR_PATTERN),
+    ("ssh-ca*,", LIST_OR_PATTERN),
+    (",", LIST_OR_PATTERN),
+    ("ssh-ca*", LIST_OR_PATTERN),
+    ("ssh-*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", "it is empty"),
+    ("  ", "it is empty"),
+    ("ssh-ca\nssh-ca-2", "it holds a control character"),
+]
+ONE_ADMIN = (
+    "admins entry {0} is not the name of one admin: the array reads * as a pattern."
+)
+CREATE = {"signing_authority": "ca-key", "signing_authority_type": "public_key"}
+
+
+def _writes(blade):
+    """Names of the writes the stand-in array received"""
+    return [
+        name
+        for name, _args, _kwargs in blade.mock_calls
+        if name.startswith(("post_", "patch_", "delete_"))
+    ]
+
+
+class TestPresentNamesOnePolicy:
+    """state=present creates and changes the policy the task names, and
+    attaches and detaches the admins it names, and no other"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"enabled": False},
+            {"admins": [], "array": False},
+            {"admins": ["bob"]},
+            dict(CREATE),
+            dict(CREATE, static_authorized_principals=["ops"]),
+        ],
+    )
+    @pytest.mark.parametrize("name, reason", NO_NAME_REASONS)
+    def test_name_of_no_policy_is_refused_before_the_array_is_contacted(
+        self, name, reason, params, check_mode
+    ):
+        # the stand-in answers every read with a policy and its member, as
+        # the array answers a list or a pattern that matches one
+        blade = _blade(existing=_policy(), members=[_member("alice", "admins")])
+        module = _run_main(
+            _base_params(name=name, **params), blade, check_mode=check_mode
+        )
+        assert _fail_msg(module) == ONE_POLICY_NAME.format(name, reason)
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.get_system_mock.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["ssh-ca", " ssh-ca ", "SSH-CA", "ssh-ca\n"])
+    def test_one_name_is_read_as_the_task_gives_it(self, name, check_mode):
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(name=name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(names=[name])
+        ]
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["ssh-ca,", ",ssh-ca", " ssh-ca , ", ",ssh-ca,"])
+    def test_one_name_beside_a_comma_is_left_as_the_task_gives_it(
+        self, name, check_mode
+    ):
+        """The array drops the empty entry, so the list names one policy:
+        it is read, changed and reconciled under the name of the task"""
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(name=name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(names=[name])
+        ]
+        module.exit_json.assert_called_once_with(changed=False)
+
+        blade = _blade(existing=_policy(), members=[_member("alice", "admins")])
+        module = _run_main(
+            _base_params(name=name, enabled=False, admins=[]),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_ssh_certificate_authority_policies_admins.assert_called_once_with(
+                policy_names=[name], member_names=["alice"]
+            )
+            assert blade.patch_ssh_certificate_authority_policies.call_args[1][
+                "names"
+            ] == [name]
+
+    @pytest.mark.parametrize("name", ["ssh-ca", " ssh-ca ", "SSH-CA"])
+    def test_one_name_is_created_and_changed_as_the_task_gives_it(self, name):
+        blade = _blade()
+        module = _run_main(_base_params(name=name, **CREATE), blade)
+        module.fail_json.assert_not_called()
+        assert blade.post_ssh_certificate_authority_policies.call_args[1]["names"] == [
+            name
+        ]
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(name=name, enabled=False), blade)
+        module.fail_json.assert_not_called()
+        assert blade.patch_ssh_certificate_authority_policies.call_args[1]["names"] == [
+            name
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("existing", [True, False])
+    @pytest.mark.parametrize(
+        "admins, refused",
+        [
+            (["al*"], "al*"),
+            (["*"], "*"),
+            (["alice", "b*b"], "b*b"),
+            ([" * "], " * "),
+        ],
+    )
+    def test_pattern_in_admins_is_refused_before_the_array_is_contacted(
+        self, admins, refused, existing, check_mode
+    ):
+        blade = _blade(
+            existing=_policy() if existing else None,
+            members=[_member("alice", "admins")],
+        )
+        module = _run_main(
+            _base_params(admins=admins, **CREATE), blade, check_mode=check_mode
+        )
+        assert _fail_msg(module) == ONE_ADMIN.format(refused)
+        module.exit_json.assert_not_called()
+        module.get_system_mock.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_pattern_in_admins_is_no_matter_for_a_removal(self):
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(state="absent", admins=["al*"]), blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "admins", [[" alice "], ["alice "], [" ALICE "], ["alice\n"], ["\talice"]]
+    )
+    def test_attached_admin_written_with_blanks_is_no_change(self, admins, check_mode):
+        blade = _blade(existing=_policy(), members=[_member("alice", "admins")])
+        module = _run_main(_base_params(admins=admins), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+        blade.get_admins.assert_not_called()
+
+    def test_admin_written_with_blanks_does_not_detach_itself(self):
+        """Only the admin the list leaves out is detached, and the missing
+        one is attached as the task writes it"""
+        blade = _blade(
+            existing=_policy(),
+            members=[_member("alice", "admins"), _member("carol", "admins")],
+        )
+        module = _run_main(_base_params(admins=[" Alice ", " bob "]), blade)
+        module.fail_json.assert_not_called()
+        blade.delete_ssh_certificate_authority_policies_admins.assert_called_once_with(
+            policy_names=["ssh-ca"], member_names=["carol"]
+        )
+        blade.get_admins.assert_called_once_with(names=[" bob "])
+        blade.post_ssh_certificate_authority_policies_admins.assert_called_once_with(
+            policy_names=["ssh-ca"], member_names=[" bob "]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "admins, message",
+        [
+            (
+                ["alice", " alice "],
+                "Duplicate admin name in admins. Admin names are compared without "
+                "regard to case and to blanks around them.",
+            ),
+            (["alice", "ALICE\n"], "Duplicate admin name in admins"),
+            ([" ir "], "Admin  ir  is exempt from SSH certificate authority"),
+            (["ROOT "], "Admin ROOT  is exempt from SSH certificate authority"),
+            (["  "], "admins may not contain an empty name"),
+            (["alice", "\n"], "admins may not contain an empty name"),
+        ],
+    )
+    def test_blanks_are_no_way_around_the_checks_of_admins(
+        self, admins, message, check_mode
+    ):
+        blade = _blade(existing=_policy(), members=[_member("alice", "admins")])
+        module = _run_main(_base_params(admins=admins), blade, check_mode=check_mode)
+        assert _fail_msg(module).startswith(message)
+        module.get_system_mock.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_validate_admins_keeps_the_names_of_the_task(self):
+        module = _make_module(_base_params(admins=[" alice ", "Bob"]))
+        _validate_admins(module)
+        module.fail_json.assert_not_called()
+        assert module.params["admins"] == [" alice ", "Bob"]
+
+    def test_comma_in_an_admins_entry_is_left_to_the_array(self):
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(admins=["alice,bob"]), blade)
+        module.fail_json.assert_not_called()
+        blade.get_admins.assert_called_once_with(names=["alice,bob"])
+        blade.post_ssh_certificate_authority_policies_admins.assert_called_once_with(
+            policy_names=["ssh-ca"], member_names=["alice,bob"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_admins_list_detaches_the_admins_of_the_named_policy(
+        self, check_mode
+    ):
+        blade = _blade(
+            existing=_policy(),
+            members=[_member("alice", "admins"), _member("myblade", "arrays")],
+        )
+        module = _run_main(_base_params(admins=[]), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == [
+                "delete_ssh_certificate_authority_policies_admins"
+            ]
+            blade.delete_ssh_certificate_authority_policies_admins.assert_called_once_with(
+                policy_names=["ssh-ca"], member_names=["alice"]
+            )

@@ -15,6 +15,8 @@ import ctypes
 from unittest.mock import Mock, patch, MagicMock
 from zoneinfo import ZoneInfo
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -772,3 +774,89 @@ class TestMain:
             _call_main()
         module.fail_json.assert_called_once()
         blade.post_support_diagnostics.assert_not_called()
+
+
+class TestRunInCheckModeWhileARunIsInProgress:
+    """Check mode predicts what a real run does while a run is in progress:
+    the array starts no second run, so that run is reported and nothing
+    changes."""
+
+    @pytest.mark.parametrize("status", ["running", "queued"])
+    @pytest.mark.parametrize("wait", [True, False])
+    def test_check_mode_reports_the_run_in_progress_and_no_change(self, status, wait):
+        module = _module(_base_params(wait=wait), check_mode=True)
+        in_progress = _run(index=6, task_id="task-6", status=status)
+        blade = _blade(
+            runs=[_run(index=5, task_id="task-5", start_time=1700009000), in_progress]
+        )
+        with _env(module, blade) as mock_wait:
+            _call_main()
+        module.fail_json.assert_not_called()
+        blade.post_support_diagnostics.assert_not_called()
+        mock_wait.assert_not_called()
+        blade.get_support_diagnostics_details.assert_not_called()
+        module.warn.assert_called_once_with(
+            "Diagnostics run 6 is already in progress; it is reported instead "
+            "and no new run would be started."
+        )
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["task"]["index"] == 6
+        assert result["task"]["status"] == status
+        assert result["details"] == []
+
+    def test_check_mode_agrees_with_the_real_run(self):
+        """The real run is refused by the array and reports the same run."""
+        results = []
+        for check_mode in (True, False):
+            module = _module(_base_params(wait=False), check_mode=check_mode)
+            blade = _blade(
+                runs=[
+                    _run(index=5, task_id="task-5"),
+                    _run(index=6, task_id="task-6", status="running"),
+                    _run(index=7, task_id="task-7", status="queued"),
+                ],
+                post=_response(
+                    status_code=400,
+                    message="Internal error: Another instance is already running",
+                ),
+            )
+            with _env(module, blade):
+                _call_main()
+            module.fail_json.assert_not_called()
+            module.warn.assert_called_once()
+            assert blade.post_support_diagnostics.call_count == (0 if check_mode else 1)
+            results.append(module.exit_json.call_args[1])
+        assert results[0] == results[1]
+        assert results[0]["changed"] is False
+        assert results[0]["task"]["index"] == 6
+
+    @pytest.mark.parametrize(
+        "statuses, latest",
+        [([], None), (["completed"], 4), (["completed", "failed"], 5)],
+    )
+    def test_check_mode_reports_a_change_when_no_run_is_in_progress(
+        self, statuses, latest
+    ):
+        module = _module(check_mode=True)
+        runs = [
+            _run(
+                index=index,
+                task_id="task-{0}".format(index),
+                status=status,
+                start_time=1700000000 + index,
+            )
+            for index, status in enumerate(statuses, start=4)
+        ]
+        blade = _blade(runs=runs)
+        with _env(module, blade):
+            _call_main()
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.post_support_diagnostics.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        if latest is None:
+            assert result["task"] is None
+        else:
+            assert result["task"]["index"] == latest

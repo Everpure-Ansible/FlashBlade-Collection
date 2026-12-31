@@ -2435,3 +2435,187 @@ class TestPurefbServerAbsent:
         module.fail_json.assert_called_once_with(
             msg="Failed to read server myserver. Error: Operation not permitted."
         )
+
+
+def _run_update(params, blade, check_mode=False):
+    """Run main() with the bodies of a request as plain dictionaries."""
+    with patch(MOD + ".Server", side_effect=lambda **kwargs: kwargs), patch(
+        MOD + ".Reference", side_effect=lambda **kwargs: kwargs
+    ):
+        return _run_main(params, blade, check_mode=check_mode)
+
+
+class TestPurefbServerDnsWithWhiteSpace:
+    """White space around the name of a DNS configuration is not part of it:
+    such an entry is the DNS configuration the server has"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "dns",
+        [
+            [" management "],
+            ["management "],
+            [" MANAGEMENT"],
+            ["\tmanagement\n"],
+            [" management ", "management"],
+        ],
+    )
+    def test_dns_of_the_server_given_with_white_space_is_no_change(
+        self, dns, check_mode
+    ):
+        blade = Mock()
+        blade.get_servers.return_value = _response(200, [_server()])
+
+        module = _run_update(_base_params(dns=dns), blade, check_mode)
+
+        blade.patch_servers.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("dns", [["dns2"], [" dns2 "], ["manage ment"]])
+    def test_another_dns_is_sent_as_the_task_gives_it(self, dns, check_mode):
+        """The request is the one sent before: the whole list, as given"""
+        blade = Mock()
+        blade.get_servers.return_value = _response(200, [_server()])
+        blade.patch_servers.return_value = _response(200)
+
+        module = _run_update(_base_params(dns=dns), blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_servers.assert_not_called()
+        else:
+            blade.patch_servers.assert_called_once_with(
+                names=["myserver"], server={"dns": [{"name": name} for name in dns]}
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("held, changed", [(("management",), True), ((), False)])
+    def test_empty_list_is_compared_and_sent_as_before(self, held, changed, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _response(200, [_server(dns=held)])
+        blade.patch_servers.return_value = _response(200)
+
+        module = _run_update(_base_params(dns=[]), blade, check_mode)
+
+        module.exit_json.assert_called_once_with(changed=changed)
+        if changed and not check_mode:
+            blade.patch_servers.assert_called_once_with(
+                names=["myserver"], server={"dns": []}
+            )
+        else:
+            blade.patch_servers.assert_not_called()
+
+
+def _run_create(params, blade, check_mode=False):
+    """Run main() for a new server with the body of the request as a plain
+    dictionary."""
+    with patch(MOD + ".ServerPost", side_effect=lambda **kwargs: kwargs), patch(
+        MOD + ".Reference", side_effect=lambda **kwargs: kwargs
+    ):
+        return _run_main(params, blade, check_mode=check_mode)
+
+
+class TestPurefbServerOneDns:
+    """A server uses one DNS configuration: a list that names more than one
+    is refused before the array is contacted, and entries that name the same
+    one are sent once"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize(
+        "dns, shown",
+        [
+            (["dns1", "dns2"], "2 DNS configurations (dns1, dns2)"),
+            (["management", "dns2"], "2 DNS configurations (management, dns2)"),
+            (["dns1", " DNS1 ", "dns2"], "2 DNS configurations (dns1, dns2)"),
+            (["dns1", "dns2", "dns3"], "3 DNS configurations (dns1, dns2, dns3)"),
+            (["dns1", ""], "2 DNS configurations (dns1, )"),
+        ],
+    )
+    def test_more_than_one_dns_is_refused_before_the_array_is_contacted(
+        self, dns, shown, exists, check_mode
+    ):
+        blade = Mock()
+        blade.get_servers.return_value = (
+            _response(200, [_server()]) if exists else _absent()
+        )
+
+        module = _run_main(_base_params(dns=dns), blade, check_mode=check_mode)
+
+        module.fail_json.assert_called_once_with(
+            msg="dns names {0}: a server uses one.".format(shown)
+        )
+        module.exit_json.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_delete_takes_no_notice_of_dns(self, check_mode):
+        blade = _delete_blade()
+
+        module = _run_main(
+            _base_params(state="absent", dns=["dns1", "dns2"]),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "dns", [["dns2", "dns2"], ["dns2", " DNS2 "], ["dns2", "dns2", "Dns2"]]
+    )
+    def test_one_dns_named_more_than_once_is_sent_once_on_update(self, dns, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _response(200, [_server()])
+        blade.patch_servers.return_value = _response(200)
+
+        module = _run_update(_base_params(dns=dns), blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_servers.assert_not_called()
+        else:
+            blade.patch_servers.assert_called_once_with(
+                names=["myserver"], server={"dns": [{"name": "dns2"}]}
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "dns", [["dns2", "dns2"], [" dns2 ", "DNS2"], ["dns2"], [" dns2 "]]
+    )
+    def test_one_dns_named_more_than_once_is_sent_once_on_create(self, dns, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _absent()
+        blade.post_servers.return_value = _response(200)
+
+        module = _run_create(_base_params(dns=dns), blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.post_servers.assert_not_called()
+        else:
+            blade.post_servers.assert_called_once_with(
+                names=["myserver"],
+                server={"dns": [{"name": dns[0]}]},
+                create_ds="myserver_nfs",
+            )
+
+    @pytest.mark.parametrize("dns", [None, []])
+    def test_create_without_dns_sends_none_as_before(self, dns):
+        blade = Mock()
+        blade.get_servers.return_value = _absent()
+        blade.post_servers.return_value = _response(200)
+
+        module = _run_create(_base_params(dns=dns), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.post_servers.assert_called_once_with(
+            names=["myserver"], server={}, create_ds="myserver_nfs"
+        )

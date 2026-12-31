@@ -35,6 +35,8 @@ description:
   target array, for example when promoting a replica.
 - An array supports up to 1000 junctions, and a file system can be the
   origin of up to 1000 junctions.
+- Check mode fails for a new junction whose origin or destination file
+  system does not exist or is destroyed, as a real run does.
 - Requires FlashBlade REST API version 2.25 or later (Purity//FB 4.8.0+).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
@@ -124,6 +126,11 @@ options:
       I(state=absent), fails the task before anything is deleted. The
       array answers such a name with the junctions of a list or a pattern,
       and none of them is the junction the task names.
+    - The origin and the destination file system are read before the
+      junction is deleted. When one of them does not exist or is destroyed
+      the task fails, in check mode as well, and the junction is left as it
+      is. A refusal of the array that this does not foresee, for instance
+      of the path, still leaves the junction deleted.
     type: bool
     default: false
   context:
@@ -461,6 +468,52 @@ def _stored_realm(module, blade):
     return _realm(items[0].name) if items else None
 
 
+def _check_file_systems(module, blade, note=""):
+    """Fail unless the origin and the destination file system can be used.
+
+    A junction is created between two file systems that exist and are not
+    destroyed; the array refuses any other one. Both are read where check
+    mode would otherwise report a junction that a real run is refused, and
+    before a junction is deleted to be created again, which would leave no
+    junction. The array answers a name it does not find with an error or
+    with an empty list, depending on who asks. Any other refusal of a read
+    fails the task with the message of the array. note is appended to the
+    failure.
+    """
+    for option, kind in (("origin_fs", "Origin"), ("destination_fs", "Destination")):
+        name = module.params[option]
+        res = blade.get_file_systems(names=[name], **_context_kwargs(module))
+        if res.status_code == 200:
+            items = list(res.items)
+        else:
+            error = get_error_message(res)
+            if "does not exist" not in str(error).lower():
+                module.fail_json(
+                    msg="Failed to read {0} file system {1}. Error: {2}{3}".format(
+                        kind.lower(), name, error, note
+                    )
+                )
+            items = []
+        if not items:
+            module.fail_json(
+                msg="{0} file system {1} does not exist.{2}".format(kind, name, note)
+            )
+        if len(items) > 1:
+            module.fail_json(
+                msg=(
+                    "{0} {1} is not the name of one file system: the array "
+                    "answered it with {2} file systems.{3}"
+                ).format(option, name, len(items), note)
+            )
+        if getattr(items[0], "destroyed", False) is True:
+            module.fail_json(
+                msg=(
+                    "{0} file system {1} is destroyed. Recover it before "
+                    "using it in a junction.{2}"
+                ).format(kind, name, note)
+            )
+
+
 def _name_taken_msg(module, holder):
     return (
         "File system junction {0} cannot be created because junction {1} "
@@ -571,6 +624,8 @@ def create_junction(module, blade):
         for holder in _name_holders(module, blade) or []:
             if not _same_name(holder, module.params["name"]):
                 module.fail_json(msg=_name_taken_msg(module, holder))
+        # Predict the refusal of a file system that is missing or destroyed.
+        _check_file_systems(module, blade)
     else:
         facts = _post_junction(module, blade, module.params["use_existing_directory"])
     module.exit_json(changed=changed, junction=facts)
@@ -621,6 +676,13 @@ def update_junction(module, blade, junction):
                 "was deleted."
             ).format(stored_name, module.params["name"])
         )
+    # The junction is deleted first, so what the array would refuse about
+    # the file systems of the new one is found before that, in check mode too.
+    _check_file_systems(
+        module,
+        blade,
+        note=" File system junction {0} was not deleted.".format(stored_name),
+    )
     changed = True
     facts = _requested_facts(module, stored_name)
     if not module.check_mode:

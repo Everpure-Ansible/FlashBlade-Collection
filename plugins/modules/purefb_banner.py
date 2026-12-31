@@ -88,6 +88,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -165,6 +166,10 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    # A banner that is to be set has a text. Decided from the task alone,
+    # before the array is contacted, so check mode agrees with a real run.
+    if state == "present" and not module.params["banner"]:
+        module.fail_json(msg="Invalid MOTD banner given")
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     # The banner is written through patch_arrays, so a context the PATCH
@@ -183,8 +188,10 @@ def main():
         **_context_kwargs(module, api_version, CONTEXT_GET_API_VERSION)
     )
     if res.status_code != 200:
+        # A context that names no array of the fleet is reported as that.
         module.fail_json(
-            msg="Failed to get current MOTD banner text. Error: {0}".format(
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to get current MOTD banner text. Error: {0}".format(
                 get_error_message(res)
             )
         )

@@ -93,8 +93,12 @@ KNOWN_SERVERS = (
     "tenant1::s3srv",
     "tenant1::s3srv2",
 )
+# The name of the array that receives the requests
+ARRAY = "array1"
 # What the array answers when it has no virtual host of that name
 NOT_FOUND = "Virtual host does not exist."
+# What it answers when it has no server of that name
+NO_SERVER = "Server does not exist."
 # What it answers to a write addressed in another letter case than it stores
 WRONG_CASE = "Object changed during processing. Please try again."
 # What it answers when a pattern matches no virtual host, and to a blank name
@@ -224,6 +228,10 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
     blade.hosts = hosts
     blade.quirks = {}
     blade.get_fleets.return_value = _response(200, items=[])
+    # the array is called array1 and is in no fleet
+    array = Mock()
+    array.name = ARRAY
+    blade.get_arrays.return_value = _response(200, items=[array])
 
     def _key(name):
         """The stored spelling of a host name, or the name when it is new."""
@@ -306,7 +314,7 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
             for part in name.split(","):
                 stored = known.get(part.strip().lower())
                 if stored is None:
-                    return _response(400, items=[])
+                    return _response(400, items=[], error=NO_SERVER)
                 if stored not in found:
                     found.append(stored)
         return _response(200, items=_server_refs(found))
@@ -991,7 +999,7 @@ class TestAttachedServerGuardCreate:
         _run(module, blade)
         msg = _failure(module)
         assert DEFAULT_SERVER in msg and "Pass servers" in msg
-        assert msg.endswith("Error: array error")
+        assert msg.endswith("Error: " + NO_SERVER)
         _no_writes(blade)
 
     def test_array_default_server_not_listed_refused(self):
@@ -3674,10 +3682,10 @@ class TestDeleteBeforeAttachedServers:
     def test_delete_with_a_context_the_array_cannot_take_stays_refused(
         self, check_mode, api_version, options
     ):
-        """Before REST 2.17 no context is sent, so the delete would remove
-        the virtual host of that name on the array that receives the request"""
+        """Before REST 2.17 no context is sent. A delete with the name of the
+        array itself as context keeps its refusal for these options"""
         module = _module(
-            check_mode=check_mode, state="absent", context="peer1", **options
+            check_mode=check_mode, state="absent", context=ARRAY, **options
         )
         blade = _blade({"acme-s3": _vhost("acme-s3")})
         _run(module, blade, api_version=api_version)
@@ -3685,7 +3693,7 @@ class TestDeleteBeforeAttachedServers:
             "hostname, servers and rename require FlashBlade REST 2.20 "
             "(Purity//FB 4.6.3) or higher"
         )
-        assert blade.mock_calls == []
+        assert [call for call in blade.mock_calls if call[0] != "get_arrays"] == []
         assert sorted(blade.hosts) == ["acme-s3"]
 
     @BOTH_MODES
@@ -3757,10 +3765,11 @@ class TestContextNotInFleet:
         )
 
     def test_array_before_fleets_sends_no_context(self):
-        """Before REST 2.17 no context is sent, so none can be refused"""
-        module = _module(state="absent", context="nofleet")
+        """Before REST 2.17 no context is sent: a task whose context is the
+        name of the array itself is carried out on that array"""
+        module = _module(state="absent", context=ARRAY)
         blade = _blade(_namesakes())
-        _not_in_fleet(blade, "nofleet")
+        _not_in_fleet(blade, ARRAY)
         _run(module, blade, api_version="2.16")
         assert _changed(module) is True
         blade.delete_object_store_virtual_hosts.assert_called_once_with(
@@ -3804,3 +3813,370 @@ class TestContextOnEveryRequest:
     def test_without_a_context_no_request_carries_one(self, task):
         for call in self._requests("", task):
             assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("context", ["", "peer1"])
+    def test_check_mode_look_up_of_a_server_to_attach_goes_there_too(self, context):
+        module = _module(check_mode=True, context=context, servers=["tenant_b"])
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        requests = [call for call in blade.mock_calls if call[0] != "get_fleets"]
+        assert [call[0] for call in requests] == [
+            "get_object_store_virtual_hosts",
+            "get_servers",
+        ]
+        for call in requests:
+            if context:
+                assert call[2].get("context_names") == [context], call
+            else:
+                assert "context_names" not in call[2], call
+
+
+WITHOUT_FLEETS = (
+    "Array {0} named in context is not in the fleet. Error: Purity//FB on array "
+    "array1 (REST API version {1}) has no fleets, which start with REST API "
+    "version 2.17."
+)
+# Tasks of every state that an array before REST 2.20 can carry out, and one
+# that it refuses for its options.
+OLD_ARRAY_TASKS = [
+    {"state": "absent"},
+    {"state": "absent", "name": "acme-old"},
+    {"state": "absent", "hostname": "s3.acme.com"},
+    {"state": "present"},
+    {"state": "present", "name": "acme-new"},
+    {"state": "present", "servers": ["tenant_a"]},
+]
+
+
+class TestContextOnAnArrayWithoutFleets:
+    """Before REST 2.17 no request carries the context, so a context that
+    names another array fails the task instead of being ignored"""
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1", " "])
+    @pytest.mark.parametrize("task", OLD_ARRAY_TASKS)
+    def test_another_array_fails_before_anything_else_is_sent(
+        self, task, context, api_version, check_mode
+    ):
+        module = _module(check_mode=check_mode, context=context, **task)
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version=api_version)
+        assert _failure(module) == WITHOUT_FLEETS.format(context, api_version)
+        assert [call[0] for call in blade.mock_calls] == ["get_arrays"]
+        blade.get_arrays.assert_called_once_with()
+        assert sorted(blade.hosts) == ["acme-s3"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            task
+            for task in OLD_ARRAY_TASKS
+            if not (task["state"] == "absent" and "hostname" in task)
+        ],
+    )
+    def test_the_array_itself_is_the_task_without_a_context(
+        self, task, context, api_version, check_mode
+    ):
+        """One delete differs, as before: with a context it stays refused for
+        hostname, servers and rename, see TestDeleteBeforeAttachedServers"""
+        runs = []
+        for given in (context, ""):
+            module = _module(check_mode=check_mode, context=given, **task)
+            blade = _blade({"acme-s3": _vhost("acme-s3")})
+            _run(module, blade, api_version=api_version)
+            runs.append((module, blade))
+        (module, blade), (plain, plain_blade) = runs
+        assert module.exit_json.call_args_list == plain.exit_json.call_args_list
+        assert module.fail_json.call_args_list == plain.fail_json.call_args_list
+        assert blade.mock_calls[0][0] == "get_arrays"
+        assert blade.mock_calls[1:] == plain_blade.mock_calls
+        assert sorted(blade.hosts) == sorted(plain_blade.hosts)
+        plain_blade.get_arrays.assert_not_called()
+        for call in blade.mock_calls:
+            assert "context_names" not in call[2], call
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "context, api_version",
+        [
+            ("", "2.15"),
+            ("", "2.16"),
+            ("", "2.17"),
+            ("", "2.19"),
+            ("", "2.30"),
+            ("peer1", "2.17"),
+            ("peer1", "2.19"),
+            ("peer1", "2.30"),
+        ],
+    )
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_no_name_is_read_where_the_context_is_sent_or_not_given(
+        self, state, context, api_version, check_mode
+    ):
+        module = _module(check_mode=check_mode, state=state, context=context)
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version=api_version)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is (state == "absent")
+        blade.get_arrays.assert_not_called()
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "answer, detail",
+        [
+            (
+                _response(403, error="Operation not permitted."),
+                "Operation not permitted.",
+            ),
+            (_response(200, items=[]), "The array returned no name."),
+        ],
+    )
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, answer, detail, state, check_mode
+    ):
+        module = _module(check_mode=check_mode, state=state, context="array2")
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        blade.get_arrays.return_value = answer
+        _run(module, blade, api_version="2.16")
+        assert _failure(module) == (
+            "Failed to read the name of the array, which context array2 is "
+            "compared with. Error: {0}".format(detail)
+        )
+        assert [call[0] for call in blade.mock_calls] == ["get_arrays"]
+
+    @BOTH_MODES
+    def test_delete_of_a_name_that_is_no_host_ends_before_the_check(self, check_mode):
+        module = _module(
+            check_mode=check_mode, state="absent", name="acme*", context="array2"
+        )
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version="2.16")
+        module.fail_json.assert_not_called()
+        assert _changed(module) is False
+        module.warn.assert_called_once()
+        assert module.logins == 0
+        assert blade.mock_calls == []
+
+
+class TestServersGivenWithWhiteSpace:
+    """White space around a server name is not part of it: such an entry is
+    the attached server, not another one to attach and then detach"""
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "servers",
+        [
+            [" tenant_a ", "tenant_b"],
+            ["tenant_a ", " TENANT_B"],
+            ["\ttenant_a", "tenant_b\n"],
+            [" tenant_a ", "tenant_a", "tenant_b"],
+        ],
+    )
+    def test_attached_servers_given_with_white_space_are_no_change(
+        self, check_mode, servers
+    ):
+        module = _module(check_mode=check_mode, servers=servers)
+        blade = _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a", "tenant_b"])})
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is False
+        _no_writes(blade)
+        blade.get_servers.assert_not_called()
+        assert _attached(blade, "acme-s3") == ["tenant_a", "tenant_b"]
+
+    @BOTH_MODES
+    def test_only_the_server_that_is_not_listed_is_detached(self, check_mode):
+        module = _module(check_mode=check_mode, servers=[" tenant_a "])
+        blade = _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a", "tenant_b"])})
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _bodies(blade) == [{"remove_attached_servers": [_ref("tenant_b")]}]
+            assert _attached(blade, "acme-s3") == ["tenant_a"]
+
+    def test_new_server_is_attached_as_the_task_gives_it(self):
+        """The request is the one sent before: the entry as it is given"""
+        module = _module(servers=["tenant_a", " tenant_c "])
+        blade = _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a"])})
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _bodies(blade) == [{"add_attached_servers": [_ref(" tenant_c ")]}]
+
+    @BOTH_MODES
+    def test_last_server_is_still_not_detached(self, check_mode):
+        module = _module(check_mode=check_mode, servers=["  "])
+        blade = _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a"])})
+        _run(module, blade)
+        assert "servers cannot contain an empty server name" in _failure(module)
+        _no_writes(blade)
+
+
+NO_SUCH_SERVER = (
+    "Server {0}, which would be attached to Object Store Virtual Host acme-s3, "
+    "does not exist. A real run fails unless the server is created first."
+)
+NOT_ONE_SERVER = (
+    "Server {0}, which would be attached to Object Store Virtual Host acme-s3, "
+    "is not the name of one server and was not looked up. A real run leaves it "
+    "to the array."
+)
+
+
+def _warnings(module):
+    """The warnings of a task, in order."""
+    return [call[0][0] for call in module.warn.call_args_list]
+
+
+class TestServersToAttachInCheckMode:
+    """Check mode looks up the servers it would attach to an existing virtual
+    host: the array refuses to attach one that does not exist. Such a server
+    can be one that an earlier task of the play creates, so check mode warns
+    and reports the change"""
+
+    def _host(self):
+        return _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a"])})
+
+    @pytest.mark.parametrize("missing", ["nosuch", "NOSUCH", " nosuch "])
+    def test_missing_server_is_a_warning_and_the_change_is_reported(self, missing):
+        module = _module(check_mode=True, servers=["tenant_a", "tenant_b", missing])
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format(missing)]
+        _no_writes(blade)
+        assert {"names": [missing.strip()]} in [
+            call[1] for call in blade.get_servers.call_args_list
+        ]
+        assert _attached(blade, "acme-s3") == ["tenant_a"]
+
+    def test_every_missing_server_has_its_warning(self):
+        module = _module(check_mode=True, servers=["tenant_a", "nosuch1", "nosuch2"])
+        blade = self._host()
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            NO_SUCH_SERVER.format("nosuch1"),
+            NO_SUCH_SERVER.format("nosuch2"),
+        ]
+        _no_writes(blade)
+
+    def test_missing_server_in_place_of_the_attached_one_is_a_warning(self):
+        module = _module(check_mode=True, servers=["nosuch"])
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format("nosuch")]
+        _no_writes(blade)
+        assert _attached(blade, "acme-s3") == ["tenant_a"]
+
+    @pytest.mark.parametrize(
+        "entry", ["tenant_b,tenant_c", "tenant_b,", "tenant_*", "tenant_b\ntenant_c"]
+    )
+    def test_entry_that_is_not_the_name_of_one_server_is_not_looked_up(self, entry):
+        module = _module(check_mode=True, servers=["tenant_a", entry])
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NOT_ONE_SERVER.format(entry)]
+        _no_writes(blade)
+        blade.get_servers.assert_not_called()
+
+    def test_existing_servers_are_looked_up_one_by_one(self):
+        module = _module(
+            check_mode=True, servers=["TENANT_A", "tenant_b", " Tenant_C "]
+        )
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert _changed(module) is True
+        _no_writes(blade)
+        assert [call[1] for call in blade.get_servers.call_args_list] == [
+            {"names": ["Tenant_C"]},
+            {"names": ["tenant_b"]},
+        ]
+
+    def test_read_of_a_server_the_array_refuses_is_a_warning(self):
+        """The read is made in check mode only and says nothing about the
+        server, so it does not fail a task that a real run completes"""
+        module = _module(check_mode=True, servers=["tenant_a", "tenant_b"])
+        blade = self._host()
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _response(
+            403, error="Operation not permitted."
+        )
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            "Server tenant_b, which would be attached to Object Store Virtual "
+            "Host acme-s3, could not be looked up. Error: Operation not permitted."
+        ]
+        _no_writes(blade)
+
+    def test_answer_without_a_server_is_not_taken_for_one(self):
+        module = _module(check_mode=True, servers=["tenant_a", "tenant_b"])
+        blade = self._host()
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _response(200, items=[])
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format("tenant_b")]
+
+    @pytest.mark.parametrize(
+        "servers", [["tenant_a"], ["TENANT_A"], ["tenant_a", "*"], None]
+    )
+    def test_nothing_to_attach_or_the_wildcard_is_not_looked_up(self, servers):
+        module = _module(check_mode=True, servers=servers, hostname="new.acme.com")
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        blade.get_servers.assert_not_called()
+        _no_writes(blade)
+
+    def test_detach_alone_is_not_looked_up(self):
+        module = _module(check_mode=True, servers=["tenant_b"])
+        blade = _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a", "tenant_b"])})
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        blade.get_servers.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "servers", [["tenant_a", "tenant_b"], ["tenant_b"], ["tenant_a", "nosuch"]]
+    )
+    def test_real_run_looks_no_server_up(self, servers):
+        """A real run sends what it sent before: the array answers the
+        request that attaches the servers."""
+        module = _module(servers=servers)
+        blade = self._host()
+        _run(module, blade)
+        blade.get_servers.assert_not_called()
+        assert _bodies(blade)[0] == {
+            "add_attached_servers": [
+                _ref(srv) for srv in sorted(servers) if srv != "tenant_a"
+            ]
+        }

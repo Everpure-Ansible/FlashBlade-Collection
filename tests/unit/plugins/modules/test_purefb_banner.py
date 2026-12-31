@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -85,6 +87,22 @@ from plugins.module_utils.version import LooseVersion as RealLooseVersion
 
 MODULE = "plugins.modules.purefb_banner"
 CONTEXT = "fb-member-01"
+# What the array says for a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+@pytest.fixture(autouse=True)
+def message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in.
+    """
+    common = sys.modules["plugins.module_utils.common"]
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
 
 
 def _base_params(**overrides):
@@ -111,6 +129,9 @@ def _blade(current_banner, get_status=200, patch_status=200, items=None):
     get_response = Mock()
     get_response.status_code = get_status
     get_response.items = items
+    get_response.errors = []
+    if get_status != 200:
+        get_response.errors = [Mock(message="Operation not permitted.")]
     blade.get_arrays.return_value = get_response
     patch_response = Mock()
     patch_response.status_code = patch_status
@@ -640,3 +661,142 @@ class TestPurefbBanner:
 
         spec = mock_ansible_module.call_args[0][0]
         assert spec["context"] == {"type": "str", "default": ""}
+
+
+def _first_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for a response."""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+def _refused(message):
+    """A response to a request the array refused."""
+    res = Mock(spec=["status_code", "errors"])
+    res.status_code = 400
+    error = Mock(spec=["message"])
+    error.message = message
+    res.errors = [error]
+    return res
+
+
+def _task(module, blade, check_mode=False, api_version="2.30"):
+    """Run main() against the stand-in array; return the stand-in for
+    get_system."""
+    module.check_mode = check_mode
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MODULE + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".Array", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_first_message
+    ):
+        _run_main()
+    return get_system
+
+
+class TestPurefbBannerContextNotInFleet:
+    """A context that names no array of the fleet is reported as that."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("context", ["array2", "ARRAY2", "array1,array2"])
+    def test_context_outside_the_fleet_fails_with_the_fleet_message(
+        self, context, state, check_mode
+    ):
+        module = _module(banner="new text", state=state, context=context)
+        blade = _blade("old")
+        blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
+
+        _task(module, blade, check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: "
+            "Cannot find array in fleet".format(context)
+        )
+        blade.get_arrays.assert_called_once_with(context_names=[context])
+        blade.patch_arrays.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_another_refusal_with_a_context_keeps_its_message(self, state):
+        module = _module(banner="new text", state=state, context="array2")
+        blade = _blade("old")
+        blade.get_arrays.return_value = _refused("Operation not permitted.")
+
+        _task(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get current MOTD banner text. Error: Operation not "
+            "permitted."
+        )
+        blade.patch_arrays.assert_not_called()
+
+    def test_refusal_without_a_context_keeps_its_message(self):
+        module = _module(banner="new text")
+        blade = _blade("old")
+        blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
+
+        _task(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get current MOTD banner text. Error: Cannot find array "
+            "in fleet"
+        )
+        blade.get_arrays.assert_called_once_with()
+
+
+class TestPurefbBannerEmptyText:
+    """A banner that is to be set has a text: decided before the array is
+    contacted, so check mode agrees with a real run."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["", "array2"])
+    @pytest.mark.parametrize("current", ["old", "", None])
+    def test_present_without_a_text_fails_before_the_array_is_contacted(
+        self, current, context, check_mode
+    ):
+        module = _module(banner="", context=context)
+        blade = _blade(current)
+
+        get_system = _task(module, blade, check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg="Invalid MOTD banner given")
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_takes_no_notice_of_the_text(self, check_mode):
+        module = _module(banner="", state="absent")
+        blade = _blade("old")
+
+        _task(module, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_arrays.assert_not_called()
+        else:
+            blade.patch_arrays.assert_called_once_with(array={"banner": ""})
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_with_a_text_is_sent_as_before(self, check_mode):
+        module = _module(banner="new text")
+        blade = _blade("old")
+
+        get_system = _task(module, blade, check_mode)
+
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_arrays.assert_called_once_with()
+        if check_mode:
+            blade.patch_arrays.assert_not_called()
+        else:
+            blade.patch_arrays.assert_called_once_with(array={"banner": "new text"})

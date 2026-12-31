@@ -1384,3 +1384,222 @@ class TestAbsentIgnoresTimeout:
         module.exit_json.assert_called_once_with(changed=False)
         blade.get_software.assert_called_once_with()
         blade.delete_software.assert_not_called()
+
+
+# A bundle source that carries made-up credentials, in front of the host and
+# in the query string, and what a message shows of it.
+SECRET_SOURCE = (
+    "ftp://deploy:made-up-password@ftp.example.com/fb/purity.tar?token=made-up-token"
+)
+SHOWN_SOURCE = "ftp://ftp.example.com/fb/purity.tar"
+PLAIN_SOURCE = "https://repo.example.com/fb.tar"
+NOT_SHOWN = "(address not shown)"
+
+
+def _first_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for a response."""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+def _stage(source, blade_setup, check_mode=False, wait=None):
+    """Run state=staged for a bundle source; return the module and the
+    stand-ins for the array and for the body of the request."""
+    with patch(MODULE + ".AnsibleModule") as ansible_module, patch(
+        MODULE + ".get_system"
+    ) as get_system, patch(MODULE + ".LooseVersion") as loose_version, patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".SoftwareBundlePost"
+    ) as body, patch(
+        MODULE + ".poll_until", new=_fake_poll
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_first_message
+    ):
+        module, blade = _setup(
+            ansible_module,
+            get_system,
+            loose_version,
+            _base_params(state="staged", version=None, bundle_source=source, wait=wait),
+            check_mode=check_mode,
+        )
+        blade_setup(blade)
+        _run()
+    return module, blade, body
+
+
+def _said(module):
+    """Every message and warning of a task, without the objects it returns."""
+    texts = [str(call[0]) for call in module.warn.call_args_list]
+    for call in module.fail_json.call_args_list + module.exit_json.call_args_list:
+        texts.append(str(call[1].get("msg", "")))
+    return " ".join(texts)
+
+
+class TestBundleSourceInMessages:
+    """A message names a bundle source by its scheme, host and path only."""
+
+    @pytest.mark.parametrize(
+        "source, shown",
+        [
+            (PLAIN_SOURCE, PLAIN_SOURCE),
+            (SECRET_SOURCE, SHOWN_SOURCE),
+            ("ftp://deploy:secret@ftp.example.com", "ftp://ftp.example.com"),
+            ("https://deploy@repo.example.com/fb.tar#part", PLAIN_SOURCE),
+            (
+                "https://repo.example.com:8443/fb.tar?X-Signature=secret&Expires=1",
+                "https://repo.example.com:8443/fb.tar",
+            ),
+            (
+                "https://deploy:secret@[2001:db8::1]:8443/fb.tar?token=secret",
+                "https://[2001:db8::1]:8443/fb.tar",
+            ),
+            (
+                "ftp://de@ploy:secret@ftp.example.com/fb.tar",
+                "ftp://ftp.example.com/fb.tar",
+            ),
+            ("deploy:secret@repo.example.com/fb.tar", "repo.example.com/fb.tar"),
+            ("repo.example.com/fb.tar?next=http://secret/x", "repo.example.com/fb.tar"),
+            # a password with a character that ends the host: nothing is shown
+            ("ftp://deploy:se/cret@ftp.example.com/fb.tar", "ftp://" + NOT_SHOWN),
+            ("ftp://deploy:se?cret@ftp.example.com/fb.tar", "ftp://" + NOT_SHOWN),
+            ("ftp://deploy:se#cret@ftp.example.com/fb.tar", "ftp://" + NOT_SHOWN),
+            ("ftp://deploy:p@ss/secret@ftp.example.com/fb.tar", "ftp://" + NOT_SHOWN),
+            (
+                "https://repo.example.com/fb.tar?mail=secret@example.com",
+                "https://" + NOT_SHOWN,
+            ),
+            ("", ""),
+            (None, ""),
+        ],
+    )
+    def test_shown_source(self, source, shown):
+        from plugins.modules.purefb_software import _shown_source
+
+        assert _shown_source(source) == shown
+        for secret in ("deploy", "cret", "Signature", "token"):
+            assert secret not in shown
+
+    def test_bundle_source_is_not_a_no_log_option(self):
+        """The source stays readable in the result of the task."""
+        with patch(MODULE + ".purefb_argument_spec", return_value={}), patch(
+            MODULE + ".AnsibleModule"
+        ) as ansible_module:
+            ansible_module.side_effect = SystemExit
+            _run()
+        assert ansible_module.call_args[0][0]["bundle_source"] == {"type": "str"}
+
+    @pytest.mark.parametrize(
+        "error, reported",
+        [
+            (
+                "Could not reach {0}".format(SECRET_SOURCE),
+                "Could not reach " + SHOWN_SOURCE,
+            ),
+            (
+                "Login failed for deploy:made-up-password@ftp.example.com",
+                "Login failed for ftp.example.com",
+            ),
+            (
+                "Not found: /fb/purity.tar?token=made-up-token",
+                "Not found: /fb/purity.tar",
+            ),
+            ("unreachable", "unreachable"),
+        ],
+    )
+    def test_refused_start_names_the_source_without_its_secrets(self, error, reported):
+        def held(blade):
+            blade.get_software_bundle.return_value = _response([])
+            blade.post_software_bundle.return_value = _response(
+                status_code=400, message=error
+            )
+
+        module, blade, body = _stage(SECRET_SOURCE, held)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to start the software bundle download from {0}. "
+            "Error: {1}".format(SHOWN_SOURCE, reported)
+        )
+        assert "made-up" not in _said(module)
+        # the request itself carries the source as the task gives it
+        body.assert_called_once_with(source=SECRET_SOURCE)
+
+    @pytest.mark.parametrize("held_before", [False, True])
+    def test_failed_download_names_the_source_without_its_secrets(self, held_before):
+        failed = _bundle(status="failed", source=SECRET_SOURCE)
+        failed.details = "Download from {0} failed: 530 Login incorrect".format(
+            SECRET_SOURCE
+        )
+        running = _bundle(status="downloading", source=SECRET_SOURCE)
+
+        def held(blade):
+            blade.get_software_bundle.side_effect = [
+                _response([running] if held_before else []),
+                _response([failed]),
+            ]
+            blade.post_software_bundle.return_value = _response([running])
+
+        module, blade, body = _stage(SECRET_SOURCE, held, wait=True)
+
+        module.fail_json.assert_called_once()
+        result = module.fail_json.call_args[1]
+        assert result["msg"] == (
+            "Software bundle download from {0} failed. Download from {0} failed: "
+            "530 Login incorrect".format(SHOWN_SOURCE)
+        )
+        assert result["changed"] is not held_before
+        assert "made-up" not in _said(module)
+        # the bundle is returned as the array holds it
+        assert result["software_bundle"]["source"] == SECRET_SOURCE
+
+    @pytest.mark.parametrize("held_before", [False, True])
+    def test_timeout_names_the_source_without_its_secrets(self, held_before):
+        running = _bundle(status="downloading", source=SECRET_SOURCE)
+
+        def held(blade):
+            # the download never ends: every read finds the bundle downloading
+            reads = [_response([running]) for dummy in range(8)]
+            if not held_before:
+                reads.insert(0, _response([]))
+            blade.get_software_bundle.side_effect = reads
+            blade.post_software_bundle.return_value = _response([running])
+
+        module, blade, body = _stage(SECRET_SOURCE, held, wait=True)
+
+        module.fail_json.assert_called_once_with(
+            changed=not held_before,
+            msg="Timed out after 600 seconds waiting for software bundle download "
+            "from {0} (status: downloading). The operation continues on the "
+            "array.".format(SHOWN_SOURCE),
+        )
+        assert "made-up" not in _said(module)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_result_holds_the_source_as_the_array_returns_it(self, check_mode):
+        def held(blade):
+            blade.get_software_bundle.return_value = _response(
+                [_bundle(status="ready", source=SECRET_SOURCE)]
+            )
+
+        module, blade, body = _stage(SECRET_SOURCE, held, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["software_bundle"]["source"] == SECRET_SOURCE
+        blade.post_software_bundle.assert_not_called()
+
+    def test_messages_of_a_source_without_secrets_are_unchanged(self):
+        def held(blade):
+            blade.get_software_bundle.return_value = _response([])
+            blade.post_software_bundle.return_value = _response(
+                status_code=400, message="Could not reach {0}".format(PLAIN_SOURCE)
+            )
+
+        module, blade, body = _stage(PLAIN_SOURCE, held)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to start the software bundle download from {0}. Error: "
+            "Could not reach {0}".format(PLAIN_SOURCE)
+        )
+        body.assert_called_once_with(source=PLAIN_SOURCE)

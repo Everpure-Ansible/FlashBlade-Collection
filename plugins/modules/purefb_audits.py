@@ -303,6 +303,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     get_error_message,
     get_local_tz,
     get_rest_api_version,
@@ -558,8 +559,10 @@ def main():
 
     res = blade.get_audits(**kwargs)
     if res.status_code != 200:
+        # A context that names no array of the fleet is reported as that.
         module.fail_json(
-            msg="Failed to get audit records. Error: {0}".format(get_error_message(res))
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to get audit records. Error: {0}".format(get_error_message(res))
         )
     audits = [_format_audit(audit, timezone) for audit in list(res.items)]
     module.exit_json(changed=False, purefb_audits=audits)

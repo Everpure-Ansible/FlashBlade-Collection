@@ -78,6 +78,12 @@ options:
     - URL of the software bundle to stage. HTTP, HTTPS and FTP sources are
       supported.
     - Required for I(state=staged).
+    - A URL can carry credentials, as C(user:password@host) or in a signed
+      query string. The option is not hidden, so such a URL is shown in the
+      invocation of the task and in the returned C(software_bundle), which
+      holds the bundle as the array reports it. Set C(no_log) on the task
+      to keep it out of the output. The messages of the module name the
+      source by its scheme, host and path only.
     type: str
   force:
     description:
@@ -299,6 +305,8 @@ except ImportError:
     HAS_PYPURECLIENT = False
 
 
+import re
+
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import (
     get_system,
@@ -321,6 +329,9 @@ POLL_INTERVAL = 10
 CHECK_FINISHED = ("passed", "failed")
 DOWNLOAD_FINISHED = ("downloaded", "download_failed")
 BUNDLE_FINISHED = ("ready", "failed")
+# A bundle source is named in messages by its scheme, host and path only.
+SCHEME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
+SOURCE_NOT_SHOWN = "(address not shown)"
 
 
 def _check_to_dict(task):
@@ -379,6 +390,56 @@ def _bundle_to_dict(bundle):
         "created": getattr(bundle, "created", None),
         "details": getattr(bundle, "details", None),
     }
+
+
+def _source_parts(source):
+    """Split a bundle source into what a message may show and what it may not.
+
+    A source is a URL, which can carry credentials in front of the host
+    (user:password@) and in a signed query string. Returns the source with
+    its scheme, host and path only, followed by the user-info and the query
+    string that were left out, each empty when the source has none.
+
+    The host ends at the first slash, question mark or hash. A source with
+    an @ after that cannot be told from one whose password holds one of
+    those characters, so nothing after its scheme is shown.
+    """
+    text = str(source or "")
+    scheme, separator, rest = text.partition("://")
+    if not separator or not SCHEME_PATTERN.match(scheme):
+        scheme, separator, rest = "", "", text
+    end = min([rest.find(mark) for mark in "/?#" if mark in rest] or [len(rest)])
+    authority, rest = rest[:end], rest[end:]
+    if "@" in rest:
+        return scheme + separator + SOURCE_NOT_SHOWN, "", ""
+    userinfo, _at_sign, host = authority.rpartition("@")
+    path = rest
+    for mark in "?#":
+        path = path.partition(mark)[0]
+    return scheme + separator + host + path, userinfo, rest[len(path) :]
+
+
+def _shown_source(source):
+    """The bundle source as a message names it: scheme, host and path."""
+    return _source_parts(source)[0]
+
+
+def _without_source_secrets(text, source):
+    """Return a text of the array without what a message may not show of the
+    bundle source.
+
+    The array can repeat the source in an error or in the details of a
+    bundle. The source is replaced by its scheme, host and path, and its
+    user-info and query string are taken out wherever else they appear.
+    """
+    if not text or not source:
+        return text
+    shown, userinfo, query = _source_parts(source)
+    text = str(text).replace(str(source), shown)
+    for secret in (userinfo + "@" if userinfo else "", query):
+        if secret:
+            text = text.replace(secret, "")
+    return text
 
 
 def _list_items(module, blade, method, what, **kwargs):
@@ -522,10 +583,17 @@ def _fail_on_download_failure(module, package, changed):
 def _fail_on_bundle_failure(module, bundle, changed):
     if getattr(bundle, "status", None) != "failed":
         return
+    # The message names the source without its user-info and query string,
+    # whether the array returns it or repeats it in the details. The result
+    # holds the bundle as the array returned it.
+    source = getattr(bundle, "source", None)
+    details = getattr(bundle, "details", None) or ""
+    for secret_source in (source, module.params["bundle_source"]):
+        details = _without_source_secrets(details, secret_source)
     module.fail_json(
         changed=changed,
         msg="Software bundle download from {0} failed. {1}".format(
-            getattr(bundle, "source", None), getattr(bundle, "details", None) or ""
+            _shown_source(source) if source else source, details
         ).strip(),
         software_bundle=_bundle_to_dict(bundle),
     )
@@ -678,7 +746,7 @@ def stage_bundle(module, blade):
                 module,
                 lambda: _fetch_bundle(module, blade, bundle_id),
                 BUNDLE_FINISHED,
-                "software bundle download from {0}".format(source),
+                "software bundle download from {0}".format(_shown_source(source)),
                 changed=False,
             )
             _fail_on_bundle_failure(module, bundle, changed=False)
@@ -690,7 +758,8 @@ def stage_bundle(module, blade):
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to start the software bundle download from {0}. Error: {1}".format(
-                source, get_error_message(res)
+                _shown_source(source),
+                _without_source_secrets(get_error_message(res), source),
             )
         )
     items = list(res.items or [])
@@ -701,7 +770,7 @@ def stage_bundle(module, blade):
             module,
             lambda: _fetch_bundle(module, blade, bundle_id),
             BUNDLE_FINISHED,
-            "software bundle download from {0}".format(source),
+            "software bundle download from {0}".format(_shown_source(source)),
             changed=True,
         )
         _fail_on_bundle_failure(module, bundle, changed=True)

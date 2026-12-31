@@ -1144,15 +1144,16 @@ class TestPurefbTelemetryTargetRemovalName:
         module.get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("state", ["present", "test"])
-    def test_only_a_removing_task_is_settled_by_its_name(self, state):
+    @pytest.mark.parametrize(
+        "state, name",
+        [("present", "otel,"), ("test", "otel,"), ("test", "otel,otel2")],
+    )
+    def test_only_a_removing_task_is_settled_by_its_name(self, state, name):
         blade = _array(_two_targets())
-        module = _task(
-            _base_params(name="otel,otel2", state=state), blade, check_mode=True
-        )
+        module = _task(_base_params(name=name, state=state), blade, check_mode=True)
         module.warn.assert_not_called()
         module.get_system.assert_called_once()
-        blade.get_telemetry_targets.assert_called_once_with(names=["otel,otel2"])
+        blade.get_telemetry_targets.assert_called_once_with(names=[name])
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["OTEL", " otel ", "Otel"])
@@ -1366,3 +1367,136 @@ class TestPurefbTelemetryTargetContext:
                     assert kwargs.get("context_names") == [context], name
                 else:
                     assert "context_names" not in kwargs, name
+
+
+SEVERAL_TARGETS = (
+    "name must be the name of one telemetry target: in {0} the array reads a "
+    "comma as a separator of names."
+)
+NOT_TESTED = "Telemetry target {0} was not tested: check mode sends no test metric."
+
+
+class TestPurefbTelemetryTargetOneTarget:
+    """state=present creates or changes the one target that the task names."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {},
+            {"enabled": True},
+            {"rename": "otel3"},
+            {"endpoint": "other.example.com:4318"},
+            {"resource_attributes": []},
+        ],
+    )
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "otel,otel2",
+            "otel2,otel",
+            "otel, otel2",
+            ",otel,otel2,",
+            "otel,otel9",
+            "otel8,otel9",
+            "otel,*",
+        ],
+    )
+    def test_list_of_targets_is_refused_before_the_array_is_contacted(
+        self, name, overrides, check_mode
+    ):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name=name, **overrides), blade, check_mode)
+        module.fail_json.assert_called_once_with(msg=SEVERAL_TARGETS.format(name))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "otel",
+            "OTEL",
+            " otel ",
+            "otel,",
+            ",otel",
+            "otel, ",
+            "otel,otel",
+            "otel,OTEL",
+        ],
+    )
+    def test_one_name_changes_that_target_under_its_stored_name(self, name, check_mode):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name=name, enabled=True), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        requests = _requests(blade)
+        assert requests[0] == ("get_telemetry_targets", {"names": [name]})
+        if check_mode:
+            assert len(requests) == 1
+        else:
+            assert [method for method, kwargs in requests[1:]] == [
+                "patch_telemetry_targets"
+            ]
+            assert requests[1][1]["names"] == ["otel"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["otel9", "otel9,", "otel*", "*"])
+    def test_name_the_array_does_not_have_is_left_to_the_create(self, name, check_mode):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name=name), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        requests = _requests(blade)
+        assert requests[0] == ("get_telemetry_targets", {"names": [name]})
+        if check_mode:
+            assert len(requests) == 1
+        else:
+            assert [method for method, kwargs in requests[1:]] == [
+                "post_telemetry_targets"
+            ]
+            assert requests[1][1]["names"] == [name]
+
+    def test_test_of_a_list_is_not_refused(self):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name="otel,otel2", state="test"), blade)
+        module.fail_json.assert_not_called()
+        assert _requests(blade) == [
+            ("get_telemetry_targets", {"names": ["otel,otel2"]}),
+            ("get_telemetry_targets_test", {"names": ["otel,otel2"]}),
+        ]
+
+
+class TestPurefbTelemetryTargetTestInCheckMode:
+    """Check mode sends no test: it would deliver a metric to the receiver."""
+
+    @pytest.mark.parametrize("name, stored", [("otel", "otel"), ("OTEL2", "otel2")])
+    def test_check_mode_reads_the_target_and_sends_no_test(self, name, stored):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name=name, state="test"), blade, check_mode=True)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, test_response=[], msg=NOT_TESTED.format(name)
+        )
+        assert _requests(blade) == [("get_telemetry_targets", {"names": [name]})]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_target_fails_in_check_mode_as_in_a_real_run(self, check_mode):
+        blade = _array(_two_targets())
+        module = _task(_base_params(name="otel9", state="test"), blade, check_mode)
+        module.fail_json.assert_called_once_with(
+            msg="Telemetry target otel9 does not exist"
+        )
+        blade.get_telemetry_targets_test.assert_not_called()
+
+    def test_real_run_sends_the_test(self):
+        blade = _array(_two_targets())
+        module = _task(_base_params(state="test"), blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, test_response=[])
+        assert _requests(blade) == [
+            ("get_telemetry_targets", {"names": ["otel"]}),
+            ("get_telemetry_targets_test", {"names": ["otel"]}),
+        ]

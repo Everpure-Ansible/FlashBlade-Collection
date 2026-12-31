@@ -41,7 +41,9 @@ options:
   state:
     description:
     - C(run) starts a diagnostics run. In check mode nothing is started and
-      the latest retained run is reported instead.
+      the latest retained run is reported instead. While a run is in
+      progress, check mode reports that run and no change, as a real run
+      does.
     - C(report) reports the latest retained run, or the run selected with
       I(task), without starting one.
     type: str
@@ -489,7 +491,22 @@ def _exit(module, blade, api_version, run, changed):
 def run_diagnostics(module, blade, api_version):
     window = _analysis_window(module)
     if module.check_mode:
-        _exit(module, blade, api_version, _latest_run(_list_runs(module, blade)), True)
+        runs = _list_runs(module, blade)
+        in_progress = [
+            run for run in runs if getattr(run, "status", None) not in TERMINAL_STATES
+        ]
+        if in_progress:
+            # The array starts no run while another is in progress: a real
+            # run reports that run and no change.
+            run = in_progress[0]
+            module.warn(
+                (
+                    "Diagnostics run {0} is already in progress; it is reported "
+                    "instead and no new run would be started."
+                ).format(getattr(run, "index", run.task_id))
+            )
+            _exit(module, blade, api_version, run, False)
+        _exit(module, blade, api_version, _latest_run(runs), True)
     changed = True
     res = blade.post_support_diagnostics(**window)
     if res.status_code == 200:

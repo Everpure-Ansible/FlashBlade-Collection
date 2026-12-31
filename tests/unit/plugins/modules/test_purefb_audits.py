@@ -13,6 +13,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -86,6 +88,23 @@ from plugins.modules.purefb_audits import (
 )
 
 MODULE = "plugins.modules.purefb_audits"
+# What the array says for a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+@pytest.fixture(autouse=True)
+def message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in.
+    """
+    common = sys.modules["plugins.module_utils.common"]
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
+
 
 # 2024-10-31 06:23:13 UTC == 2024-10-30 23:23:13 PDT
 RECORD_TIME_MS = 1730355793000
@@ -813,3 +832,58 @@ class TestPurefbAudits:
     def test_audit_scopes_version_constant(self):
         """The 2.20 gate is the version that introduced the scopes field"""
         assert audits_module.AUDIT_SCOPES_VERSION == "2.20"
+
+
+def _first_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for a response."""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+def _run_refused(module, message):
+    """Run main() against an array that refuses the read of the records."""
+    blade = _blade(status=400)
+    error = Mock(spec=["message"])
+    error.message = message
+    blade.get_audits.return_value.errors = [error]
+    with patch(MODULE + ".get_error_message", side_effect=_first_message):
+        _run_main(module, blade)
+    return blade
+
+
+class TestPurefbAuditsContextNotInFleet:
+    """A context that names no array of the fleet is reported as that."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["array2", "ARRAY2", "array1,array2"])
+    def test_context_outside_the_fleet_fails_with_the_fleet_message(
+        self, context, check_mode
+    ):
+        module = _module(check_mode=check_mode, context=context, timezone="UTC")
+        blade = _run_refused(module, NOT_IN_FLEET)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: "
+            "Cannot find array in fleet".format(context)
+        )
+        blade.get_audits.assert_called_once_with(
+            filter="system_event='false'", context_names=[context]
+        )
+
+    def test_another_refusal_with_a_context_keeps_its_message(self):
+        module = _module(context="array2", timezone="UTC")
+        _run_refused(module, "Operation not permitted.")
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get audit records. Error: Operation not permitted."
+        )
+
+    def test_refusal_without_a_context_keeps_its_message(self):
+        module = _module(timezone="UTC")
+        blade = _run_refused(module, NOT_IN_FLEET)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get audit records. Error: Cannot find array in fleet"
+        )
+        blade.get_audits.assert_called_once_with(filter="system_event='false'")

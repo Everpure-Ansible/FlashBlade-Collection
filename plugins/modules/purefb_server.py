@@ -74,6 +74,9 @@ options:
       also where the realm of the server has one of the same name. Write the
       realm of a DNS configuration in the same case as in I(name); the array
       does not accept it in another case.
+    - On an existing server the entries are compared with its DNS
+      configurations without regard to case and to white space around a
+      name.
     type: list
     elements: str
   directory_service:
@@ -534,7 +537,12 @@ def update_server(module, blade, server_info):
         module, stored_name, _names(_field(server_info, "directory_services"))
     )
     if module.params["dns"] is not None:
-        if not _same_names(module.params["dns"], _names(_field(server_info, "dns"))):
+        # The array takes no notice of white space around a name, so an
+        # entry given with it is the DNS configuration the server has.
+        if not _same_names(
+            [name.strip() for name in module.params["dns"]],
+            _names(_field(server_info, "dns")),
+        ):
             changed = True
             if not module.check_mode:
                 res = blade.patch_servers(

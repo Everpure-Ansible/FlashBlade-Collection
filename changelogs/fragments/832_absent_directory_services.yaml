@@ -1,0 +1,10 @@
+---
+bugfixes:
+  - purefb_ad - ``state=absent`` reports no change instead of failing for a ``name`` or ``server`` that no object can have, and no longer checks the CA options.
+  - purefb_ad - ``state=absent`` removes the account under its stored name, also when ``name`` or ``server`` has blanks around it.
+  - purefb_ds - ``state=absent`` reports no change instead of failing for an ``nfs_server`` that no server can have as its name, and no longer checks the NIS options.
+  - purefb_ds - ``state=absent`` clears the directory service of a server that ``nfs_server`` names with blanks around it.
+  - purefb_dsrole - ``state=absent`` reports no change instead of failing for a ``name`` that no mapping can have, and no longer checks ``policies``.
+  - purefb_dsrole - ``state=absent`` no longer removes a mapping that a ``*`` in ``name`` matches.
+  - purefb_kmip - ``state=absent`` reports no change instead of failing for a ``name`` that no object can have.
+  - purefb_kmip - ``state=absent`` removes the object under its stored name.

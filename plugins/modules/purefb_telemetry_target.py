@@ -49,8 +49,9 @@ options:
     description:
     - Create or update the target (C(present)), delete it (C(absent)) or run
       the array connectivity test for it (C(test)).
-    - I(state=absent) reports a target that does not exist as unchanged and
-      does not check the other options.
+    - I(state=absent) reports a target that does not exist as unchanged, also
+      on an array whose REST API version has no telemetry targets, and does
+      not check the other options.
     - I(state=test) checks TCP connectivity to the receiver and delivers one
       dummy metric (C(dummy_metric_milliseconds)) to it; both results are
       returned in C(test_response).
@@ -304,8 +305,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 
-# py-pure-client exposes the telemetry target methods from FB_2_29 only,
-# although the REST path itself is older.
+# The telemetry target endpoint exists from REST 2.29, where py-pure-client
+# has its methods too. An array on an older REST version has no targets.
 MIN_REQUIRED_API_VERSION = "2.29"
 MAX_RESOURCE_ATTRIBUTES = 10
 # The array answers a bare "Unexpected error" to any other character in an
@@ -609,6 +610,9 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # Such an array has no telemetry targets.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "

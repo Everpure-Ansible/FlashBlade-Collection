@@ -105,6 +105,11 @@ LIST_OR_PATTERN = (
 EMPTY_NAME = (
     "name {0!r} is not the name of one object: it is empty. Nothing was removed."
 )
+# the refusal of a task that creates or changes a policy
+NO_POLICY_NAME = (
+    "{0} must be the name of one telemetry metrics policy: {1!r} is empty or "
+    "holds a comma, * or a control character."
+)
 WRITES = (
     "post_telemetry_metrics_policies",
     "patch_telemetry_metrics_policies",
@@ -952,7 +957,11 @@ class TestPurefbTelemetryPolicyRemovalName:
 
     def test_module_runs_with_the_name_helpers_of_the_collection(self):
         real_common = sys.modules["plugins.module_utils.common"]
-        for helper in ("absent_unless_one_object_name", "same_object_name"):
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
             assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
 
     @pytest.mark.parametrize("force", [False, True])
@@ -1002,16 +1011,16 @@ class TestPurefbTelemetryPolicyRemovalName:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_only_a_removing_task_is_settled_by_its_name(self, check_mode):
+        """A task that creates or changes is refused, it is not ended ok."""
         blade = _blade(policies=[_policy(), _policy(name="pol2")])
         module = _run_main(
             _base_params(name="pol1,pol2", targets=["tgt1"]), blade, check_mode
         )
         module.warn.assert_not_called()
-        module.get_system.assert_called_once()
-        blade.get_telemetry_metrics_policies.assert_called_once_with(
-            names=["pol1,pol2"]
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=NO_POLICY_NAME.format("name", "pol1,pol2")
         )
-        assert module.exit_json.call_args[1]["changed"] is False
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("name", ["POL1", " pol1 ", "Pol1"])
@@ -1129,6 +1138,109 @@ class TestPurefbTelemetryPolicyProtected:
         blade.delete_telemetry_metrics_policies.assert_called_once_with(
             names=["fs_space_metrics2"]
         )
+
+
+class TestPurefbTelemetryPolicyOneName:
+    """A task that creates or changes a policy names one policy.
+
+    The array reads a comma as a separator of names: the read of a list
+    returns its first policy, the only one the guard for the protected
+    policies would see, and the changes would go to the whole list.
+    """
+
+    def _four(self):
+        return _blade(
+            policies=[
+                _policy(),
+                _policy(name="pol2"),
+                _policy(name="fs_space_metrics"),
+                _policy(name=PURE1),
+            ]
+        )
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "pol1,pol2",
+            "pol1,",
+            ",pol1",
+            "pol1, pol2",
+            "pol1,fs_space_metrics",
+            "fs_space_metrics,pol1",
+            "pol1," + PURE1,
+            "pol1,nosuch",
+            "pol*",
+            "*",
+            "",
+            "  ",
+            "pol1\npol2",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"targets": ["tgt2"]},
+            {"rules": []},
+            {"rules": [{"collection": BUCKET_SPACE, "resolution": None}]},
+            {"rename": "pol3"},
+        ],
+    )
+    def test_no_name_of_one_policy_is_refused_before_any_request(
+        self, change, name, check_mode, force
+    ):
+        blade = self._four()
+        module = _run_main(
+            _base_params(name=name, force=force, **change), blade, check_mode
+        )
+        module.fail_json.assert_called_once_with(
+            msg=NO_POLICY_NAME.format("name", name)
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["pol1", "pol9"])
+    @pytest.mark.parametrize(
+        "rename",
+        ["pol2,fs_space_metrics", "fs_space_metrics,pol2", "pol3,", "pol*", "  "],
+    )
+    def test_new_name_that_is_no_name_of_one_policy_is_refused(
+        self, rename, name, check_mode, force
+    ):
+        blade = self._four()
+        module = _run_main(
+            _base_params(name=name, rename=rename, targets=["tgt2"], force=force),
+            blade,
+            check_mode,
+        )
+        module.fail_json.assert_called_once_with(
+            msg=NO_POLICY_NAME.format("rename", rename)
+        )
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("rename", [None, ""])
+    def test_no_new_name_is_no_rename(self, rename):
+        blade = self._four()
+        module = _run_main(_base_params(rename=rename, targets=["tgt1"]), blade)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["POL1", " pol1 "])
+    def test_other_spelling_of_one_name_is_changed_as_before(self, name):
+        """Letter case and blanks around a name are left to the array."""
+        blade = self._four()
+        module = _run_main(_base_params(name=name, targets=["tgt2"]), blade)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        blade.patch_telemetry_metrics_policies.assert_called_once()
+        assert blade.patch_telemetry_metrics_policies.call_args[1]["names"] == [name]
 
 
 class TestPurefbTelemetryPolicyRemovalValues:

@@ -1243,14 +1243,30 @@ class TestPurefbTelemetryTargetRemovalValues:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_version_gate_still_fails_a_removal(self, check_mode):
-        """The client reaches no target on such an array, so none is known."""
+    @pytest.mark.parametrize("values", [{}] + BAD_VALUES)
+    def test_array_without_telemetry_targets_has_nothing_to_remove(
+        self, values, check_mode
+    ):
+        """Such an array has no telemetry targets, so none is there."""
         blade = _array(_two_targets())
         module = _task(
-            _base_params(state="absent"), blade, check_mode, version_ok=False
+            _base_params(state="absent", **values), blade, check_mode, version_ok=False
         )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _requests(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "test"])
+    def test_array_without_telemetry_targets_still_fails_the_other_states(
+        self, state, check_mode
+    ):
+        blade = _array(_two_targets())
+        module = _task(_base_params(state=state), blade, check_mode, version_ok=False)
         module.fail_json.assert_called_once()
         assert "Minimum version required: 2.29" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
         assert _requests(blade) == []
 
 

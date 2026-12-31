@@ -43,9 +43,10 @@ options:
       regard to case as the array matches names, and fails, in check mode
       too, when they differ. A realm-qualified name such as
       C(realm1::management) therefore fails.
-    - An empty string is the name of no settings object, so a task that sets
-      or clears a reference with it changes nothing. Only an omitted name
-      stands for the settings object of the array.
+    - An empty string is the name of no settings object. A task that sets a
+      reference with it fails before the array is contacted, and a task that
+      only clears changes nothing. Only an omitted name stands for the
+      settings object of the array.
     - A task that only clears, which is I(state=absent) or C(present) with
       nothing but empty strings for I(ca_certificate) and
       I(ca_certificate_group), does not fail for a name that differs. No
@@ -357,6 +358,20 @@ def main():
     # have, an empty one too, clears nothing. An omitted name is not checked:
     # it stands for the settings object of the array.
     absent_unless_one_object_name(module, ["name"], removing=_only_clears(module))
+
+    # No settings object has an empty name, so a task that sets a reference
+    # with one is refused before the array is contacted.
+    name = module.params["name"]
+    if (
+        module.params["state"] == "present"
+        and name is not None
+        and not name.strip()
+        and [param for param in REFERENCE_PARAMS if module.params[param]]
+    ):
+        module.fail_json(
+            msg="name is empty, which is the name of no syslog server settings "
+            "object. Omit name to change the settings object of the array."
+        )
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

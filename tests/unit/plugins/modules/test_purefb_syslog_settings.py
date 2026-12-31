@@ -977,6 +977,10 @@ NO_OBJECT = (
     "are array-wide and cannot be scoped to a realm; the settings object of "
     "this array is management."
 )
+EMPTY_NAME_SETS = (
+    "name is empty, which is the name of no syslog server settings object. "
+    "Omit name to change the settings object of the array."
+)
 # Tasks that remove references and set none.
 CLEARING = [
     {"state": "absent"},
@@ -1128,27 +1132,34 @@ class TestNameOfATaskThatSets:
             {"ca_certificate": "ca2", "ca_certificate_group": ""},
         ],
     )
-    def test_empty_name_is_not_the_settings_object(self, task, check_mode):
-        """An empty name is not an omitted one: nothing is set on the array."""
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    def test_empty_name_is_not_the_settings_object(self, name, task, check_mode):
+        """An empty name is not an omitted one: the task is refused before the
+        array is contacted and nothing is set."""
         blade = _blade(_settings(ca_certificate="ca1"))
-        module = _task(blade, check_mode, name="", **task)
-        module.fail_json.assert_called_once_with(msg=NO_OBJECT.format(""))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_called_once_with(msg=EMPTY_NAME_SETS)
         module.exit_json.assert_not_called()
-        blade.get_syslog_servers_settings.assert_called_once_with()
-        blade.get_certificates.assert_not_called()
-        blade.get_certificate_groups.assert_not_called()
-        blade.patch_syslog_servers_settings.assert_not_called()
+        module.warn.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     def test_empty_name_does_not_match_an_object_without_a_name(self):
         nameless = _settings(ca_certificate="ca1")
         nameless.name = None
         blade = _blade(nameless)
-        module = _task(blade, name="", ca_certificate="ca2")
-        module.fail_json.assert_called_once()
-        blade.patch_syslog_servers_settings.assert_not_called()
+        module = _module(name="", ca_certificate="ca2")
+        with pytest.raises(SystemExit):
+            get_settings(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Syslog server settings object  does not exist. Syslog server "
+            "settings are array-wide and cannot be scoped to a realm; the "
+            "settings object of this array is ."
+        )
+        module.exit_json.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", OTHER_NAMES + [" ", "*", "management,"])
+    @pytest.mark.parametrize("name", OTHER_NAMES + ["*", "management,"])
     def test_other_name_still_fails(self, name, check_mode):
         blade = _blade(_settings(ca_certificate="ca1"))
         module = _task(blade, check_mode, name=name, ca_certificate="ca2")

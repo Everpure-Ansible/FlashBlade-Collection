@@ -49,6 +49,9 @@ options:
     - With I(state=absent) a value that cannot be the name of one policy,
       because it is empty or holds a comma or C(*), removes nothing. The
       task reports no change and a warning.
+    - With I(state=present) such a value is refused before the array is
+      contacted. The array reads a comma as a separator of names, and the
+      module manages the one policy that I(name) gives.
     type: str
     required: true
   state:
@@ -109,6 +112,8 @@ options:
     description:
     - New name for the policy.
     - Rule names follow the policy name.
+    - A value that cannot be the name of one policy, because it holds a
+      comma or C(*), is refused before the array is contacted.
     type: str
   force:
     description:
@@ -249,6 +254,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
     same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
@@ -294,6 +300,31 @@ def _ms_to_human(ms):
         if ms and ms % factor == 0:
             return "{0} ({1}{2})".format(ms, ms // factor, unit)
     return str(ms)
+
+
+def _refuse_no_policy_name(module):
+    """Refuse a name that the array does not read as the name of one policy.
+
+    In a request the array reads a comma as a separator of names. A read of
+    such a name returns the first policy of the list, which is the only one
+    the guard for the protected policies would see, while the changes would
+    be sent to the whole list. This module manages the one policy that has
+    the name given, so a task that creates or changes a policy is refused
+    before any request when its name, or the new name of a rename, cannot be
+    the name of one policy.
+    """
+    for option in ("name", "rename"):
+        value = module.params[option]
+        if option == "rename" and not value:
+            # no rename is asked for
+            continue
+        if one_object_name(value) is None:
+            module.fail_json(
+                msg="{0} must be the name of one telemetry metrics policy: {1!r} "
+                "is empty or holds a comma, * or a control character.".format(
+                    option, value
+                )
+            )
 
 
 def _fail_read(module, res, what):
@@ -726,6 +757,8 @@ def main():
     # A removal of something that no policy can be called removes nothing.
     absent_unless_one_object_name(module, ["name"])
     state = module.params["state"]
+    if state != "absent":
+        _refuse_no_policy_name(module)
 
     if (
         state != "absent"

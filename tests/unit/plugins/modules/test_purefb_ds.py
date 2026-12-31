@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 import itertools
 import multiprocessing
@@ -210,9 +211,10 @@ def _blade(*services):
 
     services are the directory services the caller is shown. Any other name
     answers 400 "Directory service does not exist.". Names match without
-    regard to letter case, and a name that holds a comma is read as a list
-    of names: every one of them is addressed, sorted by name, and one that
-    is not shown fails the request. A PATCH changes the state, so a second
+    regard to letter case and to blanks around them, a name that holds a
+    comma is read as a list of names and a * as a pattern: every service
+    so named is addressed, sorted by name, and a name that shows none
+    fails the request. A PATCH changes the state, so a second
     run reads it back; an empty URI clears the URI list, as on the array.
     """
     store = dict((svc.name.lower(), svc) for svc in services)
@@ -220,10 +222,13 @@ def _blade(*services):
     blade.store = store
 
     def _addressed(kwargs):
-        names = ",".join(kwargs["names"]).lower().split(",")
-        found = [store.get(name) for name in names]
-        if None in found:
-            return None
+        found = []
+        for name in ",".join(kwargs["names"]).lower().split(","):
+            pattern = re.escape(name.strip()).replace("\\*", ".*")
+            shown = [svc for key, svc in store.items() if re.fullmatch(pattern, key)]
+            if not shown:
+                return None
+            found.extend(shown)
         return sorted(found, key=lambda svc: svc.name)
 
     def _get(**kwargs):
@@ -267,10 +272,16 @@ def _blade(*services):
 
 
 def _run(module, blade, api_version="2.30", has_sdk=True):
-    """Run main() with the module/blade mocks and the given REST version."""
+    """Run main() with the module/blade mocks and the given REST version.
+
+    The patched login is left on the module as ``login``, so a test can
+    assert that the array was never contacted.
+    """
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
+    ) as module.login, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
         MOD + ".HAS_PYPURECLIENT", has_sdk
@@ -410,9 +421,13 @@ class TestMissingService:
 
 
 class TestOneServer:
-    """nfs_server names one server: the array reads a comma as a list of names."""
+    """nfs_server names one server: the array reads a comma as a list of names.
 
-    @pytest.mark.parametrize("state", ["present", "absent", "test"])
+    A task that sets or tests is refused. A removing task for such a name is
+    in TestAbsentNames.
+    """
+
+    @pytest.mark.parametrize("state", ["present", "test"])
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_comma_in_the_server_name_is_refused(self, state, check_mode):
         # Without the refusal the array-level nfs service sorts first, is
@@ -868,3 +883,177 @@ class TestDocumentation:
         text = " ".join(option["description"])
         assert "keeps its current state" in text
         assert "created" not in text
+
+
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+# nfs_server values that no server can have as its name: the value, the part
+# of it that is no name, what the warning calls that part, and why.
+NO_SERVER_NAMES = [
+    ("nas1,nas2", "nas1,nas2", "nfs_server", LIST_OR_PATTERN),
+    ("nas1,", "nas1,", "nfs_server", LIST_OR_PATTERN),
+    (",nas1", ",nas1", "nfs_server", LIST_OR_PATTERN),
+    ("nas*", "nas*", "nfs_server", LIST_OR_PATTERN),
+    ("*", "*", "nfs_server", LIST_OR_PATTERN),
+    ("  ", "  ", "nfs_server", EMPTY),
+    ("nas1\nnas2", "nas1\nnas2", "nfs_server", CONTROL_CHARACTER),
+    ("tenant1::", "", "nfs_server", EMPTY),
+    ("tenant1::nas*", "nas*", "nfs_server", LIST_OR_PATTERN),
+    ("::nas1", "", "realm in nfs_server", EMPTY),
+    ("tenant*::nas1", "tenant*", "realm in nfs_server", LIST_OR_PATTERN),
+    ("nfs," + REALM_SERVER, "nfs,tenant1", "realm in nfs_server", LIST_OR_PATTERN),
+]
+
+
+class TestAbsentNames:
+    """A removing task reports ok for what is not there and clears only the
+    directory service of the server it names."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(purefb_ds, helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("nfs_server, part, label, reason", NO_SERVER_NAMES)
+    def test_server_name_of_no_server_ends_the_removal_unchanged(
+        self, nfs_server, part, label, reason, check_mode
+    ):
+        blade = _blade(
+            _ds("nfs", enabled=True, **LDAP),
+            _nis_ds(REALM_DS),
+            _nis_ds(ARRAY_DS),
+            _nis_ds("nas2_nfs"),
+        )
+        module = _module(check_mode=check_mode, state="absent", nfs_server=nfs_server)
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, part, reason)
+        )
+        module.login.assert_not_called()
+        assert blade.mock_calls == []
+        assert blade.store["nfs"].uris == LDAP["uri"]
+        for name in (REALM_DS.lower(), ARRAY_DS, "nas2_nfs"):
+            assert blade.store[name].nfs.nis_domains == ["example.com"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("nfs_server", ["nas*", "*1", "nas1,", "tenant*::nas1"])
+    def test_server_name_that_reads_one_service_clears_nothing(
+        self, nfs_server, check_mode
+    ):
+        blade = _blade(_nis_ds(ARRAY_DS), _nis_ds(REALM_DS))
+        module = _module(check_mode=check_mode, state="absent", nfs_server=nfs_server)
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        assert _patches(blade) == []
+        assert blade.store[ARRAY_DS].nfs.nis_domains == ["example.com"]
+        assert blade.store[REALM_DS.lower()].nfs.nis_domains == ["example.com"]
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    def test_only_a_removing_task_is_settled_by_the_server_name(self, state):
+        blade = _blade(_nis_ds(ARRAY_DS), _nis_ds("nas2_nfs"))
+        module = _module(check_mode=True, state=state, nfs_server="nas1,nas*")
+        _run(module, blade)
+        assert "name of one server" in _failure(module)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("dstype", ["management", "smb"])
+    def test_server_name_is_not_looked_at_for_another_type(self, dstype):
+        blade = _blade(_ds(dstype, enabled=True, **LDAP))
+        module = _module(state="absent", dstype=dstype, nfs_server="a,b*")
+        _run(module, blade, api_version="2.15")
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        assert [name for name, _body in _patches(blade)] == [dstype]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "nfs_server", ["", None, "_array_server", " _Array_Server "]
+    )
+    def test_default_server_addresses_the_array_level_service(
+        self, nfs_server, check_mode
+    ):
+        blade = _blade(_nis_ds("nfs"), _nis_ds(ARRAY_DS))
+        module = _module(check_mode=check_mode, state="absent", nfs_server=nfs_server)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        assert _read_names(blade) == ["nfs"]
+        assert [name for name, _body in _patches(blade)] == (
+            [] if check_mode else ["nfs"]
+        )
+        assert blade.store[ARRAY_DS].nfs.nis_domains == ["example.com"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "nfs_server, stored",
+        [
+            (ARRAY_SERVER, ARRAY_DS),
+            (" nas1 ", ARRAY_DS),
+            ("NAS1", ARRAY_DS),
+            (" Tenant1::NAS1 ", REALM_DS),
+        ],
+    )
+    def test_service_is_cleared_under_the_stored_name(
+        self, nfs_server, stored, check_mode
+    ):
+        blade = _blade(_nis_ds(ARRAY_DS), _nis_ds(REALM_DS), _nis_ds("nfs"))
+        module = _module(check_mode=check_mode, state="absent", nfs_server=nfs_server)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        assert len(_read_names(blade)) == 1
+        cleared = {"nfs": {"nis_domains": [], "nis_servers": []}, "enabled": False}
+        assert _patches(blade) == ([] if check_mode else [(stored, cleared)])
+        for name in (ARRAY_DS, REALM_DS.lower(), "nfs"):
+            untouched = check_mode or name != stored.lower()
+            assert blade.store[name].nfs.nis_domains == (
+                ["example.com"] if untouched else []
+            )
+
+    def test_name_the_array_returns_in_another_form_is_not_taken_over(self):
+        blade = _blade()
+        blade.get_directory_services.side_effect = None
+        blade.get_directory_services.return_value = _ok([_nis_ds(ARRAY_DS)])
+        blade.patch_directory_services.side_effect = None
+        blade.patch_directory_services.return_value = _ok()
+        module = _module(state="absent", nfs_server=REALM_SERVER)
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        assert [name for name, _body in _patches(blade)] == [REALM_DS]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("nfs_server", ["nosuch", " nosuch ", "norealm::nas1"])
+    def test_missing_server_is_unchanged_without_a_warning(
+        self, nfs_server, check_mode
+    ):
+        blade = _blade(_nis_ds("nfs"), _nis_ds(ARRAY_DS))
+        module = _module(check_mode=check_mode, state="absent", nfs_server=nfs_server)
+        _run(module, blade)
+        result = _result(module)
+        assert result["changed"] is False
+        assert nfs_server.strip() + "_nfs does not exist" in result["msg"]
+        module.warn.assert_not_called()
+        assert _patches(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_options_a_removal_does_not_use_are_not_checked(self, check_mode):
+        """NIS values next to an LDAP configuration only matter when the
+        configuration is set"""
+        blade = _blade(_ds(REALM_DS, enabled=True, **LDAP))
+        module = _module(
+            check_mode=check_mode, state="absent", nfs_server=REALM_SERVER, **NIS
+        )
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        assert len(_patches(blade)) == (0 if check_mode else 1)
+        assert blade.store[REALM_DS.lower()].uris == (LDAP["uri"] if check_mode else [])

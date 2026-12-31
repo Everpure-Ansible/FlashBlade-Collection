@@ -1,0 +1,32 @@
+bugfixes:
+  - purefb_groupquota - ``state=absent`` reports no change for a file system that does not exist, and, with a
+    warning, for a ``name`` or ``gname`` that is empty or holds a comma or ``*``.
+  - purefb_groupquota - a ``quota`` that is not a size fails with a message before the array is contacted, in
+    check mode as well, instead of a traceback.
+  - purefb_groupquota - a refused read of the array name on a member of a fleet fails with the message of the
+    array instead of a traceback.
+  - purefb_quota_policy - ``state=absent`` with a ``name`` that holds a comma no longer deletes the first policy
+    of the list; such a name, an empty one or one with ``*`` reports no change with a warning.
+  - purefb_quota_policy - a read of the policy that the array refuses fails the task instead of being taken for a
+    policy that does not exist, and a ``context`` that names no array of the fleet is reported as that.
+  - purefb_quota_policy - ``state=absent`` does not validate ``rules`` and reports no change on an array that has
+    no quota policies.
+  - purefb_quota_policy - a refused read of the array name on a member of a fleet fails with the message of the
+    array instead of a traceback.
+  - purefb_snap - ``state=absent`` and a detach of policies report no change, with a warning, for a ``name`` or
+    ``suffix`` that is empty or holds a comma or ``*``, and do not look at ``target_fs``.
+  - purefb_snap - ``detach_policies`` and ``detach_all_policies`` report no change for a snapshot that does not
+    exist.
+  - purefb_snap - a ``context`` that names no array of the fleet is reported as that.
+  - purefb_snap - ``state=copy`` of a filesystem that is itself a copy fails in check mode as well.
+  - purefb_snap - a snapshot is destroyed, eradicated and detached under the name the array has for it.
+  - purefb_snap - a refused read of the array name on a member of a fleet fails with the message of the array
+    instead of a traceback.
+  - purefb_userquota - ``state=absent`` reports no change for a file system that does not exist, and, with a
+    warning, for a ``name`` or ``uname`` that is empty or holds a comma or ``*``; a ``uname`` with ``*`` no longer
+    selects the first quota it matches.
+  - purefb_userquota - ``state=absent`` finds the quota of a ``uname`` that holds a quote instead of failing.
+  - purefb_userquota - a refused read of the array name on a member of a fleet fails with the message of the
+    array instead of a traceback.
+  - purefb_userquota - a ``quota`` that is not a size fails with a message before the array is contacted, in
+    check mode as well, instead of a traceback.

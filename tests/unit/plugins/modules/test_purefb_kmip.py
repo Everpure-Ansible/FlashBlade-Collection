@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 from unittest.mock import MagicMock, Mock, patch
 
@@ -334,7 +335,7 @@ class TestDeleteKmip:
         module = _module()
         blade = _blade()
         try:
-            delete_kmip(module, blade)
+            delete_kmip(module, blade, _current())
         except SystemExit:
             pass
         blade.delete_kmip.assert_called_once_with(names=["kmip1"])
@@ -345,7 +346,7 @@ class TestDeleteKmip:
         module.check_mode = True
         blade = _blade()
         try:
-            delete_kmip(module, blade)
+            delete_kmip(module, blade, _current())
         except SystemExit:
             pass
         blade.delete_kmip.assert_not_called()
@@ -647,7 +648,7 @@ class TestBlankNames:
     """A blank name is refused by the array, and that answer is reported too."""
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("state", ["present", "test"])
     def test_blank_name_is_not_read_as_an_absent_object(self, state, check_mode):
         module = _module(
             name="", state=state, uris=["1.1.1.1:5696"], ca_certificate="ca1"
@@ -739,7 +740,11 @@ def _run_main_login(module, blade):
 
 
 class TestOneName:
-    """A name the array reads as several names is refused before any request."""
+    """A name the array reads as several names is refused before any request.
+
+    That is for a task that creates, changes or tests. A removing task for
+    such a name is in TestAbsentNames.
+    """
 
     def _refused(self, module, blade, name):
         login = _run_main_login(module, blade)
@@ -749,7 +754,7 @@ class TestOneName:
         assert blade.method_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("state", ["present", "test"])
     @pytest.mark.parametrize("name, answer", LISTS)
     def test_list_of_unknown_names_is_refused(self, name, answer, state, check_mode):
         module = _module(
@@ -761,7 +766,7 @@ class TestOneName:
         self._refused(module, blade, name)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("state", ["present", "test"])
     @pytest.mark.parametrize("name", PATTERNS)
     def test_pattern_without_a_match_is_refused(self, name, state, check_mode):
         module = _module(
@@ -773,7 +778,7 @@ class TestOneName:
         self._refused(module, blade, name)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("state", ["present", "test"])
     @pytest.mark.parametrize("name", ["kmip1,kmip2", "kmip*"])
     def test_name_that_reads_two_objects_reaches_neither(self, name, state, check_mode):
         """A read of such a name returns every object it names."""
@@ -784,7 +789,7 @@ class TestOneName:
         blade = _blade(items=[_current(), second])
         self._refused(module, blade, name)
 
-    @pytest.mark.parametrize("state", ["absent", "present", "test"])
+    @pytest.mark.parametrize("state", ["present", "test"])
     @pytest.mark.parametrize("name", ["kmip1,kmip2", "kmip*"])
     def test_refusal_does_not_wait_for_a_read_the_array_refuses(self, name, state):
         module = _module(
@@ -842,7 +847,7 @@ class TestOneName:
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_blank_name_is_left_to_the_array(self):
-        module = _module(name="", state="absent")
+        module = _module(name="", state="test")
         blade = _blade()
         blade.get_kmip.return_value = _response(400, message=INVALID)
         login = _run_main_login(module, blade)
@@ -865,3 +870,185 @@ class TestOneName:
         module.exit_json.assert_not_called()
         login.assert_not_called()
         assert blade.method_calls == []
+
+
+TOO_MANY = "Cannot process more than one name at a time."
+
+# Values that no KMIP object can have as its name.
+NO_OBJECT_NAMES = [
+    "kmip1,kmip2",
+    "kmip1,",
+    ",kmip1",
+    "kmip1*",
+    "kmip*",
+    "*",
+    "",
+    "  ",
+    "kmip1\nkmip2",
+]
+
+
+def _no_object_warning(name):
+    """The warning of the collection for a value that is no name."""
+    if not name.strip():
+        reason = "it is empty"
+    elif "," in name or "*" in name:
+        reason = "the array reads a comma as a separator of names and * as a pattern"
+    else:
+        reason = "it holds a control character"
+    return "name {0!r} is not the name of one object: {1}. Nothing was removed.".format(
+        name, reason
+    )
+
+
+def _array(*names):
+    """A stand-in array that holds KMIP objects under the stored names given.
+
+    A read takes a comma as a list of names and * as a pattern, matches
+    without regard to letter case and to blanks around a name and answers
+    with the stored names, as the array does. A delete removes the one
+    object it is given the name of and expands nothing.
+    """
+    stored = list(names)
+    blade = Mock()
+
+    def _asked(kwargs):
+        parts = [part.strip() for name in kwargs["names"] for part in name.split(",")]
+        return [part for part in parts if part]
+
+    def _matches(part):
+        pattern = re.escape(part.lower()).replace("\\*", ".*")
+        return [name for name in stored if re.fullmatch(pattern, name.lower())]
+
+    def _get(**kwargs):
+        asked = _asked(kwargs)
+        if not asked:
+            return _response(400, message=INVALID)
+        items = []
+        for part in asked:
+            found = _matches(part)
+            if not found:
+                return _response(400, message=NO_MATCH if "*" in part else NOT_FOUND)
+            for name in found:
+                item = _current()
+                item.name = name
+                items.append(item)
+        return _response(items=items)
+
+    def _delete(**kwargs):
+        asked = _asked(kwargs)
+        if len(asked) > 1:
+            return _response(400, message=TOO_MANY)
+        found = [name for name in stored if asked and name.lower() == asked[0].lower()]
+        if not found:
+            return _response(400, message=NOT_FOUND)
+        stored.remove(found[0])
+        return _response()
+
+    blade.get_kmip.side_effect = _get
+    blade.delete_kmip.side_effect = _delete
+    blade.stored = stored
+    return blade
+
+
+class TestAbsentNames:
+    """A removing task reports ok for what is not there and removes only
+    the object that has the name given."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MODULE_PATH], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _array("kmip1", "kmip2")
+        login = _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_object_warning(name))
+        login.assert_not_called()
+        assert blade.mock_calls == []
+        assert blade.stored == ["kmip1", "kmip2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["km*", "kmip1*", "*1", "kmip1,"])
+    def test_name_that_reads_one_object_removes_nothing(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _array("kmip1")
+        _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_kmip.assert_not_called()
+        assert blade.stored == ["kmip1"]
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, state):
+        module = _module(name="kmip1,kmip*", state=state, uris=["1.1.1.1:5696"])
+        module.check_mode = True
+        blade = _array("kmip1", "kmip2")
+        login = _run_main_login(module, blade)
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=_one_name_message("kmip1,kmip*"))
+        login.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["kmip3", " kmip3 ", "KMIP3"])
+    def test_missing_object_is_unchanged_without_a_warning(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _array("kmip1", "kmip2")
+        _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_kmip.assert_not_called()
+        assert blade.stored == ["kmip1", "kmip2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["kmip1", "KMIP1", " kmip1 ", " Kmip1"])
+    def test_object_is_removed_under_the_stored_name(self, name, check_mode):
+        module = _module(name=name, state="absent")
+        module.check_mode = check_mode
+        blade = _array("kmip1", "kmip2")
+        _run_main_login(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_kmip.assert_not_called()
+            assert blade.stored == ["kmip1", "kmip2"]
+        else:
+            blade.delete_kmip.assert_called_once_with(names=["kmip1"])
+            assert blade.stored == ["kmip2"]
+
+    def test_removal_the_array_refuses_fails_with_its_message(self):
+        module = _module(name="kmip1", state="absent")
+        blade = _array("kmip1")
+        blade.delete_kmip.side_effect = None
+        blade.delete_kmip.return_value = _response(400, message=REFUSED)
+        _run_main_login(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to delete kmip1 KMIP object. Error: " + REFUSED
+        )
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_read_the_array_refuses_fails_with_its_message(self, check_mode):
+        module = _module(name="kmip1", state="absent")
+        module.check_mode = check_mode
+        blade = _array("kmip1")
+        blade.get_kmip.side_effect = None
+        blade.get_kmip.return_value = _response(403, message=REFUSED)
+        _run_main_login(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read KMIP object kmip1. Error: " + REFUSED
+        )
+        module.exit_json.assert_not_called()
+        blade.delete_kmip.assert_not_called()

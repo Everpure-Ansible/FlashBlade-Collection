@@ -28,7 +28,12 @@ description:
   with I(state=absent). A built-in mapping missing from the array is created.
 - Any other I(name) is a custom mapping, which is created and deleted.
 - Mappings are array-level objects. A mapping cannot be created in a realm,
-  so the module refuses a realm-qualified I(name) (C(realm::name)).
+  so the module refuses a realm-qualified I(name) (C(realm::name)) with
+  I(state=present).
+- With I(state=absent) a I(name) that no mapping can have reports no change
+  and removes nothing. For a realm-qualified name that is all. For an empty
+  name without I(role), a name of blanks only and a name with a comma or a
+  C(*) the task also gives a warning.
 - Access to a realm is granted by naming in I(policies) a management access
   policy whose rules are scoped to that realm, created with
   M(everpure.flashblade.purefb_mgmt_policy). Such a policy is an array-level
@@ -53,9 +58,9 @@ options:
     - Name of the directory service role mapping.
     - Defaults to I(role), which addresses the built-in mapping of that name.
     - Mappings are array-level objects, so a realm-qualified name
-      (C(realm::name)) is refused.
+      (C(realm::name)) is refused with I(state=present).
     - This is the name of one mapping. A name with a comma, which the array
-      reads as a separator of names, is refused.
+      reads as a separator of names, is refused with I(state=present).
     - The name is matched without regard to letter case, as the array does,
       so a built-in mapping is recognised in any letter case.
     - One of I(name) or I(role) is required.
@@ -207,6 +212,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -242,6 +248,10 @@ REALM_POLICY_MSG = (
     "objects, also when their rules are scoped to a realm, and are named "
     "without a realm prefix (realm::name). Use the unqualified policy name."
 )
+REALM_NAME_ABSENT_MSG = (
+    "Directory service role mappings are array-level objects, so no mapping "
+    "is named {0}. Nothing was removed."
+)
 
 
 def _refuse_name_lists(module):
@@ -275,9 +285,15 @@ def _refuse_realm_names(module):
     such a mapping or policy like any missing one. Left to the array, check
     mode would predict a change that cannot happen. policies is only read
     for state=present.
+
+    With state=absent a realm-qualified mapping name is the name of a
+    mapping that is not there, which is no change: the task ends here and
+    nothing is read or removed.
     """
     name = module.params["name"]
     if "::" in name:
+        if module.params["state"] == "absent":
+            module.exit_json(changed=False, msg=REALM_NAME_ABSENT_MSG.format(name))
         module.fail_json(msg=REALM_NAME_MSG.format(name))
     if module.params["state"] != "present":
         return
@@ -509,6 +525,12 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # A removing task for a name that no mapping can have is settled here:
+    # nothing is there to remove, and nothing is read. An empty name stands
+    # for the built-in mapping of role when role is given.
+    absent_unless_one_object_name(
+        module, ["name"], skip_empty=bool(module.params["role"])
+    )
     if not module.params["name"]:
         module.params["name"] = module.params["role"]
     if not module.params["name"]:
@@ -531,7 +553,12 @@ def main():
     policies_supported = LooseVersion(MIN_POLICIES_API_VERSION) <= LooseVersion(
         api_version
     )
-    if module.params["policies"] is not None and not policies_supported:
+    if (
+        state == "present"
+        and module.params["policies"] is not None
+        and not policies_supported
+    ):
+        # policies is only read for state=present.
         module.fail_json(
             msg=(
                 "policies requires FlashBlade REST version {0} or later "

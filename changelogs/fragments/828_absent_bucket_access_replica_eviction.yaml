@@ -10,6 +10,8 @@ bugfixes:
   - purefb_bucket_replica - ``state=absent`` with a bucket ``name`` or a ``target`` that holds a comma, ``*`` or a
     control character, or with an empty ``name``, reports no change, with a warning, and deletes no link.
   - purefb_bucket_replica - ``state=absent`` deletes the replica link under the stored name of its local bucket.
+  - purefb_bucket_replica - ``state=absent`` ignores blanks around ``target``, so the replica link to the target
+    it names is deleted instead of being reported as absent.
   - purefb_bucket_replica - a ``context`` that names an array that is not in the fleet fails with a message that
     says so.
   - purefb_eviction_policy - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control

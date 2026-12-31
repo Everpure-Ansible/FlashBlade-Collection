@@ -72,7 +72,8 @@ options:
       - Required to create a replica link, and for a bucket that has replica
         links to more than one target. Without it the task manages the only
         replica link of the bucket.
-      - The name is not case sensitive.
+      - The name is not case sensitive. With I(state=absent) blanks around
+        the name are ignored, as the array ignores them.
       - No target has a name that holds a comma, C(*) or a control character
         such as a line break. With I(state=absent) the task reports no change
         for such a name, with a warning, and deletes nothing.

@@ -48,7 +48,11 @@ options:
         belongs to the same realm.
       - A task manages the replica link of one bucket. A name with a C(*) or
         a comma, which the array reads as a pattern or as a list of names, is
-        refused.
+        refused with I(state=present).
+      - No bucket has a name that is empty or holds a comma, C(*) or a
+        control character such as a line break, also as the realm or the
+        bucket of C(realm::bucket). With I(state=absent) the task reports no
+        change for such a name, with a warning, and deletes nothing.
     required: true
     type: str
   state:
@@ -68,7 +72,11 @@ options:
       - Required to create a replica link, and for a bucket that has replica
         links to more than one target. Without it the task manages the only
         replica link of the bucket.
-      - The name is not case sensitive.
+      - The name is not case sensitive. With I(state=absent) blanks around
+        the name are ignored, as the array ignores them.
+      - No target has a name that holds a comma, C(*) or a control character
+        such as a line break. With I(state=absent) the task reports no change
+        for such a name, with a warning, and deletes nothing.
       - The name of a target never carries a realm prefix. For a bucket in a
         realm use an S3 target that has been shared with the realm, see
         M(everpure.flashblade.purefb_resource_access).
@@ -193,8 +201,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 
 
@@ -212,15 +223,37 @@ def _same_name(first, second):
     return (first or "").lower() == (second or "").lower()
 
 
+def _absent_unless_one_link(module):
+    """End a delete for a name that no bucket or target can have
+
+    A bucket whose name is empty or holds a comma, * or a control character
+    does not exist, so it has no replica link to delete. The same holds for
+    the realm and for the bucket of a name given as realm::bucket, where the
+    name as a whole can pass although one of the two is empty, and for a
+    target of such a name. An empty target is a target that is not given.
+    Nothing is read for this: the task ends with no change and a warning,
+    in check mode too. A task that does not delete is left to
+    _check_one_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, bucket = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "bucket of name": bucket}
+        )
+    absent_unless_one_object_name(module, ["target"], skip_empty=True)
+
+
 def _check_one_name(module, option, what, rule):
     """Fail when an option holds a list of names or a pattern
 
     In a look-up the array reads a comma in a name as the separator of a
     list of names and * as a pattern, so such a name answers with several
     objects and the first of them would be taken for the object of the task.
-    A replica link is created, changed and deleted for one bucket with one
-    remote credential, so such a name is refused before the array is asked,
-    in check mode too.
+    A replica link is created and changed for one bucket with one remote
+    credential, so such a name is refused before the array is asked, in
+    check mode too. A delete for such a bucket name has ended before this,
+    see _absent_unless_one_link().
     """
     name = module.params[option]
     if not name:
@@ -296,10 +329,14 @@ def _items(module, res, what):
 
     Only the array's "does not exist" means absent. Any other refusal fails
     the task with the array's message, so it is never mistaken for a missing
-    object.
+    object. A context that names an array that is not in the fleet is
+    reported as that.
     """
     if res.status_code == 200:
         return list(res.items)
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     error = get_error_message(res)
     if "does not exist" not in str(error).lower():
         module.fail_json(msg="Failed to get {0}. Error: {1}".format(what, error))
@@ -355,6 +392,9 @@ def get_local_rl(module, blade):
     target the only link of the bucket is taken; a bucket with links to more
     than one target fails the task, in check mode too, because nothing says
     which of them is meant.
+
+    A delete takes the target without the blanks around it, as the array
+    reads a name, so the link to the target it names is the one it deletes.
     """
     api_version = get_rest_api_version(blade)
     if (
@@ -371,10 +411,9 @@ def get_local_rl(module, blade):
         module, res, "replica link of bucket {0}".format(module.params["name"])
     )
     if module.params["target"]:
+        same = same_object_name if module.params["state"] == "absent" else _same_name
         items = [
-            item
-            for item in items
-            if _same_name(item.remote.name, module.params["target"])
+            item for item in items if same(item.remote.name, module.params["target"])
         ]
     elif len(items) > 1:
         module.fail_json(
@@ -521,25 +560,40 @@ def update_rl_policy(module, blade, local_replica_link):
     module.exit_json(changed=changed)
 
 
+def _local_bucket_name(module, local_replica_link):
+    """Return the name of the local bucket of a link for the delete
+
+    The link is deleted under the names the array returned for it. The
+    local bucket is taken from the link when it is the bucket of the task,
+    letter case and blanks around the name aside. A link that names its
+    bucket in any other form is deleted under the name of the task.
+    """
+    stored = getattr(getattr(local_replica_link, "local_bucket", None), "name", None)
+    if same_object_name(stored, module.params["name"]):
+        return stored
+    return module.params["name"]
+
+
 def delete_rl_policy(module, blade, local_replica_link):
     """Delete Bucket Replica Link"""
     api_version = get_rest_api_version(blade)
     changed = True
     if not module.check_mode:
+        local_bucket = _local_bucket_name(module, local_replica_link)
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
             and module.params["context"]
         ):
             res = blade.delete_bucket_replica_links(
                 remote_names=[local_replica_link.remote.name],
-                local_bucket_names=[module.params["name"]],
+                local_bucket_names=[local_bucket],
                 remote_bucket_names=[local_replica_link.remote_bucket.name],
                 context_names=[module.params["context"]],
             )
         else:
             res = blade.delete_bucket_replica_links(
                 remote_names=[local_replica_link.remote.name],
-                local_bucket_names=[module.params["name"]],
+                local_bucket_names=[local_bucket],
                 remote_bucket_names=[local_replica_link.remote_bucket.name],
             )
         if res.status_code != 200:
@@ -590,6 +644,9 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    # A delete for a name that no bucket or target has ends here with no
+    # change; any other task with such a bucket name fails.
+    _absent_unless_one_link(module)
     module.params["name"] = module.params["name"].lower()
     _check_one_name(
         module, "name", "Bucket", "a task manages the replica link of one bucket"

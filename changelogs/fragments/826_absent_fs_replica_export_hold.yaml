@@ -1,0 +1,24 @@
+bugfixes:
+  - purefb_fs_replica - ``state=absent`` reports no change for a file system or a policy that does not exist,
+    and no longer fails on a value of ``target_fs``, ``link_type`` or ``remote_default_exports``.
+  - purefb_fs_replica - ``state=absent`` without ``target_array`` fails and removes nothing for a file system
+    that has replica links to several arrays, instead of removing the first link, or the policy from it.
+  - purefb_fs_replica - ``state=absent`` with a ``name``, ``target_array`` or ``policy`` that holds a comma or
+    ``*`` reports no change, with a warning.
+  - purefb_fs_replica - ``state=absent`` with an empty ``policy`` reports no change, with a warning, instead of
+    deleting the replica link.
+  - purefb_export - ``state=absent`` reports no change for an export on a server that does not exist, for names
+    that cannot be those of an export and for a name that holds a quote.
+  - purefb_export - ``state=absent`` with a ``name``, ``filesystem`` or ``server`` that is empty or holds a
+    comma or ``*`` reports no change, with a warning.
+  - purefb_export - with ``context`` an export is changed and removed, and its server is looked up, on the
+    fleet member named there instead of on the array that receives the request.
+  - purefb_export - a ``context`` that is not in the fleet fails with a message that says so.
+  - purefb_legal_hold - ``state=absent`` and ``release=true`` report no change for a file system or a path
+    that does not exist, for a name or a path that cannot exist and on an array without legal holds.
+  - purefb_legal_hold - ``state=absent`` and ``release=true`` with a ``name`` or ``file_system`` that is empty
+    or holds a comma or ``*`` report no change, with a warning.
+  - purefb_legal_hold - ``state=absent`` with ``file_system`` and an empty ``path`` no longer deletes the
+    legal hold; it reports no change, with a warning.
+  - purefb_legal_hold - a read of the legal hold that the array refuses fails the task instead of being taken
+    for a hold that does not exist.

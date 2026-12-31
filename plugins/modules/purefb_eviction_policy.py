@@ -39,11 +39,19 @@ options:
     - Name of the data eviction policy.
     - A policy in a realm is named C(realm::policy). The realm is part of
       the name and is set when the policy is created.
+    - No policy has a name that is empty or holds a comma, C(*) or a
+      control character such as a line break, also as the realm or the
+      policy of C(realm::policy). With I(state=absent) the task reports no
+      change for such a name, with a warning, and deletes nothing.
     type: str
     required: true
   state:
     description:
     - Define whether the policy should exist or not.
+    - An array older than Purity//FB REST API 2.21 has no data eviction
+      policies, so C(absent) reports no change there. With I(context) the
+      task fails instead, because the policies of the array named there
+      cannot be read through such an array.
     default: present
     choices: [ absent, present ]
     type: str
@@ -208,9 +216,13 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
     human_to_bytes,
+    one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -240,6 +252,24 @@ def _leaf(name):
     if name and "::" in name:
         return name.split("::", 1)[1]
     return name or ""
+
+
+def _absent_unless_one_policy(module):
+    """End a delete for a name that no policy can have, with no change.
+
+    A policy whose name is empty or holds a comma, * or a control character
+    does not exist, so there is nothing to delete. The same holds for the
+    realm and for the policy of a name given as realm::policy: the name as
+    a whole can pass although one of the two is empty. Nothing is read for
+    this, so the task ends with a warning before the array is contacted,
+    in check mode too. A task that does not delete is left alone.
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, policy = module.params["name"].partition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "policy of name": policy}
+        )
 
 
 def _check_realms(module):
@@ -323,12 +353,16 @@ def _get_policy(module, blade, name):
     exist."), so only that answer reads as None. Any other failure fails
     the task rather than masquerading as "absent", which would let
     state=absent report ok, or state=present attempt a create, on a
-    transient API error.
+    transient API error. A context that names an array that is not in the
+    fleet is reported as that.
     """
     res = blade.get_data_eviction_policies(names=[name], **_context_kwargs(module))
     if res.status_code == 200:
         items = list(res.items)
         return items[0] if items else None
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     error = get_error_message(res)
     if error and "policy does not exist" in str(error).lower():
         return None
@@ -450,10 +484,23 @@ def _reconcile_members(module, blade):
     return True
 
 
-def delete_policy(module, blade):
-    """Delete the policy, detaching it from any file systems first."""
+def delete_policy(module, blade, policy):
+    """Delete the policy, detaching it from any file systems first.
+
+    main() has ended the task for a name that is not the name of one
+    policy, so the read was answered with that policy. It is detached and
+    deleted under the name the array returned for it when that is the name
+    of the task, letter case and blanks around the name aside. A policy
+    the array returned under any other form of its name is deleted under
+    the name of the task, without the blanks around it.
+    """
     changed = True
     if not module.check_mode:
+        stored = getattr(policy, "name", None)
+        if same_object_name(stored, module.params["name"]):
+            module.params["name"] = stored
+        else:
+            module.params["name"] = one_object_name(module.params["name"])
         attached = _get_members(module, blade)
         _detach(module, blade, attached)
         res = blade.delete_data_eviction_policies(
@@ -591,9 +638,18 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No policy has a name that is empty or holds a comma, * or a control
+    # character: a delete for such a name is settled before the array is
+    # contacted. Any other state is left alone.
+    _absent_unless_one_policy(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if module.params["state"] == "absent" and not module.params["context"]:
+            # An array without data eviction policies holds none to delete.
+            # With a context the policy is one of another array, which
+            # cannot be read through this one: that task fails below.
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
@@ -625,7 +681,7 @@ def main():
     elif state == "present":
         update_policy(module, blade, policy)
     elif state == "absent" and policy is not None:
-        delete_policy(module, blade)
+        delete_policy(module, blade, policy)
 
     module.exit_json(changed=False)
 

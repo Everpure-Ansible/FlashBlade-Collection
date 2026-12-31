@@ -75,13 +75,16 @@ options:
       - C(egress-only) requires REST 2.19 (Purity//FB 4.6.1) and carries no
         server; C(sts) requires REST 2.17 (Purity//FB 4.5.6) and always
         uses the default C(_array_server).
-      - C(sts) is refused for an interface in a realm, before the array is
-        contacted and in check mode as well. An interface in a realm cannot
-        use the default C(_array_server), so it would have no server.
-      - An C(sts) interface in a realm that the array reports without a
-        server is not changed as it is. A task for it fails when it states
-        an empty I(attached_server) or changes the address, and gives a
-        warning when it has nothing to change. Set I(services) to
+      - C(sts) is refused for an interface in a realm, whether or not the
+        interface exists, before the array is contacted and in check mode
+        as well. An interface in a realm cannot use the default
+        C(_array_server), so it would have no server.
+      - An C(sts) interface that exists in a realm keeps the server it
+        has, so an empty I(attached_server) is refused for it. One that
+        the array reports without a server is not changed as it is. A task
+        that names no server fails for it when it states an empty
+        I(attached_server) or changes the address or I(rdma_enabled), and
+        gives a warning when it has nothing to change. Set I(services) to
         C(egress-only), or remove the interface with I(state=absent).
       - Moving an interface off the C(data) service disables RDMA on it, and
         moving it to C(egress-only) also detaches any server, as the array

@@ -2049,9 +2049,10 @@ def _unreported_iface(services, address="10.0.0.10"):
 class TestInterfaceWithoutAServerIsGivenTheDefaultServer:
     """An array-level data or sts interface that the array reports with an
     empty list of servers is handed to _array_server by a task that states
-    the service or an empty server. A task that states neither, an
-    interface in a realm and an array that does not report the servers of
-    its interfaces are left alone."""
+    the service or an empty server. A task that states neither and an
+    array that does not report the servers of its interfaces are left
+    alone. An interface in a realm is never given the default server: the
+    sts service is refused for it, see TestStsInARealm."""
 
     @pytest.mark.parametrize("server", [None, ""])
     @pytest.mark.parametrize("service", ["data", "sts"])
@@ -3171,6 +3172,25 @@ class TestStsInARealm:
     ):
         mock_get.return_value = _realm_sts_iface()
         module = _module(name="REALM1::VIP1", **params)
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_FOUND_WITHOUT_SERVER)
+        module.warn.assert_not_called()
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_of_rdma_is_refused_for_an_interface_found_without_a_server(
+        self, mock_get, mock_patch, check_mode
+    ):
+        """A change of RDMA is a request for an interface that stays
+        without a server, as a change of the address is."""
+        iface = _realm_sts_iface()
+        iface.rdma_enabled = True
+        mock_get.return_value = iface
+        module = _module(name="realm1::vip1", rdma_enabled=False)
         module.check_mode = check_mode
         blade = _blade()
         _modify(module, blade)

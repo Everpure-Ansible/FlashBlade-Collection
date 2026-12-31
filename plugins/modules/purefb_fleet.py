@@ -32,6 +32,10 @@ options:
     description:
     - Name of the fleet.
     - If not provided local array will be used.
+    - With I(member_url) and I(state=present) a name that is given has to be
+      the fleet this array is a member of. Any other name fails the task
+      before the array at I(member_url) is contacted and before a fleet key
+      is created.
     type: str
   state:
     description:
@@ -427,14 +431,43 @@ def _empty_member_option(module):
             module.exit_json(changed=False)
 
 
-def add_fleet_members(module, blade):
+def _fleet_to_join(module, blade, fleets):
+    """Return the name of the fleet the array at I(member_url) is told to join.
+
+    That is the fleet this array belongs to, because the fleet key the join
+    needs is the key of that fleet. I(fleets) are the fleets the array
+    listed. A I(name) that is given has to be that fleet, letter case and
+    the white space around it aside, and is sent as it is given. Any other
+    name fails the task here, before the other array is contacted and
+    before a fleet key is created. Without a name the fleet is read from
+    the array.
+    """
+    name = module.params["name"]
+    if not name:
+        return _current_fleet_name(module, blade)
+    local = [
+        fleet.name for fleet in fleets if getattr(fleet, "is_local", None) is not False
+    ]
+    if not local:
+        module.fail_json(
+            msg="This array is not a member of a fleet. "
+            "Create one with state=create first."
+        )
+    if not any(same_object_name(fleet, name) for fleet in local):
+        module.fail_json(
+            msg="Fleet {0} not found. This array is a member of fleet {1}.".format(
+                name, local[0]
+            )
+        )
+    return name
+
+
+def add_fleet_members(module, blade, fleets):
     """Add new member to the fleet"""
     changed = False
     if not module.params["member_url"] or not module.params["member_api"]:
         module.fail_json(msg="missing required arguments: member_api, member_url")
-    # the array at member_url is told which fleet to join; without a name
-    # that is the fleet this array belongs to
-    fleet_name = module.params["name"] or _current_fleet_name(module, blade)
+    fleet_name = _fleet_to_join(module, blade, fleets)
     if HAS_URLLIB3 and module.params["disable_warnings"]:
         urllib3.disable_warnings()
     if HAS_DISTRO:
@@ -1049,7 +1082,7 @@ def main():
     elif state == "present" and module.params["rename"]:
         rename_fleet(module, blade)
     elif state == "present" and fleet:
-        add_fleet_members(module, blade)
+        add_fleet_members(module, blade, fleets)
     elif state == "absent" and fleet and module.params["member_url"]:
         delete_fleet_members(module, blade)
     elif state == "absent" and fleet:

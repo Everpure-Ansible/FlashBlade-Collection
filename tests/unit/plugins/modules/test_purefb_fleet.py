@@ -10,7 +10,7 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -1989,15 +1989,126 @@ class TestFleetMemberUrlFleetName:
             module.exit_json.assert_not_called()
 
     def test_add_member_with_name_sends_the_name_as_given(self):
-        for name in ["fleet1", "FLEET1", "other"]:
+        for name in ["fleet1", "FLEET1", " fleet1 "]:
             blade = _fleet_blade()
             remote = _remote("array2")
             module = _run_member_url(_member_url_params(name=name), blade, remote)[0]
-            # the fleets are read once, by main(); a given name is not looked up
+            # the fleets are read once, by main(); a given name is compared
+            # with that answer and not looked up again
             blade.get_fleets.assert_called_once_with()
+            blade.post_fleets_fleet_key.assert_called_once_with()
             assert remote.post_fleets_members.call_args[1]["fleet_names"] == [name]
             module.fail_json.assert_not_called()
             module.exit_json.assert_called_once_with(changed=True)
+
+    def test_add_member_with_an_empty_name_joins_the_fleet_of_this_array(self):
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        module = _run_member_url(_member_url_params(name=""), blade, remote)[0]
+        assert blade.get_fleets.call_count == 2
+        assert remote.post_fleets_members.call_args[1]["fleet_names"] == ["fleet1"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("token", ["fb", "fa"])
+    @pytest.mark.parametrize(
+        "name",
+        ["other", "fleet", "fleet11", "fleet1,", "fleet1,fleet2", "fleet*", "*", " "],
+    )
+    def test_add_member_to_a_fleet_this_array_is_not_in_fails(
+        self, name, token, check_mode
+    ):
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        module, mock_fb, mock_fa = _run_member_url(
+            _member_url_params(
+                name=name, member_api=FB_TOKEN if token == "fb" else FA_TOKEN
+            ),
+            blade,
+            remote,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Fleet {0} not found. This array is a member of fleet "
+            "fleet1.".format(name)
+        )
+        # decided from the fleets main() read, before the array at member_url
+        # is contacted and before a fleet key is created
+        assert blade.mock_calls == [call.get_fleets()]
+        mock_fb.Client.assert_not_called()
+        mock_fa.Client.assert_not_called()
+        assert remote.mock_calls == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_add_member_that_joined_already_to_another_fleet_fails(self, check_mode):
+        blade = _fleet_blade(
+            [_member("local", is_local=True), _member("array2", "joined")]
+        )
+        remote = _remote("array2")
+        module, mock_fb, mock_fa = _run_member_url(
+            _member_url_params(name="other"), blade, remote, check_mode=check_mode
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Fleet other not found. This array is a member of fleet fleet1."
+        )
+        mock_fb.Client.assert_not_called()
+        assert blade.mock_calls == [call.get_fleets()]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_add_member_with_the_name_of_a_fleet_of_another_array_fails(
+        self, check_mode
+    ):
+        for fleets, message in [
+            (
+                [_fleet("fleet9", is_local=False), _fleet("fleet1")],
+                "Fleet fleet9 not found. This array is a member of fleet fleet1.",
+            ),
+            (
+                [_fleet("fleet9", is_local=False)],
+                "This array is not a member of a fleet. "
+                "Create one with state=create first.",
+            ),
+        ]:
+            blade = _fleet_blade()
+            blade.get_fleets.return_value = _response(fleets)
+            remote = _remote("array2")
+            module, mock_fb, mock_fa = _run_member_url(
+                _member_url_params(name="fleet9"), blade, remote, check_mode=check_mode
+            )
+            module.fail_json.assert_called_once_with(msg=message)
+            assert blade.mock_calls == [call.get_fleets()]
+            mock_fb.Client.assert_not_called()
+            mock_fa.Client.assert_not_called()
+            module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fleet1", "FLEET1", " fleet1 "])
+    def test_add_existing_member_with_name_is_unchanged(self, name, check_mode):
+        blade = _fleet_blade(
+            [_member("local", is_local=True), _member("array2", "joined")]
+        )
+        remote = _remote("array2")
+        module = _run_member_url(
+            _member_url_params(name=name), blade, remote, check_mode=check_mode
+        )[0]
+        blade.get_fleets.assert_called_once_with()
+        _assert_no_write(blade)
+        remote.post_fleets_members.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("name", ["fleet1", "FLEET1"])
+    def test_add_member_with_name_check_mode_sends_nothing(self, name):
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        module = _run_member_url(
+            _member_url_params(name=name), blade, remote, check_mode=True
+        )[0]
+        _assert_no_write(blade)
+        remote.post_fleets_members.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
 
     def test_remove_member_without_name_sends_no_fleet_name(self):
         blade = _fleet_blade(

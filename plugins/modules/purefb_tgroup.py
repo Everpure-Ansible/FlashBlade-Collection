@@ -36,6 +36,10 @@ options:
   name:
     description:
     - The name of the topology group.
+    - The array reads a comma in a name as the separator of a list of names
+      and C(*) as a pattern. With I(state=present) the task fails without a
+      change when the array answers such a name with an existing topology
+      group, because the task does not name that group.
     type: str
     required: true
   state:
@@ -71,6 +75,8 @@ options:
       array cannot do both in one call.
     - When I(name) no longer exists but I(rename) does, the rename is treated
       as complete and the remaining options are applied to the renamed group.
+    - With I(state=present) a new name that holds a comma or C(*) is refused,
+      because the array reads it as a list of names or as a pattern.
     type: str
   parent:
     description:
@@ -185,6 +191,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     drop_unless_one_object_name,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -645,6 +652,16 @@ def main():
             module.params[option] = drop_unless_one_object_name(module, option)
         if not (module.params["array"] or module.params["tgroup"]):
             module.exit_json(changed=False)
+    rename = module.params["rename"]
+    if state == "present" and rename and ("," in rename or "*" in rename):
+        # When name does not exist the group is looked up under its new
+        # name. A list or a pattern is answered with groups the task does
+        # not name, and no group can be given such a name.
+        module.fail_json(
+            msg="rename {0} is not the name of one topology group: the array "
+            "reads a comma as the separator of a list of names and * as a "
+            "pattern.".format(rename)
+        )
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -662,6 +679,22 @@ def main():
     check_fleet_membership(module, blade)
 
     current_tgroup = get_tgroup(module, blade)
+    if (
+        current_tgroup is not None
+        and state == "present"
+        and one_object_name(module.params["name"]) is None
+    ):
+        # The array reads a comma as the separator of a list of names and *
+        # as a pattern, so the group it answered with is not one the task
+        # names: it is not renamed, moved or given members.
+        module.fail_json(
+            msg="name {0} is not the name of one topology group, and the "
+            "array answered with topology group {1}, which the task does "
+            "not name. Nothing was changed. The array reads a comma as the "
+            "separator of a list of names and * as a pattern.".format(
+                module.params["name"], current_tgroup.name
+            )
+        )
     if current_tgroup is None and state == "present" and module.params["rename"]:
         # A rename completed on an earlier run left the group under its new
         # name; converge parent and members against that group.

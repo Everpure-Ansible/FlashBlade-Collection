@@ -1401,7 +1401,7 @@ class TestPurefbTgroupAbsent:
             assert blade.mock_calls == []
 
     def test_only_a_removing_task_is_settled_by_its_name(self):
-        """state=present does with such a name what it did before."""
+        """state=present is not ended by the name alone: the array is asked."""
         blade = self._held()
         module, get_system = _run_absent(blade, check_mode=True, name="tg1,tg*")
         module.warn.assert_not_called()
@@ -1782,3 +1782,165 @@ class TestPurefbTgroupAbsent:
             assert len(blade.method_calls) >= 4
             for request in blade.method_calls:
                 assert "context_names" not in request[2]
+
+
+NOT_NAMED = (
+    "name {0} is not the name of one topology group, and the array answered "
+    "with topology group {1}, which the task does not name. Nothing was "
+    "changed. The array reads a comma as the separator of a list of names "
+    "and * as a pattern."
+)
+NO_NEW_NAME = (
+    "rename {0} is not the name of one topology group: the array reads a "
+    "comma as the separator of a list of names and * as a pattern."
+)
+# What a task with state=present can change on an existing topology group
+CHANGES = [
+    {"rename": "new1"},
+    {"parent": "root"},
+    {"array": [PEER]},
+    {"tgroup": ["child"]},
+    {"rename": "new1", "parent": "root", "array": [PEER], "tgroup": ["child"]},
+]
+
+
+class TestPurefbTgroupPresentNamesOneGroup:
+    """state=present renames, moves and fills the topology group the task
+    names, never one the array answers a list or a pattern with"""
+
+    GROUPS = ("tg1", "tg2", "app-stack", "child", "root")
+
+    def _held(self):
+        blade = _array(self.GROUPS, {"tg1": [_member(LOCAL, "remote-arrays")]})
+        blade.get_remote_arrays.return_value = _resp(
+            items=[_ref(name, "remote-arrays") for name in (LOCAL, PEER)]
+        )
+        return blade
+
+    def test_module_runs_with_the_name_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].one_object_name is real_common.one_object_name
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("change", CHANGES)
+    @pytest.mark.parametrize(
+        "name, answered",
+        [
+            ("tg*", "tg1"),
+            ("tg1,tg2", "tg1"),
+            ("tg1,tg9", "tg1"),
+            ("tg1,", "tg1"),
+            (",tg1", "tg1"),
+            ("app-*", "app-stack"),
+            ("*", "app-stack"),
+        ],
+    )
+    def test_group_the_task_does_not_name_is_not_changed(
+        self, name, answered, change, check_mode
+    ):
+        blade = self._held()
+        module, _login = _run_absent(blade, check_mode=check_mode, name=name, **change)
+        module.fail_json.assert_called_once_with(msg=NOT_NAMED.format(name, answered))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        # the group is read, and nothing after that is asked or sent
+        blade.get_topology_groups.assert_called_once_with(names=[name])
+        blade.get_topology_groups_members.assert_not_called()
+        blade.get_remote_arrays.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", "  ", "tg1\ntg2"])
+    def test_group_answered_for_a_name_no_group_has_is_not_changed(
+        self, name, check_mode
+    ):
+        blade = self._held()
+        blade.get_topology_groups.side_effect = None
+        blade.get_topology_groups.return_value = _resp(items=[_tgroup("tg1")])
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, name=name, array=[PEER]
+        )
+        module.fail_json.assert_called_once_with(msg=NOT_NAMED.format(name, "tg1"))
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["gone", "tg1"])
+    @pytest.mark.parametrize("rename", ["tg*", "tg1,tg2", "tg2,", ",tg2", "*", "n,m"])
+    def test_new_name_that_is_a_list_or_a_pattern_is_refused(
+        self, rename, name, check_mode
+    ):
+        blade = self._held()
+        module, get_system = _run_absent(
+            blade, check_mode=check_mode, name=name, rename=rename, array=[PEER]
+        )
+        module.fail_json.assert_called_once_with(msg=NO_NEW_NAME.format(rename))
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("rename", ["tg*", "tg1,tg2"])
+    def test_removal_does_not_look_at_the_new_name(self, rename):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", name="tg2", rename=rename)
+        module.fail_json.assert_not_called()
+        blade.delete_topology_groups.assert_called_once_with(names=["tg2"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("name", ["zz*", "new1,new2", "new1,"])
+    def test_name_the_array_answers_with_no_group_is_created_as_given(self, name):
+        blade = self._held()
+        module, _login = _run_absent(blade, name=name, array=[PEER])
+        module.fail_json.assert_not_called()
+        blade.post_topology_groups.assert_called_once_with(names=[name])
+        assert blade.post_topology_groups_members.call_args[1][
+            "topology_group_names"
+        ] == [name]
+        assert _writes(blade) == [
+            "post_topology_groups",
+            "post_topology_groups_members",
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+        # check mode predicts the same and sends nothing
+        blade = self._held()
+        module, _login = _run_absent(blade, check_mode=True, name=name, array=[PEER])
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["tg1", "TG1", " tg1 "])
+    def test_named_group_is_changed_under_the_name_it_is_stored_by(
+        self, name, check_mode
+    ):
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, name=name, rename="new1", array=[PEER]
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+            return
+        assert _writes(blade) == [
+            "patch_topology_groups",
+            "post_topology_groups_members",
+        ]
+        assert blade.patch_topology_groups.call_args[1]["names"] == ["tg1"]
+        assert blade.post_topology_groups_members.call_args[1][
+            "topology_group_names"
+        ] == ["new1"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rename_of_an_earlier_run_is_found_under_the_new_name(self, check_mode):
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, name="gone", rename="tg2", array=[PEER]
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.patch_topology_groups.assert_not_called()
+        if not check_mode:
+            assert blade.post_topology_groups_members.call_args[1][
+                "topology_group_names"
+            ] == ["tg2"]

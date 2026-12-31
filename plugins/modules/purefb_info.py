@@ -3728,11 +3728,16 @@ def generate_drives_dict(blade):
     that is the case.
     """
     drives_info = {}
-    arrays = list(blade.get_arrays().items)
+    # The product type of the array says whether it has drives to list. A
+    # read of the array that fails gives none, and so does an array that
+    # is reported without its product type: no drives are listed then. The
+    # failed read is named in the warning of the run.
+    res = blade.get_arrays()
+    arrays = [] if _read_failed(res) else list(res.items or [])
     if not arrays:
         return drives_info
 
-    product_type = getattr(arrays[0], "product_type", "")
+    product_type = getattr(arrays[0], "product_type", None) or ""
 
     if "//" not in product_type:
         return drives_info

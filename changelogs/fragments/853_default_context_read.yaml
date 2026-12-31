@@ -1,0 +1,18 @@
+bugfixes:
+  - purefb_bucket - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_bucket_access - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_bucket_lifecycle - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_bucket_replica - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_export - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_fs - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_lifecycle - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_local_ds - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_local_group - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_local_user - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_remote_cred - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_s3acc - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_s3acc_export - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_s3user - a refused read of the array name on a member of a fleet fails with the message of the array instead of a traceback.
+  - purefb_info - ``gather_subset=drives`` reports no drives, and the warning names the read, when the read of the array fails, instead of a traceback.
+trivial:
+  - module_utils - shared read of the array name for a task without a ``context`` on a member of a fleet.

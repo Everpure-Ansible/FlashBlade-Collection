@@ -26,6 +26,9 @@ PROBE = "plugins.modules.purefb_name_helper_probe"
 # The check of a context on an array without fleets reaches the modules in
 # the same way.
 CONTEXT_HELPER = "fail_if_context_without_fleet"
+# So does the read of the name of the array, the context of a task that
+# gives none.
+ARRAY_NAME_HELPER = "local_array_name"
 
 
 def _common():
@@ -48,7 +51,7 @@ def _name_helpers():
 def probe():
     """A module of plugins/modules whose imports from module_utils are stand-ins."""
     module = types.ModuleType(PROBE)
-    for helper in _name_helpers() + [CONTEXT_HELPER]:
+    for helper in _name_helpers() + [CONTEXT_HELPER, ARRAY_NAME_HELPER]:
         setattr(module, helper, MagicMock(name=helper))
     module.get_error_message = MagicMock(name="get_error_message")
     sys.modules[PROBE] = module
@@ -124,6 +127,51 @@ class TestNameHelpersReachTheModules:
         )
         client.get_arrays.assert_called_once_with()
 
+    def test_module_gets_the_read_of_the_array_name_itself(self, probe):
+        assert inspect.isfunction(getattr(_common(), ARRAY_NAME_HELPER))
+        assert getattr(probe, ARRAY_NAME_HELPER) is getattr(
+            _common(), ARRAY_NAME_HELPER
+        )
+
+    def test_read_of_the_array_name_put_back_is_replaced_before_the_next_test(
+        self, probe
+    ):
+        assert getattr(probe, ARRAY_NAME_HELPER) is getattr(
+            _common(), ARRAY_NAME_HELPER
+        )
+        setattr(probe, ARRAY_NAME_HELPER, MagicMock(name=ARRAY_NAME_HELPER))
+
+    def test_read_of_the_array_name_was_replaced_again(self, probe):
+        assert getattr(probe, ARRAY_NAME_HELPER) is getattr(
+            _common(), ARRAY_NAME_HELPER
+        )
+
+    def test_module_under_test_reads_the_name_of_the_array(self, probe):
+        """The read does its work: a stand-in would return another stand-in."""
+        task = MagicMock()
+        client = MagicMock()
+        client.get_arrays.return_value = types.SimpleNamespace(
+            status_code=200, items=[types.SimpleNamespace(name="array1")]
+        )
+        assert getattr(probe, ARRAY_NAME_HELPER)(task, client) == "array1"
+        task.fail_json.assert_not_called()
+        client.get_arrays.assert_called_once_with()
+
+    def test_module_under_test_fails_a_refused_read_of_the_array_name(self, probe):
+        """A stand-in would fail nothing."""
+        task = MagicMock()
+        task.fail_json.side_effect = SystemExit
+        client = MagicMock()
+        client.get_arrays.return_value = types.SimpleNamespace(
+            status_code=403,
+            errors=[types.SimpleNamespace(message="Operation not permitted.")],
+        )
+        with pytest.raises(SystemExit):
+            getattr(probe, ARRAY_NAME_HELPER)(task, client)
+        task.fail_json.assert_called_once_with(
+            msg="Failed to get the name of the array. Error: Operation not permitted."
+        )
+
     def test_context_check_compares_versions_with_the_version_class(self):
         """Also in a run that starts with the test file of a module, which
         replaces the module_utils of the collection with stand-ins."""
@@ -139,6 +187,6 @@ class TestNameHelpersReachTheModules:
                 continue
             if not isinstance(module, types.ModuleType):
                 continue
-            for helper in _name_helpers() + [CONTEXT_HELPER]:
+            for helper in _name_helpers() + [CONTEXT_HELPER, ARRAY_NAME_HELPER]:
                 if helper in vars(module):
                     assert vars(module)[helper] is getattr(common, helper), name

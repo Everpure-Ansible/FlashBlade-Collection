@@ -28,7 +28,11 @@ NAME_HELPERS = (
 # The function of the same file that fails a task whose context names another
 # array on an array without fleets. A module under test runs with it as well.
 CONTEXT_HELPERS = ("fail_if_context_without_fleet",)
-REAL_HELPERS = NAME_HELPERS + CONTEXT_HELPERS
+# The function of the same file that reads the name of the array, which a
+# module takes as the context of a task without one on a member of a fleet.
+# A module under test runs with it as well.
+ARRAY_NAME_HELPERS = ("local_array_name",)
+REAL_HELPERS = NAME_HELPERS + CONTEXT_HELPERS + ARRAY_NAME_HELPERS
 
 
 @pytest.hookimpl(trylast=True)
@@ -89,6 +93,11 @@ def real_name_helpers():
     It asks the client of the test for the name of the array, and only for
     a task with a context below the REST version from which the module
     sends one: such a test gives its client that answer.
+
+    The same is done for the read of the name of the array. A module asks
+    for it only for a task without a context on a member of a fleet: a test
+    of such a task gives its client the answer of the array, with its
+    status code.
     """
     modules = [
         module

@@ -20,7 +20,9 @@ module: purefb_eula
 version_added: '1.6.0'
 short_description: Sign Everpure FlashBlade EULA
 description:
-- Sign the FlashBlade EULA for Day 0 config, or change signatory.
+- Sign the FlashBlade EULA for Day 0 config.
+- An EULA that is already accepted is left as it is. The signatory of an
+  accepted EULA is not changed.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:

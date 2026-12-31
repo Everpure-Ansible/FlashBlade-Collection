@@ -1406,7 +1406,7 @@ Minor Changes
 - purefb_banner - Module to manage the GUI and SSH login message
 - purefb_certgrp - Module to manage FlashBlade Certificate Groups
 - purefb_certs - Module to create and delete SSL certificates
-- purefb_connect - Support idempotency when exisitng connection is incoming
+- purefb_connect - Support idempotency when existing connection is incoming
 - purefb_fs - Add new options for filesystem control (https://github.com/Pure-Storage-Ansible/FlashBlade-Collection/pull/81)
 - purefb_fs - Default filesystem size on creation changes from 32G to ``unlimited``
 - purefb_fs - Fix error in deletion and eradication of filesystem

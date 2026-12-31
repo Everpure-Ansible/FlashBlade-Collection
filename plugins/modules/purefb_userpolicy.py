@@ -93,7 +93,7 @@ extends_documentation_fragment:
 """
 
 EXAMPLES = r"""
-- name: List existng ruser access policies for a specific user
+- name: List existing user access policies for a specific user
   everpure.flashblade.purefb_userpolicy:
     state: show
     account: foo

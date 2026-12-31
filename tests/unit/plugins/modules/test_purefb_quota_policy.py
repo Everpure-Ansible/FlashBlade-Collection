@@ -1444,17 +1444,17 @@ class TestPurefbQuotaPolicyRealm:
     # ---- the name a rename resolves to
 
     def test_resolve_rename_none_without_rename(self):
-        module = _module(_base_params(name="rz::qp1"))
+        module = _module(_base_params(name="realm1::qp1"))
         assert _resolve_rename(module) is None
         module.fail_json.assert_not_called()
 
     def test_resolve_rename_bare_name_takes_the_realm_of_the_policy(self):
-        module = _module(_base_params(name="rz::qp1", rename="qp2"))
-        assert _resolve_rename(module) == "rz::qp2"
+        module = _module(_base_params(name="realm1::qp1", rename="qp2"))
+        assert _resolve_rename(module) == "realm1::qp2"
 
     def test_resolve_rename_name_in_the_same_realm_is_kept(self):
-        module = _module(_base_params(name="rz::qp1", rename="rz::qp2"))
-        assert _resolve_rename(module) == "rz::qp2"
+        module = _module(_base_params(name="realm1::qp1", rename="realm1::qp2"))
+        assert _resolve_rename(module) == "realm1::qp2"
 
     def test_resolve_rename_bare_name_of_array_level_policy_is_kept(self):
         module = _module(_base_params(name="qp1", rename="qp2"))
@@ -1462,20 +1462,20 @@ class TestPurefbQuotaPolicyRealm:
         module.fail_json.assert_not_called()
 
     def test_resolve_rename_into_another_realm_fails(self):
-        module = _module(_base_params(name="rz::qp1", rename="other::qp2"))
+        module = _module(_base_params(name="realm1::qp1", rename="other::qp2"))
         with pytest.raises(SystemExit):
             _resolve_rename(module)
         msg = module.fail_json.call_args[1]["msg"]
-        assert "Cannot rename quota policy rz::qp1 to other::qp2" in msg
+        assert "Cannot rename quota policy realm1::qp1 to other::qp2" in msg
         assert "cannot change the realm" in msg
-        assert msg.endswith("Give the new name without a realm or as rz::<name>.")
+        assert msg.endswith("Give the new name without a realm or as realm1::<name>.")
 
     def test_resolve_rename_of_array_level_policy_into_a_realm_fails(self):
-        module = _module(_base_params(name="qp1", rename="rz::qp2"))
+        module = _module(_base_params(name="qp1", rename="realm1::qp2"))
         with pytest.raises(SystemExit):
             _resolve_rename(module)
         msg = module.fail_json.call_args[1]["msg"]
-        assert "Cannot rename quota policy qp1 to rz::qp2" in msg
+        assert "Cannot rename quota policy qp1 to realm1::qp2" in msg
         assert msg.endswith("Give the new name without a realm.")
 
     # ---- rename of a realm policy
@@ -1484,7 +1484,7 @@ class TestPurefbQuotaPolicyRealm:
         """The array keeps a realm policy in its realm when the new name is
         bare. Runs 2 and 3 of the task must find it there, create no stray
         policy and leave the array-level policy of that bare name alone."""
-        realm_policy = _array_policy("rz::qp1")
+        realm_policy = _array_policy("realm1::qp1")
         namesake = _array_policy("qp2")
         blade = _blade()
         known = _by_name(blade, realm_policy, namesake)
@@ -1500,7 +1500,7 @@ class TestPurefbQuotaPolicyRealm:
             for _run_number in range(3):
                 module = _module(
                     _base_params(
-                        name="rz::qp1",
+                        name="realm1::qp1",
                         rename="qp2",
                         enabled=False,
                         rules=[_rule_param("user", "1G", id=1001)],
@@ -1510,7 +1510,7 @@ class TestPurefbQuotaPolicyRealm:
                 module.fail_json.assert_not_called()
                 results.append(module.exit_json.call_args[1])
         assert [result["changed"] for result in results] == [True, False, False]
-        assert [result["policy"]["name"] for result in results] == ["rz::qp2"] * 3
+        assert [result["policy"]["name"] for result in results] == ["realm1::qp2"] * 3
         assert [result["policy"]["enabled"] for result in results] == [False] * 3
         for result in results:
             assert [rule["subject"]["id"] for rule in result["policy"]["rules"]] == [
@@ -1519,9 +1519,9 @@ class TestPurefbQuotaPolicyRealm:
         # run 1 disabled the policy and sent the full new name; nothing after
         assert [call[1] for call in model.call_args_list] == [
             {"enabled": False},
-            {"name": "rz::qp2"},
+            {"name": "realm1::qp2"},
         ]
-        assert sorted(known) == ["qp2", "rz::qp2"]
+        assert sorted(known) == ["qp2", "realm1::qp2"]
         assert namesake.enabled is True
         blade.post_user_group_quota_policies.assert_not_called()
         blade.post_user_group_quota_policies_rules.assert_not_called()
@@ -1533,58 +1533,58 @@ class TestPurefbQuotaPolicyRealm:
         """Check mode reports the pending rename, writes nothing, and reports
         no change once the policy carries the new name in its realm."""
         blade = _blade()
-        known = _by_name(blade, _array_policy("rz::qp1"), _array_policy("qp2"))
-        params = dict(name="rz::qp1", rename="qp2")
+        known = _by_name(blade, _array_policy("realm1::qp1"), _array_policy("qp2"))
+        params = dict(name="realm1::qp1", rename="qp2")
 
         before = _module(_base_params(**params), check_mode=True)
         _run(before, blade)
         _assert_no_writes(blade)
         assert before.exit_json.call_args[1]["changed"] is True
         # check mode reports the state before the change
-        assert before.exit_json.call_args[1]["policy"]["name"] == "rz::qp1"
+        assert before.exit_json.call_args[1]["policy"]["name"] == "realm1::qp1"
 
         with patch(MODULE + ".UserGroupQuotaPolicy", side_effect=_Body):
             _run(_module(_base_params(**params)), blade)
-        assert sorted(known) == ["qp2", "rz::qp2"]
+        assert sorted(known) == ["qp2", "realm1::qp2"]
 
         after = _module(_base_params(**params), check_mode=True)
         _run(after, blade)
         assert after.exit_json.call_args[1]["changed"] is False
-        assert after.exit_json.call_args[1]["policy"]["name"] == "rz::qp2"
+        assert after.exit_json.call_args[1]["policy"]["name"] == "realm1::qp2"
 
     def test_main_rename_with_the_full_name_of_the_realm(self):
         blade = _blade()
-        known = _by_name(blade, _array_policy("rz::qp1"))
+        known = _by_name(blade, _array_policy("realm1::qp1"))
         results = []
         with patch(MODULE + ".UserGroupQuotaPolicy", side_effect=_Body) as model:
             for _run_number in range(2):
-                module = _module(_base_params(name="rz::qp1", rename="rz::qp2"))
+                module = _module(_base_params(name="realm1::qp1", rename="realm1::qp2"))
                 _run(module, blade)
                 results.append(module.exit_json.call_args[1])
-        model.assert_called_once_with(name="rz::qp2")
+        model.assert_called_once_with(name="realm1::qp2")
         assert [result["changed"] for result in results] == [True, False]
-        assert [result["policy"]["name"] for result in results] == ["rz::qp2"] * 2
-        assert sorted(known) == ["rz::qp2"]
+        assert [result["policy"]["name"] for result in results] == ["realm1::qp2"] * 2
+        assert sorted(known) == ["realm1::qp2"]
 
     def test_main_rename_to_own_leaf_name_is_a_noop(self):
-        module = _module(_base_params(name="rz::qp1", rename="qp1"))
+        module = _module(_base_params(name="realm1::qp1", rename="qp1"))
         blade = _blade()
-        _by_name(blade, _array_policy("rz::qp1"))
+        _by_name(blade, _array_policy("realm1::qp1"))
         _run(module, blade)
         _assert_no_writes(blade)
         assert module.exit_json.call_args[1]["changed"] is False
-        assert module.exit_json.call_args[1]["policy"]["name"] == "rz::qp1"
+        assert module.exit_json.call_args[1]["policy"]["name"] == "realm1::qp1"
 
     def test_main_missing_realm_policy_with_rename_is_created_as_name(self):
         """Neither name exists: the policy is created as name, and the bare
         new name is never looked up at the array level."""
-        module = _module(_base_params(name="rz::qp1", rename="qp2"))
+        module = _module(_base_params(name="realm1::qp1", rename="qp2"))
         blade = _blade()
         known = _by_name(blade, _array_policy("qp2"))
         _run(module, blade)
-        assert sorted(known) == ["qp2", "rz::qp1"]
+        assert sorted(known) == ["qp2", "realm1::qp1"]
         assert module.exit_json.call_args[1]["changed"] is True
-        assert module.exit_json.call_args[1]["policy"]["name"] == "rz::qp1"
+        assert module.exit_json.call_args[1]["policy"]["name"] == "realm1::qp1"
         blade.patch_user_group_quota_policies.assert_not_called()
         for call in blade.get_user_group_quota_policies.call_args_list:
             assert call[1]["names"] != ["qp2"]
@@ -1593,10 +1593,10 @@ class TestPurefbQuotaPolicyRealm:
 
     def test_main_rename_into_another_realm_fails_before_any_call(self):
         module = _module(
-            _base_params(name="rz::qp1", rename="other::qp2", enabled=False)
+            _base_params(name="realm1::qp1", rename="other::qp2", enabled=False)
         )
         blade = _blade()
-        _by_name(blade, _array_policy("rz::qp1", enabled=True))
+        _by_name(blade, _array_policy("realm1::qp1", enabled=True))
         _run(module, blade)
         module.fail_json.assert_called_once()
         assert "cannot change the realm" in module.fail_json.call_args[1]["msg"]
@@ -1604,12 +1604,14 @@ class TestPurefbQuotaPolicyRealm:
         _assert_no_writes(blade)
 
     def test_main_qualified_rename_of_array_level_policy_fails_before_any_call(self):
-        module = _module(_base_params(rename="rz::qp2", enabled=False), check_mode=True)
+        module = _module(
+            _base_params(rename="realm1::qp2", enabled=False), check_mode=True
+        )
         blade = _blade()
         _by_name(blade, _array_policy(enabled=True))
         _run(module, blade)
         module.fail_json.assert_called_once()
-        assert "Cannot rename quota policy qp1 to rz::qp2" in (
+        assert "Cannot rename quota policy qp1 to realm1::qp2" in (
             module.fail_json.call_args[1]["msg"]
         )
         blade.get_user_group_quota_policies.assert_not_called()
@@ -1642,16 +1644,16 @@ class TestPurefbQuotaPolicyRealm:
         realm, so the request must not reach it, in check mode or not."""
         for check_mode in (True, False):
             module = _module(
-                _base_params(name="rz::qp1", rename="qp2", enabled=False),
+                _base_params(name="realm1::qp1", rename="qp2", enabled=False),
                 check_mode=check_mode,
             )
             blade = _blade()
-            _by_name(blade, _array_policy("rz::qp1"), _array_policy("rz::qp2"))
+            _by_name(blade, _array_policy("realm1::qp1"), _array_policy("realm1::qp2"))
             _run(module, blade)
             module.fail_json.assert_called_once()
             assert module.fail_json.call_args[1]["msg"] == (
-                "Cannot rename quota policy rz::qp1 to rz::qp2: "
-                "a quota policy named rz::qp2 already exists."
+                "Cannot rename quota policy realm1::qp1 to realm1::qp2: "
+                "a quota policy named realm1::qp2 already exists."
             )
             _assert_no_writes(blade)
 
@@ -1661,9 +1663,9 @@ class TestPurefbQuotaPolicyRealm:
         """The realm of the policy may be written in another case in rename;
         the resolved name carries the realm as name spells it."""
         for name, rename, sent in (
-            ("RZ::qp1", "rz::qp2", "RZ::qp2"),
-            ("rz::qp1", "RZ::qp2", "rz::qp2"),
-            ("rz::qp1", "rz::qp2", "rz::qp2"),
+            ("REALM1::qp1", "realm1::qp2", "REALM1::qp2"),
+            ("realm1::qp1", "REALM1::qp2", "realm1::qp2"),
+            ("realm1::qp1", "realm1::qp2", "realm1::qp2"),
         ):
             module = _module(_base_params(name=name, rename=rename))
             assert _resolve_rename(module) == sent
@@ -1675,13 +1677,13 @@ class TestPurefbQuotaPolicyRealm:
         and answers another spelling with "Realm can't be changed with
         rename." Both go out with the realm as the array keeps it."""
         for name, rename in (
-            ("rz::qp1", "RZ::qp2"),
-            ("RZ::qp1", "rz::qp2"),
-            ("RZ::QP1", "qp2"),
-            ("Rz::qp1", "rZ::qp2"),
+            ("realm1::qp1", "REALM1::qp2"),
+            ("REALM1::qp1", "realm1::qp2"),
+            ("REALM1::QP1", "qp2"),
+            ("Realm1::qp1", "rEALM1::qp2"),
         ):
             blade = _blade()
-            known = _by_name(blade, _array_policy("rz::qp1"), fold=True)
+            known = _by_name(blade, _array_policy("realm1::qp1"), fold=True)
             results = []
             with patch(MODULE + ".UserGroupQuotaPolicy", side_effect=_Body) as model:
                 for _run_number in range(2):
@@ -1689,13 +1691,15 @@ class TestPurefbQuotaPolicyRealm:
                     _run(module, blade)
                     module.fail_json.assert_not_called()
                     results.append(module.exit_json.call_args[1])
-            model.assert_called_once_with(name="rz::qp2")
+            model.assert_called_once_with(name="realm1::qp2")
             assert blade.patch_user_group_quota_policies.call_args[1]["names"] == [
-                "rz::qp1"
+                "realm1::qp1"
             ]
             assert [result["changed"] for result in results] == [True, False]
-            assert [result["policy"]["name"] for result in results] == ["rz::qp2"] * 2
-            assert sorted(known) == ["rz::qp2"]
+            assert [result["policy"]["name"] for result in results] == [
+                "realm1::qp2"
+            ] * 2
+            assert sorted(known) == ["realm1::qp2"]
 
     def test_main_rename_that_only_changes_the_case_fails_before_any_write(self):
         """The array matches names without regard to case, so the new name
@@ -1704,11 +1708,11 @@ class TestPurefbQuotaPolicyRealm:
         file_systems were applied, and check mode would report a change."""
         for name, rename, new_name in (
             ("qp1", "QP1", "QP1"),
-            ("rz::qp1", "QP1", "rz::QP1"),
-            ("rz::qp1", "RZ::Qp1", "rz::Qp1"),
-            ("RZ::QP1", "Qp1", "RZ::Qp1"),
+            ("realm1::qp1", "QP1", "realm1::QP1"),
+            ("realm1::qp1", "REALM1::Qp1", "realm1::Qp1"),
+            ("REALM1::QP1", "Qp1", "REALM1::Qp1"),
         ):
-            realm = "rz::" if "::" in name else ""
+            realm = "realm1::" if "::" in name else ""
             for check_mode in (True, False):
                 module = _module(
                     _base_params(
@@ -1737,7 +1741,7 @@ class TestPurefbQuotaPolicyRealm:
         in the case it keeps: the policy already carries the new name."""
         for name, rename, kept in (
             ("QP1", "qp1", "qp1"),
-            ("rz::QP1", "qp1", "rz::qp1"),
+            ("realm1::QP1", "qp1", "realm1::qp1"),
         ):
             module = _module(_base_params(name=name, rename=rename))
             blade = _blade()
@@ -1750,14 +1754,14 @@ class TestPurefbQuotaPolicyRealm:
 
     def test_main_rename_to_own_name_in_another_realm_case_is_a_noop(self):
         """The realm is spelled in another case than the array keeps it."""
-        module = _module(_base_params(name="RZ::qp1", rename="rz::qp1"))
+        module = _module(_base_params(name="REALM1::qp1", rename="realm1::qp1"))
         blade = _blade()
-        _by_name(blade, _array_policy("rz::qp1"), fold=True)
+        _by_name(blade, _array_policy("realm1::qp1"), fold=True)
         _run(module, blade)
         module.fail_json.assert_not_called()
         _assert_no_writes(blade)
         assert module.exit_json.call_args[1]["changed"] is False
-        assert module.exit_json.call_args[1]["policy"]["name"] == "rz::qp1"
+        assert module.exit_json.call_args[1]["policy"]["name"] == "realm1::qp1"
 
     def test_main_rename_onto_another_policy_in_another_case_fails(self):
         """A different policy that answers to the new name is still a name
@@ -1784,11 +1788,14 @@ class TestPurefbQuotaPolicyRealm:
         file system and attaching it again would be a change on every run."""
         for check_mode in (True, False):
             module = _module(
-                _base_params(name="rz::qp1", file_systems=["RZ::FS1", "rz::fs2"]),
+                _base_params(
+                    name="realm1::qp1", file_systems=["REALM1::FS1", "realm1::fs2"]
+                ),
                 check_mode=check_mode,
             )
             blade = _blade(
-                policy=_array_policy("rz::qp1"), members=["rz::fs1", "rz::Fs2"]
+                policy=_array_policy("realm1::qp1"),
+                members=["realm1::fs1", "realm1::Fs2"],
             )
             _run(module, blade)
             module.fail_json.assert_not_called()
@@ -1796,8 +1803,8 @@ class TestPurefbQuotaPolicyRealm:
             blade.get_file_systems_user_group_quota_policies.assert_not_called()
             assert module.exit_json.call_args[1]["changed"] is False
             assert module.exit_json.call_args[1]["policy"]["file_systems"] == [
-                "rz::Fs2",
-                "rz::fs1",
+                "realm1::Fs2",
+                "realm1::fs1",
             ]
 
     def test_main_file_system_listed_in_two_cases_is_attached_once(self):
@@ -1813,12 +1820,12 @@ class TestPurefbQuotaPolicyRealm:
     def test_main_own_policy_in_another_case_is_not_another_policy(self):
         """The file system names the policy it is attached to as the array
         keeps it, which may not be the case the task writes it in."""
-        module = _module(_base_params(name="RZ::QP1", file_systems=["rz::fs1"]))
-        blade = _blade(policy=_array_policy("rz::qp1"), attached="rz::qp1")
+        module = _module(_base_params(name="REALM1::QP1", file_systems=["realm1::fs1"]))
+        blade = _blade(policy=_array_policy("realm1::qp1"), attached="realm1::qp1")
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.post_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
 
     def test_main_file_system_is_sent_with_the_realm_as_the_array_keeps_it(self):
@@ -1826,20 +1833,22 @@ class TestPurefbQuotaPolicyRealm:
         keeps it ("must belong to the same realm"), so the policy and the
         file systems go out with the realm of the name the array keeps."""
         module = _module(
-            _base_params(name="RZ::qp1", file_systems=["rz::FS2", "Rz::fs3"])
+            _base_params(
+                name="REALM1::qp1", file_systems=["realm1::FS2", "Realm1::fs3"]
+            )
         )
-        blade = _blade(policy=_array_policy("rz::qp1"), members=["rz::fs1"])
+        blade = _blade(policy=_array_policy("realm1::qp1"), members=["realm1::fs1"])
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.delete_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
         assert [
             call[1]
             for call in blade.post_user_group_quota_policies_file_systems.call_args_list
         ] == [
-            {"policy_names": ["rz::qp1"], "member_names": ["rz::FS2"]},
-            {"policy_names": ["rz::qp1"], "member_names": ["rz::fs3"]},
+            {"policy_names": ["realm1::qp1"], "member_names": ["realm1::FS2"]},
+            {"policy_names": ["realm1::qp1"], "member_names": ["realm1::fs3"]},
         ]
         assert module.exit_json.call_args[1]["changed"] is True
 
@@ -1848,30 +1857,32 @@ class TestPurefbQuotaPolicyRealm:
         realm in its own spelling; its rules and attachments use that name."""
         module = _module(
             _base_params(
-                name="RZ::qp1",
+                name="REALM1::qp1",
                 rules=[_rule_param("user", "1G", id=1001)],
-                file_systems=["RZ::fs1"],
+                file_systems=["REALM1::fs1"],
             )
         )
         blade = _blade()
         blade.post_user_group_quota_policies.return_value = _response(
-            200, [_array_policy("rz::qp1")]
+            200, [_array_policy("realm1::qp1")]
         )
         _run(module, blade)
         module.fail_json.assert_not_called()
-        assert blade.post_user_group_quota_policies.call_args[1]["names"] == ["RZ::qp1"]
+        assert blade.post_user_group_quota_policies.call_args[1]["names"] == [
+            "REALM1::qp1"
+        ]
         assert blade.post_user_group_quota_policies_rules.call_args[1][
             "policy_names"
-        ] == ["rz::qp1"]
+        ] == ["realm1::qp1"]
         blade.post_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
         assert module.exit_json.call_args[1]["changed"] is True
 
     def test_main_writes_address_the_policy_by_the_name_the_array_keeps(self):
         module = _module(
             _base_params(
-                name="RZ::QP1",
+                name="REALM1::QP1",
                 enabled=False,
                 rules=[
                     _rule_param("user", "1G", id=1001),
@@ -1879,29 +1890,29 @@ class TestPurefbQuotaPolicyRealm:
                 ],
             )
         )
-        policy = _array_policy("rz::qp1", enabled=True)
-        blade = _blade(policy=policy, rules=[_array_rule("rz::qp1.1", "user", GIB)])
+        policy = _array_policy("realm1::qp1", enabled=True)
+        blade = _blade(policy=policy, rules=[_array_rule("realm1::qp1.1", "user", GIB)])
         _run(module, blade)
         module.fail_json.assert_not_called()
         assert blade.patch_user_group_quota_policies.call_args[1]["names"] == [
-            "rz::qp1"
+            "realm1::qp1"
         ]
         for call in blade.post_user_group_quota_policies_rules.call_args_list:
-            assert call[1]["policy_names"] == ["rz::qp1"]
+            assert call[1]["policy_names"] == ["realm1::qp1"]
         assert blade.delete_user_group_quota_policies_rules.call_args[1][
             "policy_names"
-        ] == ["rz::qp1"]
+        ] == ["realm1::qp1"]
 
     def test_main_delete_detaches_with_the_realm_as_the_array_keeps_it(self):
-        module = _module(_base_params(name="RZ::QP1", state="absent"))
-        blade = _blade(policy=_array_policy("rz::qp1"), members=["rz::fs1"])
+        module = _module(_base_params(name="REALM1::QP1", state="absent"))
+        blade = _blade(policy=_array_policy("realm1::qp1"), members=["realm1::fs1"])
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.delete_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
         blade.delete_user_group_quota_policies.assert_called_once_with(
-            ids=["rz::qp1-id"]
+            ids=["realm1::qp1-id"]
         )
 
     def test_main_file_system_outside_the_scope_fails_before_any_call(self):
@@ -1909,17 +1920,17 @@ class TestPurefbQuotaPolicyRealm:
         rules were applied or a new policy was created, and check mode
         would report a change."""
         in_realm = (
-            "a policy in realm rz can only be attached to file systems of "
-            "that realm, named rz::<filesystem>"
+            "a policy in realm realm1 can only be attached to file systems of "
+            "that realm, named realm1::<filesystem>"
         )
         array_level = (
             "an array-level policy can only be attached to file systems "
             "outside of any realm"
         )
         for name, file_systems, refused, reason in (
-            ("rz::qp1", ["rz::fs1", "fs2"], "fs2", in_realm),
-            ("rz::qp1", ["other::fs2"], "other::fs2", in_realm),
-            ("qp1", ["fs1", "rz::fs2"], "rz::fs2", array_level),
+            ("realm1::qp1", ["realm1::fs1", "fs2"], "fs2", in_realm),
+            ("realm1::qp1", ["other::fs2"], "other::fs2", in_realm),
+            ("qp1", ["fs1", "realm1::fs2"], "realm1::fs2", array_level),
         ):
             for check_mode in (True, False):
                 for exists in (True, False):
@@ -1942,23 +1953,23 @@ class TestPurefbQuotaPolicyRealm:
                     _assert_no_writes(blade)
 
     def test_main_file_system_of_the_realm_in_another_case_is_in_scope(self):
-        module = _module(_base_params(name="rz::qp1", file_systems=["RZ::fs1"]))
-        blade = _blade(policy=_array_policy("rz::qp1"))
+        module = _module(_base_params(name="realm1::qp1", file_systems=["REALM1::fs1"]))
+        blade = _blade(policy=_array_policy("realm1::qp1"))
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.post_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
 
     def test_main_delete_does_not_check_the_scope_of_file_systems(self):
         module = _module(
-            _base_params(name="rz::qp1", state="absent", file_systems=["fs1"])
+            _base_params(name="realm1::qp1", state="absent", file_systems=["fs1"])
         )
-        blade = _blade(policy=_array_policy("rz::qp1"))
+        blade = _blade(policy=_array_policy("realm1::qp1"))
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.delete_user_group_quota_policies.assert_called_once_with(
-            ids=["rz::qp1-id"]
+            ids=["realm1::qp1-id"]
         )
 
     # ---- rules the array lists without the realm of their policy
@@ -1971,22 +1982,22 @@ class TestPurefbQuotaPolicyRealm:
             (
                 [_rule_param("user", "2G", id=1001)],
                 "patch_user_group_quota_policies_rules",
-                "Failed to update rule qp2.1 of quota policy rz::qp2.",
+                "Failed to update rule qp2.1 of quota policy realm1::qp2.",
             ),
             (
                 [],
                 "delete_user_group_quota_policies_rules",
-                "Failed to delete rule qp2.1 from quota policy rz::qp2.",
+                "Failed to delete rule qp2.1 from quota policy realm1::qp2.",
             ),
         ):
-            realm_policy = _array_policy("rz::qp2")
+            realm_policy = _array_policy("realm1::qp2")
             blade = _blade()
             _by_name(blade, realm_policy)
             _rules_by_policy(
                 blade, [_policy_rule(realm_policy, 1001, GIB, listed_as="qp2")]
             )
             getattr(blade, refused).return_value = _response(400)
-            module = _module(_base_params(name="rz::qp2", rules=rules))
+            module = _module(_base_params(name="realm1::qp2", rules=rules))
             with patch(
                 MODULE + ".get_error_message",
                 return_value="Before rule does not exist.",
@@ -2001,7 +2012,7 @@ class TestPurefbQuotaPolicyRealm:
             assert msg.endswith("in a task of its own, restores the rule names.")
 
     def test_main_refused_write_of_rule_listed_with_its_policy_gets_no_hint(self):
-        for name in ("rz::qp2", "qp2"):
+        for name in ("realm1::qp2", "qp2"):
             policy = _array_policy(name)
             blade = _blade()
             _by_name(blade, policy)
@@ -2023,7 +2034,7 @@ class TestPurefbQuotaPolicyRealm:
         """The array can list the rule of a realm policy under the bare
         policy name, which is the name of an array-level policy; that rule
         must not be reported for, or removed from, the array-level policy."""
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         namesake = _array_policy("qp2")
         blade = _blade()
         _by_name(blade, realm_policy, namesake)
@@ -2044,7 +2055,7 @@ class TestPurefbQuotaPolicyRealm:
         assert [rule["subject"]["id"] for rule in facts["rules"]] == [3003]
 
     def test_main_rules_of_realm_policy_listed_without_realm_are_found(self):
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         namesake = _array_policy("qp2")
         blade = _blade()
         _by_name(blade, realm_policy, namesake)
@@ -2056,7 +2067,7 @@ class TestPurefbQuotaPolicyRealm:
             ],
         )
         module = _module(
-            _base_params(name="rz::qp2", rules=[_rule_param("user", "1G", id=1001)])
+            _base_params(name="realm1::qp2", rules=[_rule_param("user", "1G", id=1001)])
         )
         _run(module, blade)
         _assert_no_writes(blade)
@@ -2068,7 +2079,7 @@ class TestPurefbQuotaPolicyRealm:
         """The array can list the attachment of a realm policy without the
         realm in either name; by name it then also answers for an array-level
         policy of that name, which is not attached to anything."""
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         namesake = _array_policy("qp2")
         blade = _blade()
         _by_name(blade, realm_policy, namesake)
@@ -2082,43 +2093,45 @@ class TestPurefbQuotaPolicyRealm:
         assert module.exit_json.call_args[1]["policy"]["file_systems"] == []
 
     def test_main_members_of_realm_policy_listed_without_realm_are_qualified(self):
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         blade = _blade()
         _by_name(blade, realm_policy)
         _attachments(
             blade, [_attachment(realm_policy, "fs1-id", "fs1", listed_as="qp2")]
         )
-        module = _module(_base_params(name="rz::qp2", file_systems=["rz::fs1"]))
+        module = _module(_base_params(name="realm1::qp2", file_systems=["realm1::fs1"]))
         _run(module, blade)
         _assert_no_writes(blade)
         assert module.exit_json.call_args[1]["changed"] is False
-        assert module.exit_json.call_args[1]["policy"]["file_systems"] == ["rz::fs1"]
+        assert module.exit_json.call_args[1]["policy"]["file_systems"] == [
+            "realm1::fs1"
+        ]
 
     def test_main_delete_realm_policy_with_attachment_listed_without_realm(self):
         """The attachment is found by policy id and detached under the full
         names. rename is not used with state=absent, so its realm is not
         checked."""
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         blade = _blade()
         _by_name(blade, realm_policy)
         _attachments(
             blade, [_attachment(realm_policy, "fs1-id", "fs1", listed_as="qp2")]
         )
         module = _module(
-            _base_params(name="rz::qp2", state="absent", rename="other::qp3")
+            _base_params(name="realm1::qp2", state="absent", rename="other::qp3")
         )
         _run(module, blade)
         module.fail_json.assert_not_called()
         blade.delete_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp2"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp2"], member_names=["realm1::fs1"]
         )
         blade.delete_user_group_quota_policies.assert_called_once_with(
-            ids=["rz::qp2-id"]
+            ids=["realm1::qp2-id"]
         )
         assert module.exit_json.call_args[1]["changed"] is True
 
     def test_main_delete_array_level_policy_keeps_realm_namesake_attached(self):
-        realm_policy = _array_policy("rz::qp2")
+        realm_policy = _array_policy("realm1::qp2")
         namesake = _array_policy("qp2")
         blade = _blade()
         _by_name(blade, realm_policy, namesake)
@@ -2133,7 +2146,7 @@ class TestPurefbQuotaPolicyRealm:
         assert module.exit_json.call_args[1]["changed"] is True
 
     def test_main_create_realm_policy_attaches_and_reads_members_by_id(self):
-        module = _module(_base_params(name="rz::qp1", file_systems=["rz::fs1"]))
+        module = _module(_base_params(name="realm1::qp1", file_systems=["realm1::fs1"]))
         blade = _blade()
         known = _by_name(blade)
         records = []
@@ -2147,24 +2160,26 @@ class TestPurefbQuotaPolicyRealm:
 
         blade.post_user_group_quota_policies_file_systems.side_effect = attach
         _run(module, blade)
-        assert sorted(known) == ["rz::qp1"]
+        assert sorted(known) == ["realm1::qp1"]
         blade.post_user_group_quota_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::qp1"], member_names=["rz::fs1"]
+            policy_names=["realm1::qp1"], member_names=["realm1::fs1"]
         )
         blade.delete_user_group_quota_policies_file_systems.assert_not_called()
         assert [
             call[1]
             for call in blade.get_user_group_quota_policies_members.call_args_list
-        ] == [{"policy_ids": ["rz::qp1-id"]}]
+        ] == [{"policy_ids": ["realm1::qp1-id"]}]
         assert module.exit_json.call_args[1]["changed"] is True
-        assert module.exit_json.call_args[1]["policy"]["file_systems"] == ["rz::fs1"]
+        assert module.exit_json.call_args[1]["policy"]["file_systems"] == [
+            "realm1::fs1"
+        ]
 
     # ---- array-level policies next to a realm namesake
 
     def test_main_array_level_rename_ignores_realm_namesake(self):
         """An array-level policy is renamed to a name that a realm policy
         carries inside its realm: the two names are different policies."""
-        realm_policy = _array_policy("rz::qp2", enabled=False)
+        realm_policy = _array_policy("realm1::qp2", enabled=False)
         blade = _blade()
         known = _by_name(blade, _array_policy("qp1"), realm_policy)
         results = []
@@ -2177,10 +2192,10 @@ class TestPurefbQuotaPolicyRealm:
         model.assert_called_once_with(name="qp2")
         assert [result["changed"] for result in results] == [True, False]
         assert [result["policy"]["name"] for result in results] == ["qp2", "qp2"]
-        assert sorted(known) == ["qp2", "rz::qp2"]
+        assert sorted(known) == ["qp2", "realm1::qp2"]
         assert realm_policy.enabled is False
         for call in blade.get_user_group_quota_policies.call_args_list:
-            assert call[1]["names"] != ["rz::qp2"]
+            assert call[1]["names"] != ["realm1::qp2"]
 
 
 NO_FILE_SYSTEM = "File system does not exist."

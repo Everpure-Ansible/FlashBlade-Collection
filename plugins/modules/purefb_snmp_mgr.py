@@ -104,7 +104,7 @@ extends_documentation_fragment:
 """
 
 EXAMPLES = r"""
-- name: Delete exisitng SNMP manager
+- name: Delete existing SNMP manager
   everpure.flashblade.purefb_snmp_mgr:
     name: manager1
     state: absent

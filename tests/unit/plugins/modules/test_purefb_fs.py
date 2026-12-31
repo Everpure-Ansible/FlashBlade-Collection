@@ -6851,7 +6851,7 @@ class TestPurefbFs:
 
     # ---- snapshot policy membership ----
 
-    SCOPES = (("rz::fs1", "rz::snap"), ("fs1", "snap"))
+    SCOPES = (("realm1::fs1", "realm1::snap"), ("fs1", "snap"))
 
     def test_attach_policy_check_mode_sends_nothing(self):
         """Check mode reports the attach and sends neither the membership
@@ -6953,9 +6953,9 @@ class TestPurefbFs:
         """The array attaches a policy only inside its own realm. The task
         fails before the policy is read, in check mode as well."""
         for name, policy, needle in (
-            ("rz::fs1", "snap", "rz::<policy>"),
-            ("rz::fs1", "other::snap", "rz::<policy>"),
-            ("fs1", "rz::snap", "array-level"),
+            ("realm1::fs1", "snap", "realm1::<policy>"),
+            ("realm1::fs1", "other::snap", "realm1::<policy>"),
+            ("fs1", "realm1::snap", "array-level"),
         ):
             for check_mode in (False, True):
                 mock_module, mock_blade, models = self._modify(
@@ -6973,7 +6973,7 @@ class TestPurefbFs:
 
     def test_attach_policy_realm_is_compared_without_regard_to_case(self):
         mock_module, mock_blade, models = self._modify(
-            self._existing_fs(name="Rz::fs1"), policy="rz::snap"
+            self._existing_fs(name="Realm1::fs1"), policy="realm1::snap"
         )
 
         mock_module.fail_json.assert_not_called()
@@ -6982,7 +6982,7 @@ class TestPurefbFs:
     def test_detach_policy_of_another_scope_is_noop(self):
         """Such a membership cannot exist, so there is nothing to detach."""
         mock_module, mock_blade, models = self._modify(
-            self._existing_fs(name="rz::fs1"), policy="snap", policy_state="absent"
+            self._existing_fs(name="realm1::fs1"), policy="snap", policy_state="absent"
         )
 
         mock_module.fail_json.assert_not_called()
@@ -7181,9 +7181,9 @@ class TestPurefbFs:
         """A recovered filesystem that is still a member of the policy is
         not attached a second time."""
         mock_module, mock_blade, models = self._modify(
-            self._existing_fs(name="rz::fs1", destroyed=True),
+            self._existing_fs(name="realm1::fs1", destroyed=True),
             prepare=self._destroyed_member(True),
-            policy="rz::snap",
+            policy="realm1::snap",
         )
 
         mock_module.fail_json.assert_not_called()
@@ -7194,10 +7194,10 @@ class TestPurefbFs:
         """Check mode reports the recovery and sends nothing."""
         for policy_state, member in (("present", False), ("absent", True)):
             mock_module, mock_blade, models = self._modify(
-                self._existing_fs(name="rz::fs1", destroyed=True),
+                self._existing_fs(name="realm1::fs1", destroyed=True),
                 check_mode=True,
                 prepare=self._destroyed_member(member),
-                policy="rz::snap",
+                policy="realm1::snap",
                 policy_state=policy_state,
             )
 
@@ -7210,7 +7210,7 @@ class TestPurefbFs:
     ):
         """The checks of the policy run before the recovery is sent."""
         mock_module, mock_blade, models = self._modify(
-            self._existing_fs(name="rz::fs1", destroyed=True),
+            self._existing_fs(name="realm1::fs1", destroyed=True),
             prepare=self._destroyed_member(False),
             policy="snap",
         )
@@ -7268,15 +7268,17 @@ class TestPurefbFs:
                 pass
         return mock_module, mock_blade
 
-    REALM_WORM = ("id-realm", "rz::fs1", "rz::worm")
+    REALM_WORM = ("id-realm", "realm1::fs1", "realm1::worm")
     ARRAY_WORM = ("id-array", "fs1", "worm")
 
     def test_worm_policy_of_a_realm_filesystem_is_found_by_id(self):
         """Replaying the create task of a WORM filesystem in a realm is a
         no-op: the membership is read by the id of the filesystem, as the
         array lists the member without its realm."""
-        fs = self._existing_fs(name="rz::fs1", id="id-realm")
-        mock_module, mock_blade = self._worm_check(fs, "rz::worm", [self.REALM_WORM])
+        fs = self._existing_fs(name="realm1::fs1", id="id-realm")
+        mock_module, mock_blade = self._worm_check(
+            fs, "realm1::worm", [self.REALM_WORM]
+        )
 
         mock_blade.get_file_systems_worm_data_policies.assert_called_once_with(
             member_ids=["id-realm"]
@@ -7287,7 +7289,9 @@ class TestPurefbFs:
         """A filesystem without a WORM data policy is not accepted because
         a filesystem of the same name in a realm has one."""
         fs = self._existing_fs(name="fs1", id="id-array")
-        mock_module, mock_blade = self._worm_check(fs, "rz::worm", [self.REALM_WORM])
+        mock_module, mock_blade = self._worm_check(
+            fs, "realm1::worm", [self.REALM_WORM]
+        )
 
         mock_module.fail_json.assert_called_once()
         msg = mock_module.fail_json.call_args.kwargs["msg"]
@@ -7298,13 +7302,15 @@ class TestPurefbFs:
         its own policy only."""
         memberships = [self.ARRAY_WORM, self.REALM_WORM]
         array_fs = self._existing_fs(name="fs1", id="id-array")
-        realm_fs = self._existing_fs(name="rz::fs1", id="id-realm")
+        realm_fs = self._existing_fs(name="realm1::fs1", id="id-realm")
 
-        for fs, policy in ((array_fs, "worm"), (realm_fs, "rz::worm")):
+        for fs, policy in ((array_fs, "worm"), (realm_fs, "realm1::worm")):
             mock_module, mock_blade = self._worm_check(fs, policy, memberships)
             mock_module.fail_json.assert_not_called()
 
-        mock_module, mock_blade = self._worm_check(array_fs, "rz::worm", memberships)
+        mock_module, mock_blade = self._worm_check(
+            array_fs, "realm1::worm", memberships
+        )
         mock_module.fail_json.assert_called_once()
         msg = mock_module.fail_json.call_args.kwargs["msg"]
         assert "Filesystem fs1 has WORM data policy worm." in msg
@@ -7312,20 +7318,20 @@ class TestPurefbFs:
         mock_module, mock_blade = self._worm_check(realm_fs, "worm", memberships)
         mock_module.fail_json.assert_called_once()
         msg = mock_module.fail_json.call_args.kwargs["msg"]
-        assert "Filesystem rz::fs1 has WORM data policy rz::worm." in msg
+        assert "Filesystem realm1::fs1 has WORM data policy realm1::worm." in msg
 
     def test_worm_policy_name_is_compared_without_regard_to_case(self):
-        fs = self._existing_fs(name="rz::fs1", id="id-realm")
+        fs = self._existing_fs(name="realm1::fs1", id="id-realm")
         mock_module, mock_blade = self._worm_check(
-            fs, "RZ::worm", [("id-realm", "rz::fs1", "rz::Worm")]
+            fs, "REALM1::worm", [("id-realm", "realm1::fs1", "realm1::Worm")]
         )
 
         mock_module.fail_json.assert_not_called()
 
     def test_worm_policy_lookup_by_id_carries_the_fleet_context(self):
-        fs = self._existing_fs(name="rz::fs1", id="id-realm")
+        fs = self._existing_fs(name="realm1::fs1", id="id-realm")
         mock_module, mock_blade = self._worm_check(
-            fs, "rz::worm", [self.REALM_WORM], context="fb1"
+            fs, "realm1::worm", [self.REALM_WORM], context="fb1"
         )
 
         mock_blade.get_file_systems_worm_data_policies.assert_called_once_with(
@@ -7739,7 +7745,9 @@ class TestPurefbFs:
                 "Operation not permitted."
             )
 
-        mock_module, mock_blade, models = self._create(False, refused, name="rz::fs1")
+        mock_module, mock_blade, models = self._create(
+            False, refused, name="realm1::fs1"
+        )
 
         mock_module.fail_json.assert_called_once()
         msg = mock_module.fail_json.call_args.kwargs["msg"]
@@ -7750,7 +7758,7 @@ class TestPurefbFs:
     def test_create_in_realm_below_rest_2_19_fails_in_check_mode(self):
         for check_mode in (True, False):
             mock_module, mock_blade, models = self._create(
-                check_mode, api="2.18", name="rz::fs1"
+                check_mode, api="2.18", name="realm1::fs1"
             )
 
             mock_module.fail_json.assert_called_once()
@@ -7776,22 +7784,24 @@ class TestPurefbFs:
 
     def test_create_in_realm_with_policies_of_the_realm(self):
         mock_module, mock_blade, models = self._create(
-            name="rz::fs1", policy="rz::snap", worm_policy="rz::worm"
+            name="realm1::fs1", policy="realm1::snap", worm_policy="realm1::worm"
         )
 
         mock_module.fail_json.assert_not_called()
-        mock_blade.get_worm_data_policies.assert_called_once_with(names=["rz::worm"])
-        mock_blade.get_policies.assert_called_once_with(names=["rz::snap"])
+        mock_blade.get_worm_data_policies.assert_called_once_with(
+            names=["realm1::worm"]
+        )
+        mock_blade.get_policies.assert_called_once_with(names=["realm1::snap"])
         assert self._writes(mock_blade) == [
             "post_file_systems",
             "post_policies_file_systems",
         ]
         kwargs = mock_blade.post_file_systems.call_args.kwargs
-        assert kwargs["names"] == ["rz::fs1"]
-        assert kwargs["policy_names"] == ["rz::worm"]
+        assert kwargs["names"] == ["realm1::fs1"]
+        assert kwargs["policy_names"] == ["realm1::worm"]
         assert kwargs["default_exports"] == ["''"]
         mock_blade.post_policies_file_systems.assert_called_once_with(
-            policy_names=["rz::snap"], member_names=["rz::fs1"]
+            policy_names=["realm1::snap"], member_names=["realm1::fs1"]
         )
         mock_module.exit_json.assert_called_once_with(changed=True)
 
@@ -8787,11 +8797,11 @@ class TestPurefbFs:
 
     def test_create_with_policy_of_another_scope_creates_nothing(self):
         for name, option, policy in (
-            ("rz::fs1", "policy", "snap"),
-            ("fs1", "policy", "rz::snap"),
-            ("rz::fs1", "worm_policy", "worm"),
-            ("fs1", "worm_policy", "rz::worm"),
-            ("rz::fs1", "worm_policy", "other::worm"),
+            ("realm1::fs1", "policy", "snap"),
+            ("fs1", "policy", "realm1::snap"),
+            ("realm1::fs1", "worm_policy", "worm"),
+            ("fs1", "worm_policy", "realm1::worm"),
+            ("realm1::fs1", "worm_policy", "other::worm"),
         ):
             for check_mode in (True, False):
                 mock_module, mock_blade, models = self._create(
@@ -8919,12 +8929,14 @@ class TestPurefbFs:
         task fails in check mode as it would for real."""
         for check_mode in (True, False):
             mock_module, mock_blade, models = self._modify(
-                self._existing_fs(name="rz::fs1"), check_mode=check_mode, promote=False
+                self._existing_fs(name="realm1::fs1"),
+                check_mode=check_mode,
+                promote=False,
             )
 
             mock_module.fail_json.assert_called_once()
             msg = mock_module.fail_json.call_args.kwargs["msg"]
-            assert "rz::fs1" in msg
+            assert "realm1::fs1" in msg
             assert "discard_snaps=true" in msg
             assert self._writes(mock_blade) == []
             mock_module.exit_json.assert_not_called()
@@ -8986,12 +8998,12 @@ class TestPurefbFs:
 
     def test_patch_carries_only_what_changes(self):
         mock_module, mock_blade, models = self._modify(
-            self._existing_fs(name="rz::fs1"), size="2G"
+            self._existing_fs(name="realm1::fs1"), size="2G"
         )
 
         models["FileSystemPatch"].assert_called_once_with(provisioned=2 * self.GIB)
         mock_blade.patch_file_systems.assert_called_once_with(
-            names=["rz::fs1"],
+            names=["realm1::fs1"],
             file_system=models["FileSystemPatch"].return_value,
             discard_non_snapshotted_data=False,
             ignore_usage=False,
@@ -9033,7 +9045,7 @@ class TestPurefbFs:
     def test_unchanged_filesystem_sends_nothing(self):
         for check_mode in (False, True):
             mock_module, mock_blade, models = self._modify(
-                self._existing_fs(name="rz::fs1"), check_mode=check_mode
+                self._existing_fs(name="realm1::fs1"), check_mode=check_mode
             )
 
             assert self._writes(mock_blade) == []
@@ -9190,7 +9202,7 @@ class TestPurefbFs:
     def test_patch_body_and_realm_helpers(self):
         from plugins.modules.purefb_fs import _patch_body, _realm_of
 
-        assert _realm_of("rz::fs1") == "rz"
+        assert _realm_of("realm1::fs1") == "realm1"
         assert _realm_of("fs1") == ""
         before = {"provisioned": 1, "writable": True, "destroyed": False}
         assert _patch_body(before, dict(before)) == {}

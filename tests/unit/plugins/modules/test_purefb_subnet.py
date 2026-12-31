@@ -150,10 +150,10 @@ class FailJson(Exception):
 class FakeNetaddr:
     """The netaddr calls of the module, answered with the standard library.
 
-    The unit test environment does not install netaddr, so the module is
-    given this stand-in whether netaddr is installed or not. Text that is
-    no address or network is answered as netaddr does: AddrFormatError,
-    which is not a ValueError, and ValueError where a second "/" follows.
+    What netaddr reads differs between its releases, so the module is given
+    this stand-in whether netaddr is installed or not. Text that is no
+    address or network is answered as netaddr does: AddrFormatError, which
+    is not a ValueError, and ValueError where a second "/" follows.
     """
 
     class AddrFormatError(Exception):

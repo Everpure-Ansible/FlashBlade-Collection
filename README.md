@@ -100,7 +100,7 @@ Per-release notes can be found on the
 ## Related Information
 ### Idempotency
 
-All modules are idempotent with the exception of modules that change or set passwords. Due to security requirements exisitng passwords can be validated against and therefore will always be modified, even if there is no change.
+All modules are idempotent with the exception of modules that change or set passwords. Due to security requirements existing passwords can be validated against and therefore will always be modified, even if there is no change.
 
 ### Available Modules
 

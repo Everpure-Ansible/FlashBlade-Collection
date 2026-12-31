@@ -199,22 +199,21 @@ def context_not_in_fleet(response, context):
     return ""
 
 
-def _array_name_or_reason(blade, no_array, no_name):
-    """Read the name of the array that receives the requests.
+def _local_array_or_reason(blade, no_array):
+    """Read the array that receives the requests.
 
     The array is asked about itself with one request, which carries no
-    context. The answer is checked: the array can refuse the read, answer
-    without an array or report an array without a name.
+    context. The answer is checked: the array can refuse the read or
+    answer without an array.
 
     Args:
         blade: FlashBlade client object
         no_array: What to say for an answer that holds no array
-        no_name: What to say for an array that is reported without a name
 
     Returns:
-        tuple: The name of the array and an empty string, or None and the
-        reason why there is no name: the message of the array for a read
-        it refused, else no_array or no_name.
+        tuple: The array as the answer lists it and an empty string, or
+        None and the reason why there is no array: the message of the
+        array for a read it refused, else no_array.
     """
     res = blade.get_arrays()
     if res.status_code != 200:
@@ -222,10 +221,7 @@ def _array_name_or_reason(blade, no_array, no_name):
     items = list(res.items or [])
     if not items:
         return None, no_array
-    name = getattr(items[0], "name", None)
-    if not name:
-        return None, no_name
-    return name, ""
+    return items[0], ""
 
 
 def local_array_name(module, blade):
@@ -234,28 +230,29 @@ def local_array_name(module, blade):
 
     A module names the array itself as the context of a task without one
     when the array is a member of a fleet. The name is read with one
-    request. A read that gives no name fails the task with the reason, so
-    the caller is never left with an answer it cannot use.
+    request. A read that gives no array fails the task with the reason.
 
     Args:
         module: Ansible module object of the task
         blade: FlashBlade client object
 
     Returns:
-        str: The name of the array. Otherwise the task fails with "Failed
-        to get the name of the array. Error: <reason>", the reason being
-        the message of the array for a read it refused, "the array
-        returned no array." for an answer that holds none and "the array
-        returned no name." for an array that is reported without a name.
+        str: The name of the array, as the array gives it. An array that is
+        reported without a name gives None, or the empty name it has: the
+        task then has no context, and its requests go to the array that
+        receives them, which is that array. A read that gives no array
+        fails the task with "Failed to get the name of the array. Error:
+        <reason>", the reason being the message of the array for a read it
+        refused and "the array returned no array." for an answer that
+        holds none.
     """
-    name, reason = _array_name_or_reason(
-        blade, "the array returned no array.", "the array returned no name."
-    )
-    if not name:
+    array, reason = _local_array_or_reason(blade, "the array returned no array.")
+    if reason:
         module.fail_json(
             msg="Failed to get the name of the array. Error: {0}".format(reason)
         )
-    return name
+        return None
+    return getattr(array, "name", None)
 
 
 def fail_if_context_without_fleet(
@@ -310,11 +307,12 @@ def fail_if_context_without_fleet(
     if LooseVersion(minimum) <= LooseVersion(api_version):
         return
     no_name = "The array returned no name."
-    name, detail = _array_name_or_reason(blade, no_name, no_name)
+    array, detail = _local_array_or_reason(blade, no_name)
+    name = getattr(array, "name", None)
     if not name:
         module.fail_json(
             msg="Failed to read the name of the array, which context {0} is "
-            "compared with. Error: {1}".format(context, detail)
+            "compared with. Error: {1}".format(context, detail or no_name)
         )
         return
     if same_object_name(context, name):

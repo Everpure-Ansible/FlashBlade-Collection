@@ -217,8 +217,8 @@ def refused(status_code, message):
     return ErrorResponse(status_code, [ApiError(None, message)])
 
 
-# Answers to the read of the arrays that give no name, with the reason
-NO_NAME = {
+# Answers to the read of the arrays that hold no array, with the reason
+NO_ARRAY = {
     "refused": (
         lambda: refused(403, "Operation not permitted."),
         "Operation not permitted.",
@@ -226,13 +226,16 @@ NO_NAME = {
     "server_error": (lambda: refused(500, "Internal error."), "Internal error."),
     "no_message": (lambda: refused(403, None), "Unknown error"),
     "empty": (lambda: ValidResponse([]), "the array returned no array."),
-    "name_none": (lambda: ValidResponse([Item()]), "the array returned no name."),
-    "name_blank": (lambda: ValidResponse([Item("")]), "the array returned no name."),
-    "no_name_field": (
-        lambda: ValidResponse([UnnamedItem()]),
-        "the array returned no name.",
-    ),
 }
+# Answers that hold an array without a name, with what stands for the name
+UNNAMED = {
+    "name_none": (lambda: ValidResponse([Item()]), None),
+    "name_blank": (lambda: ValidResponse([Item("")]), ""),
+    "no_name_field": (lambda: ValidResponse([UnnamedItem()]), None),
+}
+NO_NAME = dict(NO_ARRAY, **UNNAMED)
+EVERY_ANSWER_WITHOUT_AN_ARRAY = pytest.mark.parametrize("answer", sorted(NO_ARRAY))
+EVERY_ARRAY_WITHOUT_A_NAME = pytest.mark.parametrize("answer", sorted(UNNAMED))
 EVERY_ANSWER_WITHOUT_A_NAME = pytest.mark.parametrize("answer", sorted(NO_NAME))
 
 
@@ -367,17 +370,38 @@ class TestFleetMemberWithoutAContext:
             assert kwargs.get("context_names", ["array1"]) == ["array1"], request
 
     @CHECK_MODE
-    @EVERY_ANSWER_WITHOUT_A_NAME
+    @EVERY_ANSWER_WITHOUT_AN_ARRAY
     @EVERY_STATE
-    def test_read_without_a_name_fails_the_task(self, name, state, answer, check_mode):
-        """No traceback and no task that goes on without its context:
-        nothing is sent after the read, in check mode and in a real run."""
-        arrays, reason = NO_NAME[answer]
+    def test_read_without_an_array_fails_the_task(
+        self, name, state, answer, check_mode
+    ):
+        """No traceback: the task fails with the reason and nothing is sent
+        after the read, in check mode and in a real run."""
+        arrays, reason = NO_ARRAY[answer]
         client = Client(arrays=arrays())
         module = run(name, client, state=state, check_mode=check_mode)
         module.fail_json.assert_called_once_with(msg=FAILED.format(reason))
         module.exit_json.assert_not_called()
         assert client.requests == [("get_fleets", {}), ("get_arrays", {})]
+
+    @CHECK_MODE
+    @EVERY_ARRAY_WITHOUT_A_NAME
+    @EVERY_STATE
+    def test_array_without_a_name_leaves_the_task_without_a_context(
+        self, name, state, answer, check_mode
+    ):
+        """The task goes on as it does on an array that is in no fleet: its
+        requests carry no context and go to the array that receives them.
+        A record without the field does not end in a traceback."""
+        arrays, given = UNNAMED[answer]
+        client = Client(arrays=arrays())
+        module = run(name, client, state=state, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert module.params["context"] == given and not module.params["context"]
+        assert client.requests[:2] == [("get_fleets", {}), ("get_arrays", {})]
+        assert client.names().count("get_arrays") == 1
+        for request, kwargs in client.requests[2:]:
+            assert "context_names" not in kwargs, request
 
 
 class TestNameOfTheArrayIsNotRead:

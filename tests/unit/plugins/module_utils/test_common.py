@@ -14,8 +14,8 @@ import pytest
 from plugins.module_utils.version import LooseVersion
 from plugins.module_utils.common import (
     FLEET_API_VERSION,
-    _array_name_or_reason,
     _findstr,
+    _local_array_or_reason,
     local_array_name,
     poll_until,
     remove_duplicates,
@@ -692,8 +692,8 @@ class UnnamedItem:
     out: it has no name at all."""
 
 
-# Answers to the read of the arrays that give no name, with the reason
-NO_ARRAY_NAME = [
+# Answers to the read of the arrays that hold no array, with the reason
+NO_ARRAY = [
     (refused(403, "Operation not permitted."), "Operation not permitted."),
     (refused(500, "Internal error."), "Internal error."),
     (refused(503, "Services are restarting."), "Services are restarting."),
@@ -703,11 +703,8 @@ NO_ARRAY_NAME = [
     (ValidResponse([]), "the array returned no array."),
     (ValidResponse(None), "the array returned no array."),
     (ValidResponse(iter([])), "the array returned no array."),
-    (ValidResponse([ArrayItem(None)]), "the array returned no name."),
-    (ValidResponse([ArrayItem("")]), "the array returned no name."),
-    (ValidResponse([UnnamedItem()]), "the array returned no name."),
 ]
-NO_ARRAY_NAME_IDS = [
+NO_ARRAY_IDS = [
     "refused",
     "server_error",
     "restarting",
@@ -717,10 +714,14 @@ NO_ARRAY_NAME_IDS = [
     "empty",
     "items_none",
     "empty_iterator",
-    "name_none",
-    "name_blank",
-    "no_name_field",
 ]
+# Answers that hold an array without a name, with what stands for the name
+NO_NAME = [
+    (ValidResponse([ArrayItem(None)]), None),
+    (ValidResponse([ArrayItem("")]), ""),
+    (ValidResponse([UnnamedItem()]), None),
+]
+NO_NAME_IDS = ["name_none", "name_blank", "no_name_field"]
 
 
 class TestLocalArrayName:
@@ -750,9 +751,9 @@ class TestLocalArrayName:
         client = array_client(ValidResponse([ArrayItem("array1"), ArrayItem("array2")]))
         assert local_array_name(module, client) == "array1"
 
-    @pytest.mark.parametrize("answer,reason", NO_ARRAY_NAME, ids=NO_ARRAY_NAME_IDS)
-    def test_read_without_a_name_fails_the_task(self, answer, reason):
-        """No traceback and no task that goes on without the name."""
+    @pytest.mark.parametrize("answer,reason", NO_ARRAY, ids=NO_ARRAY_IDS)
+    def test_read_without_an_array_fails_the_task(self, answer, reason):
+        """No traceback: the task fails with the reason."""
         module = task_module(context="")
         client = array_client(answer)
         with pytest.raises(SystemExit):
@@ -760,13 +761,26 @@ class TestLocalArrayName:
         module.fail_json.assert_called_once_with(msg=self.FAILED.format(reason))
         assert client.mock_calls == [call.get_arrays()]
 
-    @pytest.mark.parametrize("answer,reason", NO_ARRAY_NAME, ids=NO_ARRAY_NAME_IDS)
+    @pytest.mark.parametrize("answer,reason", NO_ARRAY, ids=NO_ARRAY_IDS)
     def test_task_is_failed_once(self, answer, reason):
         """Also where fail_json does not end the task, as in a test."""
         module = Mock()
         module.params = {"context": ""}
         assert local_array_name(module, array_client(answer)) is None
         module.fail_json.assert_called_once_with(msg=self.FAILED.format(reason))
+
+    @pytest.mark.parametrize("answer,given", NO_NAME, ids=NO_NAME_IDS)
+    def test_array_without_a_name_gives_no_context(self, answer, given):
+        """The task is not failed: what the array gave for its name is
+        returned, which is no context. A record that has no such field
+        does not end in a traceback."""
+        module = task_module(context="")
+        client = array_client(answer)
+        name = local_array_name(module, client)
+        assert name == given and not name
+        assert (name is None) == (given is None)
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_arrays()]
 
     def test_task_is_not_looked_at(self):
         """Whether the name is needed is left to the caller: the options of
@@ -785,14 +799,23 @@ class TestLocalArrayName:
         module.fail_json.assert_not_called()
 
 
-class TestArrayNameOrReason:
-    """Tests for _array_name_or_reason function, the read that
+class TestLocalArrayOrReason:
+    """Tests for _local_array_or_reason function, the read that
     local_array_name and fail_if_context_without_fleet share."""
 
-    def test_name_comes_with_no_reason(self):
-        client = array_client(ValidResponse([ArrayItem("array1")]))
-        assert _array_name_or_reason(client, "no array", "no name") == ("array1", "")
+    def test_array_comes_with_no_reason(self):
+        array = ArrayItem("array1")
+        client = array_client(ValidResponse([array, ArrayItem("array2")]))
+        assert _local_array_or_reason(client, "no array") == (array, "")
         assert client.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("answer,given", NO_NAME, ids=NO_NAME_IDS)
+    def test_array_without_a_name_is_an_array(self, answer, given):
+        """What a missing name means is left to the caller."""
+        client = array_client(answer)
+        array, reason = _local_array_or_reason(client, "no array")
+        assert reason == ""
+        assert getattr(array, "name", None) == given
 
     @pytest.mark.parametrize(
         "answer,reason",
@@ -801,28 +824,31 @@ class TestArrayNameOrReason:
             (no_message(403), "Unknown error"),
             (ValidResponse([]), "no array"),
             (ValidResponse(None), "no array"),
-            (ValidResponse([ArrayItem(None)]), "no name"),
-            (ValidResponse([ArrayItem("")]), "no name"),
-            (ValidResponse([UnnamedItem()]), "no name"),
         ],
-        ids=["refused", "no_message", "empty", "none", "unnamed", "blank", "no_field"],
+        ids=["refused", "no_message", "empty", "none"],
     )
     def test_reason_is_the_message_of_the_array_or_what_the_caller_says(
         self, answer, reason
     ):
         client = array_client(answer)
-        assert _array_name_or_reason(client, "no array", "no name") == (None, reason)
+        assert _local_array_or_reason(client, "no array") == (None, reason)
         assert client.mock_calls == [call.get_arrays()]
 
-    @pytest.mark.parametrize("answer,reason", NO_ARRAY_NAME, ids=NO_ARRAY_NAME_IDS)
-    def test_both_callers_read_the_same_answers(self, answer, reason):
-        """An answer that gives one caller no name gives the other none."""
+    @pytest.mark.parametrize(
+        "answer,detail",
+        NO_ARRAY[:6]
+        + [(pair[0], "The array returned no name.") for pair in NO_ARRAY[6:] + NO_NAME],
+        ids=NO_ARRAY_IDS + NO_NAME_IDS,
+    )
+    def test_context_is_not_compared_with_an_array_without_a_name(self, answer, detail):
+        """The check of a context needs the name: every answer without one
+        fails the task there, with the reason it has always given."""
         module = context_module("array2")
         with pytest.raises(SystemExit):
             fail_if_context_without_fleet(module, array_client(answer), "2.16")
-        assert failure(module).startswith(
+        assert failure(module) == (
             "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: "
+            "compared with. Error: {0}".format(detail)
         )
 
 

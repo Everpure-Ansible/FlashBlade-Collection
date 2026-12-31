@@ -44,14 +44,20 @@ options:
       name is not placed in, or resolved to, the administrator's realm.
     - The array matches names without regard to case, and so does the module.
     - A task manages one configuration. A name with a comma, which the array
-      reads as a list of names, is refused.
+      reads as a list of names, is refused with I(state=present).
     - White space around the name is ignored, as the array ignores it. A
-      value of white space only is refused.
+      value of white space only is refused with I(state=present).
+    - No configuration has a name with a comma or of white space only, so
+      with I(state=absent) such a name reports no change, with a warning,
+      and nothing is removed.
     default: management
     type: str
   state:
     description:
     - Set or delete directory service configuration
+    - With C(absent) only I(name) and I(context) are used. The other options
+      decide nothing for a delete, so they are not read or checked, and what
+      is said to be refused for them applies to C(present).
     default: present
     type: str
     choices: [ absent, present ]
@@ -336,6 +342,23 @@ ONE_NAME_PARAMS = (
 )
 
 
+def _name_of_no_configuration(module, reason):
+    """Settle a task whose name no DNS configuration can have.
+
+    With ``state=present`` the name is refused. With ``state=absent`` the
+    configuration it names is absent, so the task ends without a change and
+    without a request. The name decides this, so it is settled before the
+    array is contacted and check mode agrees with a real run.
+    """
+    if module.params["state"] == "absent":
+        module.warn(
+            reason + " No DNS configuration has such a name, so nothing is removed."
+        )
+        module.exit_json(changed=False)
+    else:
+        module.fail_json(msg=reason)
+
+
 def _check_one_name(module):
     """Fail on a value the array reads as several names.
 
@@ -347,13 +370,20 @@ def _check_one_name(module):
     configuration refers to one object by its name. The values decide this,
     so it is settled before the array is contacted and check mode agrees
     with a real run.
+
+    With ``state=absent`` nothing is refused: a name with a comma is the
+    name of no configuration, and the other three options decide nothing
+    for a delete, so they are not looked at.
     """
     name = module.params["name"]
     if "," in name:
-        module.fail_json(
-            msg="Invalid name '{0}': the array reads a comma as a separator "
-            "of names, and a task manages one DNS configuration.".format(name)
+        _name_of_no_configuration(
+            module,
+            "Invalid name '{0}': the array reads a comma as a separator "
+            "of names, and a task manages one DNS configuration.".format(name),
         )
+    if module.params["state"] == "absent":
+        return
     for param, label in ONE_NAME_PARAMS:
         value = module.params[param]
         if value and ("," in value or "*" in value):
@@ -378,18 +408,30 @@ def _strip_names(module):
     it is not the empty string, which clears the source, so it is refused.
     The values decide this, so it is settled before the array is contacted
     and check mode agrees with a real run.
+
+    With ``state=absent`` nothing is refused: a name of white space only is
+    the name of no configuration, and the other three options decide
+    nothing for a delete, so they are not looked at.
     """
-    for param, label in (("name", "DNS configuration"),) + ONE_NAME_PARAMS:
+    params = (("name", "DNS configuration"),)
+    if module.params["state"] != "absent":
+        params += ONE_NAME_PARAMS
+    for param, label in params:
         value = module.params[param]
         if not value:
             continue
         stripped = value.strip()
-        if not stripped:
-            module.fail_json(
-                msg="Invalid {0} '{1}': it holds only white space and is not "
-                "the name of a {2}.".format(param, value, label)
-            )
-        module.params[param] = stripped
+        if stripped:
+            module.params[param] = stripped
+            continue
+        reason = (
+            "Invalid {0} '{1}': it holds only white space and is not "
+            "the name of a {2}.".format(param, value, label)
+        )
+        if param == "name":
+            _name_of_no_configuration(module, reason)
+        else:
+            module.fail_json(msg=reason)
 
 
 def _find_config(configs, name):
@@ -785,8 +827,14 @@ def main():
         if state == "present":
             _check_realm_source(module, exists)
         # get_network_interfaces takes no context and interface names belong
-        # to the fleet member, so the source check only runs locally.
-        if module.params["source"] and not module.params["context"]:
+        # to the fleet member, so the source check only runs locally. The
+        # source decides nothing for a delete, so state=absent does not read
+        # it.
+        if (
+            state == "present"
+            and module.params["source"]
+            and not module.params["context"]
+        ):
             _check_source(module, blade)
         if state == "present" and exists:
             update_multi_dns(module, blade)

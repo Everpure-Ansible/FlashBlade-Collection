@@ -71,6 +71,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.common
     MagicMock()
 )
 
+from ansible.module_utils.common.arg_spec import ArgumentSpecValidator
 from plugins.modules.purefb_proxy import main
 
 MOD = "plugins.modules.purefb_proxy"
@@ -431,12 +432,19 @@ class TestPurefbProxyMain:
         assert _failure(module) == "py-pure-client SDK is required for this module"
         blade.get_support.assert_not_called()
 
-    def test_check_mode_is_supported_and_host_needs_port(self):
+    def test_check_mode_is_supported(self):
         module = _module(host=HOST, port=8080)
         run = _run(module, _blade())
         kwargs = run.ansible_module.call_args[1]
         assert kwargs["supports_check_mode"] is True
-        assert kwargs["required_together"] == [["host", "port"]]
+
+    def test_host_and_port_are_no_pair_for_every_state(self):
+        """state=absent uses neither, so the argument check does not ask
+        for one with the other; state=present requires both"""
+        module = _module(host=HOST, port=8080)
+        run = _run(module, _blade())
+        kwargs = run.ansible_module.call_args[1]
+        assert "required_together" not in kwargs
 
     def test_present_needs_host_and_port(self):
         module = _module(host=HOST, port=8080)
@@ -547,3 +555,71 @@ class TestPurefbProxyEmptyHost:
         assert _run(module, blade).outcome == "exit"
         assert _result(module) == {"changed": True}
         assert _sent(blade) == expected
+
+
+def _argument_check(options):
+    """What the argument check of Ansible says to the options of a task
+
+    The check runs on the argument spec and the rules that main() hands to
+    AnsibleModule. Returns its error messages, none when the task passes.
+    """
+    module = _module(host=HOST, port=8080)
+    with patch(MOD + ".purefb_argument_spec", return_value={}):
+        run = _run(module, _blade())
+    spec = run.ansible_module.call_args[0][0]
+    rules = dict(run.ansible_module.call_args[1])
+    del rules["supports_check_mode"]
+    return ArgumentSpecValidator(spec, **rules).validate(options).error_messages
+
+
+class TestPurefbProxyArgumentCheck:
+    """host and port are a pair for state=present only"""
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {},
+            {"host": HOST},
+            {"port": 8080},
+            {"host": HOST, "port": 8080},
+            {"host": "", "secure": False},
+        ],
+    )
+    def test_absent_passes_with_any_of_host_and_port(self, options):
+        assert _argument_check(dict(options, state="absent")) == []
+
+    @pytest.mark.parametrize(
+        "options,missing",
+        [
+            ({}, "host, port"),
+            ({"host": HOST}, "port"),
+            ({"port": 8080}, "host"),
+        ],
+    )
+    @pytest.mark.parametrize("state", [{}, {"state": "present"}])
+    def test_present_still_needs_both(self, state, options, missing):
+        assert _argument_check(dict(options, **state)) == [
+            "state is present but all of the following are missing: " + missing
+        ]
+
+    def test_present_passes_with_both(self):
+        assert _argument_check({"host": HOST, "port": 8080}) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "options", [{"host": HOST}, {"port": 8080}, {"host": "", "port": 0}]
+    )
+    @pytest.mark.parametrize("proxy", [None, HTTPS_PROXY])
+    def test_absent_with_one_of_the_pair_clears_the_proxy(
+        self, proxy, options, check_mode
+    ):
+        module = _module(check_mode=check_mode, state="absent", **options)
+        blade = _blade(proxy=proxy)
+
+        assert _run(module, blade).outcome == "exit"
+
+        assert _result(module) == {"changed": proxy is not None}
+        if proxy is None or check_mode:
+            blade.patch_support.assert_not_called()
+        else:
+            assert _sent(blade) == ""

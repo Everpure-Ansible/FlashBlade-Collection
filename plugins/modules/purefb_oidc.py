@@ -30,7 +30,9 @@ description:
 - Providers are array-wide objects. An array supports up to five OIDC
   identity providers for the object service.
 - A provider cannot be created in a realm, so the module refuses a
-  realm-qualified I(name) or I(rename) (C(realm::name)). To let object store
+  realm-qualified I(name) or I(rename) (C(realm::name)). With
+  I(state=absent) such a name is the name of no provider and the task
+  reports no change. To let object store
   roles in a realm trust a provider, share the provider with the realm using
   M(everpure.flashblade.purefb_resource_access) with
   I(resource_type=sso/oidc/idps) and I(scope_type=realms). A shared provider
@@ -52,12 +54,19 @@ options:
     - Name of the identity provider.
     - Providers are array-level objects, so the name cannot be
       realm-qualified (C(realm::name)).
+    - With I(state=absent) this is the name of one provider. A name that no
+      provider can have (empty, with a C(*) or a comma, which the array
+      reads as a pattern and as a separator of names, or realm-qualified)
+      removes nothing and the task reports no change, with a warning unless
+      the name is realm-qualified.
     type: str
     required: true
   state:
     description:
     - Create or update the identity provider (C(present)) or delete it
       (C(absent)).
+    - C(absent) reports no change when the provider does not exist, also on
+      an array older than OIDC identity providers.
     type: str
     default: present
     choices: [ absent, present ]
@@ -239,6 +248,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -268,9 +278,9 @@ def _refuse_realm_names(module):
     Providers are array-level objects. The array's name rule rejects the
     realm separator on create and rename with a message that does not
     mention realms, and it answers a lookup of such a name like any missing
-    provider, so state=absent would report an unchanged no-op and check
-    mode a change that cannot happen. rename is only read for
-    state=present.
+    provider, so check mode would report a change that cannot happen. No
+    provider has such a name, so state=absent has nothing to delete and
+    ends without a change. rename is only read for state=present.
     """
     options = ["name"]
     if module.params["state"] == "present":
@@ -278,6 +288,8 @@ def _refuse_realm_names(module):
     for option in options:
         value = module.params[option]
         if value and "::" in value:
+            if module.params["state"] == "absent":
+                module.exit_json(changed=False)
             module.fail_json(msg=REALM_NAME_MSG.format(option, value))
 
 
@@ -291,15 +303,29 @@ def _get_idp(module, blade, name):
 
     The array answers 400 for a name that is not configured. Any other
     failure is reported rather than mistaken for a missing provider.
+
+    A task that deletes takes a provider for missing only when the array
+    says that it does not exist: any other refused read leaves unknown
+    whether the provider is there and fails the task. It also deletes
+    nothing when the read returns more than one provider.
     """
+    removing = module.params["state"] == "absent"
     res = blade.get_sso_oidc_idps(names=[name])
     if res.status_code == 200:
         items = list(res.items)
+        if removing and len(items) > 1:
+            module.fail_json(
+                msg="The name {0} was answered with {1} OIDC identity providers. "
+                "Nothing was deleted.".format(name, len(items))
+            )
         return items[0] if items else None
-    if res.status_code != 400:
+    error = get_error_message(res)
+    if res.status_code != 400 or (
+        removing and "does not exist" not in str(error).lower()
+    ):
         module.fail_json(
             msg="Failed to read OIDC identity provider {0}. Error: {1}".format(
-                name, get_error_message(res)
+                name, error
             )
         )
     return None
@@ -335,14 +361,14 @@ def _exit_with_facts(module, blade, changed, name, predicted):
     module.exit_json(changed=changed, **facts)
 
 
-def delete_idp(module, blade):
-    """Delete the identity provider."""
+def delete_idp(module, blade, idp):
+    """Delete the identity provider, under the name the array returned for it."""
     changed = True
     if not module.check_mode:
-        res = blade.delete_sso_oidc_idps(names=[module.params["name"]])
+        res = blade.delete_sso_oidc_idps(names=[idp.name])
         if res.status_code != 200:
             msg = "Failed to delete OIDC identity provider {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                idp.name, get_error_message(res)
             )
             if res.status_code == 400:
                 msg += (
@@ -464,12 +490,19 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    # Refused before the array is contacted, in check mode too.
+    # Decided before the array is contacted, in check mode too: a task that
+    # deletes ends without a change for a name that no provider can have, so
+    # a list of names or a pattern never reaches a request that deletes. Any
+    # other task with a realm-qualified name is refused.
+    absent_unless_one_object_name(module, ["name"])
     _refuse_realm_names(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if module.params["state"] == "absent":
+            # an array older than OIDC identity providers holds none
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -484,7 +517,7 @@ def main():
 
     if state == "absent":
         if idp:
-            delete_idp(module, blade)
+            delete_idp(module, blade, idp)
         module.exit_json(changed=False)
     if idp:
         if rename and rename != name and _get_idp(module, blade, rename):

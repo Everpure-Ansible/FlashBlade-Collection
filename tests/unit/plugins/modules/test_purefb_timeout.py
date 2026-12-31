@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -80,9 +83,31 @@ from plugins.modules.purefb_timeout import (
     PATCH_CONTEXT_API_VERSION,
 )
 
+MODULE = "plugins.modules.purefb_timeout"
+NOT_IN_FLEET = "Cannot find array in fleet"
+
 
 def _params(timeout=30, state="present", context=""):
     return {"timeout": timeout, "state": state, "context": context}
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """The module says that a context is not in the fleet with the function
+    of the collection instead of its mock"""
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MODULE + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
+
+
+def _refused(message, status_code=400):
+    """The answer of the array to a request it refused"""
+    res = Mock(spec=["status_code", "errors"])
+    res.status_code = status_code
+    error = Mock(spec=["message"])
+    error.message = message
+    res.errors = [error]
+    return res
 
 
 def _blade_with_timeout(idle_minutes, patch_status=200):
@@ -899,10 +924,10 @@ class TestPurefbTimeoutContext:
         mock_module.fail_json.side_effect = SystemExit("fail_json called")
         mock_ansible_module.return_value = mock_module
         mock_get_rest_api_version.return_value = "2.30"
-        mock_get_error_message.return_value = "Cannot find array in fleet"
+        mock_get_error_message.return_value = NOT_IN_FLEET
 
         mock_blade = Mock()
-        mock_blade.get_arrays.return_value.status_code = 400
+        mock_blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
         mock_get_system.return_value = mock_blade
 
         try:
@@ -911,10 +936,10 @@ class TestPurefbTimeoutContext:
             pass
 
         mock_blade.get_arrays.assert_called_once_with(context_names=["nope"])
-        mock_module.fail_json.assert_called_once()
-        msg = mock_module.fail_json.call_args[1]["msg"]
-        assert "Failed to get GUI idle timeout" in msg
-        assert "Cannot find array in fleet" in msg
+        mock_module.fail_json.assert_called_once_with(
+            msg="Array nope named in context is not in the fleet. Error: "
+            "Cannot find array in fleet"
+        )
         mock_blade.patch_arrays.assert_not_called()
 
     @patch("plugins.modules.purefb_timeout.LooseVersion", RealLooseVersion)
@@ -953,3 +978,145 @@ class TestPurefbTimeoutContext:
         assert "single fleet member" in msg
         assert "got 2" in msg
         mock_blade.patch_arrays.assert_not_called()
+
+
+def _error_message(res, default="Unknown error"):
+    """Stand-in for get_error_message: the first error message of a response"""
+    errors = getattr(res, "errors", None)
+    if errors:
+        return errors[0].message
+    return default
+
+
+def _run_main(params, blade, check_mode=False, api_version="2.30"):
+    """Run main() against a blade of the test; return the module and the
+    stand-in for the Array model, whose calls are the bodies of the PATCH"""
+    module = Mock()
+    module.params = params
+    module.check_mode = check_mode
+    module.exit_json.side_effect = SystemExit
+    module.fail_json.side_effect = SystemExit
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_error_message
+    ), patch(
+        MODULE + ".flashblade.Array"
+    ) as array_model:
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, array_model
+
+
+class TestPurefbTimeoutAbsentIgnoresTimeout:
+    """state=absent disables the idle timeout whatever timeout says"""
+
+    @pytest.mark.parametrize("timeout", [3, 4, 181, 200, -1])
+    def test_enabled_timeout_is_disabled(self, timeout):
+        blade = _blade_with_timeout(30)
+
+        module, array_model = _run_main(_params(timeout=timeout, state="absent"), blade)
+
+        module.fail_json.assert_not_called()
+        array_model.assert_called_once_with(idle_timeout=0)
+        blade.patch_arrays.assert_called_once_with(array_model.return_value)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("timeout", [3, 200])
+    def test_check_mode_agrees_and_sends_nothing(self, timeout):
+        blade = _blade_with_timeout(30)
+
+        module, dummy = _run_main(
+            _params(timeout=timeout, state="absent"), blade, check_mode=True
+        )
+
+        module.fail_json.assert_not_called()
+        blade.patch_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("timeout", [3, 200])
+    def test_disabled_timeout_is_unchanged(self, check_mode, timeout):
+        blade = _blade_with_timeout(0)
+
+        module, dummy = _run_main(
+            _params(timeout=timeout, state="absent"), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        blade.patch_arrays.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("timeout", [3, 4, 181, 200, -1])
+    def test_present_still_refuses_it(self, check_mode, timeout):
+        blade = _blade_with_timeout(30)
+
+        module, dummy = _run_main(
+            _params(timeout=timeout), blade, check_mode=check_mode
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Timeout value must be between 5 and 180 minutes"
+        )
+        assert blade.mock_calls == []
+
+    def test_absent_with_a_context_disables_that_member(self):
+        blade = _blade_with_timeout(30)
+
+        module, array_model = _run_main(
+            _params(timeout=200, state="absent", context="fb-2"), blade
+        )
+
+        blade.get_arrays.assert_called_once_with(context_names=["fb-2"])
+        blade.patch_arrays.assert_called_once_with(
+            array_model.return_value, context_names=["fb-2"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestPurefbTimeoutContextNotInFleet:
+    """A context that names no array of the fleet fails the task and says so"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("context", ["array9", "Array9"])
+    def test_array_that_is_not_in_the_fleet(self, context, state, check_mode):
+        blade = Mock()
+        blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
+
+        module, dummy = _run_main(
+            _params(
+                timeout=200 if state == "absent" else 30, state=state, context=context
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        blade.get_arrays.assert_called_once_with(context_names=[context])
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: "
+            "Cannot find array in fleet".format(context)
+        )
+        blade.patch_arrays.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("context", ["", "array9"])
+    def test_another_refused_read_keeps_its_message(self, context, state):
+        blade = Mock()
+        blade.get_arrays.return_value = _refused("Operation not permitted.")
+
+        module, dummy = _run_main(_params(state=state, context=context), blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get GUI idle timeout. Error: Operation not permitted."
+        )
+        blade.patch_arrays.assert_not_called()

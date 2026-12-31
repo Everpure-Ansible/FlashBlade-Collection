@@ -30,7 +30,8 @@ description:
   window and I(extend=true) pushes a window of the same duration out again.
 - Equivalent to the C(puremaintenance schedule) and C(puremaintenance
   unschedule) CLI commands.
-- Requires FlashBlade REST API version 2.16 or later (Purity//FB 4.5.2+).
+- Opening a window requires FlashBlade REST API version 2.16 or later
+  (Purity//FB 4.5.2+).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
@@ -39,6 +40,8 @@ options:
     - C(present) opens a maintenance window, or replaces the open one when
       its duration differs from I(timeout) or I(extend=true).
     - C(absent) closes the open maintenance window before its scheduled end.
+      It reports no change when no window is open, also on an array older
+      than maintenance windows.
     type: str
     default: present
     choices: [ absent, present ]
@@ -283,6 +286,9 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if module.params["state"] == "absent":
+            # an array older than maintenance windows has none open
+            module.exit_json(changed=False, maintenance_window={})
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "

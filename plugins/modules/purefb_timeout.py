@@ -34,6 +34,7 @@ options:
   timeout:
     description:
     - Minutes for idle timeout.
+    - Not used and not checked with I(state=absent).
     type: int
     default: 30
   context:
@@ -88,6 +89,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -171,9 +173,12 @@ def main():
     blade = get_system(module)
 
     state = module.params["state"]
+    # state=absent disables the idle timeout whatever timeout says
     if (
-        module.params["timeout"] < 5 or module.params["timeout"] > 180
-    ) and module.params["timeout"] != 0:
+        state == "present"
+        and (module.params["timeout"] < 5 or module.params["timeout"] > 180)
+        and module.params["timeout"] != 0
+    ):
         module.fail_json(msg="Timeout value must be between 5 and 180 minutes")
     # Both context gates are checked before anything is read or written, so a
     # context the array cannot honour fails before the module touches it.
@@ -183,7 +188,8 @@ def main():
     res = blade.get_arrays(**get_kwargs)
     if res.status_code != 200:
         module.fail_json(
-            msg="Failed to get GUI idle timeout. Error: {0}".format(
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to get GUI idle timeout. Error: {0}".format(
                 get_error_message(res)
             )
         )

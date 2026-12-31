@@ -79,6 +79,7 @@ sys.modules[
     "ansible_collections.everpure.flashblade.plugins.module_utils.time_utils"
 ] = _real_time_utils
 
+from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_maintenance import (
     main,
     parse_timeout,
@@ -527,9 +528,73 @@ class TestMain:
 
     def test_main_version_gate_blocks_check_mode_too(self):
         blade = Mock()
-        module = self._run({"state": "absent"}, blade, check_mode=True, gate_fails=True)
+        module = self._run({}, blade, check_mode=True, gate_fails=True)
         assert "2.16" in _fail_msg(module)
         blade.get_maintenance_windows.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("timeout", ["4h", "5m", "never"])
+    def test_main_absent_on_an_array_without_windows_is_unchanged(
+        self, check_mode, timeout
+    ):
+        """An array older than maintenance windows has none to close"""
+        blade = Mock()
+        module = self._run(
+            {"state": "absent", "timeout": timeout},
+            blade,
+            check_mode=check_mode,
+            gate_fails=True,
+        )
+        assert _exit_args(module) == {"changed": False, "maintenance_window": {}}
+        module.fail_json.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "api_version,state,ends",
+        [
+            ("2.15", "absent", "unchanged"),
+            ("2.15", "present", "refused"),
+            ("2.16", "absent", "closed"),
+            ("2.16", "present", "opened"),
+        ],
+    )
+    def test_main_version_gate_by_state(self, api_version, state, ends):
+        """The gate with the versions themselves: only state=absent passes
+        below 2.16, and from 2.16 on both states reach the array"""
+        module = _module({"state": state, "timeout": "1h"})
+        blade = Mock()
+        blade.get_maintenance_windows.return_value = _response(
+            items=[_window()] if state == "absent" else []
+        )
+        blade.delete_maintenance_windows.return_value = _response()
+        blade.post_maintenance_windows.return_value = _response()
+        with patch.multiple(
+            MOD,
+            AnsibleModule=Mock(return_value=module),
+            get_system=Mock(return_value=blade),
+            get_rest_api_version=Mock(return_value=api_version),
+            LooseVersion=RealLooseVersion,
+            MaintenanceWindowPost=DEFAULT,
+        ):
+            with pytest.raises(SystemExit):
+                main()
+        if ends == "refused":
+            assert _fail_msg(module) == (
+                "FlashBlade REST version not supported. Minimum version "
+                "required: 2.16 (Purity//FB 4.5.2+)"
+            )
+            assert blade.mock_calls == []
+        elif ends == "unchanged":
+            assert _exit_args(module) == {"changed": False, "maintenance_window": {}}
+            assert blade.mock_calls == []
+        elif ends == "closed":
+            assert _exit_args(module) == {"changed": True, "maintenance_window": {}}
+            blade.delete_maintenance_windows.assert_called_once_with(
+                names=[WINDOW_NAME]
+            )
+        else:
+            assert _exit_args(module)["changed"] is True
+            blade.post_maintenance_windows.assert_called_once()
 
     def test_main_creates_window_with_default_timeout(self):
         blade = Mock()

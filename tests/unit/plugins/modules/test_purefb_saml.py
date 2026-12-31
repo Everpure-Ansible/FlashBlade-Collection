@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -1146,8 +1149,8 @@ REFERENCE_OPTIONS = CERT_OPTIONS + (
 class TestPurefbSamlRealm:
     """Providers are array-level: a realm-qualified name never reaches the array"""
 
-    def test_realm_qualified_name_refused_in_every_state(self):
-        for state in ("present", "absent", "test"):
+    def test_realm_qualified_name_refused_for_present_and_test(self):
+        for state in ("present", "test"):
             for check_mode in (False, True):
                 params = _base_params(
                     name=REALM_IDP, state=state, array_url="https://fb.example.com"
@@ -1316,9 +1319,9 @@ class TestPurefbSamlNamePatterns:
     """The array reads * in a name as a pattern and a comma as a separator of
     names, so such a name never reaches the array"""
 
-    def test_pattern_or_list_refused_in_every_state(self):
+    def test_pattern_or_list_refused_for_present_and_test(self):
         for name in ("*", "my*", "*idp", "myidp,otheridp", "myidp,"):
-            for state in ("present", "absent", "test"):
+            for state in ("present", "test"):
                 for check_mode in (False, True):
                     params = _base_params(
                         name=name, state=state, array_url="https://fb.example.com"
@@ -1338,7 +1341,7 @@ class TestPurefbSamlNamePatterns:
                     assert "separator" in msg
 
     def test_pattern_is_refused_before_the_realm_check(self):
-        params = _base_params(name="realm1::*", state="absent")
+        params = _base_params(name="realm1::*", state="test")
         module, blade, models = _run(params, current=_current_idp())
 
         blade.get_sso_saml2_idps.assert_not_called()
@@ -1492,3 +1495,354 @@ class TestPurefbSamlEmptyCreate:
         module, blade, models = _run(_base_params(state="test"))
 
         module.fail_json.assert_called_once_with(msg="SAML2 IdP myidp does not exist")
+
+
+LIST_OR_PATTERN = (
+    "name '{0}' is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name '{0}' is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_CHARACTER = (
+    "name {0!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
+)
+NO_NAMES = [
+    ("myidp,otheridp", LIST_OR_PATTERN),
+    ("myidp,", LIST_OR_PATTERN),
+    (",myidp", LIST_OR_PATTERN),
+    ("my*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("realm1::*", LIST_OR_PATTERN),
+    ("", EMPTY_NAME),
+    ("  ", EMPTY_NAME),
+    ("my\nidp", CONTROL_CHARACTER),
+]
+
+
+def _named_idp(name):
+    idp = _current_idp()
+    idp.name = name
+    return idp
+
+
+def _array(*providers, read_error=None, delete_status=200, delete_error=None):
+    """A stand-in array that holds the providers given
+
+    A read takes a comma as a separator of names and * as a pattern, ignores
+    the white space around a name and matches letter case exactly, as the
+    array does. Every request is recorded in mock_calls.
+    """
+
+    def get(names=None):
+        if read_error:
+            return _response(400, error=read_error)
+        found = []
+        for given in names:
+            for part in given.split(","):
+                part = part.strip()
+                for provider in providers:
+                    if (
+                        part
+                        and fnmatch.fnmatchcase(provider.name, part)
+                        and provider not in found
+                    ):
+                        found.append(provider)
+        if not found:
+            return _response(400, error=ABSENT)
+        return _response(200, found)
+
+    blade = Mock()
+    blade.get_sso_saml2_idps.side_effect = get
+    blade.delete_sso_saml2_idps.return_value = _response(
+        delete_status, error=delete_error
+    )
+    return blade
+
+
+def _run_main(params, blade, check_mode=False, api_version="2.30"):
+    """Run main() against a blade of the test
+
+    Returns the module and the stand-ins for get_system and AnsibleModule.
+    """
+    module = Mock()
+    module.exit_json = Mock(side_effect=SystemExit)
+    module.fail_json = Mock(side_effect=SystemExit)
+    module.params = params
+    module.check_mode = check_mode
+    with patch(MODULE + ".AnsibleModule", return_value=module) as ansible_module, patch(
+        MODULE + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MODULE + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MODULE + ".LooseVersion", _Version
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_error_message
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system, ansible_module
+
+
+class TestPurefbSamlAbsentNames:
+    """state=absent for a name that no provider can have ends without a
+    change before the array is contacted"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            saml.absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name,warning", NO_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, check_mode, name, warning
+    ):
+        blade = _array(_named_idp("myidp"), _named_idp("otheridp"))
+        params = _base_params(state="absent", name=name)
+
+        module, get_system, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(warning.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["realm1::myidp", "realm1::", "::myidp"])
+    def test_realm_qualified_name_ends_the_removal_unchanged(self, check_mode, name):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state="absent", name=name)
+
+        module, get_system, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    @pytest.mark.parametrize("name", ["myidp,my*", "", "realm1::myidp"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, state, name):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state=state, name=name, array_url="https://fb")
+
+        module, dummy, dummy2 = _run_main(params, blade, check_mode=True)
+
+        module.warn.assert_not_called()
+        if name:
+            # refused as before, without a request
+            assert "Invalid name" in module.fail_json.call_args[1]["msg"]
+            assert blade.mock_calls == []
+        else:
+            # left to the array as before
+            blade.get_sso_saml2_idps.assert_called_once_with(names=[""])
+
+
+class TestPurefbSamlAbsent:
+    """state=absent deletes the provider the task names and nothing else"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["missing", "MYIDP", "myid", "myidp2"])
+    def test_missing_provider_is_no_change(self, check_mode, name):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state="absent", name=name)
+
+        module, dummy, dummy2 = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == [call.get_sso_saml2_idps(names=[name])]
+
+    @pytest.mark.parametrize("name", ["myidp", "  myidp  ", "myidp "])
+    def test_provider_is_deleted_under_the_stored_name(self, name):
+        blade = _array(_named_idp("myidp"), _named_idp("myidp2"))
+        params = _base_params(state="absent", name=name)
+
+        module, dummy, dummy2 = _run_main(params, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.mock_calls == [
+            call.get_sso_saml2_idps(names=[name]),
+            call.delete_sso_saml2_idps(names=["myidp"]),
+        ]
+
+    @pytest.mark.parametrize("name", ["myidp", "  myidp  "])
+    def test_check_mode_agrees_and_sends_no_delete(self, name):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state="absent", name=name)
+
+        module, dummy, dummy2 = _run_main(params, blade, check_mode=True)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.mock_calls == [call.get_sso_saml2_idps(names=[name])]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_still_fails(self, check_mode):
+        blade = _array(_named_idp("myidp"), read_error=REFUSED)
+        params = _base_params(state="absent")
+
+        module, dummy, dummy2 = _run_main(params, blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read SAML2 IdP myidp. Error: Operation not permitted."
+        )
+        blade.delete_sso_saml2_idps.assert_not_called()
+
+    def test_refused_delete_still_fails(self):
+        blade = _array(_named_idp("myidp"), delete_status=400, delete_error=REFUSED)
+        params = _base_params(state="absent", name=" myidp ")
+
+        module, dummy, dummy2 = _run_main(params, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to delete SAML2 IdP myidp. Error: Operation not permitted."
+        )
+
+
+# options a delete does not use: (options, REST version of the array)
+UNUSED_FOR_ABSENT = [
+    ({"services": []}, "2.30"),
+    ({"services": ["object"]}, "2.16"),
+    ({"binding": "none"}, "2.16"),
+    ({"metadata_url_ca_certificate": "idp-ca"}, "2.16"),
+    ({"metadata_url_ca_certificate_group": "ca-group"}, "2.16"),
+    ({"sp_entity_id": "https://sp.example.com"}, "2.23"),
+    ({"trust_other_saml_sps_in_fleet": True}, "2.23"),
+    ({"encrypt_asserts": True}, "2.30"),
+    ({"sign_request": True}, "2.30"),
+    (
+        {
+            "metadata_url_ca_certificate": "idp-ca",
+            "metadata_url_ca_certificate_group": "ca-group",
+        },
+        "2.30",
+    ),
+]
+
+
+class TestPurefbSamlAbsentIgnoresOptions:
+    """What the other options need is checked for a task that configures or
+    tests a provider, not for one that deletes it"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("options,api_version", UNUSED_FOR_ABSENT)
+    def test_existing_provider_is_deleted(self, check_mode, options, api_version):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state="absent", **options)
+
+        module, dummy, dummy2 = _run_main(
+            params, blade, check_mode=check_mode, api_version=api_version
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        expected = [call.get_sso_saml2_idps(names=["myidp"])]
+        if not check_mode:
+            expected.append(call.delete_sso_saml2_idps(names=["myidp"]))
+        assert blade.mock_calls == expected
+
+    @pytest.mark.parametrize("options,api_version", UNUSED_FOR_ABSENT)
+    def test_missing_provider_is_no_change(self, options, api_version):
+        blade = _array()
+        params = _base_params(state="absent", **options)
+
+        module, dummy, dummy2 = _run_main(params, blade, api_version=api_version)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    @pytest.mark.parametrize(
+        "options,message",
+        [
+            (
+                {"encrypt_asserts": True},
+                "encrypt_asserts is True but all of the following are missing: "
+                "decryption_credential",
+            ),
+            (
+                {"sign_request": True},
+                "sign_request is True but all of the following are missing: "
+                "signing_credential",
+            ),
+            (
+                {
+                    "metadata_url_ca_certificate": "idp-ca",
+                    "metadata_url_ca_certificate_group": "ca-group",
+                },
+                "parameters are mutually exclusive: "
+                "metadata_url_ca_certificate|metadata_url_ca_certificate_group",
+            ),
+        ],
+    )
+    def test_option_rules_still_refuse_the_other_states(self, state, options, message):
+        blade = _array(_named_idp("myidp"))
+        params = _base_params(state=state, **options)
+
+        module, get_system, dummy = _run_main(params, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=message)
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_option_rules_pass_what_the_argument_check_passed(self):
+        module = Mock()
+        module.fail_json = Mock(side_effect=SystemExit)
+        for options in (
+            {},
+            {"encrypt_asserts": False, "sign_request": False},
+            {"encrypt_asserts": True, "decryption_credential": "sp-cert"},
+            {"sign_request": True, "signing_credential": "sp-cert"},
+            {"metadata_url_ca_certificate": "idp-ca"},
+            {"metadata_url_ca_certificate_group": "ca-group"},
+        ):
+            for state in ("present", "test", "absent"):
+                module.params = _base_params(state=state, **options)
+
+                saml._check_option_combinations(module)
+
+        module.fail_json.assert_not_called()
+
+    def test_the_argument_check_holds_no_rule_of_another_state(self):
+        blade = _array()
+
+        dummy, dummy2, ansible_module = _run_main(_base_params(state="absent"), blade)
+
+        kwargs = ansible_module.call_args[1]
+        assert "required_if" not in kwargs
+        assert "mutually_exclusive" not in kwargs
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    def test_version_and_services_rules_still_refuse_the_other_states(self, state):
+        blade = _array(_named_idp("myidp"))
+
+        module, dummy, dummy2 = _run_main(
+            _base_params(state=state, binding="none"), blade, api_version="2.16"
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Option binding requires FlashBlade REST version 2.17 or higher. "
+            "Array REST version is 2.16"
+        )
+        assert blade.mock_calls == []
+
+        module, dummy, dummy2 = _run_main(_base_params(state=state, services=[]), blade)
+        module.fail_json.assert_called_once_with(
+            msg="services must contain at least one of management, object"
+        )
+        assert blade.mock_calls == []

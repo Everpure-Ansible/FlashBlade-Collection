@@ -8,9 +8,13 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -75,9 +79,22 @@ from plugins.modules.purefb_bucket_replica import (
     get_unhealthy_blocked_changes,
 )
 
+MOD = "plugins.modules.purefb_bucket_replica"
 REMOTE = "arrayb"
 CRED = "cred_1"
 REMOTE_BUCKET = "bar"
+
+
+@pytest.fixture(autouse=True)
+def fleet_helper():
+    """Run the module with context_not_in_fleet() itself.
+
+    module_utils is a stand-in here, and a stand-in for this helper would
+    answer every refused read as an array that is not in the fleet.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _ref(name):
@@ -1051,6 +1068,33 @@ def _refused(params, blade, check_mode=False):
     return msg
 
 
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL = "it holds a control character"
+
+
+def _no_name(option, value, reason):
+    """The warning of the collection for a value that is no name"""
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        option, value, reason
+    )
+
+
+def _settled(params, blade, check_mode=False):
+    """Run a delete that its names settle; return the warning
+
+    Nothing can have the name, so the task ends with no change before the
+    array is contacted.
+    """
+    module, mocks = _main(params=params, blade=blade, check_mode=check_mode)
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    module.warn.assert_called_once()
+    mocks["get_system"].assert_not_called()
+    assert blade.mock_calls == []
+    return module.warn.call_args[0][0]
+
+
 class TestPurefbBucketReplicaOneName:
     """A task manages the replica link of one bucket"""
 
@@ -1073,23 +1117,23 @@ class TestPurefbBucketReplicaOneName:
 
         assert LIST_OF_NAMES in msg
 
-    def test_main_absent_refuses_a_list_of_buckets(self):
-        """No link is deleted for a list of buckets"""
-        msg = _refused(
+    def test_main_absent_deletes_nothing_for_a_list_of_buckets(self):
+        """No bucket has such a name, so there is no link to delete"""
+        warning = _settled(
             _base_params(name="foo,bar", state="absent"), _blade(link=_link())
         )
 
-        assert LIST_OF_NAMES in msg
+        assert warning == _no_name("name", "foo,bar", LIST_OR_PATTERN)
 
-    def test_main_absent_refuses_a_list_of_buckets_in_check_mode(self):
+    def test_main_absent_deletes_nothing_for_a_list_of_buckets_in_check_mode(self):
         """Check mode does not predict a delete for a list of buckets"""
-        msg = _refused(
+        warning = _settled(
             _base_params(name="foo,bar", state="absent"),
             _blade(link=_link()),
             check_mode=True,
         )
 
-        assert LIST_OF_NAMES in msg
+        assert warning == _no_name("name", "foo,bar", LIST_OR_PATTERN)
 
     def test_main_refuses_a_bucket_pattern(self):
         """The array reads * in a name as a pattern"""
@@ -1097,16 +1141,16 @@ class TestPurefbBucketReplicaOneName:
 
         assert "Bucket fo* " + PATTERN in msg
 
-    def test_main_absent_refuses_a_bucket_pattern(self):
+    def test_main_absent_deletes_nothing_for_a_bucket_pattern(self):
         """No link is deleted for a pattern, in check mode either"""
         for check_mode in (False, True):
-            msg = _refused(
+            warning = _settled(
                 _base_params(name="fo*", state="absent"),
                 _blade(link=_link()),
                 check_mode=check_mode,
             )
 
-            assert PATTERN in msg
+            assert warning == _no_name("name", "fo*", LIST_OR_PATTERN)
 
     def test_main_refuses_a_list_of_realm_buckets(self):
         """The realm form of a name is a list or a pattern all the same"""
@@ -1117,8 +1161,12 @@ class TestPurefbBucketReplicaOneName:
         assert "Bucket realm1::foo,realm1::bar " + LIST_OF_NAMES in msg
 
         blade = _realm_blade(link=_link(credential=REALM_CRED))
-        msg = _refused(_base_params(name="realm1::fo*", state="absent"), blade)
+        msg = _refused(_base_params(name="realm1::fo*", paused=True), blade)
         assert "Bucket realm1::fo* " + PATTERN in msg
+
+        blade = _realm_blade(link=_link(credential=REALM_CRED))
+        warning = _settled(_base_params(name="realm1::fo*", state="absent"), blade)
+        assert warning == _no_name("name", "realm1::fo*", LIST_OR_PATTERN)
 
     def test_main_refuses_a_leading_or_trailing_comma(self):
         """A comma anywhere in the name makes a list"""
@@ -1775,3 +1823,414 @@ class TestPurefbBucketReplicaTarget:
             context_names=["array2"],
         )
         assert module.exit_json.call_args[1]["changed"] is True
+
+
+# ---------------- a delete reports ok for what is not, or cannot be, there ----------------
+
+NOT_IN_FLEET = "Cannot find array in fleet"
+NO_PARAMETER = "Missing or invalid parameter."
+NO_BUCKET = "Bucket does not exist."
+# A name that no bucket can have, and why.
+NO_BUCKET_NAMES = [
+    ("foo,bar", LIST_OR_PATTERN),
+    ("foo,", LIST_OR_PATTERN),
+    (",foo", LIST_OR_PATTERN),
+    ("fo*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("realm1::fo*", LIST_OR_PATTERN),
+    ("realm1::foo,realm1::bar", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("   ", EMPTY),
+    ("foo\nbar", CONTROL),
+]
+# A name that passes as a whole although its realm or its bucket is empty.
+NO_BUCKET_PARTS = [
+    ("::foo", "realm of name", "", EMPTY),
+    (" ::foo", "realm of name", " ", EMPTY),
+    ("realm1::", "bucket of name", "", EMPTY),
+    ("realm1::  ", "bucket of name", "  ", EMPTY),
+]
+
+
+def _stored_link(local_bucket, remote=REMOTE, remote_bucket=REMOTE_BUCKET):
+    """A replica link as the array returns it, with its local bucket"""
+    link = _link_to(remote, remote_bucket)
+    link.local_bucket = _ref(local_bucket)
+    return link
+
+
+def _links_array(links, buckets=("foo",), fleet=("array1",)):
+    """A blade that reads the replica links of a bucket as the array does
+
+    The read takes a comma as the separator of a list of names, ignoring an
+    empty entry, and * as a pattern; it ignores letter case and the blanks
+    around a name. A bucket that does not exist is answered with 400, an
+    empty name with the answer for a missing parameter and a context that
+    is not in the fleet with the answer for that.
+    """
+    blade = _blade()
+
+    def _get(local_bucket_names=None, **kwargs):
+        context = kwargs.get("context_names")
+        if context and context[0] not in fleet:
+            return _error(NOT_IN_FLEET)
+        wanted = [
+            name.strip().lower() for name in ",".join(local_bucket_names).split(",")
+        ]
+        wanted = [name for name in wanted if name]
+        if not wanted:
+            return _error(NO_PARAMETER)
+        known = [
+            bucket
+            for bucket in buckets
+            if [name for name in wanted if fnmatch.fnmatchcase(bucket.lower(), name)]
+        ]
+        if not known:
+            return _error(NO_BUCKET)
+        return _response([link for link in links if link.local_bucket.name in known])
+
+    blade.get_bucket_replica_links.side_effect = _get
+    blade.get_fleets.return_value = _response([])
+    return blade
+
+
+def _array_main(params, blade, check_mode=False, context_api=False):
+    """Run main() with the messages of the stand-in array
+
+    context_api says whether the array takes a fleet context (REST 2.17).
+    Returns the module and the get_system() stand-in.
+    """
+    module = _module(params, check_mode=check_mode)
+    with patch(MOD + ".HAS_PYPURECLIENT", True), patch(
+        MOD + ".AnsibleModule", return_value=module
+    ), patch(MOD + ".get_system", return_value=blade) as get_system, patch(
+        MOD + ".LooseVersion"
+    ) as mock_loose_version, patch(
+        MOD + ".get_error_message", _message
+    ):
+        mock_loose_version.return_value.__le__ = Mock(return_value=context_api)
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+class TestPurefbBucketReplicaAbsent:
+    """state=absent reports ok for a link that is not, or cannot be, there"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "same_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, reason", NO_BUCKET_NAMES)
+    def test_name_of_no_bucket_ends_the_delete_unchanged(
+        self, name, reason, check_mode
+    ):
+        blade = _links_array(
+            [_stored_link("foo"), _stored_link("bar")], buckets=("foo", "bar")
+        )
+        module, get_system = _array_main(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name("name", name, reason))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, option, value, reason", NO_BUCKET_PARTS)
+    def test_realm_or_bucket_of_no_name_ends_the_delete_unchanged(
+        self, name, option, value, reason, check_mode
+    ):
+        blade = _links_array([_stored_link("foo")])
+        module, get_system = _array_main(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name(option, value, reason))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, reason",
+        [
+            ("arrayb,s3target", LIST_OR_PATTERN),
+            ("arrayb,", LIST_OR_PATTERN),
+            ("array*", LIST_OR_PATTERN),
+            ("  ", EMPTY),
+            ("arrayb\ns3target", CONTROL),
+        ],
+    )
+    def test_target_of_no_name_ends_the_delete_unchanged(
+        self, target, reason, check_mode
+    ):
+        blade = _links_array([_stored_link("foo")])
+        module, get_system = _array_main(
+            _base_params(state="absent", target=target), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name("target", target, reason))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("target", [None, ""])
+    def test_empty_target_is_a_target_that_is_not_given(self, target):
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(state="absent", target=target), blade
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[REMOTE],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[REMOTE_BUCKET],
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fo*", "foo,", "*"])
+    def test_pattern_or_list_that_matches_one_bucket_deletes_nothing(
+        self, name, check_mode
+    ):
+        """The read would answer with the link of the one bucket; it is not asked"""
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        assert module.exit_json.call_args[1]["changed"] is False
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["foo,bar", "fo*"])
+    def test_only_a_delete_is_settled_by_its_name(self, name):
+        """state=present refuses such a name, as before"""
+        blade = _links_array([_stored_link("foo")])
+        module, get_system = _array_main(
+            _base_params(name=name, paused=True), blade, check_mode=True
+        )
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["", "realm1::"])
+    def test_present_sends_an_empty_name_to_the_array_as_before(self, name):
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(name=name, paused=True), blade, check_mode=True
+        )
+        module.warn.assert_not_called()
+        blade.get_bucket_replica_links.assert_called_once_with(
+            local_bucket_names=[name]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, target",
+        [("baz", None), ("realm1::baz", None), ("foo", "s3target"), ("bar", None)],
+        ids=["no_bucket", "no_realm_bucket", "no_link_to_target", "no_link"],
+    )
+    def test_missing_bucket_or_link_is_unchanged_without_a_warning(
+        self, name, target, check_mode
+    ):
+        blade = _links_array([_stored_link("foo")], buckets=("foo", "bar"))
+        module, _get_system = _array_main(
+            _base_params(name=name, state="absent", target=target),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_write(blade)
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("  foo ", "foo"),
+            ("FOO", "foo"),
+            (" realm1::foo ", "Realm1::foo"),
+        ],
+    )
+    def test_link_is_deleted_under_the_stored_name_of_its_bucket(self, name, stored):
+        """Another letter case and blanks around the name are the same bucket"""
+        blade = _links_array([_stored_link(stored)], buckets=(stored,))
+        module, _get_system = _array_main(
+            _base_params(name=name, state="absent"), blade
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[REMOTE],
+            local_bucket_names=[stored],
+            remote_bucket_names=[REMOTE_BUCKET],
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_link_that_names_its_bucket_in_another_form_keeps_the_task_name(self):
+        """A link of a realm bucket reported under the bare bucket name is not
+        deleted under that name, which a bucket of the array can have"""
+        blade = _blade(link=_stored_link("foo"))
+        module, _get_system = _array_main(
+            _base_params(name="realm1::foo", state="absent"), blade
+        )
+        module.fail_json.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[REMOTE],
+            local_bucket_names=["realm1::foo"],
+            remote_bucket_names=[REMOTE_BUCKET],
+        )
+
+    @pytest.mark.parametrize("target", [" arrayb ", " ArrayB", "S3TARGET  "])
+    def test_link_to_a_target_named_with_blanks_is_deleted(self, target):
+        """Blanks around the target are not part of its name"""
+        links = [_stored_link("foo"), _stored_link("foo", S3_TARGET, S3_BUCKET)]
+        blade = _links_array(links)
+        stored = [link for link in links if link.remote.name == target.strip().lower()][
+            0
+        ]
+        module, _get_system = _array_main(
+            _base_params(state="absent", target=target), blade
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[stored.remote.name],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[stored.remote_bucket.name],
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_present_reads_a_target_with_blanks_as_before(self):
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(target=" arrayb ", credential=CRED), blade
+        )
+        module.exit_json.assert_not_called()
+        assert _failure(module) == "Selected target  arrayb  is not connected."
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [{"state": "absent"}, {"paused": True}],
+        ids=["absent", "present"],
+    )
+    def test_context_that_is_not_in_the_fleet_fails(self, task, check_mode):
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(context="array9", **task),
+            blade,
+            check_mode=check_mode,
+            context_api=True,
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        _no_write(blade)
+
+    def test_context_that_is_in_the_fleet_reaches_the_delete(self):
+        blade = _links_array([_stored_link("foo")])
+        module, _get_system = _array_main(
+            _base_params(context="array1", state="absent"), blade, context_api=True
+        )
+        module.fail_json.assert_not_called()
+        blade.delete_bucket_replica_links.assert_called_once_with(
+            remote_names=[REMOTE],
+            local_bucket_names=["foo"],
+            remote_bucket_names=[REMOTE_BUCKET],
+            context_names=["array1"],
+        )
+
+    @pytest.mark.parametrize("context", ["", "array1"])
+    def test_any_other_refused_read_is_still_a_failure(self, context):
+        """What the array holds is not known, so the delete cannot say absent"""
+        blade = _links_array([_stored_link("foo")])
+        blade.get_bucket_replica_links.side_effect = None
+        blade.get_bucket_replica_links.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module, _get_system = _array_main(
+            _base_params(context=context, state="absent"), blade, context_api=True
+        )
+        module.exit_json.assert_not_called()
+        assert _failure(module) == (
+            "Failed to get replica link of bucket foo. "
+            "Error: Operation not permitted."
+        )
+        _no_write(blade)
+
+
+# ---------------- every request goes to the array of the context ----------------
+
+
+def _request_contexts(blade):
+    """The context of every request of a run, None for a request without one"""
+    return [kwargs.get("context_names") for _name, _args, kwargs in blade.mock_calls]
+
+
+def _every_request_runs(context):
+    """Run tasks that between them send every request of the module
+
+    Returns the blades of the runs: a new link to an array and to an S3
+    target, a paused link, and a deleted link.
+    """
+    blades = []
+    for task, links in [
+        ({"target": REMOTE, "credential": CRED}, []),
+        ({"target": S3_TARGET, "credential": CRED}, []),
+        ({"paused": True}, [_stored_link("foo")]),
+        ({"state": "absent"}, [_stored_link("foo")]),
+    ]:
+        blade = _links_array(links, fleet=("array1",))
+        target = _ref(S3_TARGET)
+        target.status = "connected"
+        blade.get_targets.return_value = _response([target])
+        blade.get_object_store_remote_credentials.side_effect = (
+            lambda names, **kwargs: _response([_ref(names[0])])
+        )
+        module, _get_system = _array_main(
+            _base_params(context=context, **task), blade, context_api=True
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        blades.append(blade)
+    return blades
+
+
+class TestPurefbBucketReplicaContext:
+    """A task with a context sends every request to the array it names"""
+
+    def test_every_request_carries_the_context(self):
+        sent = set()
+        for blade in _every_request_runs("array1"):
+            contexts = _request_contexts(blade)
+            assert contexts == [["array1"]] * len(contexts)
+            sent.update(name for name, _args, _kwargs in blade.mock_calls)
+
+        # no request of the module is left out
+        assert sent == {
+            "get_bucket_replica_links",
+            "get_buckets",
+            "get_array_connections",
+            "get_targets",
+            "get_object_store_remote_credentials",
+            "post_bucket_replica_links",
+            "patch_bucket_replica_links",
+            "delete_bucket_replica_links",
+        }
+
+    def test_no_request_carries_a_context_without_one(self):
+        for blade in _every_request_runs(""):
+            blade.get_fleets.assert_called_once_with()
+            contexts = _request_contexts(blade)
+            assert contexts == [None] * len(contexts)

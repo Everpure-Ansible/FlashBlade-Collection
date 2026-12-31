@@ -8,10 +8,14 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
+import importlib
 import itertools
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -87,6 +91,18 @@ SIZES = {"100G": 100 * GIB, "200G": 200 * GIB, "bad": 0}
 
 def _fake_human_to_bytes(value):
     return SIZES.get(value, 0)
+
+
+@pytest.fixture(autouse=True)
+def fleet_helper():
+    """Run the module with context_not_in_fleet() itself.
+
+    module_utils is a stand-in here, and a stand-in for this helper would
+    answer every refused read as an array that is not in the fleet.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _base_params(**overrides):
@@ -1617,3 +1633,403 @@ class TestPurefbEvictionPolicyNames:
             policy_names=["edge_cache"], member_names=["fs_b"]
         )
         assert module.exit_json.call_args[1]["changed"] is True
+
+
+# ---------------- a task that removes reports ok for what is not there ----------------
+
+NOT_IN_FLEET = "Cannot find array in fleet"
+NO_PARAMETER = "Missing or invalid parameter."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL = "it holds a control character"
+# A name that no policy can have, the option the warning names and why.
+NO_POLICY_NAMES = [
+    ("edge_cache,site_b", "name", LIST_OR_PATTERN),
+    ("edge_cache,", "name", LIST_OR_PATTERN),
+    (",edge_cache", "name", LIST_OR_PATTERN),
+    ("edge*", "name", LIST_OR_PATTERN),
+    ("*", "name", LIST_OR_PATTERN),
+    ("tenant1::edge*", "name", LIST_OR_PATTERN),
+    ("tenant1::edge_cache,tenant1::site_b", "name", LIST_OR_PATTERN),
+    ("", "name", EMPTY),
+    ("   ", "name", EMPTY),
+    ("edge_cache\nsite_b", "name", CONTROL),
+]
+# A name that passes as a whole although its realm or its policy is empty.
+NO_POLICY_PARTS = [
+    ("::edge_cache", "realm of name", "", EMPTY),
+    (" ::edge_cache", "realm of name", " ", EMPTY),
+    ("tenant1::", "policy of name", "", EMPTY),
+    ("tenant1::  ", "policy of name", "  ", EMPTY),
+]
+
+
+def _warning_text(option, value, reason):
+    """The warning of the collection for a value that is no name"""
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        option, value, reason
+    )
+
+
+def _refusal(message, status_code=400):
+    """An answer of the array that is not 200: errors and no items"""
+    res = Mock(spec=["status_code", "errors"])
+    res.status_code = status_code
+    error = Mock(spec=["message", "context"])
+    error.message = message
+    error.context = None
+    res.errors = [error]
+    return res
+
+
+def _array_message(response, default="Unknown error"):
+    """What get_error_message() returns for an answer of the stand-in array"""
+    errors = getattr(response, "errors", None)
+    return errors[0].message if errors else default
+
+
+def _array(existing=None, members=None, fleet=("array1",)):
+    """A blade that reads names as the array does.
+
+    A read takes a comma as the separator of a list of names, ignoring an
+    empty entry, and * as a pattern; it ignores letter case and the blanks
+    around a name and returns each policy under its stored name. A name
+    that matches nothing is answered with 400, an empty name with the
+    answer for a missing parameter and a context that is not in the fleet
+    with the answer for that.
+    """
+    existing = list(existing or [])
+    blade = _blade(existing, members)
+
+    def _get(names=None, **kwargs):
+        context = kwargs.get("context_names")
+        if context and context[0] not in fleet:
+            return _refusal(NOT_IN_FLEET)
+        wanted = [name.strip().lower() for name in ",".join(names).split(",")]
+        wanted = [name for name in wanted if name]
+        if not wanted:
+            return _refusal(NO_PARAMETER)
+        items = [
+            policy
+            for policy in existing
+            if [name for name in wanted if fnmatch.fnmatchcase(policy.name, name)]
+        ]
+        if not items:
+            return _refusal(NOT_FOUND)
+        return _response(items=items)
+
+    blade.get_data_eviction_policies.side_effect = _get
+    return blade
+
+
+def _run_array(params, blade, check_mode=False, old_api=False):
+    """Run main() with the messages of the stand-in array.
+
+    Returns the module and the get_system() stand-in.
+    """
+    module = _module(params, check_mode)
+    with patch(MOD + ".HAS_PYPURECLIENT", True), patch(
+        MOD + ".AnsibleModule", return_value=module
+    ), patch(MOD + ".get_system", return_value=blade) as get_system, patch(
+        MOD + ".LooseVersion"
+    ) as mock_loose_version, patch(
+        MOD + ".DataEvictionPolicyPost"
+    ), patch(
+        MOD + ".DataEvictionPolicy"
+    ), patch(
+        MOD + ".human_to_bytes", side_effect=_fake_human_to_bytes
+    ), patch(
+        MOD + ".get_error_message", _array_message
+    ):
+        mock_loose_version.return_value.__gt__ = Mock(return_value=old_api)
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+def _writes(blade):
+    """The names of the requests of a run that are no read"""
+    return [call[0] for call in blade.mock_calls if not call[0].startswith("get_")]
+
+
+class TestPurefbEvictionPolicyAbsent:
+    """state=absent reports ok for a policy that is not, or cannot be, there"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, option, reason", NO_POLICY_NAMES)
+    def test_name_of_no_policy_ends_the_delete_unchanged(
+        self, name, option, reason, check_mode
+    ):
+        blade = _array(
+            [_policy(), _policy(name="site_b"), _policy(name="tenant1::edge_cache")],
+            members=[_member("edge_cache", "fs_a")],
+        )
+        module, get_system = _run_array(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning_text(option, name, reason))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, option, value, reason", NO_POLICY_PARTS)
+    def test_realm_or_policy_of_no_name_ends_the_delete_unchanged(
+        self, name, option, value, reason, check_mode
+    ):
+        blade = _array([_policy(), _policy(name="tenant1::edge_cache")])
+        module, get_system = _run_array(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning_text(option, value, reason))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["edge*", "edge_cache,", "*"])
+    def test_pattern_or_list_that_matches_one_policy_deletes_nothing(
+        self, name, check_mode
+    ):
+        """The read would answer with the one policy; it is not asked"""
+        blade = _array([_policy()], members=[_member("edge_cache", "fs_a")])
+        module, _get_system = _run_array(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("name", ["edge_cache,site_b", "edge*", "", "tenant1::"])
+    def test_only_a_delete_is_settled_by_its_name(self, name):
+        """state=present sends such a name to the array, as before"""
+        blade = _array([_policy(), _policy(name="site_b")])
+        module, get_system = _run_array(
+            _base_params(name=name, keep_size="100G"), blade, check_mode=True
+        )
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        assert blade.get_data_eviction_policies.call_args_list[0][1] == {
+            "names": [name]
+        }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["site_b", "tenant1::site_b", "tenant2::edge_cache"]
+    )
+    def test_missing_policy_or_realm_is_unchanged_without_a_warning(
+        self, name, check_mode
+    ):
+        blade = _array([_policy(), _policy(name="tenant1::edge_cache")])
+        module, _get_system = _run_array(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("EDGE_CACHE", "edge_cache"),
+            ("  edge_cache ", "edge_cache"),
+            (" Tenant1::Edge_Cache ", "tenant1::edge_cache"),
+        ],
+    )
+    def test_policy_is_deleted_under_its_stored_name(self, name, stored):
+        """Another letter case and blanks around the name are the same policy"""
+        blade = _array(
+            [_policy(), _policy(name="tenant1::edge_cache")],
+            members=[_member(stored, "fs_a")],
+        )
+        member = "tenant1::fs_a" if "::" in stored else "fs_a"
+        module, _get_system = _run_array(_base_params(name=name, state="absent"), blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_data_eviction_policies_file_systems.assert_called_once_with(
+            policy_names=[stored]
+        )
+        blade.delete_data_eviction_policies_file_systems.assert_called_once_with(
+            policy_names=[stored], member_names=[member]
+        )
+        blade.delete_data_eviction_policies.assert_called_once_with(names=[stored])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_stored_name_is_not_read_in_check_mode(self):
+        blade = _array([_policy()], members=[_member("edge_cache", "fs_a")])
+        module, _get_system = _run_array(
+            _base_params(name=" EDGE_CACHE ", state="absent"), blade, check_mode=True
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == []
+        blade.get_data_eviction_policies_file_systems.assert_not_called()
+
+    def test_policy_returned_under_another_form_is_deleted_under_the_task_name(self):
+        """A realm policy the array reports under its bare name is not
+        deleted under that name, which an array-level policy can have"""
+        bare = _policy(name="edge_cache")
+        blade = _array([_policy(name="other")])
+        blade.get_data_eviction_policies.side_effect = None
+        blade.get_data_eviction_policies.return_value = _response(items=[bare])
+        module, _get_system = _run_array(
+            _base_params(name=" tenant1::edge_cache ", state="absent"), blade
+        )
+        module.fail_json.assert_not_called()
+        blade.get_data_eviction_policies_file_systems.assert_called_once_with(
+            policy_names=["tenant1::edge_cache"]
+        )
+        blade.delete_data_eviction_policies.assert_called_once_with(
+            names=["tenant1::edge_cache"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_data_eviction_policies_is_unchanged(self, check_mode):
+        """An array older than REST 2.21 holds no such policy to delete"""
+        blade = _array([])
+        module, get_system = _run_array(
+            _base_params(state="absent"), blade, check_mode=check_mode, old_api=True
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_called_once()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_data_eviction_policies_still_refuses_a_create(
+        self, check_mode
+    ):
+        blade = _array([])
+        module, _get_system = _run_array(
+            _base_params(keep_size="100G"), blade, check_mode=check_mode, old_api=True
+        )
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "FlashBlade REST version not supported. Minimum version required: 2.21"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task", [{"state": "absent"}, {"keep_size": "100G"}], ids=["absent", "present"]
+    )
+    def test_context_that_is_not_in_the_fleet_fails(self, task, check_mode):
+        blade = _array([_policy()])
+        module, _get_system = _run_array(
+            _base_params(context="array9", **task), blade, check_mode=check_mode
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert _writes(blade) == []
+
+    def test_context_that_is_in_the_fleet_reaches_every_request(self):
+        blade = _array([_policy()], members=[_member("edge_cache", "fs_a")])
+        module, _get_system = _run_array(
+            _base_params(context="array1", state="absent"), blade
+        )
+        module.fail_json.assert_not_called()
+        blade.delete_data_eviction_policies_file_systems.assert_called_once_with(
+            policy_names=["edge_cache"],
+            member_names=["fs_a"],
+            context_names=["array1"],
+        )
+        blade.delete_data_eviction_policies.assert_called_once_with(
+            names=["edge_cache"], context_names=["array1"]
+        )
+
+    @pytest.mark.parametrize("context", ["", "array1"])
+    def test_any_other_refused_read_is_still_a_failure(self, context):
+        """What the array holds is not known, so the delete cannot say absent"""
+        blade = _array([_policy()])
+        blade.get_data_eviction_policies.side_effect = None
+        blade.get_data_eviction_policies.return_value = _refusal(
+            "Operation not permitted.", 403
+        )
+        module, _get_system = _run_array(
+            _base_params(context=context, state="absent"), blade
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read data eviction policy edge_cache. "
+            "Error: Operation not permitted."
+        )
+        assert _writes(blade) == []
+
+
+# ---------------- every request goes to the array of the context ----------------
+
+
+def _request_contexts(blade):
+    """The context of every request of a run, None for a request without one"""
+    return [kwargs.get("context_names") for _name, _args, kwargs in blade.mock_calls]
+
+
+def _every_request_runs(context):
+    """Run tasks that between them send every request of the module.
+
+    Returns the blades of the runs: a new policy with a file system, a
+    policy that is changed, renamed and reconciled, and a deleted policy.
+    """
+    blades = []
+    for task, existing in [
+        ({"keep_size": "100G", "file_systems": ["fs_a"]}, []),
+        (
+            {"keep_size": "200G", "rename": "site_b", "file_systems": ["fs_c"]},
+            [_policy()],
+        ),
+        ({"state": "absent"}, [_policy()]),
+    ]:
+        blade = _array(
+            existing,
+            members=[_member("edge_cache", "fs_a")] if existing else [],
+            fleet=("array1",),
+        )
+        module, _get_system = _run_array(_base_params(context=context, **task), blade)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        blades.append(blade)
+    return blades
+
+
+class TestPurefbEvictionPolicyContext:
+    """A task with a context sends every request to the array it names"""
+
+    def test_every_request_carries_the_context(self):
+        sent = set()
+        for blade in _every_request_runs("array1"):
+            contexts = _request_contexts(blade)
+            assert contexts == [["array1"]] * len(contexts)
+            sent.update(name for name, _args, _kwargs in blade.mock_calls)
+
+        # no request of the module is left out
+        assert sent == {
+            "get_data_eviction_policies",
+            "get_data_eviction_policies_file_systems",
+            "post_data_eviction_policies",
+            "patch_data_eviction_policies",
+            "delete_data_eviction_policies",
+            "post_data_eviction_policies_file_systems",
+            "delete_data_eviction_policies_file_systems",
+        }
+
+    def test_no_request_carries_a_context_without_one(self):
+        for blade in _every_request_runs(""):
+            contexts = _request_contexts(blade)
+            assert len(contexts) >= 3
+            assert contexts == [None] * len(contexts)

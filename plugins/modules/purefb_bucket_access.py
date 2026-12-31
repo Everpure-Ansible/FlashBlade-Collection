@@ -53,7 +53,11 @@ options:
     - Name of Object Store bucket the policy applies to.
     - A task manages the policy of one bucket. A name with a C(*) or a
       comma, which the array reads as a pattern or as a list of names, is
-      refused.
+      refused with I(state=present).
+    - No bucket has a name that is empty or holds a comma, C(*) or a
+      control character such as a line break, also as the realm or the
+      bucket of C(realm::bucket). With I(state=absent) the task reports no
+      change for such a name, with a warning, and deletes nothing.
     - For a bucket in a realm use C(realm::bucket). A realm-scoped
       administrator must use the realm-qualified name; a bare name is not
       placed in, or resolved to, the administrator's realm.
@@ -62,7 +66,8 @@ options:
   rule:
     description:
     - Name of the rule in the Bucket Policy
-    - Required if I(state) is C(present)
+    - Required if I(state) is C(present). A I(rule) that is set to no value
+      fails the task.
     - With I(state=absent) the named rule is deleted. Without I(rule) the
       whole policy is deleted, with all of its rules.
     - Blanks around the name are ignored, as the array ignores them.
@@ -70,6 +75,9 @@ options:
       rule. With I(state=present) it fails the task. With I(state=absent)
       nothing is deleted and the task reports no change with a warning. To
       delete the whole policy leave I(rule) out.
+    - No rule has a name that holds a comma, C(*) or a control character
+      such as a line break. With I(state=absent) the task reports no change
+      for such a name, with a warning, and deletes nothing.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the
@@ -239,6 +247,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -364,6 +374,24 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _absent_unless_one_bucket(module):
+    """End a delete for a name that no bucket can have, with no change.
+
+    A bucket whose name is empty or holds a comma, * or a control character
+    does not exist, so it has no policy and no rule to delete. The same
+    holds for the realm and for the bucket of a name given as
+    realm::bucket: the name as a whole can pass although one of the two is
+    empty. Nothing is read for this, and a task that does not delete is
+    left to _check_one_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, bucket = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "bucket of name": bucket}
+        )
+
+
 def _check_one_name(module):
     """Fail when name is a list of bucket names or a pattern.
 
@@ -372,7 +400,8 @@ def _check_one_name(module):
     bucket that matches. A task manages the policy of one bucket, and no
     bucket name holds either character, so such a name is refused before
     the array is asked, with the words used for a name the array matches
-    to another bucket.
+    to another bucket. A delete for such a name has ended before this, see
+    _absent_unless_one_bucket().
     """
     name = module.params["name"]
     if "," in name:
@@ -403,8 +432,18 @@ def _check_rule_name(module):
     warning, because the whole policy is deleted by a task without rule.
     With state present the task fails; the array would refuse the rule only
     after the policy of the bucket has been created.
+
+    A rule that is set to no value passes the check for a required option.
+    With state absent it is no rule, and the whole policy is deleted. With
+    state present a rule would be created under the name None, so the task
+    fails.
     """
     if module.params["rule"] is None:
+        if module.params["state"] == "present":
+            module.fail_json(
+                msg="state is present but rule has no value: the name of the "
+                "rule is required."
+            )
         return
     module.params["rule"] = module.params["rule"].strip()
     if module.params["rule"]:
@@ -513,7 +552,9 @@ def _stored_bucket_name(module, blade, api_version):
     A bucket that does not exist has no policy and no rule, so a delete
     then ends here with no change and a message that names the bucket,
     unless the bucket is in a realm the identity of the task is not shown.
-    Any other refusal of the read fails the task in every state.
+    Any other refusal of the read fails the task in every state. This is
+    the first request that carries the context of the task, so an array
+    that is not in the fleet is reported here.
     """
     bucket = module.params["name"]
     res = blade.get_buckets(
@@ -523,6 +564,9 @@ def _stored_bucket_name(module, blade, api_version):
     if res.status_code == 200:
         items = list(res.items)
     else:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         error = get_error_message(res)
         if module.params["state"] == "absent" and _BUCKET_MISSING in str(error).lower():
             known_missing = _bucket_is_known_missing(module, blade, api_version)
@@ -1042,11 +1086,15 @@ def main():
                 module.params["effect"]
             )
         )
-    # Decided from the name alone, before the array is asked
+    # Decided from the name alone, before the array is asked: a delete for
+    # a name that no bucket has ends with no change, any other task fails.
+    _absent_unless_one_bucket(module)
     _check_one_name(module)
     # Likewise decided from the task alone; rule loses the blanks around it.
-    # A delete of a rule without a name ends here, with no change.
+    # A delete of a rule without a name ends here, with no change, and so
+    # does a delete of a rule whose name no rule can have.
     _check_rule_name(module)
+    absent_unless_one_object_name(module, ["rule"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

@@ -41,6 +41,9 @@ options:
       name is not placed in, or resolved to, the administrator's realm.
     - A task manages one certificate group. A name with a C(*) or a comma,
       which the array reads as a pattern or as a list of names, is refused.
+    - With I(state=absent) such a name, like an empty one, is the name of
+      no certificate group. Nothing is removed and the task reports no
+      change, with a warning.
     type: str
     required: true
   certificates:
@@ -56,8 +59,12 @@ options:
       removed, and I(state=absent) keeps the group.
     - A group can only hold certificates of its own realm. Certificates in a
       realm are named C(realm::certificate), and a group at array level
-      holds only certificates at array level. A certificate from another
-      scope is refused before anything is changed.
+      holds only certificates at array level. With I(state=present) a
+      certificate from another scope is refused before anything is changed.
+    - I(state=absent) removes the certificates that are in the group and
+      reports no change for one that is not, a certificate from another
+      scope included. An entry that is empty or holds a comma or a C(*) is
+      the name of no certificate and is left out with a warning.
     type: list
     elements: str
 extends_documentation_fragment:
@@ -110,8 +117,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    drop_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -144,6 +154,47 @@ def _names(value):
     return names
 
 
+def _absent_unless_one_group(module):
+    """End a removing task for a certificate group that no group can be.
+
+    No certificate group and no realm has a name that is empty or that
+    holds a comma, a * or a control character, so a group of such a name
+    does not exist: there is no group to delete and no member to remove.
+    The same holds for the realm and for the group of a name given as
+    realm::group: the name as a whole can pass although one of the two is
+    empty. Nothing is read for this, so the task ends with a warning before
+    the array is contacted, in check mode too. A task that does not remove
+    is left to _check_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, group = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "group of name": group}
+        )
+
+
+def _certificates_to_remove(module):
+    """Settle which certificates a removing task names.
+
+    An entry that no certificate can have as its name, an empty one or one
+    with a comma or a *, names no member of the group: it is left out with
+    a warning and the other entries are removed. A task that listed
+    certificates and is left with none removes nothing, so it ends here,
+    before the array is contacted. A certificate of another realm than the
+    group is a name like any other: it is no member of the group, so there
+    is nothing to remove for it. An empty list, and a task without
+    certificates, is left as it was given.
+    """
+    if module.params["state"] != "absent":
+        return
+    given = module.params["certificates"]
+    certificates = drop_unless_one_object_name(module, "certificates")
+    if given and not certificates:
+        module.exit_json(changed=False)
+    module.params["certificates"] = certificates
+
+
 def _check_name(module):
     """Fail when name is a list of certificate group names or a pattern.
 
@@ -170,11 +221,11 @@ def _check_certificate_realms(module):
 
     A group in a realm holds only certificates of that realm and a group at
     array level only certificates at array level. The array refuses any
-    other certificate when it is added, which check mode cannot foresee, and
-    such a name never matches a member when it is removed, so the member it
-    was meant for would stay in the group. Both are settled here, before
-    anything is read or written. The array matches names without regard to
-    case, so the realms are compared that way.
+    other certificate when it is added, which check mode cannot foresee, so
+    it is settled here, before anything is read or written. The array
+    matches names without regard to case, so the realms are compared that
+    way. A task that removes certificates is not judged: a certificate of
+    another scope is no member of the group, so nothing is removed for it.
     """
     # the array ignores white space around a name
     group = module.params["name"].strip()
@@ -245,9 +296,20 @@ def _group_exists(module, blade):
     exist."), so only that answer reads as absent. Any other failure fails
     the task rather than passing for "absent", which would let state=absent
     report no change, or state=present attempt a create, on an error.
+
+    The array finds a group without regard to letter case and to white
+    space around the name. A removing task goes on with the name as the
+    array stores it, so that it removes the group the read returned. A
+    name the array returns in any other form is not taken over.
     """
     res = blade.get_certificate_groups(names=[module.params["name"]])
     if res.status_code == 200:
+        if module.params["state"] == "absent":
+            stored = getattr(next(iter(res.items), None), "name", None)
+            if isinstance(stored, str) and same_object_name(
+                stored, module.params["name"]
+            ):
+                module.params["name"] = stored
         return True
     error = get_error_message(res)
     if "does not exist" not in str(error).lower():
@@ -372,8 +434,14 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
+    # A removing task for a name that no certificate group can have, or
+    # that lists only names that no certificate can have, has nothing to
+    # remove. That is settled before the array is contacted.
+    _absent_unless_one_group(module)
+    _certificates_to_remove(module)
     _check_name(module)
-    _check_certificate_realms(module)
+    if state == "present":
+        _check_certificate_realms(module)
     blade = get_system(module)
 
     certgrp = _group_exists(module, blade)

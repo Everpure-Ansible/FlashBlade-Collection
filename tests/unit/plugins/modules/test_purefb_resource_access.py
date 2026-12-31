@@ -207,6 +207,7 @@ class TestPurefbResourceAccess:
             "resource_name": "management",
             "scope_type": "realms",
             "scope_name": "test-realm",
+            "state": "present",
         }
 
         # Setup mock blade
@@ -1896,6 +1897,21 @@ def _as_sent_before(params):
     )
 
 
+def _as_sent_to_revoke(params):
+    """The filter of the look-up of a revoke: without the values that hold
+    a quote, a parenthesis or a control character"""
+    terms = [
+        "{0}='{1}'".format(attribute, params[option])
+        for attribute, option in (
+            ("resource.resource_type", "resource_type"),
+            ("scope.name", "scope_name"),
+            ("scope.resource_type", "scope_type"),
+        )
+        if not re.search(r"['()\x00-\x1f\x7f]", params[option])
+    ]
+    return {"filter": " and ".join(terms)} if terms else {}
+
+
 class TestResourceAccessOnlyTheOneOfTheTask:
     """The look-up returns the resource access the task names and no other
 
@@ -2060,12 +2076,12 @@ class TestResourceAccessOnlyTheOneOfTheTask:
         params = _dns_params(state="absent", **values)
         module = _run(params, blade, check_mode=check_mode)
 
-        # the request is the one that was always sent, and the array answers
-        # it with the shares of realm1 and realm2 or with one of them
-        blade.get_resource_accesses.assert_called_once_with(
-            filter=_as_sent_before(params)
-        )
-        answer = blade.get_resource_accesses.side_effect(filter=_as_sent_before(params))
+        # a value in parentheses is left out of the filter of a revoke; the
+        # array answers the look-up with the shares of realm1 and realm2 or
+        # with one of them
+        sent = _as_sent_to_revoke(params)
+        blade.get_resource_accesses.assert_called_once_with(**sent)
+        answer = blade.get_resource_accesses.side_effect(**sent)
         assert answer.total_item_count > 0
         blade.delete_resource_accesses.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
@@ -2194,17 +2210,112 @@ class TestResourceAccessOnlyTheOneOfTheTask:
         module.fail_json.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_a_value_the_array_does_not_take_fails_the_revoke(self, check_mode):
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_name": "(realm1)"},
+            {"scope_name": "(realm1,realm2)"},
+            {"scope_name": '("realm*")'},
+            {"scope_name": "(realm*)", "scope_type": "Realms"},
+            {"resource_type": "(dns)"},
+            {"resource_type": "(subnets,dns)"},
+            {"scope_type": "(realms)"},
+            {"scope_type": "(other-scope,realms)", "scope_name": "(realm1)"},
+            {"resource_type": "(dns)", "scope_type": "(realms)", "scope_name": "(*)"},
+            {"resource_name": "(dns1)"},
+            {"scope_name": "realm1\x00"},
+            {"resource_type": "dns\n"},
+        ],
+    )
+    def test_a_value_the_filter_does_not_take_revokes_nothing(self, values, check_mode):
+        # the array refuses a filter with a value in parentheses, so it is
+        # left out of the filter of a revoke, and so is a value with a
+        # control character: the look-up is answered and holds no resource
+        # access under the values of the task
         blade = _dns_blade(accesses=_both_shares())
-        params = _dns_params(scope_name="(realm1)", state="absent")
+        params = _dns_params(state="absent", **values)
+        refused = blade.get_resource_accesses.side_effect(
+            filter=_as_sent_before(params)
+        )
+        in_the_filter = ("resource_type", "scope_name", "scope_type")
+        if "(" in "".join(values.get(option, "") for option in in_the_filter):
+            assert refused.status_code == 400
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            **_as_sent_to_revoke(params)
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_resource_accesses.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_revoke_under_names_with_parentheses_finds_the_access(self, check_mode):
+        # whatever the array holds under such a name is found by the
+        # comparison and revoked by its id
+        held = _dns_share(ACCESS_ID_2, "realm(2)")
+        blade = _dns_blade(accesses=_both_shares() + [held])
+        params = _dns_params(scope_name="REALM(2)", state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(filter=DNS_OF_REALMS)
+        if check_mode:
+            blade.delete_resource_accesses.assert_not_called()
+        else:
+            blade.delete_resource_accesses.assert_called_once_with(ids=[ACCESS_ID_2])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("state, check_mode", TO_EXIST)
+    @pytest.mark.parametrize("scope_name", ["(realm1)", '("realm1")'])
+    def test_a_value_in_parentheses_reaches_the_filter_of_a_share(
+        self, scope_name, state, check_mode
+    ):
+        # a resource access that is to exist is looked up as before
+        blade = _dns_blade(accesses=_both_shares(), post=_error(ERR_NO_REALM))
+        params = _dns_params(scope_name=scope_name, state=state)
+        _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_a_refused_look_up_still_fails_the_revoke(self, check_mode):
+        blade = _blade_refusing_the_read(_error(ERR_NOT_PERMITTED))
+        params = _params(scope_name="(realm1)", state="absent")
         module = _run(params, blade, check_mode=check_mode)
 
         module.fail_json.assert_called_once_with(
-            msg="Get resource access between realms (realm1) and dns dns1 failed."
-            " Error: " + ERR_INVALID_VALUE.format("(realm1)")
+            msg="Get resource access between realms (realm1) and sso/oidc/idps okta"
+            " failed. Error: " + ERR_NOT_PERMITTED
         )
         module.exit_json.assert_not_called()
         blade.delete_resource_accesses.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_revoke_on_an_array_without_resource_accesses_is_unchanged(
+        self, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent")
+        module = _run(params, blade, check_mode=check_mode, api_version="2.18")
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_share_on_an_array_without_resource_accesses_still_fails(self, check_mode):
+        blade = _dns_blade()
+        module = _run(_dns_params(), blade, check_mode=check_mode, api_version="2.18")
+
+        module.fail_json.assert_called_once_with(
+            msg="Resource Access is not supported. Purity//FB 4.6.1, or higher, "
+            "is required."
+        )
+        module.exit_json.assert_not_called()
+        assert blade.mock_calls == []
 
     def test_every_value_of_the_task_is_compared(self):
         # an answer that holds more than the filter asks for, whatever the

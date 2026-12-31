@@ -49,6 +49,9 @@ options:
     - This is the name of one virtual host. A name with a C(*) or a comma,
       which the array reads as a pattern or as a list of names, is refused,
       for I(rename) as well.
+    - With I(state=absent) such a name, like an empty one, is the name of
+      no virtual host. Nothing is deleted and the task reports no change,
+      with a warning.
     type: str
     required: true
   hostname:
@@ -118,6 +121,9 @@ options:
   state:
     description:
     - Define whether the Object Store Virtual Host should be added or deleted
+    - I(state=absent) reports no change for a virtual host that does not
+      exist. It takes no notice of I(hostname), I(servers) and I(rename),
+      unless I(context) is given on an array before REST 2.17.
     default: present
     choices: [ absent, present ]
     type: str
@@ -126,6 +132,8 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array before REST 2.17 takes no context. The request is carried
+      out on the array that receives it.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -216,6 +224,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -261,6 +271,26 @@ def _same_name(first, second):
     around it.
     """
     return first.strip().lower() == second.strip().lower()
+
+
+def _absent_unless_one_host(module):
+    """End a delete of a virtual host that no virtual host can be.
+
+    No virtual host and no realm has a name that is empty or that holds a
+    comma, a * or a control character, so a virtual host of such a name
+    does not exist and there is nothing to delete. The same holds for the
+    realm and for the host of a name given as realm::host: the name as a
+    whole can pass although one of the two is empty. Nothing is read for
+    this, so the task ends with a warning before the array is contacted,
+    in check mode too. A task that does not delete is left to
+    _single_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, host = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "virtual host of name": host}
+        )
 
 
 def _single_name(module, option):
@@ -377,7 +407,8 @@ def _find_host(module, blade, name, ctx):
     "absent" it would let state=absent report that there is nothing to
     delete, or state=present send a create for a virtual host that exists.
     An answer that holds only virtual hosts of another name fails the task
-    as well: none of them is the virtual host the task names.
+    as well: none of them is the virtual host the task names. A context
+    that names no array of the fleet is reported as that.
     """
     res = blade.get_object_store_virtual_hosts(names=[name], **ctx)
     if res.status_code == 200:
@@ -396,6 +427,10 @@ def _find_host(module, blade, name, ctx):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
+    if ctx:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
     module.fail_json(
         msg="Failed to read Object Store Virtual Host {0}. Error: {1}".format(
             name, error
@@ -949,12 +984,29 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # A delete of a name that no virtual host can have has nothing to
+    # delete. That is settled before the array is contacted.
+    _absent_unless_one_host(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    if LooseVersion(SERVER_API_VERSION) > LooseVersion(api_version) and (
-        module.params["hostname"] is not None
-        or module.params["servers"] is not None
-        or module.params["rename"]
+    # A delete uses none of hostname, servers and rename, so only a task
+    # that creates or changes is held to them. One delete keeps the refusal:
+    # an array before REST 2.17 takes no context, so with a context the
+    # requests of the task are carried out on the array that receives them,
+    # and a delete that was refused would remove the virtual host of that
+    # name there.
+    context_not_sent = bool(module.params["context"]) and LooseVersion(
+        CONTEXT_API_VERSION
+    ) > LooseVersion(api_version)
+    if (
+        (state == "present" or context_not_sent)
+        and LooseVersion(SERVER_API_VERSION) > LooseVersion(api_version)
+        and (
+            module.params["hostname"] is not None
+            or module.params["servers"] is not None
+            or module.params["rename"]
+        )
     ):
         module.fail_json(
             msg="hostname, servers and rename require FlashBlade REST {0} "
@@ -975,11 +1027,11 @@ def main():
                 )
             module.params["context"] = list(arrays_res.items)[0].name
     ctx = _context_kwargs(module, api_version)
-    state = module.params["state"]
     name = module.params["name"]
     rename = module.params["rename"]
 
-    # Whatever the state, the task names one virtual host.
+    # Whatever the state, the task names one virtual host. A delete of a
+    # name that is none has ended above, without a change.
     _single_name(module, "name")
     # A delete renames and attaches nothing, and the reserved host is never
     # modified and keeps its own handling.

@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 from unittest.mock import MagicMock, Mock, patch
 
@@ -1220,7 +1221,6 @@ class TestMainRealm:
         except SystemExit:
             pass
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("name", ["vip*", "*", "vip1,vip2", "tenant1::*"])
     def test_name_of_more_than_one_interface_is_refused_before_any_request(
         self,
@@ -1232,14 +1232,15 @@ class TestMainRealm:
         mock_modify,
         mock_delete,
         name,
-        state,
     ):
+        """A task that creates or changes names one interface."""
         module, blade = self._setup(
-            mock_am, mock_gs, mock_ver, mock_get, _iface(), name=name, state=state
+            mock_am, mock_gs, mock_ver, mock_get, _iface(), name=name
         )
         self._main()
         module.fail_json.assert_called_once()
         assert name in module.fail_json.call_args[1]["msg"]
+        module.warn.assert_not_called()
         mock_gs.assert_not_called()
         mock_get.assert_not_called()
         mock_create.assert_not_called()
@@ -2834,3 +2835,205 @@ class TestMainRealmDataInterfaceFoundWithoutAServer:
         module.warn.assert_not_called()
         blade.patch_network_interfaces.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+
+ABSENT_WARNING = "{0} {1!r} is not the name of one object: {2}. Nothing was removed."
+A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_OBJECT_NAMES = [
+    ("vip1,vip2", "name", "vip1,vip2", A_LIST_OR_PATTERN),
+    ("vip1,", "name", "vip1,", A_LIST_OR_PATTERN),
+    (",vip1", "name", ",vip1", A_LIST_OR_PATTERN),
+    ("vip1,vip1", "name", "vip1,vip1", A_LIST_OR_PATTERN),
+    ("vip*", "name", "vip*", A_LIST_OR_PATTERN),
+    ("vip2*", "name", "vip2*", A_LIST_OR_PATTERN),
+    ("*", "name", "*", A_LIST_OR_PATTERN),
+    ("tenant1::*", "name", "tenant1::*", A_LIST_OR_PATTERN),
+    ("", "name", "", "it is empty"),
+    ("  ", "name", "  ", "it is empty"),
+    ("vip1\nvip2", "name", "vip1\nvip2", "it holds a control character"),
+    ("tenant1::", "interface of name", "", "it is empty"),
+    ("tenant1::  ", "interface of name", "  ", "it is empty"),
+    ("::vip1", "realm of name", "", "it is empty"),
+    (" ::vip1", "realm of name", " ", "it is empty"),
+]
+
+
+def _array(*held):
+    """A blade that holds the given interfaces and reads a name as the array
+    does: a comma separates names, * is a pattern, white space around a name
+    and its letter case are ignored and the stored name is returned. A name
+    that is not held answers "Network does not exist.", a pattern without a
+    match "Network was not found." and no name at all "Missing or invalid
+    parameter."."""
+    blade = _blade()
+    stored = dict((name.lower(), name) for name in held)
+
+    def get_network_interfaces(names):
+        asked = [part.strip().lower() for part in ",".join(names).split(",")]
+        asked = [part for part in asked if part]
+        if not asked:
+            return _error("Missing or invalid parameter.")
+        found = []
+        for part in asked:
+            if "*" in part:
+                pattern = "^" + ".*".join(part.split("*")) + "$"
+                matches = [key for key in stored if re.match(pattern, key)]
+                if not matches:
+                    return _error("Network was not found.")
+            elif part in stored:
+                matches = [part]
+            else:
+                return _error("Network does not exist.")
+            found.extend(stored[key] for key in matches)
+        return _found(*found)
+
+    blade.get_network_interfaces.side_effect = get_network_interfaces
+    blade.delete_network_interfaces.return_value = _found()
+    return blade
+
+
+@patch(MODULE_PATH + ".get_error_message", _message)
+@patch(MODULE_PATH + ".LooseVersion", _version)
+@patch(MODULE_PATH + ".get_rest_api_version")
+@patch(MODULE_PATH + ".get_system")
+@patch(MODULE_PATH + ".AnsibleModule")
+class TestMainAbsent:
+    """state=absent reports ok for an interface that is not, or cannot be,
+    there, through main() and the delete it calls."""
+
+    HELD = ("vip1", "vip2", "vip20", "tenant1::vip1")
+
+    def _main(self, mocks, check_mode=False, version="2.30", blade=None, **params):
+        mock_am, mock_gs, mock_ver = mocks
+        module = _module(state="absent", **params)
+        module.check_mode = check_mode
+        blade = blade or _array(*self.HELD)
+        mock_am.return_value = module
+        mock_gs.return_value = blade
+        mock_ver.return_value = version
+        try:
+            main()
+        except SystemExit:
+            pass
+        return module, blade
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(
+        self, mock_am, mock_gs, mock_ver
+    ):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MODULE_PATH], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name,label,shown,reason", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, mock_am, mock_gs, mock_ver, name, label, shown, reason, check_mode
+    ):
+        """The array would answer most of these names with interfaces, with
+        exactly one for vip2*, vip1, and ,vip1: none is deleted."""
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver), check_mode=check_mode, name=name
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(ABSENT_WARNING.format(label, shown, reason))
+        mock_gs.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["vip9", " vip9 ", "tenant1::vip9", "tenant9::vip1"]
+    )
+    def test_missing_interface_is_unchanged_without_a_warning(
+        self, mock_am, mock_gs, mock_ver, name, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver), check_mode=check_mode, name=name
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_network_interfaces.assert_called_once_with(names=[name])
+        blade.delete_network_interfaces.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name,stored",
+        [
+            ("vip1", "vip1"),
+            (" vip1 ", "vip1"),
+            ("VIP1", "vip1"),
+            ("vip2", "vip2"),
+            ("TENANT1::Vip1", "tenant1::vip1"),
+            (" tenant1::vip1", "tenant1::vip1"),
+        ],
+    )
+    def test_delete_names_the_one_interface_as_it_is_stored(
+        self, mock_am, mock_gs, mock_ver, name, stored, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver), check_mode=check_mode, name=name
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_network_interfaces.assert_not_called()
+        else:
+            blade.delete_network_interfaces.assert_called_once_with(names=[stored])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "values,version",
+        [
+            ({"attached_server": "srv1"}, "2.15"),
+            ({"services": "sts"}, "2.16"),
+            ({"services": "egress-only", "attached_server": "srv1"}, "2.30"),
+            ({"services": "replication", "rdma_enabled": True}, "2.30"),
+            ({"attached_server": "tenant1::srv1"}, "2.30"),
+            ({"address": None}, "2.30"),
+            ({"address": "not an address"}, "2.30"),
+        ],
+    )
+    def test_values_a_removal_does_not_use_are_not_judged(
+        self, mock_am, mock_gs, mock_ver, values, version, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver),
+            check_mode=check_mode,
+            version=version,
+            name="vip1",
+            **values
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_servers.assert_not_called()
+        if check_mode:
+            blade.delete_network_interfaces.assert_not_called()
+        else:
+            blade.delete_network_interfaces.assert_called_once_with(names=["vip1"])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_still_fails(self, mock_am, mock_gs, mock_ver, check_mode):
+        """State unknown: the array did not say that the interface is missing."""
+        blade = _blade()
+        blade.get_network_interfaces.return_value = _error("Operation not permitted.")
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver), check_mode=check_mode, blade=blade
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read Interface vip1. Error: Operation not permitted."
+        )
+        blade.delete_network_interfaces.assert_not_called()
+
+    def test_delete_the_array_refuses_still_fails(self, mock_am, mock_gs, mock_ver):
+        blade = _array(*self.HELD)
+        blade.delete_network_interfaces.return_value = _error(
+            "Operation not permitted."
+        )
+        module, blade = self._main((mock_am, mock_gs, mock_ver), blade=blade)
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to delete network vip1. Error: Operation not permitted."
+        )

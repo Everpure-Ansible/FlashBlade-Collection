@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -253,8 +255,42 @@ class TestPurefbServer:
 
     # ---------------- argument spec ----------------
 
+    LDS_PAIRS = (
+        {
+            "local_directory_service": "myserver_local",
+            "create_local_directory_service": "other_local",
+        },
+        {"local_directory_service": "", "create_local_directory_service": "new_local"},
+        {"local_directory_service": "", "create_local_directory_service": ""},
+    )
+
     def test_lds_options_are_mutually_exclusive(self):
-        """The two local directory service options are declared mutually exclusive"""
+        """A task that creates or changes is refused for the two local
+        directory service options together, before anything else and in
+        check mode as well"""
+        for options in self.LDS_PAIRS:
+            for check_mode in (False, True):
+                for has_sdk in (True, False):
+                    blade = _delete_blade()
+
+                    module = _run_main(
+                        _base_params(**options),
+                        blade,
+                        check_mode=check_mode,
+                        has_sdk=has_sdk,
+                    )
+
+                    module.get_system.assert_not_called()
+                    assert blade.mock_calls == []
+                    module.exit_json.assert_not_called()
+                    module.fail_json.assert_called_once_with(
+                        msg="parameters are mutually exclusive: "
+                        "local_directory_service|create_local_directory_service"
+                    )
+
+    def test_lds_options_rule_is_not_in_the_argument_spec(self):
+        """The argument spec applies to every state, and a delete uses
+        neither option"""
         blade = Mock()
         blade.get_servers.return_value = _absent()
         blade.post_servers.return_value = _response(200)
@@ -263,9 +299,23 @@ class TestPurefbServer:
 
         kwargs = module.ansible_module.call_args[1]
         assert kwargs["supports_check_mode"] is True
-        assert kwargs["mutually_exclusive"] == [
-            ["local_directory_service", "create_local_directory_service"]
-        ]
+        assert "mutually_exclusive" not in kwargs
+
+    def test_one_lds_option_is_not_refused(self):
+        """Either option alone passes the rule"""
+        for options in (
+            {"local_directory_service": "myserver_local"},
+            {"local_directory_service": ""},
+            {"create_local_directory_service": "myserver_local"},
+            {"create_local_directory_service": ""},
+        ):
+            blade = Mock()
+            blade.get_servers.return_value = _absent()
+
+            module = _run_main(_base_params(**options), blade, check_mode=True)
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
 
     # ---------------- name: one server ----------------
 
@@ -280,40 +330,41 @@ class TestPurefbServer:
     )
 
     def test_name_with_a_comma_is_refused_before_the_array_is_contacted(self):
-        """A list of names never reaches the array, whatever the state"""
+        """A list of names never reaches the array for a task that creates
+        or changes"""
         for name in self.COMMA_NAMES:
-            for state in ("present", "absent"):
-                blade = _delete_blade()
+            blade = _delete_blade()
 
-                module = _run_main(_base_params(name=name, state=state), blade)
+            module = _run_main(_base_params(name=name), blade)
 
-                module.get_system.assert_not_called()
-                assert blade.mock_calls == []
-                module.exit_json.assert_not_called()
-                module.fail_json.assert_called_once_with(
-                    msg="name must be the name of one server: in {0} the array "
-                    "reads a comma as a separator of names.".format(name)
-                )
+            module.get_system.assert_not_called()
+            assert blade.mock_calls == []
+            module.exit_json.assert_not_called()
+            module.warn.assert_not_called()
+            module.fail_json.assert_called_once_with(
+                msg="name must be the name of one server: in {0} the array "
+                "reads a comma as a separator of names.".format(name)
+            )
 
     def test_name_with_a_comma_is_refused_in_check_mode(self):
         """Check mode gives the refusal of the real run"""
         for name in self.COMMA_NAMES:
-            for state in ("present", "absent"):
-                blade = _delete_blade()
-                params = _base_params(name=name, state=state)
+            blade = _delete_blade()
+            params = _base_params(name=name)
 
-                module = _run_main(params, blade, check_mode=True)
-                real = _run_main(params, _delete_blade())
+            module = _run_main(params, blade, check_mode=True)
+            real = _run_main(params, _delete_blade())
 
-                module.get_system.assert_not_called()
-                assert blade.mock_calls == []
-                module.exit_json.assert_not_called()
-                module.fail_json.assert_called_once()
-                assert module.fail_json.call_args == real.fail_json.call_args
+            module.get_system.assert_not_called()
+            assert blade.mock_calls == []
+            module.exit_json.assert_not_called()
+            module.fail_json.assert_called_once()
+            assert module.fail_json.call_args == real.fail_json.call_args
 
     def test_list_of_two_servers_is_not_deleted(self):
         """Two servers the array would return for a list are left alone, the
-        one a virtual host is attached to included, whatever their order"""
+        one a virtual host is attached to included, whatever their order: no
+        server has that name, so the task reports no change"""
         for name in ("aserver,myserver", "myserver,aserver"):
             for check_mode in (False, True):
                 blade = _delete_blade(
@@ -329,12 +380,11 @@ class TestPurefbServer:
                     check_mode=check_mode,
                 )
 
-                blade.get_servers.assert_not_called()
-                blade.get_object_store_virtual_hosts.assert_not_called()
-                blade.delete_servers.assert_not_called()
-                module.exit_json.assert_not_called()
-                module.fail_json.assert_called_once()
-                assert "one server" in module.fail_json.call_args[1]["msg"]
+                module.get_system.assert_not_called()
+                assert blade.mock_calls == []
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+                module.warn.assert_called_once()
 
     def test_list_of_two_servers_is_not_updated(self):
         """A DNS change is not sent to the servers of a list"""
@@ -395,12 +445,25 @@ class TestPurefbServer:
             assert module.exit_json.call_args[1]["changed"] is False
 
     def test_asterisk_in_a_name_is_left_to_the_array(self):
-        """The array does not read * as a pattern for servers: such a name
-        matches no server, so nothing is deleted"""
+        """For a task that creates or changes a name with * is looked up as
+        it is written: the array does not read * as a pattern for servers"""
+        for name in ("my*", "*", "realm1::*"):
+            blade = _delete_blade()
+            blade.get_servers.return_value = _absent()
+
+            module = _run_main(_base_params(name=name), blade, check_mode=True)
+
+            blade.get_servers.assert_called_once_with(names=[name])
+            module.warn.assert_not_called()
+            module.fail_json.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_asterisk_in_a_name_is_no_server_to_delete(self):
+        """No server has a name with *: a delete ends before the array is
+        contacted, also where a read would answer with a server"""
         for name in ("my*", "*", "realm1::*"):
             for check_mode in (False, True):
                 blade = _delete_blade()
-                blade.get_servers.return_value = _absent()
 
                 module = _run_main(
                     _base_params(name=name, state="absent"),
@@ -408,10 +471,11 @@ class TestPurefbServer:
                     check_mode=check_mode,
                 )
 
-                blade.get_servers.assert_called_once_with(names=[name])
-                blade.delete_servers.assert_not_called()
+                module.get_system.assert_not_called()
+                assert blade.mock_calls == []
                 module.fail_json.assert_not_called()
-                assert module.exit_json.call_args[1]["changed"] is False
+                module.exit_json.assert_called_once_with(changed=False)
+                module.warn.assert_called_once()
 
     # ---------------- create ----------------
 
@@ -1074,8 +1138,9 @@ class TestPurefbServer:
         module = _run_main(_base_params(name="MYSERVER", state="absent"), blade)
 
         blade.get_object_store_virtual_hosts.assert_called_once_with()
+        # named as the array stores it
         blade.delete_servers.assert_called_once_with(
-            names=["MYSERVER"], cascade_delete="directory-services"
+            names=["myserver"], cascade_delete="directory-services"
         )
         module.fail_json.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is True
@@ -2079,3 +2144,294 @@ class TestPurefbServer:
 
         blade.patch_servers.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is False
+
+
+MOD = "plugins.modules.purefb_server"
+ABSENT_WARNING = "{0} {1!r} is not the name of one object: {2}. Nothing was removed."
+A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_OBJECT_NAMES = [
+    ("aserver,myserver", "name", "aserver,myserver", A_LIST_OR_PATTERN),
+    ("myserver,", "name", "myserver,", A_LIST_OR_PATTERN),
+    (",myserver", "name", ",myserver", A_LIST_OR_PATTERN),
+    ("myserver,myserver", "name", "myserver,myserver", A_LIST_OR_PATTERN),
+    ("my*", "name", "my*", A_LIST_OR_PATTERN),
+    ("*", "name", "*", A_LIST_OR_PATTERN),
+    ("realm1::*", "name", "realm1::*", A_LIST_OR_PATTERN),
+    ("", "name", "", "it is empty"),
+    ("  ", "name", "  ", "it is empty"),
+    ("myserver\naserver", "name", "myserver\naserver", "it holds a control character"),
+    ("realm1::", "server of name", "", "it is empty"),
+    ("realm1::  ", "server of name", "  ", "it is empty"),
+    ("::myserver", "realm of name", "", "it is empty"),
+    (" ::myserver", "realm of name", " ", "it is empty"),
+]
+
+
+class TestPurefbServerAbsent:
+    """state=absent reports ok for a server that is not, or cannot be, there"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name,label,shown,reason", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, name, label, shown, reason, check_mode
+    ):
+        """The read would answer with a server, and none is deleted"""
+        blade = _delete_blade()
+
+        module = _run_main(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(ABSENT_WARNING.format(label, shown, reason))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["realm1::", "::myserver", "", "  "])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        """A task that creates or changes sends the name to the array"""
+        blade = Mock()
+        blade.get_servers.return_value = _response(
+            400, message="Missing or invalid parameter."
+        )
+
+        module = _run_main(_base_params(name=name), blade, check_mode=True)
+
+        module.warn.assert_not_called()
+        blade.get_servers.assert_called_once_with(names=[name])
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read server {0}. Error: Missing or invalid "
+            "parameter.".format(name)
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["noserver", " noserver ", "realm1::noserver"])
+    def test_missing_server_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _absent()
+
+        module = _run_main(
+            _base_params(name=name, state="absent"), blade, check_mode=check_mode
+        )
+
+        blade.get_servers.assert_called_once_with(names=[name])
+        blade.get_object_store_virtual_hosts.assert_not_called()
+        blade.delete_servers.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "name,stored",
+        [
+            (" myserver ", "myserver"),
+            ("MyServer", "myserver"),
+            ("REALM1::MyServer", "realm1::myserver"),
+            (" realm1::myserver", "realm1::myserver"),
+        ],
+    )
+    def test_delete_names_the_server_as_it_is_stored(self, name, stored):
+        """The read finds the server whatever the spelling of the name"""
+        blade = _delete_blade(name=stored)
+
+        module = _run_main(_base_params(name=name, state="absent"), blade)
+
+        blade.get_servers.assert_called_once_with(names=[name])
+        blade.delete_servers.assert_called_once_with(
+            names=[stored], cascade_delete="directory-services"
+        )
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "name,returned",
+        [
+            ("myserver", "aserver"),
+            ("myserver", "myserver2"),
+            ("realm1::myserver", "myserver"),
+            ("myserver", "realm1::myserver"),
+        ],
+    )
+    def test_server_returned_under_another_name_is_addressed_as_the_task_names_it(
+        self, name, returned
+    ):
+        """Only the letter case of a name and the white space around it are
+        the array's to settle: a server it returns under any other name is
+        not deleted under that name"""
+        blade = _delete_blade(name=returned)
+
+        module = _run_main(_base_params(name=name, state="absent"), blade)
+
+        blade.delete_servers.assert_called_once_with(
+            names=[name], cascade_delete="directory-services"
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {
+                "local_directory_service": "myserver_local",
+                "create_local_directory_service": "other_local",
+            },
+            {"local_directory_service": "", "create_local_directory_service": ""},
+        ],
+    )
+    def test_both_local_directory_service_options_do_not_fail_a_removal(
+        self, options, existing, check_mode
+    ):
+        """A delete uses neither option, so the two together are not
+        refused: the server is deleted, or is already gone"""
+        blade = _delete_blade()
+        if not existing:
+            blade.get_servers.return_value = _absent()
+
+        module = _run_main(
+            _base_params(state="absent", **options), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=existing)
+        if existing and not check_mode:
+            blade.delete_servers.assert_called_once_with(
+                names=["myserver"], cascade_delete="directory-services"
+            )
+        else:
+            blade.delete_servers.assert_not_called()
+
+    def test_both_local_directory_service_options_with_a_name_of_no_server(self):
+        """The name settles such a removal, as without the options"""
+        blade = _delete_blade()
+
+        module = _run_main(
+            _base_params(
+                name="myserver,aserver",
+                state="absent",
+                local_directory_service="myserver_local",
+                create_local_directory_service="other_local",
+            ),
+            blade,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_answer_with_several_servers_deletes_none(self, check_mode):
+        """Nothing in the task says which of the servers returned it names"""
+        blade = _delete_blade()
+        blade.get_servers.return_value = _response(
+            200, [_server(name="aserver", server_id=OTHER_ID), _server()]
+        )
+
+        module = _run_main(
+            _base_params(name="aserver", state="absent"), blade, check_mode=check_mode
+        )
+
+        blade.delete_servers.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Server aserver was not deleted: the array answered the name "
+            "with 2 servers."
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.10"])
+    def test_array_without_servers_has_no_server_to_delete(
+        self, api_version, check_mode
+    ):
+        """Servers start with REST 2.16: below it nothing is read or deleted"""
+        blade = Mock()
+
+        module = _run_main(
+            _base_params(state="absent"),
+            blade,
+            api_version=api_version,
+            check_mode=check_mode,
+        )
+
+        assert blade.mock_calls == []
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"local_directory_service": "myserver_local"},
+            {"local_directory_service": ""},
+            {"create_local_directory_service": "myserver_local"},
+        ],
+    )
+    def test_local_directory_service_gate_is_not_for_a_removal(
+        self, options, existing, check_mode
+    ):
+        """A delete uses neither option, so their REST version is not asked
+        for: on REST 2.20 the server is deleted, or is already gone"""
+        blade = _delete_blade()
+        if not existing:
+            blade.get_servers.return_value = _absent()
+
+        module = _run_main(
+            _base_params(state="absent", **options),
+            blade,
+            api_version="2.20",
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=existing)
+        if existing and not check_mode:
+            blade.delete_servers.assert_called_once_with(
+                names=["myserver"], cascade_delete="directory-services"
+            )
+        else:
+            blade.delete_servers.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_attached_virtual_host_still_refuses_the_delete(self, check_mode):
+        blade = _delete_blade([_vhost("acme-s3", _attached("myserver", SERVER_ID))])
+
+        module = _run_main(
+            _base_params(name=" MyServer ", state="absent"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        blade.delete_servers.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert (
+            "only server attached to acme-s3:" in module.fail_json.call_args[1]["msg"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_read_still_fails(self, check_mode):
+        """State unknown: the array did not say that the server is missing"""
+        blade = Mock()
+        blade.get_servers.return_value = _response(
+            403, message="Operation not permitted."
+        )
+
+        module = _run_main(_base_params(state="absent"), blade, check_mode=check_mode)
+
+        blade.delete_servers.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read server myserver. Error: Operation not permitted."
+        )

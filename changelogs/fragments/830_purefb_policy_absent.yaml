@@ -1,0 +1,23 @@
+bugfixes:
+  - purefb_policy - ``state=absent`` removes nothing and warns for a ``name``, ``account``, ``rule`` or ``user`` that
+    is empty or holds a comma or ``*``.
+  - purefb_policy - ``state=absent`` removes nothing and warns for an empty ``rule``, ``user``, ``client``,
+    ``principal``, ``at``, ``timezone``, ``every``, ``keep_for``, ``filesystem`` or ``replica_link``, instead of
+    removing the whole policy.
+  - purefb_policy - a task without ``name`` fails instead of acting on a policy called ``None``.
+  - purefb_policy - ``state=absent`` with ``client`` removes every rule of exactly that client and no rule of
+    another client.
+  - purefb_policy - ``state=absent`` with ``principal`` removes only the SMB share rule of that principal.
+  - purefb_policy - ``state=absent`` reports no change for a user that does not exist, an access policy name with a
+    realm, a snapshot rule time that cannot be read and a policy removed while the task ran.
+  - purefb_policy - ``state=absent`` no longer needs ``interfaces``, ``keep_for`` with ``every``, ``at`` with
+    ``timezone`` or REST 2.29 for the WORM autocommit options.
+  - purefb_policy - policies, rules, users and members are removed under the name the array stores, so a name in
+    another letter case no longer fails.
+  - purefb_policy - a ``context`` that names an array that is not in the fleet fails with a message that says so.
+  - purefb_policy - a network access policy task whose ``context`` names another array is refused, because its
+    requests take no context.
+  - purefb_policy - a refused read of the array name on a fleet member fails with the array's message instead of a
+    traceback.
+  - purefb_policy - ``state=copy`` fails before the target is created when the rules of the source NFS or SMB policy
+    cannot be read.

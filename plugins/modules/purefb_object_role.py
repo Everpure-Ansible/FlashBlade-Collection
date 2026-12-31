@@ -39,6 +39,12 @@ options:
     - Give only the role name. A role lives in the realm of its account, so
       a realm prefix goes on I(account). A name that contains C(::) or C(/)
       is rejected.
+    - A task names one role. A I(name) or an I(account) with a C(*), which
+      the array reads as a pattern, is refused.
+    - With I(state=absent) a name that no role can have reports no change
+      with a warning, and nothing is deleted. That is a I(name) or an
+      I(account) that is empty or holds a comma or C(*), and a I(name) that
+      contains C(::) or C(/).
     type: str
     required: true
   account:
@@ -52,6 +58,9 @@ options:
   state:
     description:
     - Whether the role should exist.
+    - With I(state=absent) a role, an account or a realm that does not exist
+      reports no change, and I(max_session_duration) and the policy options
+      are not looked at.
     default: present
     choices: [ absent, present ]
     type: str
@@ -79,15 +88,19 @@ options:
     - Every listed policy must exist. A policy is identified by the name the
       array returns for it, so a name given in another case than the array
       stores refers to the same policy.
+    - Each entry names one policy. An entry with a C(*) or a comma, which
+      the array reads as a pattern or as a list of names, is refused.
     type: list
     elements: str
   remove_access_policies:
     description:
     - Object store access policies to detach from the role.
     - Uses the same naming as I(access_policies).
-    - Every listed policy must exist and be a built-in policy or a policy of
-      the role's account. A policy that is not attached to the role is left
-      alone.
+    - A policy that is not attached to the role is left alone. That holds
+      for a policy that does not exist and for a policy of another account
+      too, as neither can be attached to the role.
+    - An entry that no policy can have as its name, which is one that is
+      empty or holds a comma or C(*), is left out with a warning.
     type: list
     elements: str
   exclusive:
@@ -236,8 +249,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -248,6 +264,15 @@ MIN_SESSION_MS = 3600000
 MAX_SESSION_MS = 43200000
 UNIT_MS = {"h": 3600000, "m": 60000, "s": 1000}
 DURATION_RE = re.compile(r"^(\d+)\s*([hms])$", re.IGNORECASE)
+# Why an entry with a comma or a * is no name, as the name check of the
+# collection words it
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+ONE_NAME = {
+    "account": "account must be the name of one object store account",
+    "name": "name must be the name of one role",
+    "access_policies": "Each entry of access_policies must be the name of one "
+    "access policy",
+}
 
 
 def _context_kwargs(module):
@@ -308,6 +333,13 @@ def _check_role_name(module):
     """
     name = module.params["name"]
     if "::" in name or "/" in name:
+        if module.params["state"] == "absent":
+            # no role has such a name, so there is none to delete
+            module.warn(
+                "name {0!r} is not the name of one role: a role name cannot "
+                "contain '::' or '/'. Nothing was removed.".format(name)
+            )
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "Invalid role name '{0}': a role name cannot contain '::' or "
@@ -315,6 +347,131 @@ def _check_role_name(module):
                 "prefix on account (realm::account)."
             ).format(name)
         )
+
+
+def _check_one_names(module):
+    """Fail a task that creates or changes for a name that the array reads
+    as more than one.
+
+    In a read the array takes * in a name as a pattern and answers with
+    every object that matches. The first of them would be taken for the
+    account, the role or the policy of the task: a role the task does not
+    name would be changed, or a policy it does not name attached. No
+    account, role or policy has a * in its name.
+
+    A comma in an entry of access_policies is read as a separator of names:
+    the first policy of the answer would be attached and, with exclusive,
+    the others detached. A comma in name is left to the array, which
+    allows one in the name of a role.
+
+    All of this is refused before anything is read. A task with
+    state=absent is settled before this is called.
+    """
+    for option in ("account", "name"):
+        value = module.params[option]
+        if value and "*" in value:
+            module.fail_json(
+                msg="{0}: in {1} the array reads * as a pattern.".format(
+                    ONE_NAME[option], value
+                )
+            )
+    for value in module.params["access_policies"] or []:
+        if value and ("*" in value or "," in value):
+            module.fail_json(
+                msg="{0}: in {1} the array reads * as a pattern and a comma as "
+                "a separator of names.".format(ONE_NAME["access_policies"], value)
+            )
+
+
+def _name_parts(module):
+    """Return the parts of the name of the role of the task, each under the
+    label a warning gives it.
+
+    The array names a role account/role and an account in a realm
+    realm::account. Each part has to be a name: an empty part is hidden by
+    the others when the whole name is looked at.
+    """
+    parts = {"name": module.params["name"]}
+    realm, separator, account = module.params["account"].rpartition("::")
+    if separator:
+        parts["realm in account"] = realm
+    parts["account"] = account
+    return parts
+
+
+def _one_policy_name(policy):
+    """Return an entry as the name of one access policy, and why it is none.
+
+    A policy is named pure:policy/name, account/policy or
+    realm::account/policy, and a bare name is a policy of the account of the
+    role. No part of such a name is empty or holds a comma, * or a control
+    character, see one_object_name(). The name comes back without the white
+    space around it, or as None with the reason.
+    """
+    if policy is None or not policy.strip():
+        return None, "it is empty"
+    if one_object_name(policy) is None:
+        if "," in policy or "*" in policy:
+            return None, LIST_OR_PATTERN
+        return None, "it holds a control character"
+    owner, slash, name = policy.rpartition("/")
+    realm, separator, account = owner.rpartition("::")
+    parts = [name] + ([account] if slash else []) + ([realm] if separator else [])
+    if [part for part in parts if not part.strip()]:
+        return None, "a part of the name is empty"
+    return policy.strip(), ""
+
+
+def _policies_to_detach(module):
+    """Return remove_access_policies without the entries that name no policy.
+
+    A policy that no entry can name is not attached to the role, so such an
+    entry is left out and the others are detached. One warning shows the
+    entries left out, as given, and says that nothing was removed for them.
+    Nothing is read for this, so it is settled before the array is
+    contacted and check mode agrees with a run. An option that is not given
+    stays None.
+    """
+    policies = module.params["remove_access_policies"]
+    if policies is None:
+        return None
+    names = []
+    left_out = {}
+    for policy in policies:
+        name, reason = _one_policy_name(policy)
+        if name is None:
+            left_out.setdefault(reason, []).append(repr(policy))
+        else:
+            names.append(name)
+    if left_out:
+        module.warn(
+            "remove_access_policies entries left out, none is the name of one "
+            "object: {0}. Nothing was removed for them.".format(
+                "; ".join(
+                    "{0} ({1})".format(", ".join(entries), reason)
+                    for reason, entries in left_out.items()
+                )
+            )
+        )
+    return names
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
 
 
 def _use_stored_spelling(module, key, stored):
@@ -341,7 +498,11 @@ def _not_found(res):
 
 
 def _get_account(module, blade):
-    """Return the object store account that owns the role, or None."""
+    """Return the object store account that owns the role, or None.
+
+    This is the first request of every task. A context that names no array
+    of the fleet is reported as that.
+    """
     account = module.params["account"]
     res = blade.get_object_store_accounts(names=[account], **_context_kwargs(module))
     if res.status_code == 200:
@@ -349,7 +510,8 @@ def _get_account(module, blade):
         return items[0] if items else None
     if not _not_found(res):
         module.fail_json(
-            msg="Failed to look up object store account {0}. Error: {1}".format(
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to look up object store account {0}. Error: {1}".format(
                 account, get_error_message(res)
             )
         )
@@ -394,8 +556,8 @@ def _realm_hint(module, policy):
     return ""
 
 
-def _check_policies_usable(module, blade, account, policies):
-    """Fail unless every policy exists and can be used by the role.
+def _check_policies_usable(module, blade, account, policies, to_attach):
+    """Fail unless every policy to attach exists and can be used by the role.
 
     Returns the name the array gives each policy, keyed by the name asked
     for. The array resolves a name without regard to case, so a policy asked
@@ -407,6 +569,10 @@ def _check_policies_usable(module, blade, account, policies):
     to role in a different account." The owning account is compared by ID.
     Names are compared, without regard to case as the array resolves them,
     only when an ID is missing.
+
+    A policy that is not in to_attach is one to detach. One that does not
+    exist, or that belongs to another account, is not attached to the role:
+    it is left out of the names returned and nothing is detached for it.
     """
     account_name = module.params["account"]
     account_id = getattr(account, "id", None)
@@ -425,7 +591,10 @@ def _check_policies_usable(module, blade, account, policies):
                 )
             )
         items = list(res.items) if res.status_code == 200 else []
+        detaching = policy not in to_attach
         if not items:
+            if detaching:
+                continue
             module.fail_json(
                 msg="Access policy {0} does not exist.{1}".format(
                     policy, _realm_hint(module, policy)
@@ -439,6 +608,8 @@ def _check_policies_usable(module, blade, account, policies):
         else:
             foreign = bool(owner_name) and owner_name.lower() not in account_names
         if foreign:
+            if detaching:
+                continue
             module.fail_json(
                 msg=(
                     "Access policy {0} belongs to object store account {1}, "
@@ -492,12 +663,12 @@ def _desired_policy_changes(module, current, names=None):
 
 
 def _policies_to_validate(module, current, to_attach):
-    """Names that must exist before anything is written.
+    """Names that are looked up before anything is written.
 
-    Policies to attach must exist. So must the names in
-    remove_access_policies that are not attached: an attached policy exists
-    by definition, but a mistyped name would otherwise pass silently as
-    "nothing to detach".
+    Policies to attach must exist. The names in remove_access_policies that
+    are not attached are looked up as well: the array resolves a name
+    without regard to case, so such a name can be an attached policy in
+    another spelling. One that does not exist is not attached.
     """
     unattached = [
         policy
@@ -559,7 +730,7 @@ def create_role(module, blade, account, duration_ms):
     role_name = _full_role_name(module)
     wanted, _unused = _desired_policy_changes(module, [])
     names = _check_policies_usable(
-        module, blade, account, _policies_to_validate(module, [], wanted)
+        module, blade, account, _policies_to_validate(module, [], wanted), wanted
     )
     wanted, _unused = _desired_policy_changes(module, [], names)
     if module.check_mode:
@@ -605,6 +776,7 @@ def update_role(module, blade, account, role, duration_ms):
         blade,
         account,
         _policies_to_validate(module, current_policies, to_attach),
+        to_attach,
     )
     # A name the array resolves to an attached policy is that policy: it is
     # not attached again, and it is the one a removal detaches.
@@ -677,11 +849,31 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # No account and no role has a name that is empty or holds a comma, * or
+    # a control character. For state=absent such a role is absent, which is
+    # settled before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, _name_parts(module))
     _check_role_name(module)
+    if state == "absent":
+        # the array ignores the blanks around a name; the name of the role
+        # is put together from its parts
+        for option in ("account", "name"):
+            module.params[option] = module.params[option].strip()
+    else:
+        # a task that creates or changes names one account, one role and
+        # one policy per entry
+        _check_one_names(module)
+        # likewise settled from the task alone: an entry that names no
+        # policy has nothing to detach
+        module.params["remove_access_policies"] = _policies_to_detach(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # an array of this version has no object store role to delete
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -693,13 +885,12 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
 
     duration_ms = None
-    if module.params["max_session_duration"] is not None:
+    if state == "present" and module.params["max_session_duration"] is not None:
         duration_ms = _duration_to_ms(module, module.params["max_session_duration"])
 
-    state = module.params["state"]
     account = _get_account(module, blade)
     if account is None:
         if state == "absent":

@@ -91,6 +91,11 @@ from plugins.module_utils.time_utils import (
     time_to_milliseconds as real_time_to_milliseconds,
 )
 
+# What the module says about a fleet context is the collection's own text.
+from plugins.module_utils.common import (
+    context_not_in_fleet as real_context_not_in_fleet,
+)
+
 MOD = "plugins.modules.purefb_connect"
 LOCAL_NAME = "local-array"
 REMOTE_NAME = "peer-array"
@@ -279,6 +284,8 @@ def _sdk():
     with patch(MOD + ".LooseVersion", LooseVersion), patch(
         MOD + ".get_rest_api_version", return_value="2.30"
     ), patch(MOD + ".get_error_message", _error_message), patch(
+        MOD + ".context_not_in_fleet", real_context_not_in_fleet, create=True
+    ), patch(
         MOD + ".ArrayConnectionPost", _Model
     ), patch(
         MOD + ".Throttle", _Model
@@ -1549,15 +1556,12 @@ class TestMain:
         ],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     def test_invalid_window_time_is_refused_before_any_request(
-        self, client, clock, state, check_mode, option, value, reason
+        self, client, clock, check_mode, option, value, reason
     ):
         """The task alone decides it, so no array is contacted, and check
         mode and the real run agree."""
-        module = _module(
-            check_mode=check_mode, state=state, window_limit="28G", **{option: value}
-        )
+        module = _module(check_mode=check_mode, window_limit="28G", **{option: value})
         blade = _blade([_target()])
 
         login = _run_main(module, blade)
@@ -1713,3 +1717,235 @@ class TestMain:
         assert _failure(module) == "No connection to remote array peer-array found"
         assert _writes(remote) == []
         assert _writes(blade) == []
+
+
+# Values of the window times and the bandwidth limits that a connection is
+# refused for: a time that is no hour, a limit outside 5MB to 28GB, a limit
+# that is no size.
+UNUSED_BY_A_DISCONNECT = [
+    {"window_start": "25AM"},
+    {"window_end": "noon"},
+    {"window_limit": "28G", "window_start": "1:30AM", "window_end": "7"},
+    {"default_limit": "1K"},
+    {"default_limit": "30G"},
+    {"window_limit": "1M"},
+    {"default_limit": "fast"},
+    {"window_limit": "10 apples"},
+]
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+class TestAbsent:
+    """state=absent uses the address of the remote array and nothing else"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options", UNUSED_BY_A_DISCONNECT)
+    def test_disconnect_does_not_check_the_times_and_limits(
+        self, client, clock, options, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode, state="absent", target_api=None, **options
+        )
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        client.assert_not_called()
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == ["delete_array_connections"]
+            blade.delete_array_connections.assert_called_once_with(
+                remote_names=["peer-array"]
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("options", UNUSED_BY_A_DISCONNECT)
+    def test_array_that_is_not_connected_is_unchanged_whatever_the_times_and_limits(
+        self, client, clock, options, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            state="absent",
+            target_url="192.0.2.1",
+            target_api=None,
+            **options
+        )
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        client.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            ({"default_limit": "1K"}, "Default Bandwidth must be between 5MB and 28GB"),
+            (
+                {"default_limit": "30G"},
+                "Default Bandwidth must be between 5MB and 28GB",
+            ),
+            ({"window_limit": "1M"}, "Window Bandwidth must be between 5MB and 28GB"),
+        ],
+    )
+    def test_connection_still_checks_the_limits(
+        self, client, options, message, check_mode
+    ):
+        module = _module(check_mode=check_mode, **options)
+        blade = _blade()
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        assert _failure(module) == message
+        module.exit_json.assert_not_called()
+        assert _writes(blade) == []
+        assert _writes(remote) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_is_named(self, client, state, check_mode):
+        """It fails in every state: an array that is not in the fleet cannot
+        be asked what it is connected to."""
+        module = _module(check_mode=check_mode, state=state, context="fb-west")
+        blade = _blade([_target()])
+        blade.get_array_connections.side_effect = lambda **kwargs: _refused(
+            NOT_IN_FLEET
+        )
+
+        _run_main(module, blade)
+
+        assert _failure(module) == (
+            "Array fb-west named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        blade.get_array_connections.assert_called_once_with(context_names=["fb-west"])
+        client.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_answer_of_the_remote_array_is_reported_as_it_is(self, client):
+        """The array at target_url is sent no context."""
+        module = _module(context="fb-west")
+        remote = client.return_value = _remote()
+        remote.get_arrays.side_effect = lambda **kwargs: _refused(NOT_IN_FLEET)
+
+        _run_main(module, _blade())
+
+        assert _failure(module) == (
+            "Failed to read the array name from 10.0.0.2. "
+            "Error: Cannot find array in fleet"
+        )
+
+    def test_refused_read_without_a_context_keeps_its_message(self, client):
+        module = _module(state="absent", target_api=None)
+        blade = _blade([_target()])
+        blade.get_array_connections.side_effect = lambda **kwargs: _refused(
+            NOT_IN_FLEET
+        )
+
+        _run_main(module, blade)
+
+        assert _failure(module) == (
+            "Failed to read the array connections. Error: Cannot find array in fleet"
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_every_request_of_a_disconnect_carries_the_context(
+        self, client, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode, state="absent", target_api=None, context="fb-east"
+        )
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert len(blade.method_calls) == (2 if check_mode else 3)
+        for request in blade.method_calls:
+            assert request[2]["context_names"] == ["fb-east"]
+        blade.get_fleets.assert_not_called()
+
+    def test_no_request_of_a_disconnect_carries_a_context_that_is_not_given(
+        self, client
+    ):
+        module = _module(state="absent", target_api=None)
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [request[0] for request in blade.method_calls] == [
+            "get_fleets",
+            "get_array_connections",
+            "get_arrays",
+            "delete_array_connections",
+        ]
+        for request in blade.method_calls:
+            assert "context_names" not in request[2]
+
+    def test_module_runs_with_the_name_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("target_api", [None, REMOTE_TOKEN])
+    @pytest.mark.parametrize("target_url", ["", "  "])
+    def test_empty_address_is_the_address_of_no_array(
+        self, client, target_url, target_api, check_mode
+    ):
+        """No connection is the one of the task, also on an array that holds
+        a connection another array formed: no array is asked."""
+        module = _module(
+            check_mode=check_mode,
+            state="absent",
+            target_url=target_url,
+            target_api=target_api,
+        )
+        blade = _blade([_target(management_address=None), _target()])
+
+        login = _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "target_url {0!r} is not the name of one object: it is empty. "
+            "Nothing was removed.".format(target_url)
+        )
+        login.assert_not_called()
+        client.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("target_url", ["10.0.0.2,10.0.0.3", "10.0.0.*"])
+    def test_address_is_compared_as_it_is_given(self, client, target_url):
+        """target_url is an address, not a name: it is never read as a list
+        or a pattern and matches no connection."""
+        module = _module(state="absent", target_url=target_url, target_api=None)
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    def test_empty_address_is_left_to_the_connection_for_present(self, client):
+        module = _module(target_url="")
+        blade = _blade()
+        client.return_value = _remote()
+
+        login = _run_main(module, blade)
+
+        module.warn.assert_not_called()
+        login.assert_called_once()

@@ -33,6 +33,8 @@ options:
     - The user to have the policy request applied to
     - A task names one user. An I(account) or I(name) with a C(*) or a comma,
       which the array reads as a pattern or as a list of names, is refused.
+    - With I(state=absent) no user has such a name, or an empty one, so the
+      task reports no change with a warning and nothing is removed.
     type: str
   account:
     description:
@@ -69,6 +71,10 @@ options:
       array reads as a pattern or as a list of names, is refused.
     - A policy that does not exist fails the task, and so does adding a policy
       of another account. Both are found before anything is changed.
+    - With I(state=absent) a policy that does not exist is not attached to the
+      user, so it is left alone and the other entries are removed. An entry that
+      no policy can have as its name, which is one that is empty or holds a
+      C(*) or a comma, is left out with a warning.
     type: list
     elements: str
   context:
@@ -140,6 +146,8 @@ policy_list:
   - For I(state=present) and I(state=absent) this is the list the task leaves
     the user with, in check mode the list it would leave.
   - Empty when I(state=absent) names a user that does not exist.
+  - Not returned when I(state=absent) ends with a warning because no user or
+    no policy can have a name of the task.
   returned: always
   type: list
   elements: str
@@ -155,8 +163,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -168,6 +179,9 @@ ONE_NAME = {
     "name": "name must be the name of one Object Store User",
     "policy": "Each entry of policy must be the name of one access policy",
 }
+# Why an entry with a comma or a * is no name, as the name check of the
+# collection words it
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 
 
 def _context_kwargs(module, api_version):
@@ -200,6 +214,94 @@ def _single_names(module):
             )
 
 
+def _name_parts(module):
+    """Return the parts of the name of the user of the task, each under the
+    label a warning gives it.
+
+    The array names a user account/user and an account in a realm
+    realm::account. Each part has to be a name: an empty part is hidden by
+    the others when the whole name is looked at.
+    """
+    parts = {"name": module.params["name"]}
+    account = module.params["account"]
+    realm, separator, leaf = (account or "").rpartition("::")
+    if separator:
+        parts["realm in account"] = realm
+        account = leaf
+    parts["account"] = account
+    return parts
+
+
+def _one_policy_name(policy):
+    """Return an entry as the name of one access policy, and why it is none.
+
+    A policy is named pure:policy/name, account/policy or
+    realm::account/policy. No part of such a name is empty or holds a
+    comma, * or a control character, see one_object_name(). The name comes
+    back without the white space around it, or as None with the reason.
+    """
+    if policy is None or not policy.strip():
+        return None, "it is empty"
+    if one_object_name(policy) is None:
+        if "," in policy or "*" in policy:
+            return None, LIST_OR_PATTERN
+        return None, "it holds a control character"
+    owner, slash, name = policy.rpartition("/")
+    realm, separator, account = owner.rpartition("::")
+    parts = [name] + ([account] if slash else []) + ([realm] if separator else [])
+    if [part for part in parts if not part.strip()]:
+        return None, "a part of the name is empty"
+    return policy.strip(), ""
+
+
+def _policies_to_remove(module):
+    """Return the entries of policy that can name a policy to remove.
+
+    A policy that no entry can name is not attached to the user, so such an
+    entry is left out and the others are removed. One warning shows the
+    entries left out, as given, and says that nothing was removed for them.
+    Nothing is read for this, so it is settled before the array is
+    contacted and check mode agrees with a run.
+    """
+    names = []
+    left_out = {}
+    for policy in module.params["policy"] or []:
+        name, reason = _one_policy_name(policy)
+        if name is None:
+            left_out.setdefault(reason, []).append(repr(policy))
+        else:
+            names.append(name)
+    if left_out:
+        module.warn(
+            "policy entries left out, none is the name of one object: {0}. "
+            "Nothing was removed for them.".format(
+                "; ".join(
+                    "{0} ({1})".format(", ".join(entries), reason)
+                    for reason, entries in left_out.items()
+                )
+            )
+        )
+    return names
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
+
+
 def _account_id(obj):
     """Return the id of the account a user or a policy belongs to, or None.
 
@@ -214,7 +316,8 @@ def _get_user(module, blade, username, ctx):
     The array gives that one answer for a user that does not exist, for the
     user of an account or of a realm that does not exist and for a user the
     identity of the task is not shown. Any other answer without the user
-    fails the task.
+    fails the task. A context that names no array of the fleet is reported
+    as that.
     """
     res = blade.get_object_store_users(names=[username], **ctx)
     if res.status_code == 200:
@@ -227,7 +330,8 @@ def _get_user(module, blade, username, ctx):
         if "does not exist" in reason:
             return None
     module.fail_json(
-        msg="Failed to get account user {0}. Error: {1}".format(username, reason)
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to get account user {0}. Error: {1}".format(username, reason)
     )
 
 
@@ -261,8 +365,12 @@ def _check_realm_is_shown(module, blade, username, api_version):
         )
 
 
-def _get_policy(module, blade, policy, ctx):
-    """Return the access policy, or fail with the reason it cannot be read."""
+def _get_policy(module, blade, policy, ctx, removing=False):
+    """Return the access policy, or fail with the reason it cannot be read.
+
+    For a task that removes policies from a user a policy that does not
+    exist is None: it is not attached to the user.
+    """
     res = blade.get_object_store_access_policies(names=[policy], **ctx)
     if res.status_code == 200:
         policies = list(res.items)
@@ -274,6 +382,8 @@ def _get_policy(module, blade, policy, ctx):
             module.fail_json(
                 msg="Failed to get access policy {0}. Error: {1}".format(policy, reason)
             )
+    if removing:
+        return None
     hint = ""
     if (
         "::" in module.params["account"]
@@ -284,16 +394,19 @@ def _get_policy(module, blade, policy, ctx):
     module.fail_json(msg="Access policy {0} does not exist.{1}".format(policy, hint))
 
 
-def _wanted_policies(module, blade, ctx):
+def _wanted_policies(module, blade, ctx, removing=False):
     """Return (name, policy) for every policy of the task, each policy once.
 
     The array matches names without regard to case, so the id decides whether
-    two entries of the task are the same policy.
+    two entries of the task are the same policy. A task that removes
+    policies leaves out an entry whose policy does not exist.
     """
     wanted = []
     seen = set()
     for name in module.params["policy"]:
-        policy = _get_policy(module, blade, name, ctx)
+        policy = _get_policy(module, blade, name, ctx, removing)
+        if policy is None:
+            continue
         if policy.id not in seen:
             seen.add(policy.id)
             wanted.append((name, policy))
@@ -362,11 +475,19 @@ def add_policy(module, blade, user=None):
     module.exit_json(changed=changed, policy_list=user_policy_list)
 
 
-def remove_policy(module, blade):
-    """Remove a single or list of policies to an account user"""
+def remove_policy(module, blade, user=None):
+    """Remove a single or list of policies to an account user
+
+    The array matches names without regard to case and returns them as they
+    are stored. The user and each policy are addressed by the name the
+    array returned for them. A policy that does not exist is not attached:
+    it is left alone and the other policies of the task are removed.
+    """
     ctx = _context_kwargs(module, get_rest_api_version(blade))
     username = module.params["account"] + "/" + module.params["name"]
-    wanted = _wanted_policies(module, blade, ctx)
+    if isinstance(getattr(user, "name", None), str) and user.name:
+        username = user.name
+    wanted = _wanted_policies(module, blade, ctx, removing=True)
     members = _user_policies(module, blade, username, ctx)
     attached = set(member.policy.id for member in members)
     present = [(name, policy) for name, policy in wanted if policy.id in attached]
@@ -376,8 +497,9 @@ def remove_policy(module, blade):
         members = [member for member in members if member.policy.id not in leaving]
     elif changed:
         for name, policy in present:
+            stored = policy.name if isinstance(policy.name, str) else name
             res = blade.delete_object_store_access_policies_object_store_users(
-                member_names=[username], policy_names=[name], **ctx
+                member_names=[username], policy_names=[stored or name], **ctx
             )
             if res.status_code != 200:
                 module.fail_json(
@@ -405,7 +527,8 @@ def list_policy(module, blade):
         policies = blade.get_object_store_access_policies(**ctx)
         if policies.status_code != 200:
             module.fail_json(
-                msg="Failed to get Object Store User Access Policies. "
+                msg=context_not_in_fleet(policies, module.params["context"])
+                or "Failed to get Object Store User Access Policies. "
                 "Error: {0}".format(get_error_message(policies))
             )
         for policy in list(policies.items):
@@ -434,6 +557,23 @@ def main():
         argument_spec, required_if=required_if, supports_check_mode=True
     )
 
+    state = module.params["state"]
+    # No account and no user has a name that is empty or holds a comma, * or
+    # a control character. For state=absent such a user has no policy to
+    # remove, which is settled before the array is contacted. Any other
+    # state is left to _single_names().
+    absent_unless_one_object_name(module, _name_parts(module))
+    if state == "absent":
+        # the array ignores the blanks around a name; the name of the user
+        # is put together from its parts
+        for option in ("account", "name"):
+            module.params[option] = module.params[option].strip()
+        # likewise an entry of policy that names no policy has nothing to
+        # remove; with none left the task is done
+        given = module.params["policy"]
+        module.params["policy"] = _policies_to_remove(module)
+        if given and not module.params["policy"]:
+            module.exit_json(changed=False)
     _single_names(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -444,9 +584,8 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
 
-    state = module.params["state"]
     # state=show without account/name lists every policy on the array, so the
     # user lookup (and its name concatenation) must only run when a user is named.
     user = None
@@ -470,7 +609,7 @@ def main():
     elif state == "present":
         add_policy(module, blade, user)
     elif state == "absent":
-        remove_policy(module, blade)
+        remove_policy(module, blade, user)
 
     module.exit_json(changed=False)
 

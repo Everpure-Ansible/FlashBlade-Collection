@@ -14,6 +14,8 @@ import ctypes
 from contextlib import ExitStack
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -77,6 +79,22 @@ from plugins.modules.purefb_s3acc_export import (
     _get_export,
 )
 import plugins.modules.purefb_s3acc_export as s3acc_export_module
+from plugins.module_utils.version import LooseVersion as RealLooseVersion
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        "plugins.modules.purefb_s3acc_export.context_not_in_fleet",
+        common.context_not_in_fleet,
+    ):
+        yield
 
 
 class TestPurefbS3accExport:
@@ -1466,19 +1484,20 @@ class TestPurefbS3accExportRealm:
         )
         assert module.exit_json.call_args[1]["changed"] is False
 
-    def test_absent_with_mixed_scopes_is_refused(self):
-        """A task that names an export that cannot exist is refused for
-        state=absent as well, instead of reporting no change"""
+    def test_absent_with_mixed_scopes_reports_no_change(self):
+        """A task that removes an export that cannot exist reports no
+        change, with a warning that says why, and reads nothing"""
         module = _module(account="tenant1::acme", server="fb-01", state="absent")
         blade = _blade()
 
         _run(module, blade)
 
-        module.fail_json.assert_called_once()
-        assert "same realm" in module.fail_json.call_args[1]["msg"]
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once()
+        assert "different scopes" in module.warn.call_args[0][0]
         blade.get_object_store_account_exports.assert_not_called()
         blade.delete_object_store_account_exports.assert_not_called()
-        module.exit_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
     # ---------------- one account, one server, one policy ----------------
 
@@ -1576,18 +1595,19 @@ class TestPurefbS3accExportRealm:
             blade.patch_object_store_account_exports.assert_not_called()
             assert module.exit_json.call_args[1]["changed"] is False
 
-    def test_absent_takes_any_name_to_the_lookup(self):
-        """state=absent sends no name in a write: the lookup answers"""
+    def test_absent_takes_no_list_and_no_empty_name_to_the_lookup(self):
+        """No account and no server has such a name: state=absent reports
+        no change without a lookup"""
         module = _module(account="acme,beta", server="", state="absent")
         blade = _blade()
 
-        _run(module, blade)
+        get_system = _run(module, blade)
 
         module.fail_json.assert_not_called()
-        blade.get_object_store_account_exports.assert_called_once_with(
-            filter="member.name='acme,beta' and server.name=''"
-        )
-        assert module.exit_json.call_args[1]["changed"] is False
+        module.warn.assert_called_once()
+        get_system.assert_not_called()
+        blade.get_object_store_account_exports.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
     # ---------------- exports in a realm ----------------
 
@@ -2112,75 +2132,90 @@ def _refusal(**params):
     return module.fail_json.call_args[1]["msg"]
 
 
+def _not_there(**params):
+    """Run a removing task that names an export that cannot be there.
+
+    Returns the one warning of the task, after checking that the task
+    reported no change and that the array was not contacted.
+    """
+    module = _module(state="absent", **params)
+    blade = _blade(_export("acme", "fb-01", "acme-export"))
+
+    get_system = _run(module, blade)
+
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    get_system.assert_not_called()
+    assert not blade.method_calls
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
 class TestPurefbS3accExportScopes:
     """Scopes of the account, the server and the policy, decided from the
     names before the array is contacted"""
 
     # ---------------- account and server, state=absent ----------------
 
-    def test_absent_realm_account_on_array_server_is_refused(self):
+    def test_absent_realm_account_on_array_server_reports_no_change(self):
         """An export of a realm account on a server outside of the realm
-        cannot exist: the task is refused instead of reporting no change"""
-        msg = _refusal(account="tenant1::acme", server="fb-01", state="absent")
+        cannot exist: there is nothing to remove"""
+        warning = _not_there(account="tenant1::acme", server="fb-01")
 
-        assert "tenant1::acme is in realm tenant1" in msg
-        assert "server fb-01 is not in a realm" in msg
-        assert "tenant1::<server>" in msg
+        assert warning == (
+            "Object store account tenant1::acme is in realm tenant1 and server "
+            "fb-01 is not in a realm: no account export has an account and a "
+            "server of different scopes. Nothing was removed."
+        )
 
-    def test_absent_realm_account_on_the_default_server_is_refused(self):
+    def test_absent_realm_account_on_the_default_server_reports_no_change(self):
         """The default server is not in a realm"""
-        msg = _refusal(account="tenant1::acme", server="_array_server", state="absent")
+        warning = _not_there(account="tenant1::acme", server="_array_server")
 
-        assert "server _array_server is not in a realm" in msg
-        assert "tenant1::<server>" in msg
+        assert "server _array_server is not in a realm" in warning
 
-    def test_absent_array_account_on_realm_server_is_refused(self):
+    def test_absent_array_account_on_realm_server_reports_no_change(self):
         """An account outside of any realm has no export on a realm server"""
-        msg = _refusal(account="acme", server="tenant1::fb-01", state="absent")
+        warning = _not_there(account="acme", server="tenant1::fb-01")
 
-        assert "account acme is not in a realm" in msg
-        assert "server tenant1::fb-01 is in realm tenant1" in msg
-        assert "tenant1::<account>" in msg
+        assert "account acme is not in a realm" in warning
+        assert "server tenant1::fb-01 is in realm tenant1" in warning
 
-    def test_absent_account_and_server_of_two_realms_is_refused(self):
+    def test_absent_account_and_server_of_two_realms_reports_no_change(self):
         """Two different realms are two different scopes"""
-        msg = _refusal(account="tenant1::acme", server="tenant2::fb-01", state="absent")
+        warning = _not_there(account="tenant1::acme", server="tenant2::fb-01")
 
-        assert "is in realm tenant1" in msg
-        assert "is in realm tenant2" in msg
-        assert "<server>" not in msg
-        assert "<account>" not in msg
+        assert "is in realm tenant1" in warning
+        assert "is in realm tenant2" in warning
 
-    def test_mixed_scopes_get_one_message_in_every_state_and_mode(self):
-        """Check mode and a real run agree, and so do the two states"""
-        messages = set()
-        for state in ("absent", "present"):
-            for check_mode in (True, False):
-                messages.add(
-                    _refusal(
-                        check_mode=check_mode,
-                        account="tenant1::acme",
-                        server="fb-01",
-                        policy="tenant1::acme-export",
-                        state=state,
-                    )
-                )
+    def test_mixed_scopes_get_one_answer_in_both_modes(self):
+        """Check mode and a real run agree, for each of the two states"""
+        names = dict(account="tenant1::acme", server="fb-01")
+        refusals = set(
+            _refusal(check_mode=check_mode, policy="tenant1::acme-export", **names)
+            for check_mode in (True, False)
+        )
+        warnings = set(
+            _not_there(check_mode=check_mode, policy="tenant1::acme-export", **names)
+            for check_mode in (True, False)
+        )
 
-        assert len(messages) == 1
+        assert len(refusals) == 1
+        assert len(warnings) == 1
 
-    def test_absent_mixed_scopes_with_a_pattern_is_refused(self):
-        """The scopes are told from the names, whatever else they hold"""
-        msg = _refusal(account="tenant1::acm*", server="fb-01", state="absent")
+    def test_absent_mixed_scopes_with_a_pattern_is_no_name_first(self):
+        """A name that no object can have is told before the scopes"""
+        warning = _not_there(account="tenant1::acm*", server="fb-01")
 
-        assert "tenant1::acm* is in realm tenant1" in msg
+        assert warning.startswith("account 'acm*' is not the name of one object")
 
     def test_absent_mixed_scopes_are_judged_without_the_blanks(self):
         """Blanks around a name are not part of it"""
-        msg = _refusal(account=" tenant1::acme ", server="fb-01 ", state="absent")
+        warning = _not_there(account=" tenant1::acme ", server="fb-01 ")
 
-        assert msg.startswith(
+        assert warning.startswith(
             "Object store account tenant1::acme is in realm tenant1 and "
-            "server fb-01 is not in a realm."
+            "server fb-01 is not in a realm:"
         )
 
     def test_absent_same_realm_in_another_letter_case_is_removed(self):
@@ -2480,3 +2515,327 @@ class TestPurefbS3accExportScopes:
                 pass
 
             module.fail_json.assert_called_once()
+
+
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+TOO_OLD = "FlashBlade REST version not supported. Minimum version required: 2.20"
+
+
+def _run_on(module, blade, api_version):
+    """Run main() against an array of the given REST version.
+
+    Returns the double of get_system, as _run() does.
+    """
+    with ExitStack() as stack:
+        stack.enter_context(patch(MODULE + ".AnsibleModule", return_value=module))
+        get_system = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=blade)
+        )
+        stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
+        stack.enter_context(
+            patch(MODULE + ".get_error_message", side_effect=_error_message)
+        )
+        stack.enter_context(
+            patch(MODULE + ".get_rest_api_version", return_value=api_version)
+        )
+        stack.enter_context(patch(MODULE + ".LooseVersion", RealLooseVersion))
+        for model in (
+            "Reference",
+            "ObjectStoreAccountExportPost",
+            "ObjectStoreAccountExportPatch",
+        ):
+            stack.enter_context(patch(MODULE + "." + model, side_effect=_as_dict))
+        try:
+            main()
+        except SystemExit:
+            pass
+        return get_system
+
+
+class TestPurefbS3accExportAbsent:
+    """state=absent reports no change for an export that is not there or
+    cannot be there"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    def test_name_parts(self):
+        parts = s3acc_export_module._name_parts
+        assert parts(_module()) == {"account": "acme", "server": "fb-01"}
+        assert parts(_module(account="tenant1::acme", server="tenant1::fb-01")) == {
+            "realm in account": "tenant1",
+            "account": "acme",
+            "realm in server": "tenant1",
+            "server": "fb-01",
+        }
+        assert parts(_module(account="tenant1::", server="::fb-01")) == {
+            "realm in account": "tenant1",
+            "account": "",
+            "realm in server": "",
+            "server": "fb-01",
+        }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,server,label,shown,reason",
+        [
+            ("acme,beta", "fb-01", "account", "'acme,beta'", LIST_OR_PATTERN),
+            ("acme,", "fb-01", "account", "'acme,'", LIST_OR_PATTERN),
+            (",acme", "fb-01", "account", "',acme'", LIST_OR_PATTERN),
+            ("acm*", "fb-01", "account", "'acm*'", LIST_OR_PATTERN),
+            ("acme*", "fb-01", "account", "'acme*'", LIST_OR_PATTERN),
+            ("*", "fb-01", "account", "'*'", LIST_OR_PATTERN),
+            ("", "fb-01", "account", "''", EMPTY),
+            ("  ", "fb-01", "account", "'  '", EMPTY),
+            ("acme\tbeta", "fb-01", "account", "'acme\\tbeta'", CONTROL_CHARACTER),
+            ("acme", "fb-01,fb-02", "server", "'fb-01,fb-02'", LIST_OR_PATTERN),
+            ("acme", "fb-01,", "server", "'fb-01,'", LIST_OR_PATTERN),
+            ("acme", "fb-*", "server", "'fb-*'", LIST_OR_PATTERN),
+            ("acme", "", "server", "''", EMPTY),
+            ("tenant1::", "tenant1::fb-01", "account", "''", EMPTY),
+            ("::acme", "fb-01", "realm in account", "''", EMPTY),
+            ("tenant1::acme", "tenant1::", "server", "''", EMPTY),
+            (
+                "tenant*::acme",
+                "fb-01",
+                "realm in account",
+                "'tenant*'",
+                LIST_OR_PATTERN,
+            ),
+        ],
+    )
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, account, server, label, shown, reason, check_mode
+    ):
+        warning = _not_there(check_mode=check_mode, account=account, server=server)
+
+        assert warning == (
+            "{0} {1} is not the name of one object: {2}. Nothing was "
+            "removed.".format(label, shown, reason)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,server,label,shown",
+        [
+            ("acme'", "fb-01", "account", '"acme\'"'),
+            (
+                "x' or member.name='acme",
+                "fb-01",
+                "account",
+                "\"x' or member.name='acme\"",
+            ),
+            ("acme", "fb-01' or server.name='fb-02", "server", None),
+            ("acme\\", "fb-01", "account", "'acme\\\\'"),
+        ],
+    )
+    def test_name_that_ends_the_filter_ends_the_removal_unchanged(
+        self, account, server, label, shown, check_mode
+    ):
+        """A quote or a backslash cannot stand in the filter of the lookup,
+        and no account or server has one in its name"""
+        warning = _not_there(check_mode=check_mode, account=account, server=server)
+
+        assert warning.startswith(label + " ")
+        if shown:
+            assert warning.startswith(label + " " + shown + " is not the name")
+        assert warning.endswith(
+            "is not the name of one object: it holds a quote or a backslash. "
+            "Nothing was removed."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "names",
+        [
+            dict(account="acme,beta"),
+            dict(account="acm*"),
+            dict(server=""),
+            dict(account="tenant1::acme", server="fb-01"),
+        ],
+    )
+    def test_only_a_removing_task_is_settled_by_its_names(self, names, check_mode):
+        """state=present refuses what state=absent finds not to be there"""
+        _refusal(check_mode=check_mode, policy="acme-export", **names)
+
+    def test_present_with_a_quote_is_left_to_the_lookup(self):
+        module = _module(account="acme'", policy="acme-export")
+        blade = _blade()
+        blade.get_object_store_account_exports.return_value = _refused(
+            "Syntax error in query."
+        )
+
+        _run(module, blade)
+
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get account export for account acme' on server "
+            "fb-01. Error: Syntax error in query."
+        )
+
+    def test_policy_is_no_name_of_a_removal(self):
+        """state=absent does not use the policy: it settles nothing"""
+        export = _export("acme", "fb-01", "acme-export")
+        for policy in ("acme-*", "a,b", "", "  ", "tenant1::acme-export"):
+            module = _module(state="absent", policy=policy)
+            blade = _blade(export)
+
+            _run(module, blade)
+
+            module.warn.assert_not_called()
+            module.fail_json.assert_not_called()
+            blade.delete_object_store_account_exports.assert_called_once_with(
+                names=["fb-01::acme"]
+            )
+            module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_export_in_another_letter_case_is_removed_under_its_stored_name(
+        self, check_mode
+    ):
+        export = _export("tenant1::acme", "tenant1::fb-01", "tenant1::acme-export")
+        module = _module(
+            check_mode=check_mode,
+            account=" Tenant1::ACME ",
+            server="TENANT1::FB-01",
+            state="absent",
+        )
+        blade = _blade(export)
+
+        _run(module, blade)
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_object_store_account_exports.assert_not_called()
+        else:
+            blade.delete_object_store_account_exports.assert_called_once_with(
+                names=["tenant1::fb-01::tenant1::acme"]
+            )
+
+    # ---------------- an array older than account exports ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.19"])
+    def test_absent_on_an_array_older_than_account_exports(
+        self, api_version, check_mode
+    ):
+        """Such an array holds no account export: nothing to remove"""
+        module = _module(check_mode=check_mode, state="absent")
+        blade = _blade()
+
+        get_system = _run_on(module, blade, api_version)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_called_once_with(module)
+        assert not blade.method_calls
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_with_a_context_on_an_older_array_still_fails(self, check_mode):
+        """The export is on another array, which this one cannot ask"""
+        module = _module(check_mode=check_mode, state="absent", context="array2")
+        blade = _blade()
+
+        _run_on(module, blade, "2.19")
+
+        module.fail_json.assert_called_once_with(msg=TOO_OLD)
+        module.exit_json.assert_not_called()
+        assert not blade.method_calls
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_on_an_older_array_still_fails(self, check_mode):
+        module = _module(check_mode=check_mode, policy="acme-export")
+        blade = _blade()
+
+        _run_on(module, blade, "2.19")
+
+        module.fail_json.assert_called_once_with(msg=TOO_OLD)
+        module.exit_json.assert_not_called()
+
+    def test_absent_from_rest_2_20_reads_the_export(self):
+        module = _module(state="absent")
+        blade = _blade(_export("acme", "fb-01", "acme-export"))
+
+        _run_on(module, blade, "2.20")
+
+        blade.delete_object_store_account_exports.assert_called_once_with(
+            names=["fb-01::acme"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_fails_as_that(self, state, check_mode):
+        module = _module(
+            check_mode=check_mode, state=state, policy="acme-export", context="array9"
+        )
+        blade = _blade()
+        blade.get_object_store_account_exports.return_value = _refused(NOT_IN_FLEET)
+
+        _run(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Array array9 named in context is not in the fleet. Error: "
+            "Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        blade.get_object_store_account_exports.assert_called_once_with(
+            filter="member.name='acme' and server.name='fb-01'",
+            context_names=["array9"],
+        )
+        blade.delete_object_store_account_exports.assert_not_called()
+        blade.post_object_store_account_exports.assert_not_called()
+
+    def test_another_refusal_with_a_context_keeps_its_message(self):
+        module = _module(state="absent", context="array2")
+        blade = _blade()
+        blade.get_object_store_account_exports.return_value = _refused(
+            "Operation not permitted.", 403
+        )
+
+        _run(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get account export for account acme on server fb-01. "
+            "Error: Operation not permitted."
+        )
+
+    def test_names_of_no_object_are_settled_before_the_context(self):
+        warning = _not_there(account="acm*", context="array9")
+
+        assert warning.startswith("account 'acm*' is not the name of one object")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_with_a_context_sends_it_with_every_request(self, check_mode):
+        module = _module(check_mode=check_mode, state="absent", context="array2")
+        blade = _blade(_export("acme", "fb-01", "acme-export"))
+
+        _run(module, blade)
+
+        assert blade.method_calls
+        for request in blade.method_calls:
+            assert request[2]["context_names"] == ["array2"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_removal_without_a_context_sends_none(self):
+        module = _module(state="absent")
+        blade = _blade(_export("acme", "fb-01", "acme-export"))
+
+        _run(module, blade)
+
+        for request in blade.method_calls:
+            assert "context_names" not in request[2]
+        blade.delete_object_store_account_exports.assert_called_once_with(
+            names=["fb-01::acme"]
+        )

@@ -21,6 +21,7 @@ sys.modules["urllib3"] = MagicMock()
 sys.modules["distro"] = MagicMock()
 
 from plugins.module_utils import purefb
+from plugins.module_utils.common import get_rest_api_version
 from plugins.module_utils.purefb import get_system, purefb_argument_spec
 
 API_TOKEN = {"api_token": "T-11111111-2222-3333-4444-555555555555"}
@@ -494,6 +495,60 @@ class TestGetSystemLogin:
 
         assert result == mock_client
         assert mock_client.mock_calls == []
+        mock_module.fail_json.assert_not_called()
+
+    @AUTH_MODES
+    def test_client_carries_the_module_of_the_task(
+        self, mock_client_class, mock_environ, credentials
+    ):
+        """A helper that is given only the client can fail the task."""
+        mock_environ.get.return_value = None
+        mock_module = login_module(credentials)
+        mock_client = Mock()
+        mock_client.get_arrays.return_value = answered()
+        mock_client_class.return_value = mock_client
+
+        result = get_system(mock_module)
+
+        assert getattr(result, "_ansible_module") is mock_module
+
+    @AUTH_MODES
+    def test_failed_versions_read_fails_the_task(
+        self, mock_client_class, mock_environ, credentials
+    ):
+        """After the login a refused read of the REST versions is no traceback."""
+        mock_environ.get.return_value = None
+        mock_module = login_module(credentials)
+        mock_client = Mock()
+        mock_client.get_arrays.return_value = answered()
+        mock_client.get_versions.return_value = refused("Service unavailable.")
+        mock_client_class.return_value = mock_client
+
+        blade = get_system(mock_module)
+        with pytest.raises(SystemExit):
+            get_rest_api_version(blade)
+
+        mock_module.fail_json.assert_called_once()
+        assert mock_module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the REST API versions of the FlashBlade. "
+            "Error: Service unavailable."
+        )
+
+    @AUTH_MODES
+    def test_versions_read_after_the_login(
+        self, mock_client_class, mock_environ, credentials
+    ):
+        """The highest REST version is read through the client of the task."""
+        mock_environ.get.return_value = None
+        mock_module = login_module(credentials)
+        mock_client = Mock()
+        mock_client.get_arrays.return_value = answered()
+        versions = answered()
+        versions.items = ["2.9", "2.30", "2.10"]
+        mock_client.get_versions.return_value = versions
+        mock_client_class.return_value = mock_client
+
+        assert get_rest_api_version(get_system(mock_module)) == "2.30"
         mock_module.fail_json.assert_not_called()
 
     @API_CLIENT_MODES

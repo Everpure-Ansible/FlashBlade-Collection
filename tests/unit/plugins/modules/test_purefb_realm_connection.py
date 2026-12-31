@@ -625,6 +625,35 @@ class TestPurefbRealmConnection:
             in module.fail_json.call_args[1]["msg"]
         )
 
+    def test_main_create_remote_versions_read_fails(self):
+        """A failed read of the remote REST versions fails the task, in check mode too"""
+        reasons = [
+            ValueError(
+                "Failed to read the REST API versions of the FlashBlade. "
+                "Error: Service unavailable."
+            ),
+            Exception("PureError: Server is busy"),
+        ]
+        for reason in reasons:
+            for check_mode in (True, False):
+                module = _module(
+                    check_mode=check_mode, target_url="10.0.0.2", target_api="T-remote"
+                )
+                blade = _blade()
+                remote = Mock()
+                with _patched_main(module, blade, remote_version=reason) as stack:
+                    stack.enter_context(patch(MODULE + ".Client", return_value=remote))
+                    _run()
+
+                module.fail_json.assert_called_once()
+                assert module.fail_json.call_args[1]["msg"] == (
+                    "Failed to read the REST API version of remote FlashBlade "
+                    "10.0.0.2. Error: {0}".format(reason)
+                )
+                module.exit_json.assert_not_called()
+                remote.post_realm_connections_connection_key.assert_not_called()
+                blade.post_realm_connections.assert_not_called()
+
     def test_main_create_remote_login_failure(self):
         """Create fails cleanly when the remote FlashBlade cannot be reached"""
         module = _module(target_url="10.0.0.2", target_api="T-remote")

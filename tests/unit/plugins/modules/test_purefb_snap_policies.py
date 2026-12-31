@@ -168,7 +168,8 @@ def _run_main(module, blade, filesystem=None, api_version="2.30", expect=ExitJso
 
     main() always ends in exit_json or fail_json, which the mocked module
     turns into ExitJson / FailJson. Returns the patched AnsibleModule mock
-    so tests can check the argument spec it was given.
+    so tests can check the argument spec it was given. Its get_system
+    attribute is the patched get_system.
     """
     if filesystem is None:
         filesystem = _filesystem()
@@ -177,7 +178,9 @@ def _run_main(module, blade, filesystem=None, api_version="2.30", expect=ExitJso
             patch(MODULE + ".AnsibleModule", return_value=module)
         )
         stack.enter_context(patch(MODULE + ".purefb_argument_spec", return_value={}))
-        stack.enter_context(patch(MODULE + ".get_system", return_value=blade))
+        ansible_module.get_system = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=blade)
+        )
         stack.enter_context(patch(MODULE + "._get_filesystem", return_value=filesystem))
         stack.enter_context(
             patch(MODULE + ".get_rest_api_version", return_value=api_version)
@@ -326,8 +329,8 @@ class TestPurefbSnapDetach:
         """An empty list still names a policy snapshot, it is not a create"""
         module = _module(detach_policies=[])
         blade = _blade(snapshots=[])
-        _run_main(module, blade, expect=FailJson)
-        assert "Snapshot fs.snap does not exist" in _fail_msg(module)
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=False)
         blade.post_file_system_snapshots.assert_not_called()
 
     def test_detach_policies_unchanged_when_other_policy_attached(self):
@@ -525,11 +528,38 @@ class TestPurefbSnapDetach:
             member_names=["fs.snap"], policy_names=["pol1"]
         )
 
-    def test_detach_fails_when_snapshot_missing(self):
-        module = _module()
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"detach_policies": ["pol1"]},
+            {"detach_policies": ["pol1", "pol2"]},
+            {"detach_policies": None, "detach_all_policies": True},
+        ],
+    )
+    def test_detach_from_a_missing_snapshot_is_unchanged(self, options, check_mode):
+        """A snapshot that does not exist has no policy to detach"""
+        module = _module(**options)
+        module.check_mode = check_mode
         blade = _blade(snapshots=[])
-        _run_main(module, blade, expect=FailJson)
-        assert "Snapshot fs.snap does not exist" in _fail_msg(module)
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_detach_from_a_snapshot_of_a_missing_filesystem_is_unchanged(
+        self, check_mode
+    ):
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[])
+        # False: the read of the filesystem finds none
+        _run_main(module, blade, filesystem=False)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
         blade.delete_file_system_snapshots_policies.assert_not_called()
         blade.post_file_system_snapshots.assert_not_called()
 
@@ -541,21 +571,35 @@ class TestPurefbSnapDetach:
         blade.delete_file_system_snapshots_policies.assert_not_called()
         blade.patch_file_system_snapshots.assert_not_called()
 
-    def test_detach_fails_without_state_present(self):
-        module = _module(state="absent")
+    @pytest.mark.parametrize("state", ["absent", "restore", "copy"])
+    @pytest.mark.parametrize("name", ["fs", "f*", ""])
+    def test_detach_fails_without_state_present(self, state, name):
+        """The task alone decides it: nothing is read"""
+        module = _module(state=state, name=name, target_fs="fs-copy")
         blade = _blade(snapshots=[_snapshot()])
-        _run_main(module, blade, expect=FailJson)
+        ansible_module = _run_main(module, blade, expect=FailJson)
         assert "require state=present" in _fail_msg(module)
-        blade.delete_file_system_snapshots_policies.assert_not_called()
-        blade.patch_file_system_snapshots.assert_not_called()
+        module.warn.assert_not_called()
+        ansible_module.get_system.assert_not_called()
+        assert blade.mock_calls == []
 
-    def test_detach_fails_without_suffix(self):
+    @pytest.mark.parametrize("name", ["fs", "f*"])
+    def test_detach_fails_without_suffix(self, name):
         """A generated suffix never names a policy snapshot"""
-        module = _module(suffix=None)
+        module = _module(suffix=None, name=name)
         blade = _blade(snapshots=[_snapshot()])
-        _run_main(module, blade, expect=FailJson)
+        ansible_module = _run_main(module, blade, expect=FailJson)
         assert "suffix is required" in _fail_msg(module)
-        blade.delete_file_system_snapshots_policies.assert_not_called()
+        ansible_module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_both_options_fail_before_anything_is_read(self):
+        module = _module(detach_policies=["pol1"], detach_all_policies=True, name="f*")
+        blade = _blade(snapshots=[_snapshot()])
+        ansible_module = _run_main(module, blade, expect=FailJson)
+        assert "mutually exclusive" in _fail_msg(module)
+        ansible_module.get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     def test_detach_fails_on_api_error(self):
         module = _module()
@@ -604,19 +648,11 @@ class TestPurefbSnapDetach:
         module = _module(name=name)
         module.check_mode = check_mode
         blade = _blade(snapshots=[])
-        _run_main(
-            module,
-            blade,
-            filesystem=_filesystem(name=name, destroyed=True),
-            expect=FailJson,
-        )
-        assert _fail_msg(module) == (
-            "Snapshot {0}.snap does not exist, cannot detach policies from "
-            "it.".format(name)
-        )
+        _run_main(module, blade, filesystem=_filesystem(name=name, destroyed=True))
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
         blade.delete_file_system_snapshots_policies.assert_not_called()
         blade.post_file_system_snapshots.assert_not_called()
-        module.exit_json.assert_not_called()
 
     def test_detach_works_when_owning_filesystem_is_destroyed(self):
         """The snapshot is the member, not its filesystem"""
@@ -688,13 +724,142 @@ class TestPurefbSnapDetachKeepFor:
     def test_detach_does_not_create_a_missing_snapshot(self):
         module = _module(detach_policies=None, detach_all_policies=True, keep_for=3600)
         blade = _blade(snapshots=[])
-        _run_main(module, blade, api_version="2.31", expect=FailJson)
-        assert "Snapshot fs.snap does not exist" in _fail_msg(module)
+        _run_main(module, blade, api_version="2.31")
+        module.exit_json.assert_called_once_with(changed=False)
         blade.post_file_system_snapshots.assert_not_called()
 
-    def test_keep_for_needs_rest_2_31_with_a_detach_too(self):
-        module = _module(keep_for=3600)
-        blade = _blade(snapshots=[_snapshot()])
+    @pytest.mark.parametrize("keep_for", [3600, 0, -1])
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_detach_does_not_look_at_keep_for(self, keep_for, exists):
+        """Not its value and not the REST version it needs: a detach creates
+        no snapshot"""
+        module = _module(keep_for=keep_for)
+        blade = _blade(snapshots=[_snapshot()] if exists else [])
+        _run_main(module, blade, api_version="2.30")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=exists)
+        blade.post_file_system_snapshots.assert_not_called()
+
+    def test_keep_for_needs_rest_2_31_without_a_detach(self):
+        module = _module(detach_policies=None, keep_for=3600)
+        blade = _blade(snapshots=[])
         _run_main(module, blade, api_version="2.30", expect=FailJson)
         assert _fail_msg(module) == "Minimum FlashBlade REST version for keep_for: 2.31"
         assert blade.mock_calls == []
+
+
+class TestPurefbSnapDetachNames:
+    """A detach removes something: names that are no names detach nothing"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "option, value",
+        [
+            ("name", "fs,fs2"),
+            ("name", "fs,"),
+            ("name", "f*"),
+            ("name", "*"),
+            ("name", ""),
+            ("name", "  "),
+            ("name", "realm1::f*"),
+            ("suffix", "snap,snap2"),
+            ("suffix", "snap,"),
+            ("suffix", "sna*"),
+            ("suffix", "*"),
+            ("suffix", ""),
+            ("suffix", "  "),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"detach_policies": ["pol1"]},
+            {"detach_policies": []},
+            {"detach_policies": None, "detach_all_policies": True},
+        ],
+    )
+    def test_name_of_no_snapshot_ends_the_detach_unchanged(
+        self, options, option, value, check_mode
+    ):
+        params = dict(options)
+        params[option] = value
+        module = _module(**params)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        ansible_module = _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert "is not the name of one object" in warning
+        assert warning.endswith("Nothing was removed.")
+        ansible_module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("target_fs", ["fs-c*", "a,b"])
+    def test_target_fs_is_not_looked_at(self, target_fs):
+        module = _module(target_fs=target_fs)
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_entries_that_are_no_names_are_left_out(self, check_mode):
+        """The other policies are detached and one warning shows the rest"""
+        module = _module(detach_policies=["pol2", "p*", "pol1,pol2", "", " pol1 "])
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(policies=("pol1", "pol2", "pol3"))])
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith("detach_policies entries left out")
+        for entry in ("'p*'", "'pol1,pol2'", "''"):
+            assert entry in warning
+        if check_mode:
+            blade.delete_file_system_snapshots_policies.assert_not_called()
+        else:
+            assert blade.delete_file_system_snapshots_policies.call_args_list == [
+                call(member_names=["fs.snap"], policy_names=["pol2"]),
+                call(member_names=["fs.snap"], policy_names=["pol1"]),
+            ]
+
+    @pytest.mark.parametrize("entries", [["p*"], ["*"], ["pol1,pol2"], ["pol1,"], [""]])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_entries_that_are_no_names_detach_nothing(self, entries, check_mode):
+        """Also a pattern or a list that an attached policy would match"""
+        module = _module(detach_policies=entries)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot(policies=("pol1", "pol2"))])
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        blade.delete_file_system_snapshots_policies.assert_not_called()
+
+    def test_names_of_policies_draw_no_warning(self):
+        module = _module(detach_policies=["pol1", "realm1::pol2", "nosuch"])
+        blade = _blade(snapshots=[_snapshot(policies=("pol1", "realm1::pol2"))])
+        _run_main(module, blade)
+        module.warn.assert_not_called()
+        assert blade.delete_file_system_snapshots_policies.call_count == 2
+
+    @pytest.mark.parametrize("suffix", ["SNAP", " snap ", "Snap"])
+    def test_snapshot_is_detached_under_the_name_the_array_has(self, suffix):
+        module = _module(suffix=suffix)
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade)
+        blade.get_file_system_snapshots.assert_called_once_with(
+            names_or_owner_names=["fs." + suffix.strip()]
+        )
+        blade.delete_file_system_snapshots_policies.assert_called_once_with(
+            member_names=["fs.snap"], policy_names=["pol1"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_snapshot_named_in_another_form_keeps_the_name_of_the_task(self):
+        module = _module(name="realm1::fs")
+        blade = _blade(snapshots=[_snapshot("fs.snap")])
+        _run_main(module, blade, filesystem=_filesystem(name="realm1::fs"))
+        blade.delete_file_system_snapshots_policies.assert_called_once_with(
+            member_names=["realm1::fs.snap"], policy_names=["pol1"]
+        )

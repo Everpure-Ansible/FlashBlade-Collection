@@ -41,6 +41,11 @@ options:
     - This is the name of one filesystem. A I(name), I(suffix) or
       I(target_fs) that holds a C(*) or a comma, which the array reads as
       a pattern or as a list of names, is refused.
+    - No snapshot has a I(name) or I(suffix) that is empty or holds a
+      comma, a C(*) or a control character such as a line break. With
+      I(state=absent), and in a task that detaches policies, the task
+      reports no change for such a value, with a warning, and removes
+      nothing. I(target_fs) is not used by such a task.
     required: true
     type: str
   suffix:
@@ -92,6 +97,8 @@ options:
       destroyed but not yet eradicated counts. If I(name) already has a
       copy under another name the task fails, in check mode as well, and
       names that copy.
+      A filesystem that is itself a copy cannot be copied, and the task
+      fails, in check mode as well.
       Filesystems created before Purity//FB 3.0 cannot be copied.
       Purity//FB 4.8.5 or higher is recommended.
     - If I(target_fs) already exists and is a copy of I(name) the task
@@ -132,13 +139,17 @@ options:
   detach_policies:
     description:
     - Names of snapshot policies to detach from the snapshot named by
-      I(name) and I(suffix). Only valid with I(state=present) on an
-      existing snapshot that is not destroyed.
+      I(name) and I(suffix). Only valid with I(state=present), and refused
+      for a snapshot that is destroyed.
+    - A snapshot that does not exist has no policy, so the task reports no
+      change for it. The task never creates the snapshot.
     - Detaching is one-way. The array has no call to attach a snapshot to
       a policy again, so a detached snapshot is no longer subject to the
       policy's retention and stays until it is destroyed.
     - A policy that is not attached to the snapshot is ignored, so a
-      second run reports no change. An empty list detaches nothing.
+      second run reports no change. An empty list detaches nothing. An
+      entry that is empty or holds a comma or a C(*) is the name of no
+      policy and is left out with a warning.
     - Each policy is detached with its own request. The array may refuse
       one, for example a retention-locked (SafeMode) policy or a
       replication baseline snapshot; the task then fails naming that
@@ -170,6 +181,8 @@ options:
     - Requires Purity//FB 4.8.9 (REST API 2.31) or higher and py-pure-client
       1.100.0 or higher. With I(state=present) the task fails when either
       is older, in check mode as well.
+    - Not used, and not checked, with I(state=absent) and in a task that
+      detaches policies.
     type: int
     version_added: '1.31.0'
 extends_documentation_fragment:
@@ -310,8 +323,13 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
+    drop_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 
 from datetime import datetime
@@ -338,7 +356,54 @@ def _realm_of(name):
     return name.rpartition("::")[0]
 
 
-def _check_names(module):
+def _named_objects(module):
+    """Return what a task names, part by part, for the check of a removal.
+
+    name is realm::name for a filesystem in a realm, and each part is the
+    name of one object. The snapshot is named by name and suffix.
+    """
+    realm, separator, name = module.params["name"].rpartition("::")
+    parts = {"realm of name": realm} if separator else {}
+    parts["name"] = name
+    parts["suffix"] = module.params["suffix"]
+    return parts
+
+
+def _check_detach_task(module):
+    """Refuse a task that detaches policies and does not say from what.
+
+    The task alone decides these, so they are refused before the array is
+    contacted.
+    """
+    # Checked here, not with mutually_exclusive: Ansible counts supplied
+    # keys, which would reject an explicit detach_all_policies=false.
+    if module.params["detach_policies"] and module.params["detach_all_policies"]:
+        module.fail_json(
+            msg="detach_policies and detach_all_policies are mutually exclusive."
+        )
+    if module.params["state"] != "present":
+        module.fail_json(
+            msg="detach_policies and detach_all_policies require state=present."
+        )
+    if not module.params["suffix_given"]:
+        module.fail_json(msg="suffix is required to detach policies from a snapshot.")
+
+
+def _stored_name(item, name):
+    """Return the name the array has for the object it returned for name.
+
+    The array finds an object whatever the letter case of its name and
+    whatever white space is around it. A removal goes out under the name
+    the array has. A name that differs in more than that is left as the
+    task gives it.
+    """
+    stored = getattr(item, "name", None)
+    if isinstance(stored, str) and same_object_name(stored, name):
+        return stored
+    return name
+
+
+def _check_names(module, removing=False):
     """Take name, suffix and target_fs as the name of one object each.
 
     In a look-up the array reads * in a name as a pattern and a comma as a
@@ -347,10 +412,18 @@ def _check_names(module):
     an object that the array then does not act on, and is refused before
     anything is read. The array ignores blanks around a name; they are
     removed here because the name of a snapshot is built from name.
+
+    A task that only removes something never comes here with such a name
+    or suffix: main() has ended it. It does not use target_fs, which is not
+    looked at, and its suffix goes without the blanks around it as well.
     """
     for option in ("name", "target_fs"):
         if module.params[option]:
             module.params[option] = module.params[option].strip()
+    if removing:
+        if module.params["suffix"]:
+            module.params["suffix"] = one_object_name(module.params["suffix"])
+        return
     for option in ("name", "suffix", "target_fs"):
         value = module.params[option]
         if value and ("*" in value or "," in value):
@@ -398,7 +471,11 @@ def _first_item(module, res, what):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
-    module.fail_json(msg="Failed to get {0}. Error: {1}".format(what, error))
+    # A context that names no array of the fleet is reported as that
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to get {0}. Error: {1}".format(what, error)
+    )
     return None
 
 
@@ -717,6 +794,21 @@ def copy_snapshot(module, blade, filesystem, snap=None):
     changed = False
     promotion_status = None
     if target is None:
+        # The array creates no copy of a filesystem that is itself a copy.
+        # The filesystem names its source, so check mode refuses it as well
+        origin = getattr(filesystem, "source", None)
+        origin_id = getattr(origin, "id", None)
+        if origin_id and origin_id != getattr(filesystem, "id", None):
+            origin_name = (
+                getattr(origin, "display_name", None)
+                or getattr(origin, "name", None)
+                or origin_id
+            )
+            module.fail_json(
+                msg="Filesystem {0} is a copy of filesystem {1} and the array "
+                "creates no copy of a copy. Copy a snapshot of {1} "
+                "instead.".format(module.params["name"], origin_name)
+            )
         # The array creates one copy of a filesystem and counts a destroyed
         # copy until it is eradicated. It is read here, so that check mode
         # does not report a copy that the array then refuses
@@ -845,31 +937,19 @@ def detach_snapshot_policies(module, blade, snap):
     snapshot, names that policy and leaves the earlier detaches in place.
     """
     api_version = get_rest_api_version(blade)
-    # Checked here, not with mutually_exclusive: Ansible counts supplied
-    # keys, which would reject an explicit detach_all_policies=false.
-    if module.params["detach_policies"] and module.params["detach_all_policies"]:
-        module.fail_json(
-            msg="detach_policies and detach_all_policies are mutually exclusive."
-        )
-    if module.params["state"] != "present":
-        module.fail_json(
-            msg="detach_policies and detach_all_policies require state=present."
-        )
-    if not module.params["suffix_given"]:
-        module.fail_json(msg="suffix is required to detach policies from a snapshot.")
+    _check_detach_task(module)
     snapname = module.params["name"] + "." + module.params["suffix"]
     if snap is None:
-        module.fail_json(
-            msg="Snapshot {0} does not exist, cannot detach policies from it.".format(
-                snapname
-            )
-        )
+        # A snapshot that does not exist has no policy to detach
+        module.exit_json(changed=False)
     if snap.destroyed:
         module.fail_json(
             msg="Snapshot {0} is destroyed. Recover it before detaching policies.".format(
                 snapname
             )
         )
+    # The snapshot is detached under the name the array has for it
+    snapname = _stored_name(snap, snapname)
     attached = _attached_policy_names(snap)
     if module.params["detach_all_policies"]:
         to_detach = attached
@@ -903,12 +983,18 @@ def detach_snapshot_policies(module, blade, snap):
     module.exit_json(changed=changed)
 
 
-def delete_snapshot(module, blade):
-    """Delete Snapshot"""
+def delete_snapshot(module, blade, snap=None):
+    """Delete Snapshot
+
+    snap is the snapshot the array returned for name and suffix. It is
+    destroyed under the name the array has for it.
+    """
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
-        snapname = module.params["name"] + "." + module.params["suffix"]
+        snapname = _stored_name(
+            snap, module.params["name"] + "." + module.params["suffix"]
+        )
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
             and module.params["context"]
@@ -950,12 +1036,18 @@ def delete_snapshot(module, blade):
     module.exit_json(changed=changed)
 
 
-def eradicate_snapshot(module, blade):
-    """Eradicate Snapshot"""
+def eradicate_snapshot(module, blade, snap=None):
+    """Eradicate Snapshot
+
+    snap is the snapshot the array returned for name and suffix. It is
+    eradicated under the name the array has for it.
+    """
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
-        snapname = module.params["name"] + "." + module.params["suffix"]
+        snapname = _stored_name(
+            snap, module.params["name"] + "." + module.params["suffix"]
+        )
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
             and module.params["context"]
@@ -1003,24 +1095,43 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    _check_names(module)
-    keep_for = module.params["keep_for"]
+    state = module.params["state"]
+    # Remember whether the caller named a suffix before a default is
+    # generated; state=restore uses the named snapshot only in that case.
+    module.params["suffix_given"] = module.params["suffix"] is not None
+    detach = (
+        module.params["detach_policies"] is not None
+        or module.params["detach_all_policies"]
+    )
+    if detach:
+        _check_detach_task(module)
+    # state=absent and a detach only remove something. No snapshot has a
+    # name or suffix that is empty or holds a comma, * or a control
+    # character, so for such a task there is nothing to remove, which is
+    # settled before the array is contacted. Any other task is left alone.
+    removing = state == "absent" or detach
+    absent_unless_one_object_name(module, _named_objects(module), removing=removing)
+    _check_names(module, removing)
+    if detach:
+        # An entry that is the name of no policy is attached to nothing
+        module.params["detach_policies"] = drop_unless_one_object_name(
+            module, "detach_policies", removing=True
+        )
+    # keep_for is for the snapshot a task creates; a task that only removes
+    # does not look at it
+    keep_for = module.params["keep_for"] if not removing else None
     if keep_for is not None and keep_for <= 0:
         module.fail_json(
             msg="keep_for must be a number of seconds greater than 0, not {0}.".format(
                 keep_for
             )
         )
-    # Remember whether the caller named a suffix before a default is
-    # generated; state=restore uses the named snapshot only in that case.
-    module.params["suffix_given"] = module.params["suffix"] is not None
     if module.params["suffix"] is None:
         suffix = "snap-" + str(
             (datetime.utcnow() - datetime(1970, 1, 1, 0, 0, 0, 0)).total_seconds()
         )
         module.params["suffix"] = suffix.replace(".", "")
 
-    state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if keep_for is not None and state == "present":
@@ -1066,10 +1177,6 @@ def main():
             # name, but it reads the names of a restore and of a copy as
             # they are written, so the name it has for the filesystem is used
             module.params["name"] = filesystem.name
-    detach = (
-        module.params["detach_policies"] is not None
-        or module.params["detach_all_policies"]
-    )
     if state == "present" and filesystem and filesystem.destroyed and not detach:
         # The array destroys the snapshots of a filesystem with it and
         # recovers them with it. A detach is decided by the snapshot, which
@@ -1101,9 +1208,9 @@ def main():
     elif state == "copy":
         copy_snapshot(module, blade, filesystem, snap)
     elif state == "absent" and snap and not snap.destroyed:
-        delete_snapshot(module, blade)
+        delete_snapshot(module, blade, snap)
     elif state == "absent" and snap and snap.destroyed and module.params["eradicate"]:
-        eradicate_snapshot(module, blade)
+        eradicate_snapshot(module, blade, snap)
     elif state == "absent" and snap and snap.destroyed:
         # Already destroyed and eradicate not requested: nothing to do.
         module.exit_json(changed=False)

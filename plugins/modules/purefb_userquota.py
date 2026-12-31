@@ -34,12 +34,17 @@ options:
       - A realm-scoped administrator must use the realm-qualified name; a bare
         name is not resolved to a filesystem in the administrator's realm.
       - A name that holds a comma or a C(*), which the array reads as a list
-        of names or as a pattern, is refused.
+        of names or as a pattern, is refused with I(state=present).
     required: true
     type: str
   state:
     description:
       - Create, delete or modifies a quota.
+      - C(absent) reports no change for a quota that is not there, and for a
+        file system that does not exist. No file system and no user has a
+        name that is empty or holds a comma, a C(*) or a control character
+        such as a line break, so for such a I(name) or I(uname) the task
+        reports no change, with a warning, and deletes nothing.
     required: false
     default: present
     type: str
@@ -48,6 +53,7 @@ options:
     description:
       - User quota in M, G, T or P units. This cannot be 0.
       - This value will override the file system's default user quota.
+      - Not used with I(state=absent).
     type: str
   uid:
     description:
@@ -152,12 +158,28 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
+
+
+def _named_objects(module):
+    """Return what a task names, part by part, for the check of a removal.
+
+    name is realm::name for a file system in a realm, and each part is the
+    name of one object. The user of a quota is named by uname.
+    """
+    realm, separator, name = module.params["name"].rpartition("::")
+    parts = {"realm of name": realm} if separator else {}
+    parts["name"] = name
+    parts["uname"] = module.params["uname"]
+    return parts
 
 
 def _check_name(module):
@@ -166,7 +188,8 @@ def _check_name(module):
     In a look-up of file systems the array reads a comma in a name as a
     separator of names and * as a pattern, and answers with every file system
     that matches. A quota belongs to one file system, so such a name is
-    refused before anything is read, in check mode as well.
+    refused before anything is read, in check mode as well. state absent
+    never comes here with such a name: main() has ended that task.
     """
     name = module.params["name"]
     if "," in name or "*" in name:
@@ -177,11 +200,11 @@ def _check_name(module):
 
 
 def _check_quota(module):
-    """Refuse a quota of 0.
+    """Refuse a quota that is not a size, and a quota of 0.
 
-    The array takes no quota of 0, so the task is refused before anything is
-    read, in check mode as well. A quota that is not a size is left to the
-    code that reads it, and state absent reads no quota.
+    The array takes no quota of 0 and a negative number is not a size, so
+    the task is refused before anything is read, in check mode as well.
+    state absent reads no quota.
     """
     quota = module.params["quota"]
     if module.params["state"] != "present" or quota is None:
@@ -189,6 +212,11 @@ def _check_quota(module):
     try:
         size = int(human_to_bytes(quota))
     except ValueError:
+        module.fail_json(
+            msg="quota {0} is not allowed: it is not a size. A quota is a "
+            "number of bytes greater than zero, or such a number with a "
+            "unit: K, M, G, T or P.".format(quota)
+        )
         return
     if size == 0:
         module.fail_json(
@@ -197,9 +225,42 @@ def _check_quota(module):
         )
 
 
+def _quota_of_user(quotas, uname):
+    """Return the quota of the user called uname, None when it has none.
+
+    A quota whose user is spelled as given is preferred. Otherwise the name
+    is compared without regard to letter case, the way a filter of the array
+    compares strings. A quota set by user id may have no user name.
+    """
+    wanted = uname.lower()
+    other_case = None
+    for quota in quotas:
+        name = getattr(getattr(quota, "user", None), "name", None)
+        if not isinstance(name, str):
+            continue
+        if name == uname:
+            return quota
+        if other_case is None and name.lower() == wanted:
+            other_case = quota
+    return other_case
+
+
 def get_quota(module, blade):
-    """Return Filesystem User Quota or None, fail on a read the array refuses"""
+    """Return Filesystem User Quota or None, fail on a read the array refuses
+
+    A user is selected with a filter. The filter syntax of the array cannot
+    express a name that holds a single quote or a backslash and the array
+    refuses such a filter, which says nothing about the quota. For
+    state absent such a name is looked for in the user quotas of the file
+    system instead, so that the task can report whether the quota is there.
+    """
     versions = get_rest_api_version(blade)
+    uname = module.params["uname"]
+    listed = (
+        module.params["uid"] is None
+        and module.params["state"] == "absent"
+        and ("'" in uname or "\\" in uname)
+    )
     # uid 0 (root) is a valid value, so test for presence rather than truth.
     if module.params["uid"] is not None:
         if (
@@ -216,6 +277,14 @@ def get_quota(module, blade):
                 file_system_names=[module.params["name"]],
                 filter="user.id=" + str(module.params["uid"]),
             )
+    elif listed:
+        kwargs = {"file_system_names": [module.params["name"]]}
+        if (
+            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+            and module.params["context"]
+        ):
+            kwargs["context_names"] = [module.params["context"]]
+        res = blade.get_quotas_users(**kwargs)
     else:
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
@@ -249,6 +318,8 @@ def get_quota(module, blade):
                     get_error_message(res),
                 )
             )
+    if listed:
+        return _quota_of_user(res.items, uname)
     if res.total_item_count != 0:
         return list(res.items)[0]
     return None
@@ -458,9 +529,18 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No file system and no user has a name that is empty or holds a comma,
+    # * or a control character: for state=absent its quota is absent, which
+    # is settled before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, _named_objects(module))
     _check_name(module)
     _check_quota(module)
     state = module.params["state"]
+    if state == "absent" and module.params["uname"] is not None:
+        # The array ignores white space around a name. The filter that
+        # selects the user compares the whole value, so the name goes
+        # without it.
+        module.params["uname"] = one_object_name(module.params["uname"])
     blade = get_system(module)
     versions = get_rest_api_version(blade)
     if (
@@ -473,9 +553,18 @@ def main():
             module.params["context"] = list(blade.get_arrays().items)[0].name
     fsys = get_filesystem(module, blade)
     if not fsys:
+        if state == "absent":
+            # A file system that does not exist has no quota
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Filesystem {0} does not exist.".format(module.params["name"])
         )
+    if state == "absent" and same_object_name(
+        getattr(fsys, "name", None), module.params["name"]
+    ):
+        # The quota is read and deleted under the name the array has for the
+        # file system, which the task may give in another letter case
+        module.params["name"] = fsys.name
     quota = get_quota(module, blade)
 
     if state == "present" and not quota:

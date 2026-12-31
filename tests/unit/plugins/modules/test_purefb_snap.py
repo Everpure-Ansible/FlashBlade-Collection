@@ -7,10 +7,12 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
+from fnmatch import fnmatchcase
 from unittest.mock import DEFAULT, Mock, call, patch, MagicMock
 
 import pytest
@@ -100,6 +102,8 @@ COPY_ID = "10000000-0000-4000-8000-000000000003"
 FS_MISSING = "File system does not exist."
 SNAP_MISSING = "Snapshot does not exist."
 REFUSED = "Operation not permitted."
+NO_ARRAY = "Cannot find array in fleet"
+NO_MATCH = "No matching file systems or snapshots found."
 # The read of the copies of the source filesystem
 COPIES_OF_FS = "source.id='{0}'".format(FS_ID)
 
@@ -150,6 +154,36 @@ def _error_message(res, default="Unknown error"):
     if errors:
         return errors[0].message
     return default
+
+
+def _context_not_in_fleet(response, context):
+    """context_not_in_fleet of module_utils.common itself"""
+    common = importlib.import_module("plugins.module_utils.common")
+    return common.context_not_in_fleet(response, context)
+
+
+def _as_the_array_reads(blade, *snapshots):
+    """Answer the read of snapshots by name the way the array reads a name.
+
+    A comma separates names, an empty entry is dropped, * makes a pattern,
+    and neither letter case nor white space around a name matters.
+    """
+
+    def get_snapshots(**kwargs):
+        parts = [part.strip() for part in kwargs["names_or_owner_names"][0].split(",")]
+        found = []
+        for part in [part for part in parts if part]:
+            hits = [
+                snap
+                for snap in snapshots
+                if fnmatchcase(snap.name.lower(), part.lower())
+            ]
+            if not hits:
+                return _response([], 400, NO_MATCH if "*" in part else SNAP_MISSING)
+            found.extend(hit for hit in hits if hit not in found)
+        return _response(found)
+
+    blade.get_file_system_snapshots.side_effect = get_snapshots
 
 
 def _snapshot(name="fs.snap", destroyed=False, created=1):
@@ -252,6 +286,7 @@ def _patched(cls):
         (".LooseVersion", RealLooseVersion),
         (".get_rest_api_version", Mock(return_value="2.30")),
         (".get_error_message", _error_message),
+        (".context_not_in_fleet", _context_not_in_fleet),
     ):
         cls = patch(MODULE + name, new)(cls)
     return cls
@@ -273,14 +308,17 @@ def _run_main(
     unless real_read is set, in which case main() reads it from the client.
     sdk_keep_for is what the installed SDK does with keep_for: sends it or
     leaves it out.
-    Returns the patched AnsibleModule, FileSystemPost, Reference and
-    FileSystemSnapshotPost mocks in a dict so tests can check what was sent.
+    Returns the patched AnsibleModule, get_system, FileSystemPost, Reference
+    and FileSystemSnapshotPost mocks in a dict so tests can check what was
+    sent.
     """
     with ExitStack() as stack:
         ansible_module = stack.enter_context(
             patch(MODULE + ".AnsibleModule", return_value=module)
         )
-        stack.enter_context(patch(MODULE + ".get_system", return_value=blade))
+        get_system = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=blade)
+        )
         if not real_read:
             stack.enter_context(
                 patch(MODULE + "._get_filesystem", return_value=filesystem)
@@ -289,6 +327,9 @@ def _run_main(
             patch(MODULE + ".get_rest_api_version", return_value=api_version)
         )
         stack.enter_context(patch(MODULE + ".get_error_message", _error_message))
+        stack.enter_context(
+            patch(MODULE + ".context_not_in_fleet", _context_not_in_fleet)
+        )
         stack.enter_context(patch(MODULE + ".LooseVersion", RealLooseVersion))
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
         stack.enter_context(
@@ -301,6 +342,7 @@ def _run_main(
             main()
     return {
         "ansible_module": ansible_module,
+        "get_system": get_system,
         "fs_post": fs_post,
         "reference": reference,
         "snap_post": snap_post,
@@ -1600,7 +1642,7 @@ class TestPurefbSnapKeepFor:
         _run_main(module, blade, None, api_version="2.30")
         module.exit_json.assert_called_once_with(changed=False)
 
-    @pytest.mark.parametrize("state", ["present", "absent", "restore", "copy"])
+    @pytest.mark.parametrize("state", ["present", "restore", "copy"])
     @pytest.mark.parametrize("keep_for", [0, -1])
     def test_must_be_greater_than_zero(self, keep_for, state):
         module = _module(state=state, keep_for=keep_for)
@@ -1611,6 +1653,20 @@ class TestPurefbSnapKeepFor:
             "not {0}.".format(keep_for)
         )
         assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("keep_for", [0, -1])
+    def test_absent_does_not_look_at_keep_for(self, keep_for, exists, check_mode):
+        """A removal creates no snapshot, so the value decides nothing"""
+        module = _module(state="absent", target_fs=None, keep_for=keep_for)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()] if exists else None)
+        blade.patch_file_system_snapshots.return_value = _response([])
+        _run_main(module, blade, None, api_version="2.30")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=exists)
+        assert blade.patch_file_system_snapshots.called is (exists and not check_mode)
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_existing_snapshot_is_left_as_it_is(self, check_mode):
@@ -1733,9 +1789,9 @@ class TestPurefbSnapNames:
         [
             ("present", "name", "f*"),
             ("present", "name", "fs,fs2"),
-            ("absent", "name", "*::fs"),
-            ("absent", "suffix", "*"),
-            ("absent", "suffix", "snap,realm1::fs.snap"),
+            ("present", "name", "*::fs"),
+            ("present", "suffix", "*"),
+            ("present", "suffix", "snap,realm1::fs.snap"),
             ("restore", "name", "f*"),
             ("copy", "name", "f*"),
             ("copy", "target_fs", "fs-c*"),
@@ -1751,6 +1807,7 @@ class TestPurefbSnapNames:
         _run_main(module, blade, _filesystem(), expect=FailJson, real_read=True)
         assert blade.mock_calls == []
         module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
         assert _fail_msg(module).startswith(
             "{0} {1} is not the name of one filesystem or snapshot".format(
                 option, value
@@ -1837,3 +1894,290 @@ class TestPurefbSnapNames:
         assert _fail_msg(module) == (
             "Filesystem REALM1::FS does not exist, cannot restore it."
         )
+
+
+class TestPurefbSnapAbsent:
+    """state=absent reports ok for what is not there and removes nothing that
+    the task does not name"""
+
+    @staticmethod
+    def _blade():
+        """An array with fs.snap, fs.snap2 and a snapshot of another filesystem"""
+        blade = _blade()
+        _as_the_array_reads(
+            blade, _snapshot("fs.snap"), _snapshot("fs.snap2"), _snapshot("fs2.snap")
+        )
+        blade.patch_file_system_snapshots.return_value = _response([])
+        blade.delete_file_system_snapshots.return_value = _response([])
+        return blade
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "drop_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("eradicate", [True, False])
+    @pytest.mark.parametrize(
+        "option, value",
+        [
+            ("name", "fs,fs2"),
+            ("name", "fs,"),
+            ("name", ",fs"),
+            ("name", "f*"),
+            ("name", "fs*"),
+            ("name", "*"),
+            ("name", ""),
+            ("name", "  "),
+            ("name", "fs\nfs2"),
+            ("suffix", "snap,snap2"),
+            ("suffix", "snap,"),
+            ("suffix", "sna*"),
+            ("suffix", "snap2*"),
+            ("suffix", "*"),
+            ("suffix", ""),
+            ("suffix", "  "),
+            ("suffix", "snap,realm1::fs.snap"),
+        ],
+    )
+    def test_name_of_no_snapshot_ends_the_removal_unchanged(
+        self, option, value, eradicate, check_mode
+    ):
+        """Also a pattern or a list that the array answers with one snapshot"""
+        params = {"name": "fs", "suffix": "snap", option: value}
+        module = _module(state="absent", eradicate=eradicate, target_fs=None, **params)
+        module.check_mode = check_mode
+        blade = self._blade()
+        run = _run_main(module, blade, None, real_read=True)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith(
+            "{0} {1!r} is not the name of one object".format(option, value)
+        )
+        assert warning.endswith("Nothing was removed.")
+        run["get_system"].assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "name, shown",
+        [
+            ("realm1::f*", "name 'f*'"),
+            ("realm1::", "name ''"),
+            ("::fs", "realm of name ''"),
+            ("*::fs", "realm of name '*'"),
+            ("realm1,realm2::fs", "realm of name 'realm1,realm2'"),
+        ],
+    )
+    def test_each_part_of_a_name_in_a_realm_is_one_name(self, name, shown):
+        module = _module(name=name, state="absent", target_fs=None)
+        blade = self._blade()
+        run = _run_main(module, blade, None, real_read=True)
+        module.exit_json.assert_called_once_with(changed=False)
+        assert module.warn.call_args[0][0].startswith(shown + " is not")
+        run["get_system"].assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target_fs", ["fs-c*", "fs-copy,fs-copy2", "", "  "])
+    def test_target_fs_is_not_looked_at(self, target_fs, check_mode):
+        """state=absent does not use it"""
+        module = _module(state="absent", target_fs=target_fs)
+        module.check_mode = check_mode
+        blade = self._blade()
+        _run_main(module, blade, None, real_read=True)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.patch_file_system_snapshots.called is not check_mode
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, suffix",
+        [("fs", "nosuch"), ("nosuch", "snap"), ("norealm::fs", "snap"), ("fs", None)],
+    )
+    def test_missing_snapshot_or_filesystem_is_unchanged(
+        self, name, suffix, check_mode
+    ):
+        module = _module(
+            name=name, suffix=suffix, state="absent", eradicate=True, target_fs=None
+        )
+        module.check_mode = check_mode
+        blade = self._blade()
+        _run_main(module, blade, None, real_read=True)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_file_systems.assert_not_called()
+        blade.patch_file_system_snapshots.assert_not_called()
+        blade.delete_file_system_snapshots.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name, suffix",
+        [("FS", "SNAP"), (" fs ", " snap "), ("Fs", "snap  "), ("fs", "snap")],
+    )
+    def test_snapshot_is_destroyed_under_the_name_the_array_has(self, name, suffix):
+        module = _module(name=name, suffix=suffix, state="absent", target_fs=None)
+        blade = self._blade()
+        _run_main(module, blade, None, real_read=True)
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_file_system_snapshots.assert_called_once_with(
+            names_or_owner_names=[name.strip() + "." + suffix.strip()]
+        )
+        blade.patch_file_system_snapshots.assert_called_once()
+        assert blade.patch_file_system_snapshots.call_args.kwargs["names"] == [
+            "fs.snap"
+        ]
+        blade.delete_file_system_snapshots.assert_not_called()
+
+    @pytest.mark.parametrize("destroyed", [True, False])
+    @pytest.mark.parametrize("name, suffix", [("FS", "SNAP"), (" fs ", " snap ")])
+    def test_snapshot_is_eradicated_under_the_name_the_array_has(
+        self, name, suffix, destroyed
+    ):
+        module = _module(
+            name=name, suffix=suffix, state="absent", eradicate=True, target_fs=None
+        )
+        blade = self._blade()
+        _as_the_array_reads(blade, _snapshot("fs.snap", destroyed=destroyed))
+        _run_main(module, blade, None, real_read=True)
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.patch_file_system_snapshots.called is not destroyed
+        if not destroyed:
+            assert blade.patch_file_system_snapshots.call_args.kwargs["names"] == [
+                "fs.snap"
+            ]
+        blade.delete_file_system_snapshots.assert_called_once_with(names=["fs.snap"])
+
+    def test_name_in_another_form_keeps_the_name_of_the_task(self):
+        """Only letter case and white space are taken from the array"""
+        module = _module(name="realm1::fs", state="absent", target_fs=None)
+        blade = _blade(snapshots=[_snapshot("fs.snap")])
+        blade.patch_file_system_snapshots.return_value = _response([])
+        _run_main(module, blade, None, real_read=True)
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.patch_file_system_snapshots.call_args.kwargs["names"] == [
+            "realm1::fs.snap"
+        ]
+
+    @pytest.mark.parametrize("state", ["present", "restore", "copy"])
+    def test_only_a_removing_task_is_settled_by_its_names(self, state):
+        """Another state refuses such a name, as before"""
+        module = _module(name="fs,fs2", state=state)
+        blade = self._blade()
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        module.warn.assert_not_called()
+        assert "is not the name of one filesystem or snapshot" in _fail_msg(module)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present", "restore", "copy"])
+    def test_context_not_in_the_fleet_fails_the_task(self, state, check_mode):
+        module = _module(state=state, context="array9")
+        module.check_mode = check_mode
+        blade = _blade()
+        blade.get_file_systems.return_value = _response([], 400, NO_ARRAY)
+        blade.get_file_system_snapshots.return_value = _response([], 400, NO_ARRAY)
+        _run_main(module, blade, None, expect=FailJson, real_read=True)
+        assert _fail_msg(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        blade.patch_file_system_snapshots.assert_not_called()
+        blade.post_file_system_snapshots.assert_not_called()
+        blade.post_file_systems.assert_not_called()
+
+    def test_that_answer_without_a_context_is_reported_as_it_is(self):
+        module = _module(state="absent", target_fs=None)
+        blade = _blade()
+        blade.get_file_system_snapshots.return_value = _response([], 400, NO_ARRAY)
+        _run_main(module, blade, None, expect=FailJson, real_read=True)
+        assert _fail_msg(module) == "Failed to get snapshot fs.snap. Error: " + NO_ARRAY
+
+
+class TestPurefbSnapCopyOfACopy:
+    """The array creates no copy of a filesystem that is itself a copy"""
+
+    @staticmethod
+    def _source():
+        """The filesystem fs, which is a copy of the filesystem origin"""
+        return _copy(name="fs", of="origin", source_id=TWIN_ID)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("suffix", ["snap", None])
+    def test_copy_of_a_copy_fails_in_both_modes(self, suffix, check_mode):
+        module = _module(suffix=suffix)
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, self._source(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem fs is a copy of filesystem origin and the array creates "
+            "no copy of a copy. Copy a snapshot of origin instead."
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    def test_the_copies_of_the_source_are_not_read_for_it(self):
+        module = _module()
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, self._source(), expect=FailJson)
+        for request in blade.get_file_systems.call_args_list:
+            assert "filter" not in request.kwargs
+
+    @pytest.mark.parametrize(
+        "display_name, name, shown",
+        [("realm1::origin", "origin", "realm1::origin"), (None, "origin", "origin")],
+    )
+    def test_the_source_is_named_as_the_array_names_it(self, display_name, name, shown):
+        source = self._source()
+        source.source.display_name = display_name
+        source.source.name = name
+        module = _module()
+        module.check_mode = True
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, source, expect=FailJson)
+        assert "is a copy of filesystem {0} and".format(shown) in _fail_msg(module)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refusals_of_the_task_come_first(self, check_mode):
+        module = _module(target_fs="realm1::fs-copy")
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, self._source(), expect=FailJson)
+        assert "must be in the same realm" in _fail_msg(module)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_existing_target_is_refused_for_the_target(self, check_mode):
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()], target=_filesystem(name="fs-copy"))
+        _run_main(module, blade, self._source(), expect=FailJson)
+        assert "already exists and is not a copy of fs" in _fail_msg(module)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("source_id", [None, "", FS_ID])
+    def test_filesystem_that_is_no_copy_is_copied(self, source_id, check_mode):
+        """A source without an id, or with the id of the filesystem itself"""
+        source = _filesystem()
+        source.source.id = source_id
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, source)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args.kwargs["changed"] is True
+        assert blade.post_file_systems.called is not check_mode
+
+    def test_filesystem_without_a_source_is_copied(self):
+        source = _filesystem()
+        del source.source
+        module = _module()
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, source)
+        blade.post_file_systems.assert_called_once()

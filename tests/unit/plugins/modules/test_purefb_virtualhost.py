@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
@@ -156,7 +157,23 @@ def _response(status_code=200, items=None, total=None, error="array error"):
     if total is not None:
         res.total_item_count = total
     res.error_text = error
+    # the errors of an answer, as the SDK lists them
+    failure = Mock()
+    failure.message = error
+    res.errors = [] if status_code == 200 else [failure]
     return res
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet, create=True):
+        yield
 
 
 def _error_of(res):
@@ -312,10 +329,15 @@ def _blade(existing=None, servers=KNOWN_SERVERS, realm_defaults=None):
 
 
 def _run(module, blade, api_version="2.30"):
-    """Run main() with the module/blade mocks and the given REST version."""
+    """Run main() with the module/blade mocks and the given REST version.
+
+    module.logins is the number of times the array was logged in to.
+    """
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
         MOD + ".HAS_PYPURECLIENT", True
@@ -332,6 +354,7 @@ def _run(module, blade, api_version="2.30"):
             main()
         except SystemExit:
             pass
+        module.logins = get_system.call_count
 
 
 def _changed(module):
@@ -2730,12 +2753,15 @@ class TestOneName:
         _untouched(blade)
 
     @BOTH_MODES
-    def test_pattern_as_name_refused_on_delete(self, check_mode):
+    def test_pattern_as_name_deletes_nothing(self, check_mode):
+        """No host has such a name, so there is nothing to delete"""
         module = _module(check_mode=check_mode, state="absent", name="*")
         blade = _blade(_namesakes())
         _run(module, blade)
-        assert "name must be the name of one" in _failure(module)
-        _untouched(blade)
+        assert _changed(module) is False
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
         assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-s3"]
 
     @BOTH_MODES
@@ -2752,14 +2778,26 @@ class TestOneName:
     @BOTH_MODES
     def test_list_of_names_refused(self, check_mode):
         """Both exist: the array would answer with both"""
-        module = _module(
-            check_mode=check_mode, state="absent", name="acme-s3,tenant1::acme-s3"
-        )
+        module = _module(check_mode=check_mode, name="acme-s3,tenant1::acme-s3")
         blade = _blade(_namesakes())
         _run(module, blade)
         assert "name must be the name of one" in _failure(module)
         blade.get_object_store_virtual_hosts.assert_not_called()
         _untouched(blade)
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-s3"]
+
+    @BOTH_MODES
+    def test_list_of_names_deletes_nothing(self, check_mode):
+        """Both exist, but a delete is for the one host of that name"""
+        module = _module(
+            check_mode=check_mode, state="absent", name="acme-s3,tenant1::acme-s3"
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _changed(module) is False
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
         assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-s3"]
 
     @BOTH_MODES
@@ -3345,3 +3383,362 @@ class TestNewNameWithALeadingColon:
             names=["tenant1::acme-s3"]
         )
         assert _changed(module) is True
+
+
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+def _not_in_fleet(blade, context):
+    """Make the array answer every read sent with that context as an array
+    that does not have it in its fleet does."""
+    inner = blade.get_object_store_virtual_hosts.side_effect
+
+    def _get(**kwargs):
+        if kwargs.get("context_names") == [context]:
+            return _response(400, error=NOT_IN_FLEET)
+        return inner(**kwargs)
+
+    blade.get_object_store_virtual_hosts.side_effect = _get
+
+
+class TestDeleteOfNoHost:
+    """A delete of a virtual host that is not there reports no change"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name, label, reason",
+        [
+            ("acme-s3,tenant1::acme-s3", "name", LIST_OR_PATTERN),
+            ("acme-s3,", "name", LIST_OR_PATTERN),
+            (",acme-s3", "name", LIST_OR_PATTERN),
+            ("acme-s3*", "name", LIST_OR_PATTERN),
+            ("acme-*", "name", LIST_OR_PATTERN),
+            ("*", "name", LIST_OR_PATTERN),
+            ("tenant1::*", "name", LIST_OR_PATTERN),
+            ("*::acme-s3", "name", LIST_OR_PATTERN),
+            ("", "name", EMPTY),
+            ("  ", "name", EMPTY),
+            ("acme\ns3", "name", CONTROL_CHARACTER),
+            ("tenant1::", "virtual host of name", EMPTY),
+            ("tenant1::  ", "virtual host of name", EMPTY),
+            ("::acme-s3", "realm of name", EMPTY),
+            (" ::acme-s3", "realm of name", EMPTY),
+        ],
+    )
+    def test_name_of_no_host_ends_the_delete_unchanged(
+        self, check_mode, name, label, reason
+    ):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        value = name.rpartition("::")[0 if label.startswith("realm") else 2]
+        if label == "name":
+            value = name
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, value, reason)
+        )
+        # settled before the array is contacted
+        assert module.logins == 0
+        assert blade.mock_calls == []
+        assert sorted(blade.hosts) == ["acme-s3", "tenant1::acme-s3"]
+
+    @BOTH_MODES
+    def test_name_of_no_host_takes_no_notice_of_the_other_options(self, check_mode):
+        module = _module(
+            check_mode=check_mode,
+            state="absent",
+            name="acme-s3,",
+            hostname="s3.acme.com",
+            servers=[],
+            rename="acme-*",
+            context="peer1",
+        )
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert module.logins == 0
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["acme-s3,tenant1::acme-s3", "acme-*", "", "  "])
+    def test_only_a_delete_is_settled_by_its_name(self, check_mode, name):
+        """state=present is refused, or left to the array, as before"""
+        module = _module(check_mode=check_mode, name=name, hostname="s3.acme.com")
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        module.warn.assert_not_called()
+        msg = _failure(module)
+        if name.strip():
+            assert msg.startswith("name must be the name of one Object Store ")
+            assert module.logins == 1
+            blade.get_object_store_virtual_hosts.assert_not_called()
+        else:
+            assert msg == (
+                "Failed to read Object Store Virtual Host {0}. "
+                "Error: {1}".format(name, BLANK_NAME)
+            )
+        _untouched(blade)
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name", ["acme-old", "tenant1::acme-old", "tenant9::acme-s3", "s3.acme.com"]
+    )
+    def test_missing_host_is_no_change_and_no_warning(self, check_mode, name):
+        """A realm that does not exist holds no virtual host either"""
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade(_namesakes())
+        _run(module, blade)
+        assert _changed(module) is False
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        _untouched(blade)
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            (" acme-s3 ", "acme-s3"),
+            ("ACME-S3", "acme-s3"),
+            (" Tenant1::Acme-S3\n", "tenant1::acme-s3"),
+        ],
+    )
+    def test_host_is_deleted_under_the_name_the_array_stores(self, name, stored):
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, state="absent", name=name)
+            blade = _blade(_namesakes())
+            _run(module, blade)
+            assert _changed(module) is True
+            module.warn.assert_not_called()
+            if check_mode:
+                _no_writes(blade)
+                continue
+            blade.delete_object_store_virtual_hosts.assert_called_once_with(
+                names=[stored]
+            )
+            assert sorted(blade.hosts) == sorted(set(_namesakes()) - set([stored]))
+
+    def test_second_delete_is_no_change(self):
+        blade = _blade(_namesakes())
+        module = _module(state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        module = _module(state="absent")
+        _run(module, blade)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.delete_object_store_virtual_hosts.assert_called_once_with(
+            names=["acme-s3"]
+        )
+        assert sorted(blade.hosts) == ["tenant1::acme-s3"]
+
+    @BOTH_MODES
+    def test_pattern_with_one_match_deletes_nothing(self, check_mode):
+        """The array answers the look-up of acme-* with the one host acme-s3"""
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        assert [
+            item.name
+            for item in blade.get_object_store_virtual_hosts(names=["acme-*"]).items
+        ] == ["acme-s3"]
+        blade.reset_mock()
+        module = _module(check_mode=check_mode, state="absent", name="acme-*")
+        _run(module, blade)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
+        assert sorted(blade.hosts) == ["acme-s3"]
+
+    @BOTH_MODES
+    def test_refused_read_still_fails(self, check_mode):
+        """The state of the host is not known, so the delete is not ok"""
+        module = _module(check_mode=check_mode, state="absent")
+        blade = _blade(_namesakes())
+        blade.get_object_store_virtual_hosts.side_effect = None
+        blade.get_object_store_virtual_hosts.return_value = _response(
+            403, error="Operation not permitted."
+        )
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read Object Store Virtual Host acme-s3. "
+            "Error: Operation not permitted."
+        )
+        _untouched(blade)
+
+    def test_delete_the_array_refuses_still_fails(self):
+        module = _module(state="absent")
+        blade = _blade(_namesakes())
+        blade.delete_object_store_virtual_hosts.side_effect = None
+        blade.delete_object_store_virtual_hosts.return_value = _response(
+            400, error="Virtual host is in use."
+        )
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to delete Object Store Virtual Host acme-s3. "
+            "Error: Virtual host is in use."
+        )
+
+
+class TestDeleteBeforeAttachedServers:
+    """Before REST 2.20 a delete takes no notice of hostname, servers, rename"""
+
+    OPTIONS = [
+        {"hostname": "s3.acme.com"},
+        {"servers": ["tenant_a"]},
+        {"servers": []},
+        {"rename": "acme-object"},
+        {"hostname": "s3.acme.com", "servers": ["tenant_a"], "rename": "acme-object"},
+    ]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_existing_host_is_deleted(self, check_mode, options):
+        module = _module(check_mode=check_mode, state="absent", **options)
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version="2.19")
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        blade.post_object_store_virtual_hosts.assert_not_called()
+        blade.patch_object_store_virtual_hosts.assert_not_called()
+        if check_mode:
+            blade.delete_object_store_virtual_hosts.assert_not_called()
+        else:
+            blade.delete_object_store_virtual_hosts.assert_called_once_with(
+                names=["acme-s3"]
+            )
+            assert blade.hosts == {}
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_missing_host_is_no_change(self, check_mode, options):
+        module = _module(check_mode=check_mode, state="absent", **options)
+        blade = _blade()
+        _run(module, blade, api_version="2.19")
+        module.fail_json.assert_not_called()
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        _no_writes(blade)
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_present_is_still_refused(self, check_mode, options):
+        module = _module(check_mode=check_mode, **options)
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version="2.19")
+        assert _failure(module) == (
+            "hostname, servers and rename require FlashBlade REST 2.20 "
+            "(Purity//FB 4.6.3) or higher"
+        )
+        assert blade.mock_calls == []
+
+
+class TestContextNotInFleet:
+    """A context that names no array of the fleet fails the task as that"""
+
+    MESSAGE = (
+        "Array nofleet named in context is not in the fleet. "
+        "Error: Cannot find array in fleet"
+    )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_task_fails_with_the_array_named_in_context(self, check_mode, state):
+        module = _module(
+            check_mode=check_mode,
+            state=state,
+            context="nofleet",
+            hostname="s3.acme.com",
+        )
+        blade = _blade(_namesakes())
+        _not_in_fleet(blade, "nofleet")
+        _run(module, blade)
+        assert _failure(module) == self.MESSAGE
+        blade.get_object_store_virtual_hosts.assert_called_once_with(
+            names=["acme-s3"], context_names=["nofleet"]
+        )
+        _untouched(blade)
+
+    def test_missing_host_on_a_fleet_member_is_no_change(self):
+        module = _module(state="absent", name="acme-old", context="peer1")
+        blade = _blade(_namesakes())
+        _not_in_fleet(blade, "nofleet")
+        _run(module, blade)
+        assert _changed(module) is False
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+
+    @BOTH_MODES
+    def test_another_refusal_keeps_the_message_of_the_array(self, check_mode):
+        module = _module(check_mode=check_mode, state="absent", context="peer1")
+        blade = _blade(_namesakes())
+        blade.get_object_store_virtual_hosts.side_effect = None
+        blade.get_object_store_virtual_hosts.return_value = _response(
+            403, error="Operation not permitted."
+        )
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read Object Store Virtual Host acme-s3. "
+            "Error: Operation not permitted."
+        )
+
+    def test_array_before_fleets_sends_no_context(self):
+        """Before REST 2.17 no context is sent, so none can be refused"""
+        module = _module(state="absent", context="nofleet")
+        blade = _blade(_namesakes())
+        _not_in_fleet(blade, "nofleet")
+        _run(module, blade, api_version="2.16")
+        assert _changed(module) is True
+        blade.delete_object_store_virtual_hosts.assert_called_once_with(
+            names=["acme-s3"]
+        )
+
+
+class TestContextOnEveryRequest:
+    """Every request of a task goes to the array that context names"""
+
+    TASKS = [
+        {"state": "absent"},
+        {"name": "new-s3", "hostname": "s3.new.acme.com", "servers": ["tenant_a"]},
+        {"name": "new-s3"},
+        {
+            "hostname": "new.acme.com",
+            "servers": ["tenant_b", "tenant_c"],
+            "rename": "acme-object",
+        },
+        {"name": "tenant1::new-s3", "hostname": "s3.new.acme.com"},
+    ]
+
+    def _requests(self, context, task):
+        module = _module(context=context, **task)
+        blade = _blade(_namesakes(), realm_defaults={"tenant1": "tenant1::s3srv"})
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        requests = [call for call in blade.mock_calls if call[0] != "get_fleets"]
+        assert [
+            call for call in requests if call[0].startswith(("post", "patch", "del"))
+        ]
+        return requests
+
+    @pytest.mark.parametrize("task", TASKS)
+    def test_with_a_context_every_request_carries_it(self, task):
+        for call in self._requests("peer1", task):
+            assert call[2].get("context_names") == ["peer1"], call
+
+    @pytest.mark.parametrize("task", TASKS)
+    def test_without_a_context_no_request_carries_one(self, task):
+        for call in self._requests("", task):
+            assert "context_names" not in call[2], call

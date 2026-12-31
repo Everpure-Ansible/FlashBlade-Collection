@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -77,6 +80,11 @@ MOD = "plugins.modules.purefb_certgrp"
 
 # The array's own messages on Purity//FB 4.8.8
 GROUP_NOT_FOUND = "Certificate group does not exist."
+GROUP_NOT_MATCHED = "Certificate group was not found."
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
 CERT_NOT_FOUND = "Certificate does not exist."
 REALM_NOT_FOUND = "Realm does not exist."
 REALM_DESTROYED = "Realm has been destroyed."
@@ -174,12 +182,25 @@ def _blade(groups=None, realms=("realm1", "realm2"), destroyed=(), hidden=()):
         return None
 
     def _get_groups(names):
+        # a look-up reads a comma as a separator of names and * as a pattern
         if not _read(names):
             return _error(NO_NAME)
-        stored = _find(_read(names)[0], state)
-        if stored is None:
-            return _error(GROUP_NOT_FOUND)
-        return _ok([_named(stored, realms=[])])
+        found = []
+        for name in _read(names):
+            if "*" in name:
+                hits = [
+                    stored
+                    for stored in state
+                    if fnmatch.fnmatchcase(stored.lower(), name.lower())
+                ]
+                if not hits:
+                    return _error(GROUP_NOT_MATCHED)
+            else:
+                hits = [_find(name, state)]
+                if hits[0] is None:
+                    return _error(GROUP_NOT_FOUND)
+            found += [stored for stored in hits if stored not in found]
+        return _ok([_named(stored, realms=[]) for stored in found])
 
     def _get_members(certificate_group_names):
         stored = _find(_read(certificate_group_names)[0], state)
@@ -729,21 +750,16 @@ class TestPurefbCertgrpNameForms:
         # to: the array's answer to the read is reported
         blade = _twins()
         for name in ("", "  "):
-            for state in ("present", "absent"):
-                for check_mode in (True, False):
-                    module = _run(
-                        blade,
-                        check_mode=check_mode,
-                        name=name,
-                        state=state,
-                        certificates=["realm1::ca1"],
-                    )
-                    assert _failure(module) == (
-                        "Failed to read certificate group "
-                        + name
-                        + ". Error: "
-                        + NO_NAME
-                    )
+            for check_mode in (True, False):
+                module = _run(
+                    blade,
+                    check_mode=check_mode,
+                    name=name,
+                    certificates=["realm1::ca1"],
+                )
+                assert _failure(module) == (
+                    "Failed to read certificate group " + name + ". Error: " + NO_NAME
+                )
         assert _writes(blade) == []
         assert sorted(blade.groups) == sorted([GROUP, REALM_GROUP, OTHER_GROUP])
 
@@ -782,17 +798,30 @@ class TestPurefbCertgrpOneName:
     """A task manages one group: a list of names or a pattern is refused"""
 
     def _refused(self, name, message, **params):
-        """Run every state in check mode and for real; nothing is sent."""
+        """Run in check mode and for real; nothing is sent.
+
+        state=present is refused. With state=absent no group has such a
+        name, so nothing is removed and the task ends with one warning.
+        """
         blade = _twins()
         before = dict((group, list(members)) for group, members in blade.groups.items())
-        for state in ("present", "absent"):
-            for check_mode in (True, False):
-                module = _run(
-                    blade, check_mode=check_mode, name=name, state=state, **params
-                )
-                assert _failure(module) == message.format(name)
-                # refused before the login
-                assert module.logins == 0
+        for check_mode in (True, False):
+            module = _run(blade, check_mode=check_mode, name=name, **params)
+            assert _failure(module) == message.format(name)
+            module.warn.assert_not_called()
+            # refused before the login
+            assert module.logins == 0
+            module = _run(
+                blade, check_mode=check_mode, name=name, state="absent", **params
+            )
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once_with(
+                "name {0!r} is not the name of one object: {1}. "
+                "Nothing was removed.".format(name, LIST_OR_PATTERN)
+            )
+            # settled before the login
+            assert module.logins == 0
         assert blade.method_calls == []
         assert blade.groups == before
 
@@ -828,9 +857,24 @@ class TestPurefbCertgrpOneName:
         self._refused("realm1::*", PATTERN_MESSAGE, certificates=["ca1"])
 
     def test_pattern_that_matches_one_group_does_not_delete_it(self):
+        # the array answers the look-up of ca-gr* with the one group ca-group
         blade = _blade({GROUP: ["ca1"]})
-        module = _run(blade, name="ca-gr*", state="absent")
-        assert _failure(module) == PATTERN_MESSAGE.format("ca-gr*")
+        found = blade.get_certificate_groups(names=["ca-gr*"])
+        assert [item.name for item in found.items] == [GROUP]
+        blade.reset_mock()
+        for check_mode in (True, False):
+            for certificates in (None, ["ca1"]):
+                module = _run(
+                    blade,
+                    check_mode=check_mode,
+                    name="ca-gr*",
+                    state="absent",
+                    certificates=certificates,
+                )
+                module.fail_json.assert_not_called()
+                module.exit_json.assert_called_once_with(changed=False)
+                module.warn.assert_called_once()
+                assert module.logins == 0
         assert blade.groups == {GROUP: ["ca1"]}
         assert blade.method_calls == []
 
@@ -940,24 +984,32 @@ class TestPurefbCertgrpRealms:
         assert "is not in realm realm1" in _failure(module)
         assert blade.method_calls == []
 
-    def test_bare_leaf_of_a_member_is_refused_on_removal(self):
-        # the member realm1::ca1 would stay in the group
-        blade = _twins()
-        module = _run(blade, name=REALM_GROUP, state="absent", certificates=["ca1"])
-        assert _failure(module) == (
-            "Certificate ca1 is not in realm realm1. Certificate group "
-            "realm1::ca-group can only hold certificates of its own realm, named "
-            "realm1::<certificate>."
-        )
-        assert blade.method_calls == []
-        assert blade.groups[REALM_GROUP] == ["realm1::ca1"]
-        assert blade.groups[GROUP] == ["ca1"]
+    def test_bare_leaf_of_a_member_is_no_member_to_remove(self):
+        # ca1 is a certificate at array level, which a group in a realm
+        # cannot hold: nothing is removed for it and realm1::ca1 stays
+        for check_mode in (True, False):
+            blade = _twins()
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                name=REALM_GROUP,
+                state="absent",
+                certificates=["ca1"],
+            )
+            assert _changed(module) is False
+            module.warn.assert_not_called()
+            assert _writes(blade) == []
+            assert blade.groups[REALM_GROUP] == ["realm1::ca1"]
+            assert blade.groups[GROUP] == ["ca1"]
 
     def test_certificate_of_another_realm_is_refused(self):
         blade = _twins()
-        for state in ("present", "absent"):
+        for check_mode in (True, False):
             module = _run(
-                blade, name=REALM_GROUP, state=state, certificates=["realm2::ca1"]
+                blade,
+                check_mode=check_mode,
+                name=REALM_GROUP,
+                certificates=["realm2::ca1"],
             )
             assert _failure(module) == (
                 "Certificate realm2::ca1 is not in realm realm1. Certificate group "
@@ -966,22 +1018,61 @@ class TestPurefbCertgrpRealms:
             )
         assert blade.method_calls == []
 
+    def test_certificate_of_another_realm_is_no_member_to_remove(self):
+        for check_mode in (True, False):
+            blade = _twins()
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                name=REALM_GROUP,
+                state="absent",
+                certificates=["realm2::ca1"],
+            )
+            assert _changed(module) is False
+            module.warn.assert_not_called()
+            assert _writes(blade) == []
+            assert blade.groups == _twins().groups
+
     def test_realm_certificate_is_refused_for_an_array_level_group(self):
         blade = _twins()
-        for state in ("present", "absent"):
-            for check_mode in (True, False):
-                module = _run(
-                    blade,
-                    check_mode=check_mode,
-                    state=state,
-                    certificates=["ca2", "realm1::ca2"],
-                )
-                assert _failure(module) == (
-                    "Certificate realm1::ca2 is in a realm. Certificate group "
-                    "ca-group is not in a realm and can only hold certificates "
-                    "that are not in one either."
-                )
+        for check_mode in (True, False):
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                certificates=["ca2", "realm1::ca2"],
+            )
+            assert _failure(module) == (
+                "Certificate realm1::ca2 is in a realm. Certificate group "
+                "ca-group is not in a realm and can only hold certificates "
+                "that are not in one either."
+            )
         assert blade.method_calls == []
+
+    def test_realm_certificate_is_no_member_of_an_array_level_group(self):
+        # the member ca1 is removed, nothing is removed for realm1::ca1
+        results = []
+        for check_mode in (True, False):
+            blade = _twins()
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                state="absent",
+                certificates=["realm1::ca1", "ca1", "realm1::ca2"],
+            )
+            results.append(_changed(module))
+            module.warn.assert_not_called()
+            if check_mode:
+                assert _writes(blade) == []
+                continue
+            blade.delete_certificate_groups_certificates.assert_called_once_with(
+                certificate_names=["ca1"], certificate_group_names=[GROUP]
+            )
+            assert blade.groups == {
+                GROUP: [],
+                REALM_GROUP: ["realm1::ca1"],
+                OTHER_GROUP: ["realm2::ca1"],
+            }
+        assert results == [True, True]
 
     def test_new_realm_group_is_not_created_for_a_bare_certificate(self):
         blade = _blade()
@@ -1198,3 +1289,298 @@ class TestPurefbCertgrpCheckModeRealm:
         )
         assert _changed(module) is True
         blade.get_realms.assert_not_called()
+
+
+BOTH_MODES = pytest.mark.parametrize("check_mode", [False, True])
+WITH_AND_WITHOUT_CERTIFICATES = pytest.mark.parametrize(
+    "certificates", [None, [], ["ca1"], ["realm1::ca1"]]
+)
+
+
+class TestPurefbCertgrpRemovalOfNothing:
+    """A removing task for what is not there reports no change"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "drop_unless_one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(purefb_certgrp, helper) is getattr(real_common, helper)
+
+    @BOTH_MODES
+    @WITH_AND_WITHOUT_CERTIFICATES
+    @pytest.mark.parametrize(
+        "name, label, reason",
+        [
+            ("", "name", EMPTY),
+            ("  ", "name", EMPTY),
+            ("ca\ngroup", "name", CONTROL_CHARACTER),
+            ("ca-group,", "name", LIST_OR_PATTERN),
+            ("ca-group*", "name", LIST_OR_PATTERN),
+            ("realm1::", "group of name", EMPTY),
+            ("realm1:: ", "group of name", EMPTY),
+            ("::ca-group", "realm of name", EMPTY),
+            (" ::ca-group", "realm of name", EMPTY),
+        ],
+    )
+    def test_name_of_no_group_ends_the_removal_unchanged(
+        self, check_mode, certificates, name, label, reason
+    ):
+        blade = _twins()
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name=name,
+            state="absent",
+            certificates=certificates,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        value = name
+        if label != "name":
+            value = name.rpartition("::")[0 if label.startswith("realm") else 2]
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, value, reason)
+        )
+        # settled before the array is contacted
+        assert module.logins == 0
+        assert blade.method_calls == []
+        assert blade.groups == _twins().groups
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["realm1::", "::ca-group", "ca\ngroup"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode, name):
+        """state=present leaves such a name to the array, as before"""
+        blade = _twins()
+        module = _run(blade, check_mode=check_mode, name=name)
+        module.warn.assert_not_called()
+        assert module.logins == 1
+        blade.get_certificate_groups.assert_called_once_with(names=[name])
+
+    @BOTH_MODES
+    @WITH_AND_WITHOUT_CERTIFICATES
+    @pytest.mark.parametrize("name", ["other", "realm1::other", "realm9::ca-group"])
+    def test_missing_group_is_no_change_and_no_warning(
+        self, check_mode, certificates, name
+    ):
+        """A realm that does not exist holds no certificate group either"""
+        blade = _twins()
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name=name,
+            state="absent",
+            certificates=certificates,
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+        blade.get_certificate_groups_certificates.assert_not_called()
+        assert blade.groups == _twins().groups
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            (" ca-group ", GROUP),
+            ("CA-GROUP", GROUP),
+            (" Realm1::CA-Group\n", REALM_GROUP),
+        ],
+    )
+    def test_group_is_deleted_under_the_name_the_array_stores(self, name, stored):
+        for check_mode in (True, False):
+            blade = _twins()
+            module = _run(blade, check_mode=check_mode, name=name, state="absent")
+            assert _changed(module) is True
+            module.warn.assert_not_called()
+            if check_mode:
+                assert _writes(blade) == []
+                continue
+            blade.delete_certificate_groups.assert_called_once_with(names=[stored])
+            assert sorted(blade.groups) == sorted(set(_twins().groups) - set([stored]))
+
+    def test_members_are_removed_under_the_names_the_array_stores(self):
+        blade = _blade({REALM_GROUP: ["realm1::ca1", "realm1::ca2", "realm1::ca3"]})
+        module = _run(
+            blade,
+            name=" REALM1::CA-Group ",
+            state="absent",
+            certificates=[" Realm1::CA2 ", "realm1::CA3"],
+        )
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.get_certificate_groups_certificates.assert_called_once_with(
+            certificate_group_names=[REALM_GROUP]
+        )
+        blade.delete_certificate_groups_certificates.assert_called_once_with(
+            certificate_names=["realm1::ca2", "realm1::ca3"],
+            certificate_group_names=[REALM_GROUP],
+        )
+        assert blade.groups == {REALM_GROUP: ["realm1::ca1"]}
+
+    def test_name_returned_in_another_form_is_not_taken_over(self):
+        """The group is then deleted under the name the task gives"""
+        blade = _twins()
+        blade.get_certificate_groups.side_effect = None
+        blade.get_certificate_groups.return_value = _ok([_named("ca-group", realms=[])])
+        module = _run(blade, name=REALM_GROUP, state="absent")
+        assert _changed(module) is True
+        blade.delete_certificate_groups.assert_called_once_with(names=[REALM_GROUP])
+        assert sorted(blade.groups) == [GROUP, OTHER_GROUP]
+
+    def test_second_delete_is_no_change(self):
+        blade = _twins()
+        assert _changed(_run(blade, state="absent")) is True
+        module = _run(blade, state="absent")
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.delete_certificate_groups.assert_called_once_with(names=[GROUP])
+
+    def test_present_still_sends_the_name_as_given(self):
+        """Only a removing task goes on with the stored name"""
+        blade = _twins()
+        module = _run(blade, name=" CA-Group", certificates=["ca2"])
+        assert _changed(module) is True
+        blade.post_certificate_groups_certificates.assert_called_once_with(
+            certificate_names=["ca2"], certificate_group_names=[" CA-Group"]
+        )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("certificates", [None, ["ca1"]])
+    def test_refused_read_still_fails(self, check_mode, certificates):
+        """The state of the group is not known, so the removal is not ok"""
+        blade = _twins()
+        blade.get_certificate_groups.side_effect = None
+        blade.get_certificate_groups.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module = _run(
+            blade, check_mode=check_mode, state="absent", certificates=certificates
+        )
+        assert _failure(module) == (
+            "Failed to read certificate group ca-group. "
+            "Error: Operation not permitted."
+        )
+        assert _writes(blade) == []
+
+    def test_delete_the_array_refuses_still_fails(self):
+        blade = _twins()
+        blade.delete_certificate_groups.side_effect = None
+        blade.delete_certificate_groups.return_value = _error(
+            "Certificate group is in use."
+        )
+        module = _run(blade, state="absent")
+        assert _failure(module) == (
+            "Failed to delete certificate group ca-group. "
+            "Error: Certificate group is in use."
+        )
+
+
+class TestPurefbCertgrpCertificatesToRemove:
+    """A removing task removes the members it names, and only those"""
+
+    WARNING = (
+        "certificates entries left out, none is the name of one object: {0}. "
+        "Nothing was removed for them."
+    )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "certificates, left_out",
+        [
+            (["ca1,ca2"], "'ca1,ca2' ({0})".format(LIST_OR_PATTERN)),
+            (["ca1,"], "'ca1,' ({0})".format(LIST_OR_PATTERN)),
+            (["ca*"], "'ca*' ({0})".format(LIST_OR_PATTERN)),
+            (["*"], "'*' ({0})".format(LIST_OR_PATTERN)),
+            (
+                ["ca*", "", "ca1,ca2"],
+                "'ca*', 'ca1,ca2' ({0}); '' ({1})".format(LIST_OR_PATTERN, EMPTY),
+            ),
+            (["ca\n1"], "'ca\\n1' ({0})".format(CONTROL_CHARACTER)),
+        ],
+    )
+    def test_list_that_names_no_certificate_removes_nothing(
+        self, check_mode, certificates, left_out
+    ):
+        blade = _blade({GROUP: ["ca1", "ca2", "ca3"]})
+        module = _run(
+            blade, check_mode=check_mode, state="absent", certificates=certificates
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(self.WARNING.format(left_out))
+        # settled before the array is contacted
+        assert module.logins == 0
+        assert blade.method_calls == []
+        assert blade.groups == {GROUP: ["ca1", "ca2", "ca3"]}
+
+    def test_entries_that_are_names_are_removed_and_the_others_left_out(self):
+        results = []
+        for check_mode in (True, False):
+            blade = _blade({GROUP: ["ca1", "ca2", "ca3"]})
+            module = _run(
+                blade,
+                check_mode=check_mode,
+                state="absent",
+                certificates=["ca2,ca3", " CA1 ", "ca*", "nothing"],
+            )
+            results.append(_changed(module))
+            module.warn.assert_called_once_with(
+                self.WARNING.format("'ca2,ca3', 'ca*' ({0})".format(LIST_OR_PATTERN))
+            )
+            if check_mode:
+                assert _writes(blade) == []
+                continue
+            blade.delete_certificate_groups_certificates.assert_called_once_with(
+                certificate_names=["ca1"], certificate_group_names=[GROUP]
+            )
+            blade.delete_certificate_groups.assert_not_called()
+            assert blade.groups == {GROUP: ["ca2", "ca3"]}
+        assert results == [True, True]
+
+    @BOTH_MODES
+    def test_certificate_that_is_no_member_is_no_change(self, check_mode):
+        blade = _blade({GROUP: ["ca1"]})
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            certificates=["ca2", "nothing"],
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+        assert blade.groups == {GROUP: ["ca1"]}
+
+    def test_list_that_names_no_certificate_never_deletes_the_group(self):
+        """Only a task without certificates deletes the group"""
+        for certificates in (["ca1,"], ["*"], [""], [" "]):
+            blade = _blade({GROUP: ["ca1"]})
+            module = _run(blade, state="absent", certificates=certificates)
+            assert _changed(module) is False
+            assert blade.method_calls == []
+            assert blade.groups == {GROUP: ["ca1"]}
+
+    def test_present_still_reads_a_comma_as_two_certificates(self):
+        """Only a removing task leaves such an entry out"""
+        blade = _blade({GROUP: ["ca1"]})
+        module = _run(blade, certificates=["ca2,ca3"])
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.post_certificate_groups_certificates.assert_called_once_with(
+            certificate_names=["ca2", "ca3"], certificate_group_names=[GROUP]
+        )
+
+    def test_removal_the_array_refuses_still_fails(self):
+        blade = _blade({GROUP: ["ca1"]})
+        blade.delete_certificate_groups_certificates.side_effect = None
+        blade.delete_certificate_groups_certificates.return_value = _error(
+            "Certificate is in use."
+        )
+        module = _run(blade, state="absent", certificates=["ca1"])
+        assert _failure(module) == (
+            "Failed to delete certificates ['ca1'] from group ca-group. "
+            "Error: Certificate is in use."
+        )

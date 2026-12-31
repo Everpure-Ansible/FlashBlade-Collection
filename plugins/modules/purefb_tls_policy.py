@@ -44,6 +44,9 @@ options:
     - This is the name of one policy. The array reads C(*) in a name as a
       pattern and a comma as a separator of names, so a name that holds
       either is refused.
+    - With I(state=absent) such a name, like an empty one, is the name of
+      no policy. Nothing is deleted and the task reports no change, with a
+      warning.
     - The policy is found without regard to letter case. The module then
       uses the name as the array stores it, and creates a new policy in a
       realm with the realm prefix as the array stores it, because the array
@@ -54,6 +57,9 @@ options:
   state:
     description:
     - Define whether the TLS policy should exist or not.
+    - I(state=absent) reports no change for a policy that does not exist,
+      also on an array that has no TLS policies, and takes no notice of
+      the options that describe a policy.
     default: present
     choices: [ absent, present ]
     type: str
@@ -239,6 +245,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -277,6 +284,25 @@ def _same_name(first, second):
 def _in_names(name, names):
     """Tell whether name is one of names, as the array compares names."""
     return any(_same_name(name, other) for other in names)
+
+
+def _absent_unless_one_policy(module):
+    """End a delete of a TLS policy that no TLS policy can be.
+
+    No TLS policy and no realm has a name that is empty or that holds a
+    comma, a * or a control character, so a policy of such a name does not
+    exist and there is nothing to delete. The same holds for the realm and
+    for the policy of a name given as realm::policy: the name as a whole
+    can pass although one of the two is empty. Nothing is read for this, so
+    the task ends with a warning before the array is contacted, in check
+    mode too. A task that does not delete is left to _check_one_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, policy = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "policy of name": policy}
+        )
 
 
 def _check_one_name(module):
@@ -855,6 +881,9 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    # A delete of a name that no TLS policy can have has nothing to delete.
+    # That is settled before the array is contacted.
+    _absent_unless_one_policy(module)
     _check_one_name(module)
     if state == "present":
         _check_reference_scope(module)
@@ -862,11 +891,16 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # An array without TLS policies has no policy to delete.
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
         )
-    _check_mutual_tls_support(module, api_version)
+    if state == "present":
+        # A delete sets none of the mutual TLS options.
+        _check_mutual_tls_support(module, api_version)
 
     policy = _get_policy(module, blade)
     if policy is not None and isinstance(getattr(policy, "name", None), str):

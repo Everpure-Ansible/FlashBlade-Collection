@@ -1230,8 +1230,11 @@ LIST_OR_PATTERN = (
 )
 NO_NAME_REASONS = [
     ("ssh-ca,ssh-ca-2", LIST_OR_PATTERN),
-    ("ssh-ca,", LIST_OR_PATTERN),
-    (",ssh-ca", LIST_OR_PATTERN),
+    ("ssh-ca,ssh-ca-2,", LIST_OR_PATTERN),
+    (",ssh-ca, ssh-ca-2", LIST_OR_PATTERN),
+    ("ssh-ca,*", LIST_OR_PATTERN),
+    ("ssh-ca*,", LIST_OR_PATTERN),
+    (",", LIST_OR_PATTERN),
     ("ssh-ca*", LIST_OR_PATTERN),
     ("ssh-*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
@@ -1296,6 +1299,39 @@ class TestPresentNamesOnePolicy:
             call.get_ssh_certificate_authority_policies(names=[name])
         ]
         module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["ssh-ca,", ",ssh-ca", " ssh-ca , ", ",ssh-ca,"])
+    def test_one_name_beside_a_comma_is_left_as_the_task_gives_it(
+        self, name, check_mode
+    ):
+        """The array drops the empty entry, so the list names one policy:
+        it is read, changed and reconciled under the name of the task"""
+        blade = _blade(existing=_policy())
+        module = _run_main(_base_params(name=name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_ssh_certificate_authority_policies(names=[name])
+        ]
+        module.exit_json.assert_called_once_with(changed=False)
+
+        blade = _blade(existing=_policy(), members=[_member("alice", "admins")])
+        module = _run_main(
+            _base_params(name=name, enabled=False, admins=[]),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_ssh_certificate_authority_policies_admins.assert_called_once_with(
+                policy_names=[name], member_names=["alice"]
+            )
+            assert blade.patch_ssh_certificate_authority_policies.call_args[1][
+                "names"
+            ] == [name]
 
     @pytest.mark.parametrize("name", ["ssh-ca", " ssh-ca ", "SSH-CA"])
     def test_one_name_is_created_and_changed_as_the_task_gives_it(self, name):
@@ -1378,7 +1414,11 @@ class TestPresentNamesOnePolicy:
     @pytest.mark.parametrize(
         "admins, message",
         [
-            (["alice", " alice "], "Duplicate admin name in admins"),
+            (
+                ["alice", " alice "],
+                "Duplicate admin name in admins. Admin names are compared without "
+                "regard to case and to blanks around them.",
+            ),
             (["alice", "ALICE\n"], "Duplicate admin name in admins"),
             ([" ir "], "Admin  ir  is exempt from SSH certificate authority"),
             (["ROOT "], "Admin ROOT  is exempt from SSH certificate authority"),

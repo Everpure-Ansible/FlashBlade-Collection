@@ -66,8 +66,8 @@ options:
       name in the C(realm::name) form.
     - A task manages one policy. The array reads a comma as the separator
       of a list of names and C(*) as a pattern, so with I(state=present) a
-      name that is empty or holds a comma, C(*) or a control character such
-      as a line break is refused.
+      name that is empty, lists several names or holds a C(*) or a control
+      character such as a line break is refused.
     type: str
     required: true
   state:
@@ -291,11 +291,19 @@ def _check_one_name(module):
     of them would be compared with the task, the members of all of them
     taken for its members, and the name would go on to the requests that
     change the policy and attach or detach members. No policy has a name
-    that is empty or holds a comma, * or a control character, so such a
-    name is refused before the array is asked.
+    that is empty or holds a comma, * or a control character, so a name
+    that is empty, lists several names or holds a * or a control character
+    is refused before the array is asked.
+
+    One name with a comma before or after it is left as the task gives it.
+    The array drops an empty entry of a list, so such a list names that one
+    policy and no other.
     """
     name = module.params["name"]
     if one_object_name(name) is not None:
+        return
+    entries = [entry for entry in name.split(",") if entry.strip()]
+    if len(entries) == 1 and one_object_name(entries[0]) is not None:
         return
     if not name.strip():
         reason = "it is empty"
@@ -332,7 +340,7 @@ def _validate_admins(module):
         module.fail_json(
             msg=(
                 "Duplicate admin name in admins. Admin names are compared "
-                "without regard to case."
+                "without regard to case and to blanks around them."
             )
         )
     for admin in admins:
@@ -778,7 +786,8 @@ def main():
     # character, and the array reads such a name as a list or a pattern of
     # names. For state=absent that policy is absent, which is settled before
     # the array is contacted, and any other name is read without the white
-    # space around it. A task that creates or changes is refused above.
+    # space around it. A task that creates or changes is refused above for a
+    # name that lists several names or holds a * or a control character.
     absent_unless_one_object_name(module, ["name"])
     if state == "absent":
         module.params["name"] = one_object_name(module.params["name"])

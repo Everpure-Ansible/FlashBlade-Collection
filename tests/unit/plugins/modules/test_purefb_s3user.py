@@ -3685,3 +3685,28 @@ class TestContextOnAnArrayWithoutFleets:
             module.exit_json.assert_called_once_with(changed=False)
         else:
             assert "name names more than one object (user*)" in _failure(module)
+
+
+class TestSecretOption:
+    """The secret of an imported access key is kept out of logs and messages."""
+
+    def test_imported_secret_is_never_logged(self):
+        array = _Array(users=["acc1/user1"])
+        with patch(MOD + ".purefb_argument_spec", return_value={}):
+            ansible_module = _run(_module(), array)
+
+        spec = ansible_module.call_args[0][0]
+        assert spec["imported_secret"]["no_log"] is True
+        # switches and the names of access keys are not secrets
+        for option in ("access_key", "enable_key", "key_name", "imported_key"):
+            assert spec[option]["no_log"] is False
+
+    @pytest.mark.parametrize("users", [[], ["acc1/user1"]])
+    def test_refused_import_does_not_show_the_secret(self, users):
+        array = _Array(users=users)
+        array.refuse["post_object_store_access_keys"] = REFUSED
+        module = _module(imported_key=KEY_A, imported_secret=SECRET)
+        _run(module, array)
+
+        assert SECRET not in _failure(module)
+        assert not [text for text in _warnings(module) if SECRET in text]

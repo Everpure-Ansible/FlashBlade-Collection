@@ -54,11 +54,18 @@ options:
     description:
     - Name of the management authentication policy.
     - The array refuses a realm-qualified name (C(realm::name)).
+    - No policy has a name that is empty or holds a comma or C(*), which the
+      array reads as a list of names and as a pattern. With I(state=absent)
+      such a name reports no change, with a warning, and nothing is removed.
+    - A task manages one policy. With I(state=present) a name that holds a
+      comma or C(*) is refused.
     type: str
     required: true
   state:
     description:
     - Whether the policy should exist.
+    - I(state=absent) reports no change for a policy that does not exist,
+      also on an array that has no management authentication policies.
     default: present
     choices: [ absent, present ]
     type: str
@@ -121,6 +128,9 @@ options:
         - Member names are compared without regard to letter case, as the
           array does, so a member written in another letter case than the
           array stores is the same member.
+        - This is the name of one member. A name that holds a comma or
+          C(*), which the array reads as a list of names and as a pattern,
+          is refused.
         type: str
         required: true
       type:
@@ -225,6 +235,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -286,6 +298,27 @@ def _member_key(member_type, member_name):
     return (member_type, member_name.lower())
 
 
+def _check_one_name(module):
+    """Fail when ``name`` is not the name of one policy.
+
+    The array reads a comma as the separator of a list of names and * as a
+    wildcard, and answers a read with every policy that matches. The first
+    of them would be taken for the policy of the task, the members of all
+    of them for its members, and the name would go on to the requests that
+    change the policy and detach members. Neither character can be part of
+    a policy name, so the name is refused before the array is asked.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg=(
+                "Policy name {0} is not the name of one policy: the array "
+                "reads a comma as the separator of a list of names and * as "
+                "a wildcard. A task manages one policy."
+            ).format(name)
+        )
+
+
 def _validate_members(module):
     members = module.params["members"]
     if not members:
@@ -293,6 +326,16 @@ def _validate_members(module):
     seen = {}
     arrays = 0
     for member in members:
+        if "," in member["name"] or "*" in member["name"]:
+            # The array would answer the lookups of such a member with every
+            # admin of the list or pattern, and the attach would name them.
+            module.fail_json(
+                msg=(
+                    "Member name {0} is not the name of one {1}: the array "
+                    "reads a comma as the separator of a list of names and * "
+                    "as a wildcard."
+                ).format(member["name"], member["type"])
+            )
         key = _member_key(member["type"], member["name"])
         if seen.get(key) == member["name"]:
             module.fail_json(
@@ -311,7 +354,9 @@ def _validate_members(module):
         seen[key] = member["name"]
         if member["type"] == "array":
             arrays += 1
-        elif member["name"].lower() in PROTECTED_ADMINS:
+        elif member["name"].strip().lower() in PROTECTED_ADMINS:
+            # The array ignores blanks around a name, so they are no way
+            # around this check.
             module.fail_json(
                 msg=(
                     "Admin {0} is exempt from management authentication "
@@ -328,7 +373,8 @@ def _get_policy(module, blade, ctx_kwargs):
     A missing policy is itself a 400 here ("Management authentication
     policy does not exist."), so only that error reads as None - any
     other failure fails the task rather than masquerading as "absent"
-    (which would let state=absent report ok on a transient error).
+    (which would let state=absent report ok on a transient error). A
+    context that names no array of the fleet is reported as such.
     """
     res = blade.get_management_authentication_policies(
         names=[module.params["name"]], **ctx_kwargs
@@ -340,14 +386,19 @@ def _get_policy(module, blade, ctx_kwargs):
     if error and "policy does not exist" in str(error).lower():
         return None
     module.fail_json(
-        msg="Failed to read policy {0}. Error: {1}".format(module.params["name"], error)
+        msg=context_not_in_fleet(res, module.params.get("context"))
+        or "Failed to read policy {0}. Error: {1}".format(module.params["name"], error)
     )
 
 
-def _get_members(module, blade, ctx_kwargs):
-    """Current membership as a set of (module_type, member_name)."""
+def _get_members(module, blade, ctx_kwargs, name=None):
+    """Current membership as a set of (module_type, member_name).
+
+    ``name`` is the policy as the array stores it, when the caller has read
+    it. The members are read under the name of the task otherwise.
+    """
     res = blade.get_management_authentication_policies_members(
-        policy_names=[module.params["name"]], **ctx_kwargs
+        policy_names=[name or module.params["name"]], **ctx_kwargs
     )
     if res.status_code != 200:
         module.fail_json(
@@ -649,13 +700,27 @@ def reconcile_members(module, blade, ctx_kwargs):
     )
 
 
-def delete_policy(module, blade, ctx_kwargs):
-    """Guarded delete.
+def _stored_name(module, existing):
+    """The name of the policy as the array returned it, for a removal.
+
+    The array finds a policy without regard to letter case and to blanks
+    around the name, so the name of the task can differ from the stored one.
+    """
+    stored = getattr(existing, "name", None)
+    if isinstance(stored, str) and stored:
+        return stored
+    return module.params["name"]
+
+
+def delete_policy(module, blade, ctx_kwargs, existing):
+    """Guarded delete of ``existing``, the policy the array returned.
 
     The array allows deleting an attached policy, so the members check
-    must live client-side.
+    must live client-side. The members are read and the policy is deleted
+    under the name the array stores.
     """
-    if _get_members(module, blade, ctx_kwargs):
+    stored = _stored_name(module, existing)
+    if _get_members(module, blade, ctx_kwargs, stored):
         module.fail_json(
             msg=(
                 "Authentication policy {0} has attached members. Detach "
@@ -664,7 +729,7 @@ def delete_policy(module, blade, ctx_kwargs):
         )
     if not module.check_mode:
         res = blade.delete_management_authentication_policies(
-            names=[module.params["name"]], **ctx_kwargs
+            names=[stored], **ctx_kwargs
         )
         if res.status_code != 200:
             module.fail_json(
@@ -806,13 +871,24 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    # No policy has a name that is empty or holds a comma or *, which the
+    # array reads as a list of names and as a pattern. For state=absent such
+    # a policy is absent, which is settled before the array is contacted. A
+    # task that creates or changes is refused.
+    absent_unless_one_object_name(module, ["name"])
     if state == "present":
+        _check_one_name(module)
         _validate_methods(module)
         _validate_members(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_MGMT_AUTH_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params.get("context"):
+            # An array without management authentication policies holds
+            # none to remove. With a context the policy would be on another
+            # array, which cannot be asked through this one.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version {0} does not support management "
@@ -826,7 +902,7 @@ def main():
     if state == "absent":
         if existing is None:
             module.exit_json(changed=False)
-        delete_policy(module, blade, ctx_kwargs)
+        delete_policy(module, blade, ctx_kwargs, existing)
     else:
         if existing is None:
             create_policy(module, blade, ctx_kwargs)

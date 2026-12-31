@@ -40,6 +40,19 @@ options:
       This will use the current array as the first member.
     - Fleet deletion can only occiur when the current array
       is the only fleet member.
+    - I(state=absent) without I(member_url) and I(member_name) deletes the
+      fleet called I(name). With one of them it removes members of the
+      fleet called I(name), or of the fleet of this array when I(name) is
+      not given.
+    - When the array is in no fleet, or in a fleet of another name, the
+      fleet of the task is not there, so nothing is removed and the task
+      reports no change. A I(name) that is empty or holds a comma or C(*)
+      is the name of no fleet, so the task reports no change with a warning.
+    - With I(state=absent) a I(member_name) or I(member_url) that is given
+      empty names no member. Nothing is removed and the task reports no
+      change with a warning. It does not delete the fleet.
+    - I(state=absent) also reports no change on an array without Fusion,
+      which has no fleet and no members to remove.
     default: present
     choices: [ absent, present, create ]
     type: str
@@ -157,6 +170,8 @@ options:
     - A name that no member is listed under exactly is matched without
       regard to letter case; the task fails when more than one member
       matches that way.
+    - An entry that is empty or holds a comma or C(*) is the name of no
+      member and is left out with a warning.
     - Only valid with I(state=absent). Mutually exclusive with I(member_url),
       I(members) and I(rename).
     type: list
@@ -305,8 +320,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    drop_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 import platform
 import time
@@ -335,22 +353,78 @@ def create_fleet(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_fleet(module, blade):
+def delete_fleet(module, blade, fleets):
     """Delete the fleet.
 
     Only works when the current array is the only remaining
     member of the fleet.
+
+    I(fleets) are the fleets the array listed. The fleet the task names is
+    deleted, under the name the array stores for it. A fleet of another
+    name is not the fleet of the task: that one is not there, so nothing
+    is deleted. A task that names no fleet does not say which one to
+    delete, so it fails.
     """
+    if module.params["name"] is None:
+        msg = "name is required to delete the fleet."
+        local = [fleet.name for fleet in fleets if fleet.is_local is not False]
+        if local:
+            msg += " This array is a member of fleet {0}.".format(local[0])
+        module.fail_json(msg=msg)
+    names = _fleets_of_task(module, fleets)
+    if not names:
+        module.exit_json(changed=False)
     changed = True
     if not module.check_mode:
-        res = blade.delete_fleets(names=[module.params["name"]])
+        res = blade.delete_fleets(names=[names[0]])
         if res.status_code != 200:
             module.fail_json(
                 msg="Fleet {0} deletion failed. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    names[0], get_error_message(res)
                 )
             )
     module.exit_json(changed=changed)
+
+
+def _fleets_of_task(module, fleets):
+    """Return the names, as the array stores them, of the fleets a removing
+    task is about.
+
+    I(fleets) are the fleets the array listed; an array is a member of at
+    most one fleet. A task that names a fleet is about that fleet only: when
+    the array is in a fleet of another name, the fleet of the task is not
+    there and neither are its members, so nothing is returned and nothing
+    is removed. A task without a name is about the fleet of this array.
+    """
+    name = module.params["name"]
+    return [
+        fleet.name
+        for fleet in fleets
+        if name is None or same_object_name(fleet.name, name)
+    ]
+
+
+def _empty_member_option(module):
+    """End state=absent without a change for a member option given empty.
+
+    A member option that is left out makes the task the deletion of the
+    fleet. One that is given empty, as a variable without a value is, names
+    a member that cannot exist: nothing is removed, and the task never
+    becomes the deletion of the fleet. Decided before the array is asked,
+    so check mode and the real run agree.
+    """
+    for option in ("member_name", "member_url"):
+        value = module.params[option]
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+        if not value:
+            module.warn(
+                "{0} is empty and names no member, so nothing is removed. "
+                "To delete the fleet leave {0} out.".format(option)
+            )
+            module.exit_json(changed=False)
 
 
 def add_fleet_members(module, blade):
@@ -911,9 +985,30 @@ def main():
             "member_url with state=present to add members"
         )
 
+    state = module.params["state"]
+    # A removing task names its fleet exactly, whether the fleet or one of
+    # its members is removed: a name the array would read as a list or a
+    # pattern, like an empty one, is the name of no fleet.
+    absent_unless_one_object_name(module, ["name"])
+    if state == "absent":
+        _empty_member_option(module)
+    if state == "absent" and module.params["member_name"]:
+        # A member is named exactly. An entry the array would read as a
+        # list or a pattern, like an empty one, is the name of no member.
+        # The task stays a removal of members: with no name left it ends
+        # here and never becomes the deletion of the fleet.
+        module.params["member_name"] = drop_unless_one_object_name(
+            module, "member_name"
+        )
+        if not module.params["member_name"]:
+            module.exit_json(changed=False)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # An array without fleets has no fleet and no member to remove
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
@@ -925,9 +1020,11 @@ def main():
             msg="Batch fleet member join requires FlashBlade REST API {0} "
             "(Purity//FB 4.8.3) or later".format(BATCH_API_VERSION)
         )
-    state = module.params["state"]
     fleet_res = blade.get_fleets()
     if fleet_res.status_code == 404:
+        if state == "absent":
+            # Without Fusion there is no fleet and no member to remove
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Fusion is not enabled on this system. "
             "Please speak to Pure Support to enable this feature"
@@ -936,7 +1033,12 @@ def main():
         module.fail_json(
             msg="Failed to read fleets. Error: {0}".format(get_error_message(fleet_res))
         )
-    fleet = bool(list(fleet_res.items))
+    fleets = list(fleet_res.items)
+    fleet = bool(fleets)
+    if state == "absent" and not _fleets_of_task(module, fleets):
+        # The array is in no fleet, or in a fleet of another name: the fleet
+        # of the task is not there, and neither is a member of it
+        module.exit_json(changed=False)
 
     if state == "present" and module.params["members"]:
         add_fleet_members_batch(module, blade)
@@ -951,7 +1053,7 @@ def main():
     elif state == "absent" and fleet and module.params["member_url"]:
         delete_fleet_members(module, blade)
     elif state == "absent" and fleet:
-        delete_fleet(module, blade)
+        delete_fleet(module, blade, fleets)
     else:
         module.exit_json(changed=False)
 

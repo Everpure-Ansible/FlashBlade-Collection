@@ -79,6 +79,13 @@ options:
       reported as unchanged. The task fails when the FlashBlade refuses the
       lookup of I(realm), as it does for a user whose role may not read
       realms, or cannot answer it.
+    - With C(absent), a I(realm) or I(remote_realm) that is empty or holds a
+      comma or C(*), which the FlashBlade reads as a list of names and as a
+      pattern, is the name of no realm. The task reports no change, with a
+      warning, and disconnects nothing. Only the connection of exactly these
+      two realms is disconnected.
+    - With C(absent), a FlashBlade whose Purity//FB version has no realm
+      connections is reported as unchanged.
     - Not used when I(generate_key) or I(invalidate_keys) is set.
     type: str
     default: present
@@ -115,6 +122,11 @@ options:
     description:
     - Invalidate every outstanding connection key of the local I(realm).
     - Existing realm connections are not affected.
+    - A I(realm) that does not exist has no connection keys and is reported
+      as unchanged, and so is a FlashBlade whose Purity//FB version has no
+      realm connections and a I(realm) that is empty or holds a comma or
+      C(*), which is reported with a warning. A destroyed realm keeps its
+      keys, so the task fails until the realm is recovered.
     type: bool
     default: false
   wait:
@@ -193,6 +205,8 @@ connection:
   description:
   - The realm connection between I(realm) and I(remote_realm) after the task.
   - C(null) when the connection does not exist.
+  - Not returned by a task with I(state=absent) that ends with the warning
+    that a name is not the name of one object.
   returned: when I(remote_realm) is set
   type: dict
   contains:
@@ -235,7 +249,10 @@ key:
       type: str
       sample: finance-dr
 keys_invalidated:
-  description: Number of outstanding connection keys that were invalidated.
+  description:
+  - Number of outstanding connection keys that were invalidated.
+  - Not returned by a task that ends with the warning that I(realm) is not
+    the name of one object.
   returned: when I(invalidate_keys) is true
   type: int
   sample: 1
@@ -268,8 +285,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -298,12 +318,24 @@ def _user_agent():
     }
 
 
-def _realm_error(module, blade):
-    """Return (None, None) for a live local realm, else the status code and reason."""
+def _stored_name(reference, given):
+    """Return the name the FlashBlade stores an object under, or the name
+    as given when its answer carries none."""
+    name = getattr(reference, "name", None)
+    return name if name and isinstance(name, str) else given
+
+
+def _local_realm(module, blade):
+    """Look up the live local realm.
+
+    Returns (name, None, None) for a live realm, with the name the
+    FlashBlade stores it under, else (None, status code, reason).
+    """
     res = blade.get_realms(destroyed=False, names=[module.params["realm"]])
     if res.status_code == 200:
-        return None, None
-    return res.status_code, str(get_error_message(res) or "Unknown error")
+        realm = next(iter(res.items), None)
+        return _stored_name(realm, module.params["realm"]), None, None
+    return None, res.status_code, str(get_error_message(res) or "Unknown error")
 
 
 def _realm_not_there(status_code, reason):
@@ -338,6 +370,45 @@ def get_connection(module, blade):
     items = list(res.items)
     if items:
         return items[0]
+    return None
+
+
+def get_connection_to_remove(module, blade):
+    """Return the realm connection a removing task names, or None.
+
+    The filter narrows the answer, it does not decide it. Only a connection
+    whose local and remote realm are the two realms of the task is
+    returned, letter case and white space around the names aside, so
+    nothing else can be disconnected. The filter quotes each name and has
+    no escape for a quote, and it reads a name in parentheses as a list of
+    values: a name with a quote or a parenthesis is left out of the filter
+    and compared here only.
+    """
+    wanted = (
+        ("local_realm", one_object_name(module.params["realm"])),
+        ("remote_realm", one_object_name(module.params["remote_realm"])),
+    )
+    terms = [
+        "{0}.name='{1}'".format(attribute, name)
+        for attribute, name in wanted
+        if not any(char in name for char in "'()")
+    ]
+    kwargs = {"filter": " and ".join(terms)} if terms else {}
+    res = blade.get_realm_connections(**kwargs)
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to read realm connections. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    for item in res.items:
+        if all(
+            same_object_name(
+                getattr(getattr(item, attribute, None), "name", None), name
+            )
+            for attribute, name in wanted
+        ):
+            return item
     return None
 
 
@@ -506,13 +577,23 @@ def create_connection(module, blade):
     module.exit_json(changed=changed, connection=connection_to_dict(connection))
 
 
-def delete_connection(module, blade):
-    """Disconnect the local realm from the remote realm."""
+def delete_connection(module, blade, connection):
+    """Disconnect the local realm from the remote realm, under the names
+    the FlashBlade stores the two realms of the connection by."""
     changed = True
     if not module.check_mode:
         res = blade.delete_realm_connections(
-            local_realm_names=[module.params["realm"]],
-            remote_realm_names=[module.params["remote_realm"]],
+            local_realm_names=[
+                _stored_name(
+                    getattr(connection, "local_realm", None), module.params["realm"]
+                )
+            ],
+            remote_realm_names=[
+                _stored_name(
+                    getattr(connection, "remote_realm", None),
+                    module.params["remote_realm"],
+                )
+            ],
         )
         if res.status_code != 200:
             module.fail_json(
@@ -549,12 +630,16 @@ def generate_key(module, blade):
     module.exit_json(changed=changed, key=key_info)
 
 
-def invalidate_keys(module, blade):
-    """Invalidate every outstanding connection key of the local realm."""
+def invalidate_keys(module, blade, realm_name):
+    """Invalidate every outstanding connection key of the local realm.
+    realm_name is the name the FlashBlade stores the realm under."""
     res = blade.get_realm_connections_connection_key(
         realm_names=[module.params["realm"]]
     )
     if res.status_code != 200:
+        if "does not exist" in str(get_error_message(res)).lower():
+            # the realm went away after it was looked up: no keys are left
+            module.exit_json(changed=False, keys_invalidated=0)
         module.fail_json(
             msg="Failed to list connection keys for realm {0}. Error: {1}".format(
                 module.params["realm"], get_error_message(res)
@@ -565,9 +650,7 @@ def invalidate_keys(module, blade):
         module.exit_json(changed=False, keys_invalidated=0)
     changed = True
     if not module.check_mode:
-        res = blade.delete_realm_connections_connection_key(
-            realm_names=[module.params["realm"]]
-        )
+        res = blade.delete_realm_connections_connection_key(realm_names=[realm_name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to invalidate connection keys for realm {0}. Error: {1}".format(
@@ -620,13 +703,27 @@ def main():
                 "target_api or connection_key"
             )
         )
+    state = module.params["state"]
+    # The two removals of the module: the connection of a pair of realms
+    # and the connection keys of a realm. A value that no realm can have as
+    # its name leaves nothing to remove.
+    disconnecting = state == "absent" and not key_operation
+    invalidating = module.params["invalidate_keys"]
+    absent_unless_one_object_name(
+        module, ["realm", "remote_realm"], removing=disconnecting
+    )
+    absent_unless_one_object_name(module, ["realm"], removing=invalidating)
     if not key_operation and not module.params["remote_realm"]:
         module.fail_json(msg="remote_realm is required to manage a realm connection")
 
-    state = module.params["state"]
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        # a FlashBlade without realm connections has none to remove
+        if disconnecting:
+            module.exit_json(changed=False, connection=None)
+        if invalidating:
+            module.exit_json(changed=False, keys_invalidated=0)
         module.fail_json(
             msg=(
                 "Realm connections are not supported. "
@@ -634,14 +731,15 @@ def main():
             )
         )
 
-    realm_status, realm_error = _realm_error(module, blade)
+    realm_name, realm_status, realm_error = _local_realm(module, blade)
     if realm_error is not None:
-        if (
-            state == "absent"
-            and not key_operation
-            and _realm_not_there(realm_status, realm_error)
-        ):
+        not_there = _realm_not_there(realm_status, realm_error)
+        if disconnecting and not_there:
             module.exit_json(changed=False, connection=None)
+        if invalidating and not_there and "destroyed" not in realm_error.lower():
+            # a realm that does not exist has no connection keys; a
+            # destroyed realm keeps its keys and fails below
+            module.exit_json(changed=False, keys_invalidated=0)
         msg = "Realm {0} is not available. Error: {1}".format(
             module.params["realm"], realm_error
         )
@@ -657,10 +755,10 @@ def main():
     if module.params["generate_key"]:
         generate_key(module, blade)
     if module.params["invalidate_keys"]:
-        invalidate_keys(module, blade)
+        invalidate_keys(module, blade, realm_name)
 
-    connection = get_connection(module, blade)
     if state == "present":
+        connection = get_connection(module, blade)
         if connection:
             if module.params["wait"] and getattr(connection, "status", None) != (
                 "CONNECTED"
@@ -668,8 +766,10 @@ def main():
                 connection = wait_for_connected(module, blade, False)
             module.exit_json(changed=False, connection=connection_to_dict(connection))
         create_connection(module, blade)
-    elif state == "absent" and connection:
-        delete_connection(module, blade)
+    elif state == "absent":
+        connection = get_connection_to_remove(module, blade)
+        if connection:
+            delete_connection(module, blade, connection)
 
     module.exit_json(changed=False, connection=None)
 

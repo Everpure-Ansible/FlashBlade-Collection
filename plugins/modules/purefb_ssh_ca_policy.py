@@ -69,6 +69,10 @@ options:
   state:
     description:
     - Whether the policy should exist.
+    - C(absent) deletes one policy. No policy has a I(name) that is empty or
+      holds a comma, C(*) or a control character such as a line break, so for
+      such a name the task reports no change, with a warning, and deletes
+      nothing.
     default: present
     choices: [ absent, present ]
     type: str
@@ -122,7 +126,8 @@ options:
     description:
     - Name of the fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
-      and the context name to be a member of the same fleet.
+      and the context name to be a member of the same fleet. The task fails
+      when the array named is not in the fleet.
     - Requires FlashBlade REST API version 2.30 or later.
     type: str
     default: ""
@@ -217,8 +222,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -296,7 +304,8 @@ def _get_policy(module, blade, name):
 
     The array answers a lookup of a missing policy with a 400 naming the
     policy as nonexistent, so only that error reads as None; any other
-    failure fails the task instead of masquerading as "absent".
+    failure fails the task instead of masquerading as "absent". A context
+    that names no array of the fleet fails the task, whatever its state.
     """
     res = blade.get_ssh_certificate_authority_policies(
         names=[name], **_context_kwargs(module)
@@ -304,6 +313,9 @@ def _get_policy(module, blade, name):
     if res.status_code == 200:
         items = list(res.items)
         return items[0] if items else None
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     error = get_error_message(res)
     lowered = str(error).lower()
     if error and ("does not exist" in lowered or "not found" in lowered):
@@ -313,15 +325,21 @@ def _get_policy(module, blade, name):
     )
 
 
-def _get_members(module, blade):
-    """Current membership as a set of (module_type, member_name)."""
+def _get_members(module, blade, name=None):
+    """Current membership as a set of (module_type, member_name).
+
+    The members are read under the name of the task, or under I(name) when
+    the caller holds the name the array returned for the policy.
+    """
+    if name is None:
+        name = module.params["name"]
     res = blade.get_ssh_certificate_authority_policies_members(
-        policy_names=[module.params["name"]], **_context_kwargs(module)
+        policy_names=[name], **_context_kwargs(module)
     )
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to list members of SSH CA policy {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                name, get_error_message(res)
             )
         )
     members = set()
@@ -544,23 +562,28 @@ def _signer_changed(module, existing):
     )
 
 
-def delete_policy(module, blade):
-    """Guarded delete: the members check lives client-side."""
-    if _get_members(module, blade):
+def delete_policy(module, blade, existing):
+    """Guarded delete: the members check lives client-side.
+
+    The policy is the one the array returned for the name of the task. Its
+    members are read, and it is deleted, under the name the array returned.
+    """
+    name = getattr(existing, "name", None) or module.params["name"]
+    if _get_members(module, blade, name):
         module.fail_json(
             msg=(
                 "SSH CA policy {0} has attached members. Detach them first "
                 "(admins: [] and array: false with state: present)."
-            ).format(module.params["name"])
+            ).format(name)
         )
     if not module.check_mode:
         res = blade.delete_ssh_certificate_authority_policies(
-            names=[module.params["name"]], **_context_kwargs(module)
+            names=[name], **_context_kwargs(module)
         )
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete SSH CA policy {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    name, get_error_message(res)
                 )
             )
     module.exit_json(changed=True)
@@ -693,6 +716,14 @@ def main():
         _validate_principals(module)
         _validate_admins(module)
 
+    # No policy has a name that is empty or holds a comma, * or a control
+    # character, and the array reads such a name as a list or a pattern of
+    # names. For state=absent that policy is absent, which is settled before
+    # the array is contacted, and any other name is read without the white
+    # space around it. state=present is left alone.
+    absent_unless_one_object_name(module, ["name"])
+    if state == "absent":
+        module.params["name"] = one_object_name(module.params["name"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
@@ -717,7 +748,7 @@ def main():
     if state == "absent":
         if existing is None:
             module.exit_json(changed=False)
-        delete_policy(module, blade)
+        delete_policy(module, blade, existing)
     elif existing is None:
         create_policy(module, blade)
     else:

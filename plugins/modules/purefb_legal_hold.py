@@ -38,6 +38,13 @@ description:
   version 2.19 or later.
 - The array ignores the case of legal hold, file system and realm names,
   and so does the module.
+- A task that removes, I(state=absent) or I(release=true), reports no change
+  for what is not there. That is a legal hold, a file system or a path that
+  does not exist, a path that is not held, and names that cannot be the names
+  of a legal hold and a file system that can go together. A I(name) or
+  I(file_system) that is empty or holds a comma or a C(*), or a I(path) that
+  is empty, ends such a task with a warning. On an array without legal holds,
+  before FlashBlade REST API version 2.17, such a task reports no change.
 - Requires FlashBlade REST API version 2.17 or later (Purity//FB 4.5.6+).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
@@ -53,7 +60,10 @@ options:
     description:
     - Without I(path), whether the legal hold object should exist or not.
     - With I(file_system) and I(path), C(absent) releases the hold from
-      the path and keeps the hold object (the same as I(release=true)).
+      the path and keeps the hold object (the same as I(release=true)). The
+      hold object is kept as well when I(path) is given and empty. An empty
+      path is the path of nothing, and the task reports no change, with a
+      warning.
     type: str
     default: present
     choices: [ absent, present ]
@@ -67,12 +77,13 @@ options:
     description:
     - Name of the file system containing I(path).
     - For a file system in a realm use C(realm::name). The legal hold and the
-      file system must be in the same realm, or both outside a realm. Any
-      other pair is refused before anything is read or written.
+      file system must be in the same realm, or both outside a realm. A task
+      that applies a hold to any other pair is refused before anything is
+      read or written.
     - Must be given together with I(path).
-    - The file system must already exist. It is checked before anything is
-      read or written, so an unknown name fails with a clear message and a
-      rejected apply never leaves a new hold behind.
+    - To apply a hold the file system must already exist. It is checked
+      before anything is read or written, so an unknown name fails with a
+      clear message and a rejected apply never leaves a new hold behind.
     type: str
   path:
     description:
@@ -204,6 +215,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -238,6 +250,30 @@ def _same_name(first, second):
     return (first or "").lower() == (second or "").lower()
 
 
+def _is_absent(error):
+    """True for the answers of the array to a name or a path it does not have.
+
+    A name that is not found "does not exist"; a pattern that fits no name
+    "was not found". Any other answer leaves open what the array holds.
+    """
+    text = str(error).lower()
+    return "does not exist" in text or "was not found" in text
+
+
+def _name_parts(option, value):
+    """Return the parts of a realm::name value, for the check of each part.
+
+    A name with an empty part passes as a whole, although no realm and no
+    object has an empty name.
+    """
+    if not value or "::" not in value:
+        return {}
+    return {
+        "the realm of {0}".format(option): _realm_of(value),
+        option: _leaf_name(value),
+    }
+
+
 def _same_scope(name, file_system):
     """True when both names are in the same realm, or both outside a realm."""
     realm = _realm_of(name)
@@ -264,8 +300,9 @@ def _norm_path(path):
 def _get_hold(module, blade):
     """Return the legal hold object, or None when it does not exist.
 
-    The array answers 400 for an unknown name; any other failure is a
-    real error and fails the module.
+    The array answers 400 for an unknown name, with a message that says
+    so; any other failure is a real error and fails the module, so a read
+    that was refused is never taken for a legal hold that is absent.
     """
     res = blade.get_legal_holds(names=[module.params["name"]])
     if res.status_code == 200:
@@ -273,20 +310,23 @@ def _get_hold(module, blade):
         if items:
             return items[0]
         return None
-    if res.status_code != 400:
+    error = get_error_message(res)
+    if res.status_code != 400 or not _is_absent(error):
         module.fail_json(
             msg="Failed to read legal hold {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                module.params["name"], error
             )
         )
     return None
 
 
-def _get_held_entities(module, blade, file_system=None, path=None):
+def _get_held_entities(module, blade, file_system=None, path=None, absent_ok=False):
     """Return the held entities of this hold, optionally for one path.
 
     Fails the module when the array rejects the query (for example a path
     that does not exist) so a refusal is never mistaken for 'not held'.
+    With absent_ok, for a task that releases, a file system or a path that
+    does not exist holds nothing: only that answer is an empty list.
     """
     kwargs = {"names": [module.params["name"]]}
     if file_system:
@@ -295,6 +335,9 @@ def _get_held_entities(module, blade, file_system=None, path=None):
             kwargs["paths"] = [path]
     res = blade.get_legal_holds_held_entities(**kwargs)
     if res.status_code != 200:
+        error = get_error_message(res)
+        if absent_ok and _is_absent(error):
+            return []
         target = module.params["name"]
         if file_system and path:
             target = "{0} at {1}:{2}".format(target, file_system, path)
@@ -302,13 +345,13 @@ def _get_held_entities(module, blade, file_system=None, path=None):
             target = "{0} in file system {1}".format(target, file_system)
         module.fail_json(
             msg="Failed to read held entities for legal hold {0}. Error: {1}".format(
-                target, get_error_message(res)
+                target, error
             )
         )
     return list(res.items)
 
 
-def _get_entity(module, blade):
+def _get_entity(module, blade, absent_ok=False):
     """Return the held entity for the requested file_system/path, or None.
 
     The array reports the file system under the name it was created with,
@@ -316,7 +359,7 @@ def _get_entity(module, blade):
     """
     file_system = module.params["file_system"]
     path = module.params["path"]
-    for entity in _get_held_entities(module, blade, file_system, path):
+    for entity in _get_held_entities(module, blade, file_system, path, absent_ok):
         fs_name = getattr(getattr(entity, "file_system", None), "name", None)
         if _same_name(fs_name, file_system) and _norm_path(
             getattr(entity, "path", None)
@@ -328,9 +371,10 @@ def _get_entity(module, blade):
 def _check_file_system(module, blade):
     """Fail when the requested file system cannot be read from the array.
 
-    Runs for every file_system/path call, whether the hold exists or not,
-    so an unknown file system is reported as such rather than through the
-    held-entities query that would otherwise reject it.
+    Runs before a hold is applied, whether the hold exists or not, so an
+    unknown file system is reported as such rather than through the
+    held-entities query that would otherwise reject it. A release does not
+    come here: a file system that does not exist holds no path.
     """
     file_system = module.params["file_system"]
     res = blade.get_file_systems(names=[file_system])
@@ -442,8 +486,11 @@ def ensure_hold(module, blade, hold, api_version):
     return False
 
 
-def delete_hold(module, blade):
-    """Delete the hold, refusing while it is still applied to any path."""
+def delete_hold(module, blade, hold):
+    """Delete the hold, refusing while it is still applied to any path.
+
+    The hold is deleted under the name the array returned for it.
+    """
     entities = _get_held_entities(module, blade)
     if entities:
         held = ", ".join(
@@ -462,7 +509,7 @@ def delete_hold(module, blade):
         )
     changed = True
     if not module.check_mode:
-        res = blade.delete_legal_holds(names=[module.params["name"]])
+        res = blade.delete_legal_holds(names=[hold.name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete legal hold {0}. Error: {1}".format(
@@ -506,17 +553,23 @@ def apply_entity(module, blade, hold, api_version):
 
 
 def release_entity(module, blade, hold):
-    """Release the hold from file_system/path; the hold object is kept."""
+    """Release the hold from file_system/path; the hold object is kept.
+
+    Nothing is released, and nothing changes, where the path cannot be
+    held: the hold, the file system or the path does not exist, or the
+    path is not held. The path is released under the names the array
+    returned for the hold and the file system.
+    """
     if hold is None:
         module.exit_json(changed=False)
-    entity = _get_entity(module, blade)
+    entity = _get_entity(module, blade, absent_ok=True)
     if entity is None or getattr(entity, "status", None) == "releasing":
         _exit(module, blade, False)
     changed = True
     if not module.check_mode:
         res = blade.patch_legal_holds_held_entities(
-            names=[module.params["name"]],
-            file_system_names=[module.params["file_system"]],
+            names=[hold.name],
+            file_system_names=[entity.file_system.name],
             paths=[module.params["path"]],
             released=True,
             recursive=module.params["recursive"],
@@ -557,6 +610,46 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     name = module.params["name"]
+    state = module.params["state"]
+    path = module.params["path"]
+    if module.params["release"] and path is None:
+        module.fail_json(msg="release=true requires file_system and path")
+    # A task that removes reports no change for what cannot be there, and
+    # that is settled before the array is contacted. No legal hold, file
+    # system or realm has a name that is empty or holds a comma, * or a
+    # control character, and no legal hold a name longer than the array
+    # allows. A path that is not absolute is the path of nothing, and a
+    # legal hold is never applied to a file system of another realm. The
+    # description is not used.
+    removing = state == "absent" or module.params["release"]
+    absent_unless_one_object_name(module, ["name", "file_system"], removing=removing)
+    absent_unless_one_object_name(module, _name_parts("name", name), removing=removing)
+    absent_unless_one_object_name(
+        module,
+        _name_parts("file_system", module.params["file_system"]),
+        removing=removing,
+    )
+    # A path is not the name of an object and is not judged as one: only
+    # an empty path is settled here. It is the path of nothing and not
+    # "no path": the task names a path to release, so the legal hold
+    # itself is kept.
+    absent_unless_one_object_name(
+        module,
+        {"path": path},
+        removing=removing and path is not None and not path.strip(),
+    )
+    if removing:
+        # the array ignores blanks around a name; the module compares the
+        # names with what the array returns, so they are removed
+        name = module.params["name"] = name.strip()
+        if module.params["file_system"] is not None:
+            module.params["file_system"] = module.params["file_system"].strip()
+    if removing and (
+        len(_leaf_name(name)) > MAX_NAME_LENGTH
+        or (path is not None and not path.startswith("/"))
+        or (path and not _same_scope(name, module.params["file_system"]))
+    ):
+        module.exit_json(changed=False)
     if not 1 <= len(_leaf_name(name)) <= MAX_NAME_LENGTH:
         module.fail_json(
             msg=(
@@ -565,15 +658,16 @@ def main():
             ).format(MAX_NAME_LENGTH)
         )
     description = module.params["description"]
-    if description is not None and len(description) > MAX_DESCRIPTION_LENGTH:
+    if (
+        not removing
+        and description is not None
+        and len(description) > MAX_DESCRIPTION_LENGTH
+    ):
         module.fail_json(
             msg="Legal hold description must be {0} characters or fewer".format(
                 MAX_DESCRIPTION_LENGTH
             )
         )
-    path = module.params["path"]
-    if module.params["release"] and not path:
-        module.fail_json(msg="release=true requires file_system and path")
     if path and not path.startswith("/"):
         module.fail_json(msg="path must be absolute, starting with /")
     if path:
@@ -592,6 +686,9 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if removing:
+            # an array without legal holds holds nothing to remove
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -600,20 +697,20 @@ def main():
         )
 
     hold = _get_hold(module, blade)
-    state = module.params["state"]
 
     if path:
-        # Validate the file system before any held-entity read or write so
-        # an unknown name fails clearly instead of as a held-entities error.
-        _check_file_system(module, blade)
-        if state == "absent" or module.params["release"]:
+        if removing:
             release_entity(module, blade, hold)
         else:
+            # Validate the file system before any held-entity read or write
+            # so an unknown name fails clearly instead of as a held-entities
+            # error.
+            _check_file_system(module, blade)
             apply_entity(module, blade, hold, api_version)
     elif state == "present":
         _exit(module, blade, ensure_hold(module, blade, hold, api_version))
     elif hold is not None:
-        delete_hold(module, blade)
+        delete_hold(module, blade, hold)
     else:
         module.exit_json(changed=False)
 

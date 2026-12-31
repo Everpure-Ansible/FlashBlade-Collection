@@ -64,6 +64,11 @@ options:
       are untouched.
     - Detaching from a subject that does not exist is a no-op; attaching
       to one fails.
+    - I(state=absent) reports no change for what is not there or cannot be
+      there. That is a role, an admin or a role mapping that does not exist,
+      a name that is empty or holds a comma or a C(*), which is reported
+      with a warning, and an array that has no custom roles or no management
+      access policies. Nothing is removed.
     default: present
     choices: [ absent, present ]
     type: str
@@ -73,7 +78,8 @@ options:
     - Maximum 63 characters. Cannot begin with an underscore (reserved).
     - The array matches role names without regard to letter case.
     - This is the name of one role. A name that holds a comma or a C(*),
-      which the array reads as a list of names or as a pattern, is refused.
+      which the array reads as a list of names or as a pattern, is refused
+      with I(state=present).
     - Roles are array-level objects. The array does not accept a realm
       prefix (C(realm::name)) in a role name. To use a custom role in a
       realm, grant it in a rule with the scope type C(realms) in
@@ -128,7 +134,8 @@ options:
     - Required for I(object=admin_attach).
     - Admins are array-level objects, named without a realm prefix.
     - This is the name of one admin. A name that holds a comma or a C(*),
-      which the array reads as a list of names or as a pattern, is refused.
+      which the array reads as a list of names or as a pattern, is refused
+      with I(state=present).
     - The array refuses policy changes on built-in users (such as
       C(pureuser)); use a local admin created by
       M(everpure.flashblade.purefb_user).
@@ -140,7 +147,7 @@ options:
     - Required for I(object=ds_attach).
     - Role mappings are array-level objects, named without a realm prefix.
     - This is the name of one role mapping. A comma-separated list of names
-      is refused.
+      is refused with I(state=present).
     type: str
   policies:
     description:
@@ -150,6 +157,10 @@ options:
     - An entry is read as the array reads it. A comma separates names, so
       an entry that holds one names several policies, and blanks around a
       name are ignored.
+    - A name that holds a C(*), which the array reads as a pattern, is the
+      name of no policy. With I(state=present) it is refused. With
+      I(state=absent) it is left out with a warning and nothing is detached
+      for it.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - Required for I(object=admin_attach) and I(object=ds_attach).
@@ -248,8 +259,12 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
+    drop_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -324,14 +339,18 @@ def _read_named(module, res, what):
     other failure (a read the array refuses, a context that is not a fleet
     member) fails the task with the array's message instead of
     masquerading as a missing object, which would let state=absent report
-    ok and state=present attempt a create or report a missing subject.
+    ok and state=present attempt a create or report a missing subject. A
+    context that names no array of the fleet is reported as such.
     """
     if res.status_code == 200:
         return list(res.items)
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return []
-    module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params.get("context"))
+        or "Failed to read {0}. Error: {1}".format(what, error)
+    )
     return []
 
 
@@ -392,7 +411,22 @@ def _role_referenced_by_rule(module, blade, role, ctx_kwargs):
     return False
 
 
+def _stored_name(item, name):
+    """The name of an object as the array returned it, for a removal.
+
+    The array finds an object without regard to letter case and to blanks
+    around the name, so the name of the task can differ from the stored one.
+    ``name`` is returned for an item that carries no name.
+    """
+    stored = getattr(item, "name", None)
+    if isinstance(stored, str) and stored:
+        return stored
+    return name
+
+
 def _delete_role(module, blade, ctx_kwargs, existing):
+    """Guarded delete of ``existing``, the role the array returned, under
+    the name the array stores."""
     if getattr(existing, "pure_defined", False):
         module.fail_json(
             msg="Built-in role {0} cannot be deleted".format(module.params["name"])
@@ -406,7 +440,7 @@ def _delete_role(module, blade, ctx_kwargs, existing):
         )
     if not module.check_mode:
         res = blade.delete_management_access_policies_roles(
-            names=[module.params["name"]], **ctx_kwargs
+            names=[_stored_name(existing, module.params["name"])], **ctx_kwargs
         )
         if res.status_code != 200:
             module.fail_json(
@@ -551,17 +585,32 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
 
 
 def _handle_role(module, blade, api_version, ctx_kwargs):
+    state = module.params["state"]
     if LooseVersion(MIN_ROLE_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params.get("context"):
+            # An array without custom roles holds none to remove. With a
+            # context the role would be on another array, which cannot be
+            # asked through this one.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version {0} does not support custom roles "
                 "and permissions (requires {1}+)."
             ).format(api_version, MIN_ROLE_API_VERSION)
         )
-    _validate_role_name(module, module.params["name"])
+    # The rules for the name of a new role are checked for state=present
+    # only. For a removal a name the array would not accept reads as a role
+    # that does not exist.
+    if state == "present":
+        _validate_role_name(module, module.params["name"])
+    elif one_object_name(module.params["name"]) is None:
+        # A name that is not the name of one role names no role to remove.
+        # main() settles this with a warning before the array is contacted.
+        # It is repeated here so that such a name is never read: the array
+        # would answer it with every role of a list or pattern.
+        module.exit_json(changed=False)
 
     existing = _get_role(module, blade, ctx_kwargs)
-    state = module.params["state"]
 
     if state == "absent":
         if existing is None:
@@ -585,14 +634,19 @@ def _handle_role(module, blade, api_version, ctx_kwargs):
             module.exit_json(changed=changed)
 
 
-def _current_attached_policy_names(module, blade, kind, ctx_kwargs):
+def _current_attached_policy_names(module, blade, kind, ctx_kwargs, subject=None):
+    """Return the names of the policies attached to the subject.
+
+    ``subject`` is the subject as the array stores it, when the caller has
+    read it. The policies are read under the name of the task otherwise.
+    """
     if kind == "admin":
-        subject = module.params["admin"]
+        subject = subject or module.params["admin"]
         res = blade.get_management_access_policies_admins(
             member_names=[subject], **ctx_kwargs
         )
     else:
-        subject = module.params["ds_role"]
+        subject = subject or module.params["ds_role"]
         res = blade.get_management_access_policies_directory_services_roles(
             member_names=[subject], **ctx_kwargs
         )
@@ -610,8 +664,9 @@ def _current_attached_policy_names(module, blade, kind, ctx_kwargs):
     return names
 
 
-def _subject_exists(module, blade, kind, ctx_kwargs):
-    """Return True if the attach subject (admin or ds_role) exists.
+def _read_subject(module, blade, kind, ctx_kwargs):
+    """Return the attach subject (admin or ds_role) as the array returned
+    it, in a list, or an empty list when it does not exist.
 
     Only the array's "does not exist" reads as a missing subject; a read
     that fails for any other reason fails the task (see _read_named).
@@ -622,7 +677,12 @@ def _subject_exists(module, blade, kind, ctx_kwargs):
     else:
         subject = module.params["ds_role"]
         res = blade.get_directory_services_roles(names=[subject], **ctx_kwargs)
-    return bool(_read_named(module, res, "{0} {1}".format(kind, subject)))
+    return _read_named(module, res, "{0} {1}".format(kind, subject))
+
+
+def _subject_exists(module, blade, kind, ctx_kwargs):
+    """Return True if the attach subject (admin or ds_role) exists."""
+    return bool(_read_subject(module, blade, kind, ctx_kwargs))
 
 
 def _policy_names(module):
@@ -643,8 +703,57 @@ def _policy_names(module):
     return names
 
 
+def _end_removal_of_no_name(module):
+    """End a removing task that names nothing that can be there.
+
+    No role, admin or role mapping has a name that is empty or holds a comma
+    or *, so for state=absent such a role is absent and such a subject holds
+    no policy. An entry of policies is read as _policy_names() reads it, so
+    a comma separates names there. A name among them that holds a * is the
+    name of no policy and is left out, and a task that is left with no
+    policy to detach has nothing to do. The task alone decides this, so it
+    is settled before the array is contacted, with one warning that shows
+    the value.
+    """
+    obj = module.params["object"]
+    subject = {"role": "name", "admin_attach": "admin", "ds_attach": "ds_role"}[obj]
+    absent_unless_one_object_name(module, [subject])
+    if obj == "role" or module.params["state"] != "absent":
+        return
+    names = drop_unless_one_object_name(
+        module, "policies", values=_policy_names(module)
+    )
+    if not names:
+        module.exit_json(changed=False)
+
+
+def _refuse_pattern_to_attach(module):
+    """Fail an attach that names a policy with a *.
+
+    The array reads * in a policy name as a pattern. No policy has such a
+    name, so an attach of it can only fail or reach policies the task does
+    not name, and with them access the task does not name. It is refused
+    before the array is contacted, so check mode and the real run agree.
+    """
+    if module.params["object"] == "role" or module.params["state"] != "present":
+        return
+    for name in _policy_names(module):
+        if "*" in name:
+            module.fail_json(
+                msg=(
+                    "policies entry {0} must be the name of one management "
+                    "access policy: the array reads * as a pattern."
+                ).format(name)
+            )
+
+
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     if LooseVersion(MIN_ATTACH_API_VERSION) > LooseVersion(api_version):
+        if module.params["state"] == "absent" and not module.params.get("context"):
+            # An array without management access policies has none attached
+            # to anything. With a context the subject would be on another
+            # array, which cannot be asked through this one.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version {0} does not support management "
@@ -691,7 +800,8 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
         module.fail_json(
             msg="policies names no management access policy: every entry is empty."
         )
-    if not _subject_exists(module, blade, kind, ctx_kwargs):
+    found = _read_subject(module, blade, kind, ctx_kwargs)
+    if not found:
         # A missing subject trivially satisfies state=absent: nothing can
         # be attached to it, so detaching is an idempotent no-op.
         if state == "absent":
@@ -700,7 +810,15 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
             module.params["admin"] if kind == "admin" else module.params["ds_role"]
         )
         module.fail_json(msg="{0} {1} does not exist".format(kind, subject))
-    current = _current_attached_policy_names(module, blade, kind, ctx_kwargs)
+    # Policies are detached from the subject under the name the array
+    # stores, whatever the letter case of the task. An attach is sent as
+    # the task names the subject.
+    stored_subject = None
+    if state == "absent":
+        stored_subject = _stored_name(found[0], subject)
+    current = _current_attached_policy_names(
+        module, blade, kind, ctx_kwargs, stored_subject
+    )
     # Policy names are case-insensitive, case-preserving on the array, so
     # diff on a lowercased key. Detach uses the array's canonical spelling.
     current_by_key = {name.lower(): name for name in current}
@@ -747,7 +865,7 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
             )
     if to_remove:
         res = del_fn(
-            member_names=[subject],
+            member_names=[stored_subject or subject],
             policy_names=sorted(to_remove),
             **ctx_kwargs,
         )
@@ -801,6 +919,8 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    _end_removal_of_no_name(module)
+    _refuse_pattern_to_attach(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     ctx_kwargs = _ctx(module, api_version)

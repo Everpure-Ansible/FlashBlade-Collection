@@ -8,10 +8,13 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -78,6 +81,8 @@ MOD = "plugins.modules.purefb_realm"
 
 # Answers of Purity//FB 4.8.8
 NO_REALM = "Realm does not exist."
+NO_MATCH = "Realm was not found."
+ONE_AT_A_TIME = "Cannot process more than one name at a time."
 EXISTS = "A realm already exists with the given name."
 CONTAINS = (
     "This realm contains entities. Please destroy and eradicate all entities "
@@ -279,29 +284,68 @@ class _Array:
 
     # ---- realms ----
 
+    def _named(self, names):
+        """The realms a read by name answers with, or the message of its
+        refusal.
+
+        The array reads a comma as a separator of names, drops an empty
+        entry, ignores the white space around a name and reads * as a
+        pattern."""
+        asked = [part.strip() for part in names[0].split(",") if part.strip()]
+        if not asked:
+            return "Missing or invalid parameter."
+        found = []
+        for name in asked:
+            if "*" in name:
+                matches = [
+                    realm
+                    for key, realm in sorted(self.realms.items())
+                    if fnmatch.fnmatchcase(key, name.lower())
+                ]
+                if not matches:
+                    return NO_MATCH
+                found.extend(matches)
+            elif self._realm(name) is None:
+                return NO_REALM
+            else:
+                found.append(self._realm(name))
+        return found
+
+    def _to_remove(self, names):
+        """The realm a removing request names, or the message of its
+        refusal: it takes one name, drops an empty entry of a list and
+        never reads * as a pattern."""
+        asked = [part.strip() for part in names[0].split(",") if part.strip()]
+        if not asked:
+            return "Missing or invalid parameter."
+        if len(asked) > 1:
+            return ONE_AT_A_TIME
+        return self._realm(asked[0]) or NO_REALM
+
     def get_realms(self, names=None, destroyed=None, **kwargs):
         refused = self._refused("get_realms")
         if refused:
             return _err(refused)
-        realm = self._realm(names[0])
-        if realm is None:
-            return _err(NO_REALM)
-        if destroyed is True and not realm["destroyed"]:
-            return _err("Realm is not destroyed.")
-        if destroyed is False and realm["destroyed"]:
-            return _err("Realm has been destroyed.")
-        policy = None
-        if realm["tls"]:
-            policy = _Item(name=realm["tls"], resource_type="tls-policies")
-        return _ok(
-            [
+        found = self._named(names)
+        if isinstance(found, str):
+            return _err(found)
+        items = []
+        for realm in found:
+            if destroyed is True and not realm["destroyed"]:
+                return _err("Realm is not destroyed.")
+            if destroyed is False and realm["destroyed"]:
+                return _err("Realm has been destroyed.")
+            policy = None
+            if realm["tls"]:
+                policy = _Item(name=realm["tls"], resource_type="tls-policies")
+            items.append(
                 _Item(
                     name=realm["name"],
                     destroyed=realm["destroyed"],
                     default_inbound_tls_policy=policy,
                 )
-            ]
-        )
+            )
+        return _ok(items)
 
     def post_realms(self, names=None, without_default_access_list=None, **kwargs):
         name = names[0]
@@ -338,8 +382,9 @@ class _Array:
             refused = self._refused("patch_realms.destroyed")
             if refused:
                 return _err(refused)
-            if current is None:
-                return _err(NO_REALM)
+            current = self._to_remove(names)
+            if isinstance(current, str):
+                return _err(current)
             if body["destroyed"] and self._holds_something(current):
                 return _err(CONTAINS)
             current["destroyed"] = body["destroyed"]
@@ -371,9 +416,9 @@ class _Array:
         refused = self._refused("delete_realms")
         if refused:
             return _err(refused)
-        realm = self._realm(names[0])
-        if realm is None:
-            return _err(NO_REALM)
+        realm = self._to_remove(names)
+        if isinstance(realm, str):
+            return _err(realm)
         if not realm["destroyed"]:
             return _err(REFUSED)
         del self.realms[realm["name"].lower()]
@@ -764,10 +809,9 @@ class TestPurefbRealmNames:
 
     def test_comma_in_name_fails_before_login(self):
         array = _Array(realms=("tenant1", "tenant2"))
-        for state in ("present", "absent"):
-            module = _run(array, name="tenant1,tenant2", state=state)
-            assert "name tenant1,tenant2 is not a name" in _failure(module)
-            module.get_system.assert_not_called()
+        module = _run(array, name="tenant1,tenant2")
+        assert "name tenant1,tenant2 is not a name" in _failure(module)
+        module.get_system.assert_not_called()
         assert array.writes == []
 
     def test_comma_in_rename_fails_before_login(self):
@@ -1587,3 +1631,215 @@ class TestPurefbRealmDefaultInboundTlsPolicy:
         )
         assert _changed(_run(array, name="tenant2", rename="tenant3")) is True
         assert array.writes == [("rename", "tenant2", "tenant3")]
+
+
+NOT_ONE_NAME = (
+    "name {0!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name {0!r} is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_NAME = (
+    "name {0!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
+)
+# A name that cannot be the name of one realm, each with its warning
+NO_REALM_NAMES = [
+    ("tenant1,tenant2", NOT_ONE_NAME),
+    ("tenant1,", NOT_ONE_NAME),
+    (",tenant1", NOT_ONE_NAME),
+    ("tenant1*", NOT_ONE_NAME),
+    ("tenant*", NOT_ONE_NAME),
+    ("*", NOT_ONE_NAME),
+    ("ten*,tenant2", NOT_ONE_NAME),
+    ("", EMPTY_NAME),
+    ("   ", EMPTY_NAME),
+    ("tenant1\ntenant2", CONTROL_NAME),
+]
+
+
+def _settled_by_the_task(array, module):
+    """The task ended unchanged before the array was contacted"""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    module.get_system.assert_not_called()
+    assert module.blade.mock_calls == []
+    assert array.writes == []
+
+
+class TestPurefbRealmAbsentIsIdempotent:
+    """state=absent reports no change for a realm that is not there or cannot
+    be there, and removes only the realm the task names"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_what_the_array_does_with_a_pattern_and_a_list(self):
+        array = _Array(realms=("tenant1", "tenant2"))
+        blade = array.blade()
+
+        def names(value):
+            return [item.name for item in blade.get_realms(names=[value]).items]
+
+        assert names("tenant*") == ["tenant1", "tenant2"]
+        assert names("tenant1*") == ["tenant1"]
+        assert names("tenant1,tenant2") == ["tenant1", "tenant2"]
+        assert names("tenant1,") == ["tenant1"]
+        assert names(" TENANT1 ") == ["tenant1"]
+        assert blade.get_realms(names=["zz*"]).errors[0].message == NO_MATCH
+        assert blade.get_realms(names=["zz"]).errors[0].message == NO_REALM
+        # a removing request reads no pattern and takes one name
+        for request in (blade.delete_realms, blade.patch_realms):
+            kwargs = (
+                {"realm": {"destroyed": True}} if request is blade.patch_realms else {}
+            )
+            assert request(names=["tenant1*"], **kwargs).errors[0].message == NO_REALM
+            answer = request(names=["tenant1,tenant2"], **kwargs)
+            assert answer.errors[0].message == ONE_AT_A_TIME
+        assert not array.is_destroyed("tenant1")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("eradicate", [True, False])
+    @pytest.mark.parametrize("realms", [("tenant1",), ("tenant1", "tenant2")])
+    @pytest.mark.parametrize("name, warning", NO_REALM_NAMES)
+    def test_name_of_no_realm_ends_the_removal_unchanged(
+        self, name, warning, realms, eradicate, check_mode
+    ):
+        array = _Array(realms=realms)
+        module = _run(
+            array, check_mode=check_mode, state="absent", name=name, eradicate=eradicate
+        )
+        _settled_by_the_task(array, module)
+        assert _warnings(module) == [warning.format(name)]
+        assert [array.is_destroyed(realm) for realm in realms] == [False] * len(realms)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["tenant1,", "tenant1*", "tenant*", "*"])
+    def test_name_of_no_realm_eradicates_no_destroyed_realm(self, name, check_mode):
+        array = _Array(realms=(), destroyed=("tenant1",))
+        module = _run(
+            array, check_mode=check_mode, state="absent", name=name, eradicate=True
+        )
+        _settled_by_the_task(array, module)
+        assert array.name_of("tenant1") == "tenant1"
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["tenant1::inner", "tenant1::", "::tenant1", "::"])
+    def test_name_with_a_separator_is_the_name_of_no_realm(self, name, check_mode):
+        array = _Array()
+        module = _run(
+            array, check_mode=check_mode, state="absent", name=name, eradicate=True
+        )
+        _settled_by_the_task(array, module)
+        assert _warnings(module) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["tenant1,tenant2", "tenant1*", "*", "", "tenant1::inner"]
+    )
+    def test_only_a_removing_task_is_settled_by_its_name(self, name, check_mode):
+        array = _Array(realms=("tenant1", "tenant2"))
+        module = _run(array, check_mode=check_mode, name=name, eradicate=True)
+        assert _warnings(module) == []
+        assert array.writes in ([], [("create", name)])
+        if "," in name or "::" in name:
+            assert "is not a" in _failure(module)
+            module.get_system.assert_not_called()
+        else:
+            module.get_system.assert_called_once()
+
+    def test_missing_realm_is_unchanged_without_a_warning(self):
+        array = _Array(realms=("tenant2",))
+        for check_mode in (True, False):
+            module = _run(array, check_mode=check_mode, state="absent", eradicate=True)
+            assert _changed(module) is False
+            assert _warnings(module) == []
+            module.blade.get_realms.assert_called_once_with(names=["tenant1"])
+        assert array.writes == []
+
+    @pytest.mark.parametrize("name", [" tenant1 ", "TENANT1", "\tTenant1  "])
+    def test_realm_is_removed_under_the_name_the_array_keeps(self, name):
+        array = _Array(realms=("Tenant1", "tenant2"))
+        module = _run(array, state="absent", name=name, eradicate=True)
+        assert _changed(module) is True
+        assert _warnings(module) == []
+        module.blade.get_realms.assert_called_once_with(names=[name.strip()])
+        assert array.writes == [("destroy", "Tenant1"), ("eradicate", "Tenant1")]
+        assert array.name_of("tenant1") is None
+        assert array.name_of("tenant2") == "tenant2"
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_answer_with_several_realms_names_none_of_them(self, check_mode):
+        array = _Array(realms=("tenant1", "tenant2"))
+        blade = array.blade()
+        several = blade.get_realms(names=["tenant1,tenant2"])
+        with patch.object(array, "get_realms", return_value=several):
+            module = _run(array, check_mode=check_mode, state="absent", eradicate=True)
+        assert _changed(module) is False
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_of_the_realm_still_fails(self, check_mode):
+        array = _Array()
+        array.fail["get_realms"] = DENIED
+        module = _run(array, check_mode=check_mode, state="absent")
+        assert _failure(module) == "Failed to read realm tenant1. Error: " + DENIED
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_that_is_referred_to_still_fails(self, check_mode):
+        array = _Array(accesses=(("dns", "dns1", "tenant1"),))
+        module = _run(array, check_mode=check_mode, state="absent")
+        assert "cannot be destroyed while it is referred to" in _failure(module)
+        assert array.writes == []
+
+    @pytest.mark.parametrize(
+        "option, value",
+        [
+            ("rename", "tenant2,tenant3"),
+            ("rename", "tenant1::inner"),
+            ("rename", "tenant*"),
+            ("qos_policy", "gold,silver"),
+            ("default_object_server", "one,two"),
+            ("default_inbound_tls_policy", "one,two"),
+        ],
+    )
+    def test_removal_does_not_look_at_the_other_options(self, option, value):
+        for check_mode in (True, False):
+            array = _Array()
+            module = _run(
+                array, check_mode=check_mode, state="absent", **{option: value}
+            )
+            assert _changed(module) is True
+            assert _warnings(module) == []
+            assert array.writes == ([] if check_mode else [("destroy", "tenant1")])
+        assert array.is_destroyed("tenant1")
+
+    @pytest.mark.parametrize("option", ["qos_policy", "default_object_server"])
+    def test_removal_needs_no_rest_version_for_the_other_options(self, option):
+        array = _Array()
+        module = _run(array, state="absent", api_version="2.19", **{option: "gold"})
+        assert _changed(module) is True
+        assert array.writes == [("destroy", "tenant1")]
+        # the task that sets the option is refused as before
+        message = _failure(_run(_Array(), api_version="2.19", **{option: "gold"}))
+        assert "{0} requires Purity//FB 4.6.3".format(option) in message
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("eradicate", [True, False])
+    def test_array_without_realms_has_none_to_remove(self, eradicate, check_mode):
+        array = _Array()
+        module = _run(
+            array,
+            check_mode=check_mode,
+            api_version="2.18",
+            state="absent",
+            eradicate=eradicate,
+        )
+        assert _changed(module) is False
+        assert _warnings(module) == []
+        assert module.blade.mock_calls == []
+        assert array.writes == []

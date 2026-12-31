@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import re
 import sys
 from unittest.mock import Mock, patch, MagicMock
@@ -270,6 +271,12 @@ def _message(res):
     return res.errors[0].message
 
 
+def _not_in_fleet(response, context):
+    """context_not_in_fleet itself, which lives in the mocked module_utils."""
+    common = importlib.import_module("plugins.module_utils.common")
+    return common.context_not_in_fleet(response, context)
+
+
 def _response(items=None):
     res = Mock()
     res.status_code = 200
@@ -481,6 +488,8 @@ def _run(blade, check_mode=False, **overrides):
     ), patch(
         MOD + ".get_error_message", side_effect=_message
     ), patch(
+        MOD + ".context_not_in_fleet", side_effect=_not_in_fleet, create=True
+    ), patch(
         MOD + ".Reference", side_effect=lambda **kwargs: kwargs
     ), patch(
         MOD + ".FileSystemExportPost", side_effect=lambda **kwargs: kwargs
@@ -530,14 +539,12 @@ class TestFileSystemAndServerScope:
         "task",
         [
             {"export_policy": "tenant1::nfs1"},
-            {"state": "absent"},
             {"rename": "exp2"},
         ],
     )
     def test_realm_file_system_on_default_server_fails(self, task, check_mode):
-        """The default server is not in a realm: every state is refused
-        before the login, instead of a create the array refuses or an
-        unchanged result while the realm export stays as it is."""
+        """The default server is not in a realm: state=present is refused
+        before the login, instead of a create the array refuses."""
         realm_export = _export(
             filesystem="tenant1::fs1", server="tenant1::srv1", policy="tenant1::nfs1"
         )
@@ -587,11 +594,11 @@ class TestFileSystemAndServerScope:
         assert _changed(module) is True
         assert _writes(blade) == ["post_file_system_exports"]
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     @pytest.mark.parametrize("option", ["name", "rename"])
     def test_realm_qualified_export_name_fails(self, option, state):
         """The array refuses a colon in an export name; check mode said
-        changed and state=absent said unchanged."""
+        changed."""
         blade = _blade()
         task = dict(REALM, export_policy="tenant1::nfs1", state=state)
         task[option] = "tenant1::exp1"
@@ -977,9 +984,7 @@ class TestReadsAreChecked:
         assert _writes(blade) == []
 
     @pytest.mark.parametrize("server_missing", SERVER_MISSING)
-    @pytest.mark.parametrize(
-        "task", [{"export_policy": "tenant1::nfs1"}, {"state": "absent"}]
-    )
+    @pytest.mark.parametrize("task", [{"export_policy": "tenant1::nfs1"}])
     def test_missing_server_of_a_realm_keeps_its_message(self, task, server_missing):
         """A name in the realm form is answered as any other name is."""
         blade = _blade(server_missing=server_missing)
@@ -1009,9 +1014,8 @@ class TestServerAnsweredWithAnEmptyList:
     """Purity//FB 4.5.17 answers a server it does not find with an empty list.
 
     The read succeeds and names no server. It was taken for a server that
-    exists, so check mode reported a create that the real run cannot make,
-    and state=absent reported no change where an array that answers with
-    an error fails.
+    exists, so check mode reported a create that the real run cannot make.
+    state=absent does not ask for the server.
     """
 
     @pytest.mark.parametrize("check_mode", [True, False])
@@ -1020,7 +1024,6 @@ class TestServerAnsweredWithAnEmptyList:
         [
             {"export_policy": "nfs1"},
             {"type": "SMB"},
-            {"state": "absent"},
             {"rename": "exp2"},
         ],
     )
@@ -1137,7 +1140,7 @@ class TestNamesAddressOneObject:
     """The file system, the server and each policy of an export are one
     object each, and an empty name addresses nothing."""
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     @pytest.mark.parametrize(
         "task, said",
         [
@@ -1187,7 +1190,7 @@ class TestNamesAddressOneObject:
         login.assert_not_called()
         assert blade.method_calls == []
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
         "task, said",
@@ -1293,7 +1296,7 @@ class TestNamesAddressOneObject:
         assert _changed(module) is False
         assert _writes(blade) == []
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     @pytest.mark.parametrize("option", ["name", "filesystem", "server"])
     @pytest.mark.parametrize("value", ["", "  "])
     def test_an_empty_name_fails(self, option, value, state):
@@ -2448,3 +2451,535 @@ class TestRenameToTheOwnNameInAnotherCase:
         module, body, login = _run(blade, rename="exp1")
         assert _changed(module) is False
         assert _writes(blade) == []
+
+
+NO_NAME = (
+    "{0} {1!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+NOT_A_NAME = {
+    "": "it is empty",
+    "  ": "it is empty",
+    "a\nb": "it holds a control character",
+}
+NOT_IN_FLEET = (
+    "Array array9 named in context is not in the fleet. Error: "
+    "Cannot find array in fleet"
+)
+
+
+class TestAbsentNamesOfNoObject:
+    """state=absent with a name that no export, file system or server can
+    have reports no change, with one warning, before the array is contacted."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("option", ["name", "filesystem", "server"])
+    @pytest.mark.parametrize(
+        "value", ["a,b", "exp1,", ",exp1", "exp*", "*", "", "  ", "a\nb"]
+    )
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, value, option, check_mode
+    ):
+        blade = _blade([_export(), _export(server="srv1")])
+        task = {"state": "absent", option: value}
+        module, body, login = _run(blade, check_mode=check_mode, **task)
+        assert _changed(module) is False
+        module.exit_json.assert_called_once_with(changed=False)
+        if value in NOT_A_NAME:
+            said = "{0} {1!r} is not the name of one object: {2}. Nothing was removed."
+            said = said.format(option, value, NOT_A_NAME[value])
+        else:
+            said = NO_NAME.format(option, value)
+        module.warn.assert_called_once_with(said)
+        login.assert_not_called()
+        assert blade.method_calls == []
+
+    @pytest.mark.parametrize(
+        "task",
+        [{"name": ""}, {"filesystem": "fs1,fs1"}, {"server": "srv*"}],
+    )
+    def test_only_a_task_that_removes_is_settled_by_its_names(self, task):
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=True, export_policy="nfs1", **task)
+        _failed(module)
+        module.warn.assert_not_called()
+        login.assert_not_called()
+
+
+class TestAbsentOfAnExportThatIsNotThere:
+    """state=absent reports no change, without a warning, for an export
+    that is not there: its server or its file system does not exist, or
+    the names of the task cannot go together."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("server_missing", SERVER_MISSING)
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"server": "srv9"},
+            {"server": "tenant1::srv9", "filesystem": "tenant1::fs1"},
+        ],
+    )
+    def test_missing_server_is_no_change(self, task, server_missing, check_mode):
+        """The server is not asked for: the lookup of an export on a server
+        the array does not have is answered with no export."""
+        blade = _blade([_export()], server_missing=server_missing)
+        module, body, login = _run(blade, check_mode=check_mode, state="absent", **task)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_servers.assert_not_called()
+        assert blade.get_file_system_exports.call_count == 1
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_file_system_is_no_change(self, check_mode):
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", filesystem="fs9"
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_file_system_on_default_server_is_no_change(self, check_mode):
+        """An export is in the realm of its file system and of its server,
+        so there is no such export. The realm export stays as it is."""
+        realm_export = _export(
+            filesystem="tenant1::fs1", server="tenant1::srv1", policy="tenant1::nfs1"
+        )
+        blade = _blade([realm_export, _export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", filesystem="tenant1::fs1"
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "filesystem, server",
+        [
+            ("tenant1::fs1", "srv1"),
+            ("fs1", "tenant1::srv1"),
+            ("tenant2::fs1", "tenant1::srv1"),
+        ],
+    )
+    def test_file_system_and_server_of_two_scopes_is_no_change(
+        self, filesystem, server, check_mode
+    ):
+        realm_export = _export(
+            filesystem="tenant1::fs1", server="tenant1::srv1", policy="tenant1::nfs1"
+        )
+        blade = _blade([realm_export, _export(), _export(server="srv1")])
+        module, body, login = _run(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            filesystem=filesystem,
+            server=server,
+        )
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_qualified_export_name_is_no_change(self, check_mode):
+        """An export name carries no realm, so no export has that name."""
+        realm_export = _export(
+            filesystem="tenant1::fs1", server="tenant1::srv1", policy="tenant1::nfs1"
+        )
+        blade = _blade([realm_export])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", name="tenant1::exp1", **REALM
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("rename", ["tenant1::exp2", "exp2,exp3", "exp'2", ""])
+    def test_rename_is_not_judged(self, rename, check_mode):
+        """A removal does not use rename."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", rename=rename
+        )
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(
+                names=["_array_server::NFS::exp1"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"name": "exp'1"},
+            {"name": "exp1'"},
+            {"filesystem": "fs'1"},
+            {"server": "srv'1"},
+            {"name": "e'1", "filesystem": "f'1", "server": "s'1"},
+        ],
+    )
+    def test_quote_in_a_name_is_no_change(self, task, check_mode):
+        """The array does not read a filter with a quote left over
+        ("Syntax error in query."), which failed the task. The name is left
+        out of the filter and compared with the exports the array returns."""
+        blade = _blade([_export(), _export(server="srv1")])
+        module, body, login = _run(blade, check_mode=check_mode, state="absent", **task)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        sent = blade.get_file_system_exports.call_args[1]["filter"]
+        for value in task.values():
+            assert value not in sent
+        assert "policy_type='NFS'" in sent
+        assert _writes(blade) == []
+
+    def test_every_name_with_a_quote_leaves_the_protocol_in_the_filter(self):
+        blade = _blade([_export()])
+        task = {"name": "e'1", "filesystem": "f'1", "server": "s'1"}
+        module, body, login = _run(blade, state="absent", **task)
+        blade.get_file_system_exports.assert_called_once_with(
+            filter="policy_type='NFS'"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_export_whose_name_holds_a_quote_is_found(self, check_mode):
+        """What an export name may hold is the rule of the array: an export
+        of that name is removed, and no other export."""
+        mine = _export(export_name="exp'1")
+        blade = _blade([_export(export_name="exp1", filesystem="fs2"), mine])
+        module, body, login = _run(
+            blade, check_mode=check_mode, state="absent", name="exp'1"
+        )
+        assert _changed(module) is True
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(names=[mine.name])
+
+    def test_quote_in_the_name_of_a_task_that_creates_fails_as_before(self):
+        blade = _blade()
+        module, body, login = _run(blade, name="exp'1", export_policy="nfs1")
+        assert _failed(module) == (
+            "Failed to read export exp'1 of file system fs1. Error: "
+            "Syntax error in query."
+        )
+        assert _writes(blade) == []
+
+    def test_read_refused_for_another_reason_still_fails(self):
+        """Only an export that is not there is absent."""
+        blade = _blade([_export()])
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _error(
+            "Operation not permitted.", 403
+        )
+        module, body, login = _run(blade, state="absent")
+        assert _failed(module) == (
+            "Failed to read export exp1 of file system fs1. Error: "
+            "Operation not permitted."
+        )
+        assert _writes(blade) == []
+
+    def test_removal_the_array_refuses_still_fails(self):
+        blade = _blade([_export()])
+        blade.delete_file_system_exports.return_value = _error("Export is in use.")
+        module, body, login = _run(blade, state="absent")
+        assert _failed(module) == (
+            "Failed to delete export _array_server::NFS::exp1. Error: "
+            "Export is in use."
+        )
+
+
+class TestAbsentRemovesTheExportOfTheTask:
+    """The export is removed under the name the array returned for it, on
+    the array it was read from."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"name": " exp1 "},
+            {"name": "EXP1", "filesystem": " FS1 ", "server": " _ARRAY_SERVER "},
+        ],
+    )
+    def test_blanks_and_another_letter_case_find_the_export(self, task, check_mode):
+        """The array ignores blanks around a name. The module compares the
+        names of the task with the export, so it drops them as well."""
+        mine = _export()
+        blade = _blade([mine, _export(server="srv1"), _export(filesystem="fs2")])
+        module, body, login = _run(blade, check_mode=check_mode, state="absent", **task)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        assert blade.get_file_system_exports.call_args[1]["filter"] == (
+            "export_name='{0}' and policy_type='NFS' and member.name='{1}' and "
+            "server.name='{2}'".format(
+                task["name"].strip(),
+                task.get("filesystem", "fs1").strip(),
+                task.get("server", "_array_server").strip(),
+            )
+        )
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_file_system_exports.assert_called_once_with(names=[mine.name])
+
+    def test_removal_in_a_context_is_sent_to_that_fleet_member(self):
+        """The export was read from the fleet member and removed, by its
+        name, on the array that received the request."""
+        blade = _blade([_export()])
+        module, body, login = _run(blade, state="absent", context="array2")
+        assert _changed(module) is True
+        blade.get_file_system_exports.assert_called_once_with(
+            filter="export_name='exp1' and policy_type='NFS' and member.name='fs1' "
+            "and server.name='_array_server'",
+            context_names=["array2"],
+        )
+        blade.delete_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"], context_names=["array2"]
+        )
+
+    def test_removal_on_a_fleet_member_names_the_array_itself(self):
+        """Without a context an array of a fleet is asked under its own name."""
+        blade = _blade([_export()])
+        blade.get_fleets.return_value = _response([_named("fleet1")])
+        blade.get_arrays.return_value = _response([_named("array1")])
+        module, body, login = _run(blade, state="absent")
+        assert _changed(module) is True
+        blade.delete_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"], context_names=["array1"]
+        )
+
+    def test_removal_on_an_array_that_is_in_no_fleet_carries_no_context(self):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, state="absent")
+        blade.delete_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"]
+        )
+
+
+class TestContextNotInTheFleet:
+    """An array that is not in the fleet, named in context, fails the task
+    for every state, with a message that says so."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [{"state": "absent"}, {"export_policy": "nfs1"}, {"rename": "exp2"}],
+    )
+    def test_array_that_is_not_in_the_fleet_fails(self, task, check_mode):
+        blade = _blade([_export()])
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _error(
+            "Cannot find array in fleet"
+        )
+        module, body, login = _run(
+            blade, check_mode=check_mode, context="array9", **task
+        )
+        assert _failed(module) == NOT_IN_FLEET
+        assert _writes(blade) == []
+
+    def test_another_refusal_in_a_context_keeps_its_message(self):
+        blade = _blade([_export()])
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _error("Operation not permitted.")
+        module, body, login = _run(blade, state="absent", context="array2")
+        assert _failed(module) == (
+            "Failed to read export exp1 of file system fs1. Error: "
+            "Operation not permitted."
+        )
+
+    def test_the_same_answer_without_a_context_keeps_its_message(self):
+        blade = _blade([_export()])
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _error(
+            "Cannot find array in fleet"
+        )
+        module, body, login = _run(blade, state="absent")
+        assert _failed(module) == (
+            "Failed to read export exp1 of file system fs1. Error: "
+            "Cannot find array in fleet"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", [{"export_policy": "nfs2"}, {"rename": "exp2"}])
+    def test_server_lookup_in_a_context_that_is_not_in_the_fleet_fails(
+        self, task, check_mode
+    ):
+        """The server is the first thing a task that creates or changes
+        reads on the array named in context."""
+        blade = _blade([_export()])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _error("Cannot find array in fleet")
+        module, body, login = _run(
+            blade, check_mode=check_mode, context="array9", **task
+        )
+        assert _failed(module) == NOT_IN_FLEET
+        blade.get_file_system_exports.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_server_lookup_refused_without_a_context_keeps_its_message(self):
+        blade = _blade([_export()])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _error("Cannot find array in fleet")
+        module, body, login = _run(blade, export_policy="nfs2")
+        assert _failed(module) == (
+            "Failed to read server _array_server. Error: Cannot find array in fleet"
+        )
+
+
+# the reads that tell whether the array is in a fleet take no context
+FLEET_READS = ("get_fleets", "get_arrays")
+EXPORTS_OF = {
+    "none": lambda: [],
+    "nfs": lambda: [_export()],
+    "smb": lambda: [
+        _export(
+            protocol="SMB",
+            policy="_smb_client_allow_everyone",
+            share_policy="_smb_share_allow_everyone",
+        )
+    ],
+}
+# a task, the exports the array holds, the request the task ends with
+EVERY_WRITE = [
+    ({"export_policy": "nfs1"}, "none", "post_file_system_exports"),
+    ({"type": "SMB"}, "none", "post_file_system_exports"),
+    ({"export_policy": "nfs2"}, "nfs", "patch_file_system_exports"),
+    ({"rename": "exp2"}, "nfs", "patch_file_system_exports"),
+    ({"rename": "exp2", "export_policy": "nfs2"}, "nfs", "patch_file_system_exports"),
+    ({"type": "SMB", "share_policy": "share1"}, "smb", "patch_file_system_exports"),
+    ({"type": "SMB", "rename": "exp2"}, "smb", "patch_file_system_exports"),
+    (
+        {"type": "SMB", "rename": "exp2", "share_policy": "share1"},
+        "smb",
+        "patch_file_system_exports",
+    ),
+    ({"state": "absent"}, "nfs", "delete_file_system_exports"),
+]
+
+
+def _requests(blade):
+    """(method, arguments) of each request of a run, in the order sent,
+    without the reads that tell whether the array is in a fleet."""
+    return [
+        (call[0], call[2]) for call in blade.method_calls if call[0] not in FLEET_READS
+    ]
+
+
+class TestEveryRequestGoesToTheArrayOfTheTask:
+    """With a context the export is read, created, changed and removed on
+    the fleet member it names: every request carries the context. A change
+    of an export, and the lookup of its server, went to the array that
+    received the request. A task without a context sends none."""
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_with_a_context_every_request_carries_it(self, task, exports, write):
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, context="array2", **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert _writes(blade) == [write]
+        assert [
+            method
+            for method, sent in requests
+            if sent.get("context_names") != ["array2"]
+        ] == []
+        blade.get_fleets.assert_not_called()
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_without_a_context_no_request_carries_one(self, task, exports, write):
+        """An array that is in no fleet refuses a context."""
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert [method for method, sent in requests if "context_names" in sent] == []
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_on_a_fleet_member_every_request_names_the_array_itself(
+        self, task, exports, write
+    ):
+        """Without a context an array of a fleet is asked under its own name."""
+        blade = _blade(EXPORTS_OF[exports]())
+        blade.get_fleets.return_value = _response([_named("fleet1")])
+        blade.get_arrays.return_value = _response([_named("array1")])
+        module, body, login = _run(blade, **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert [
+            method
+            for method, sent in requests
+            if sent.get("context_names") != ["array1"]
+        ] == []
+        blade.get_fleets.assert_called_once_with()
+        blade.get_arrays.assert_called_once_with()
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_check_mode_reads_in_the_context_and_writes_nothing(
+        self, task, exports, write
+    ):
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, check_mode=True, context="array2", **task)
+        assert _changed(module) is True
+        assert _writes(blade) == []
+        assert [
+            method
+            for method, sent in _requests(blade)
+            if sent.get("context_names") != ["array2"]
+        ] == []
+
+    def test_change_in_a_context_is_sent_to_that_fleet_member(self):
+        """The export was read from the fleet member and changed, by its
+        name, on the array that received the request."""
+        blade = _blade([_export()])
+        module, body, login = _run(blade, export_policy="nfs2", context="array2")
+        assert _changed(module) is True
+        blade.patch_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"],
+            file_system_export={"policy": {"name": "nfs2"}},
+            context_names=["array2"],
+        )
+
+    def test_change_on_an_array_that_is_in_no_fleet_carries_no_context(self):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, export_policy="nfs2")
+        assert _changed(module) is True
+        blade.patch_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"],
+            file_system_export={"policy": {"name": "nfs2"}},
+        )
+
+    def test_server_is_looked_up_on_the_fleet_member(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade,
+            check_mode=True,
+            export_policy="nfs1",
+            server="srv1",
+            context="array2",
+        )
+        assert _changed(module) is True
+        blade.get_servers.assert_called_once_with(
+            names=["srv1"], context_names=["array2"]
+        )
+
+    def test_server_lookup_without_a_context_sends_none(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade, check_mode=True, export_policy="nfs1", server="srv1"
+        )
+        assert _changed(module) is True
+        blade.get_servers.assert_called_once_with(names=["srv1"])

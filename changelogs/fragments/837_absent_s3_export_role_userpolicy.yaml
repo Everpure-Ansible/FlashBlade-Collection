@@ -5,11 +5,15 @@ bugfixes:
     array that is older than object store roles.
   - purefb_object_role - ``state=absent`` with a ``name`` or ``account`` that no role can have reports no change,
     with a warning, and deletes no role.
+  - purefb_object_role - ``state=present`` refuses an ``account`` or a ``name`` with a ``*`` and an entry of
+    ``access_policies`` with a ``*`` or a comma, where the first object that the array answered with was used.
   - purefb_object_role - a ``context`` that names no array of the fleet fails with a message that says so.
   - purefb_object_role - a fleet member that does not return its name fails with the reason, without a traceback.
   - purefb_s3_export_policy - ``state=absent`` reports no change on an array that is older than S3 export policies.
   - purefb_s3_export_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
     change, with a warning, and deletes no policy.
+  - purefb_s3_export_policy - ``state=present`` refuses a ``name`` or a ``rename`` with a ``*``, which is not the name
+    of one policy, before a policy is read.
   - purefb_s3_export_policy - a ``context`` that names no array of the fleet fails with a message that says so.
   - purefb_s3_export_policy - a fleet member that does not return its name fails with the reason, without a
     traceback.

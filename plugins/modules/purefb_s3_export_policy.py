@@ -37,6 +37,9 @@ options:
       the name and is set when the policy is created.
     - A realm-scoped administrator must use the realm-qualified name; a
       bare name is not placed in, or resolved to, the administrator's realm.
+    - A task names one policy. A I(name) or a I(rename) that holds a comma
+      or a C(*), which the array reads as a list of names or as a pattern,
+      is refused. For I(state=absent) see I(state).
     type: str
     required: true
   state:
@@ -262,11 +265,13 @@ def _local_array_name(module, blade):
 
 
 def _check_one_name(module, option):
-    """Fail when the value of option holds a comma.
+    """Fail when the value of option holds a comma or a *.
 
-    The array reads a comma as a separator of names and answers a lookup of
-    such a value with every policy it names, the first of which would be
-    taken for the policy of the task. No policy name holds a comma.
+    The array reads a comma as a separator of names and * as a pattern. A
+    lookup of such a value can be answered with more than one policy, the
+    first of which would be taken for the policy of the task: its rules
+    would be reconciled and it would be changed or renamed. No policy name
+    holds a comma or a *, so neither is sent.
     """
     value = module.params[option]
     if value and "," in value:
@@ -274,6 +279,13 @@ def _check_one_name(module, option):
             msg=(
                 "{0} {1} holds a comma, which the array reads as a separator "
                 "of names. Give the name of one S3 export policy."
+            ).format(option, value)
+        )
+    if value and "*" in value:
+        module.fail_json(
+            msg=(
+                "{0} {1} holds a *, which the array reads as a pattern. "
+                "Give the name of one S3 export policy."
             ).format(option, value)
         )
 

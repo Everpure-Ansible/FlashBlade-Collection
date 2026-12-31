@@ -2015,7 +2015,9 @@ class TestRemovingTasks:
     def test_only_a_removing_task_is_settled_by_its_name(
         self, check_mode, account, name
     ):
-        """state=present is not ended: the names go to the array as given"""
+        """state=present is not ended with a warning: a pattern is refused
+        before the array is contacted, any other name goes to the array as
+        given"""
         array = _Array()
 
         module = _task(
@@ -2023,7 +2025,16 @@ class TestRemovingTasks:
         )
 
         module.warn.assert_not_called()
-        array.blade.get_object_store_accounts.assert_called_once_with(names=[account])
+        if "*" in account + name:
+            module.exit_json.assert_not_called()
+            assert "the array reads * as a pattern." in (
+                module.fail_json.call_args[1]["msg"]
+            )
+            assert array.blade.mock_calls == []
+        else:
+            array.blade.get_object_store_accounts.assert_called_once_with(
+                names=[account]
+            )
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
@@ -2480,18 +2491,150 @@ class TestRemovingTasks:
         assert message in module.fail_json.call_args[1]["msg"]
         assert array.writes() == []
 
-    def test_pattern_in_access_policies_is_left_to_the_array(self):
-        """Only the entries to detach are judged by their name"""
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [ROLE, "newrole"])
+    @pytest.mark.parametrize("exclusive", [False, True])
+    @pytest.mark.parametrize(
+        "entries,shown",
+        [
+            (["pure:policy/*"], "pure:policy/*"),
+            (["*"], "*"),
+            (["bil*"], "bil*"),
+            (["acme/bil*"], "acme/bil*"),
+            (["ac*/billing"], "ac*/billing"),
+            (["nosuch*"], "nosuch*"),
+            ([READ, "acme/bil*"], "acme/bil*"),
+            (["reports,billing"], "reports,billing"),
+            (["acme/reports,acme/billing"], "acme/reports,acme/billing"),
+            (["acme/billing,"], "acme/billing,"),
+            ([",billing"], ",billing"),
+            ([READ + "," + LIST], READ + "," + LIST),
+        ],
+    )
+    def test_pattern_or_list_as_policy_to_attach_is_refused(
+        self, check_mode, name, exclusive, entries, shown
+    ):
+        """The array answers a pattern or a list with the policies it
+        matches. The first of them is not the policy of the task: nothing is
+        attached, nothing is detached and nothing is looked up, for a role
+        that exists and for a new one"""
+        array = _Array()
+        before = list(array.links)
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            name=name,
+            access_policies=entries,
+            exclusive=exclusive,
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Each entry of access_policies must be the name of one access "
+            "policy: in {0} the array reads * as a pattern and a comma as a "
+            "separator of names.".format(shown)
+        )
+        module.login.assert_not_called()
+        assert array.blade.mock_calls == []
+        assert array.links == before
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name,option,shown",
+        [
+            (ACCOUNT, "an*", "name must be the name of one role", "an*"),
+            (ACCOUNT, "analytics*", "name must be the name of one role", "analytics*"),
+            (ACCOUNT, "*", "name must be the name of one role", "*"),
+            (
+                "ac*",
+                ROLE,
+                "account must be the name of one object store account",
+                "ac*",
+            ),
+            ("*", ROLE, "account must be the name of one object store account", "*"),
+            (
+                "realm1::ac*",
+                ROLE,
+                "account must be the name of one object store account",
+                "realm1::ac*",
+            ),
+            (
+                "realm*::acme",
+                ROLE,
+                "account must be the name of one object store account",
+                "realm*::acme",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"exclusive": True},
+            {"remove_access_policies": ["reports"]},
+            {"max_session_duration": "2h"},
+            {"access_policies": ["billing"]},
+            {},
+        ],
+    )
+    def test_pattern_as_account_or_name_is_refused_for_state_present(
+        self, check_mode, account, name, option, shown, options
+    ):
+        """The array answers a pattern with the accounts and roles it
+        matches. None of them is the role of the task: no policy is detached
+        or attached, no role is changed, nothing is read"""
+        array = _Array()
+        before = list(array.links)
+
+        module = _task(
+            array, check_mode=check_mode, account=account, name=name, **options
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "{0}: in {1} the array reads * as a pattern.".format(option, shown)
+        )
+        module.login.assert_not_called()
+        assert array.blade.mock_calls == []
+        assert array.links == before
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_names_with_a_colon_and_a_slash_are_names(self, check_mode):
+        """pure:policy/name, account/policy and realm::account/policy are the
+        names of one policy each"""
         array = _Array()
 
-        module = _task(array, check_mode=True, access_policies=["nosuch*"])
+        module = _task(
+            array,
+            check_mode=check_mode,
+            account=RACCOUNT,
+            name=ROLE,
+            access_policies=[LIST],
+            remove_access_policies=["realm1::acme/reports", READ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert module.exit_json.call_args[1]["role"]["access_policies"] == [LIST]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_comma_in_a_role_name_is_left_to_the_array_for_state_present(
+        self, check_mode
+    ):
+        """A comma is a character the array allows in a role name: a task
+        that creates sends the name as given"""
+        array = _Array()
+
+        module = _task(array, check_mode=check_mode, name="a+b=c,d.e@f_g-h")
 
         module.warn.assert_not_called()
-        array.blade.get_object_store_access_policies.assert_called_once_with(
-            names=["acme/nosuch*"]
-        )
-        assert module.fail_json.call_args[1]["msg"] == (
-            "Failed to look up access policy acme/nosuch*. Error: Policy was not found."
+        lookups = array.blade.get_object_store_roles.mock_calls
+        assert lookups[0].kwargs == {"names": ["acme/a+b=c,d.e@f_g-h"]}
+        assert module.fail_json.call_args is None or "the array reads" not in (
+            module.fail_json.call_args[1]["msg"]
         )
 
     def test_new_role_with_entries_that_name_no_policy_is_created(self):

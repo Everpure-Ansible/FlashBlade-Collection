@@ -1924,8 +1924,8 @@ class TestPurefbS3ExportPolicyAbsent:
         "name", ["pol,other", "pol,", "pol*", "po*", "*", "", "realm1::", "::pol"]
     )
     def test_only_a_removing_task_is_settled_by_its_name(self, check_mode, name):
-        """state=present keeps its own answer to such a name: a comma is
-        refused, any other name goes to the array as given"""
+        """state=present keeps its own answer to such a name: a comma and a
+        * are refused, any other name goes to the array as given"""
         module, blade = _run(
             {"name": name, "state": "present", "enabled": False},
             policies=self._policies(),
@@ -1935,6 +1935,9 @@ class TestPurefbS3ExportPolicyAbsent:
         module.warn.assert_not_called()
         if "," in name:
             assert "name {0} holds a comma".format(name) in _failure(module)
+            assert _lookups(blade) == []
+        elif "*" in name:
+            assert "name {0} holds a *".format(name) in _failure(module)
             assert _lookups(blade) == []
         else:
             assert _lookups(blade) == [name]
@@ -2103,14 +2106,111 @@ class TestPurefbS3ExportPolicyAbsent:
         )
         assert _writes(blade) == []
 
-    def test_pattern_without_a_match_is_not_absent_for_state_present(self):
-        """The answer of the array to a pattern is no 'does not exist'"""
-        module, blade = _run({"name": "gone*", "state": "present"})
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["po*", "pol*", "*", "oth*", "realm1::po*", "realm*::pol", "gone*"]
+    )
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"rules": []},
+            {"rules": [X1]},
+            {"enabled": False},
+            {"rename": "renamed"},
+            {},
+        ],
+    )
+    def test_pattern_as_name_is_refused_for_state_present(
+        self, check_mode, name, options
+    ):
+        """A pattern can be answered with policies, and none of them is the
+        policy of the task: no rule is removed, nothing is changed or
+        renamed, and nothing is looked up"""
+        params = {"name": name, "state": "present"}
+        params.update(options)
+        module, blade = _run(
+            params,
+            policies=self._policies(),
+            rules=[_rule("r1"), _rule("r2")],
+            check_mode=check_mode,
+        )
 
         assert _failure(module) == (
-            "Failed to read S3 export policy gone*. Error: " + NO_MATCH
+            "name {0} holds a *, which the array reads as a pattern. "
+            "Give the name of one S3 export policy.".format(name)
         )
+        module.warn.assert_not_called()
+        assert _lookups(blade) == []
+        blade.get_s3_export_policies_rules.assert_not_called()
         assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["gone", "pol"])
+    @pytest.mark.parametrize("rename", ["oth*", "*", "realm1::po*"])
+    def test_pattern_as_new_name_is_refused(self, check_mode, name, rename):
+        """A rename that an earlier run applied is looked up under the new
+        name: with a pattern the policy it matches would be managed"""
+        module, blade = _run(
+            {
+                "name": name,
+                "state": "present",
+                "rename": rename,
+                "enabled": False,
+                "rules": [],
+            },
+            policies=self._policies(),
+            rules=[_rule("r1")],
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == (
+            "rename {0} holds a *, which the array reads as a pattern. "
+            "Give the name of one S3 export policy.".format(rename)
+        )
+        assert _lookups(blade) == []
+        assert _writes(blade) == []
+
+    def test_absent_does_not_read_rename_holding_a_pattern(self):
+        """rename belongs to state=present: a removal ignores it"""
+        module, blade = _run(
+            {"name": "pol", "state": "absent", "rename": "oth*"},
+            policies=self._policies(),
+        )
+
+        assert _changed(module) is True
+        assert _lookups(blade) == ["pol"]
+        blade.delete_s3_export_policies.assert_called_once_with(names=["pol"])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rule_values_with_a_pattern_or_a_comma_are_sent_as_given(self, check_mode):
+        """Actions and resources of a rule are values, not names of objects
+        of the array: * and a comma in them reach the array"""
+        rule = {
+            "name": "x2",
+            "actions": ["s3:*", "pure:S3Access"],
+            "effect": "allow",
+            "resources": ["*", "finance-*", "a,b"],
+        }
+        module, blade = _run(
+            {"name": "pol", "state": "present", "rules": [rule]},
+            policies=self._policies(),
+            check_mode=check_mode,
+        )
+
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.post_s3_export_policies_rules.assert_called_once_with(
+                names=["x2"],
+                policy_names=["pol"],
+                rule={
+                    "actions": ["pure:S3Access", "s3:*"],
+                    "effect": "allow",
+                    "resources": ["*", "a,b", "finance-*"],
+                },
+            )
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("state", ["absent", "present"])

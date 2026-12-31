@@ -39,6 +39,8 @@ options:
     - Give only the role name. A role lives in the realm of its account, so
       a realm prefix goes on I(account). A name that contains C(::) or C(/)
       is rejected.
+    - A task names one role. A I(name) or an I(account) with a C(*), which
+      the array reads as a pattern, is refused.
     - With I(state=absent) a name that no role can have reports no change
       with a warning, and nothing is deleted. That is a I(name) or an
       I(account) that is empty or holds a comma or C(*), and a I(name) that
@@ -86,6 +88,8 @@ options:
     - Every listed policy must exist. A policy is identified by the name the
       array returns for it, so a name given in another case than the array
       stores refers to the same policy.
+    - Each entry names one policy. An entry with a C(*) or a comma, which
+      the array reads as a pattern or as a list of names, is refused.
     type: list
     elements: str
   remove_access_policies:
@@ -263,6 +267,12 @@ DURATION_RE = re.compile(r"^(\d+)\s*([hms])$", re.IGNORECASE)
 # Why an entry with a comma or a * is no name, as the name check of the
 # collection words it
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+ONE_NAME = {
+    "account": "account must be the name of one object store account",
+    "name": "name must be the name of one role",
+    "access_policies": "Each entry of access_policies must be the name of one "
+    "access policy",
+}
 
 
 def _context_kwargs(module):
@@ -337,6 +347,40 @@ def _check_role_name(module):
                 "prefix on account (realm::account)."
             ).format(name)
         )
+
+
+def _check_one_names(module):
+    """Fail a task that creates or changes for a name that the array reads
+    as more than one.
+
+    In a read the array takes * in a name as a pattern and answers with
+    every object that matches. The first of them would be taken for the
+    account, the role or the policy of the task: a role the task does not
+    name would be changed, or a policy it does not name attached. No
+    account, role or policy has a * in its name.
+
+    A comma in an entry of access_policies is read as a separator of names:
+    the first policy of the answer would be attached and, with exclusive,
+    the others detached. A comma in name is left to the array, which
+    allows one in the name of a role.
+
+    All of this is refused before anything is read. A task with
+    state=absent is settled before this is called.
+    """
+    for option in ("account", "name"):
+        value = module.params[option]
+        if value and "*" in value:
+            module.fail_json(
+                msg="{0}: in {1} the array reads * as a pattern.".format(
+                    ONE_NAME[option], value
+                )
+            )
+    for value in module.params["access_policies"] or []:
+        if value and ("*" in value or "," in value):
+            module.fail_json(
+                msg="{0}: in {1} the array reads * as a pattern and a comma as "
+                "a separator of names.".format(ONE_NAME["access_policies"], value)
+            )
 
 
 def _name_parts(module):
@@ -817,6 +861,9 @@ def main():
         for option in ("account", "name"):
             module.params[option] = module.params[option].strip()
     else:
+        # a task that creates or changes names one account, one role and
+        # one policy per entry
+        _check_one_names(module)
         # likewise settled from the task alone: an entry that names no
         # policy has nothing to detach
         module.params["remove_access_policies"] = _policies_to_detach(module)

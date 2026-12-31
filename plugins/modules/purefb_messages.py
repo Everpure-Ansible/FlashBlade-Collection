@@ -77,9 +77,13 @@ options:
       numeric index, for example C(1)) or its ID.
     - Alerts that are already unflagged are left untouched. In check mode the
       alerts that would be unflagged are returned with the intended flagged value.
+    - An entry is read as the array reads it. A comma separates references,
+      so an entry that holds one names several alerts, and blanks around a
+      reference are ignored.
     - A reference that matches no alert is left out, as there is nothing to
-      unflag. An entry that cannot be the reference of one alert (empty, or
-      with a comma or a C(*)) is left out with a warning.
+      unflag. A reference that cannot be the reference of one alert (with a
+      C(*)), or an entry that holds no reference, is left out with a
+      warning.
     - When set, only the referenced alerts are returned and the listing
       options I(severity), I(state), I(flagged) and I(history) are ignored.
     - Mutually exclusive with I(flag).
@@ -213,6 +217,25 @@ def _alert_to_dict(message):
         "notified": _timestamp(message.notified),
         "updated": _timestamp(message.updated),
     }
+
+
+def _unflag_references(module):
+    """Return the references of unflag, one alert each, as the array reads them.
+
+    The array reads a comma in a reference as a separator of references,
+    ignores blanks around a reference and skips an empty one. So an entry
+    is read here as the array reads it: an entry that holds a comma names
+    each alert in it. A reference that cannot be the reference of one alert,
+    such as one with *, or an entry that holds no reference at all, is then
+    left out with one warning.
+    """
+    references = []
+    for entry in module.params["unflag"]:
+        parts = [part.strip() for part in entry.split(",") if part.strip()]
+        references.extend(parts or [entry])
+    return drop_unless_one_object_name(
+        module, "unflag", values=references, removing=True
+    )
 
 
 def _no_such_alert(res):
@@ -385,12 +408,8 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     if module.params["unflag"]:
-        # An entry that cannot be the reference of one alert is left out, with
-        # a warning, before the array is contacted: the array would read a
-        # comma in it as a list of alerts.
-        module.params["unflag"] = drop_unless_one_object_name(
-            module, "unflag", removing=True
-        )
+        # decided before the array is contacted: what is left names an alert
+        module.params["unflag"] = _unflag_references(module)
         if not module.params["unflag"]:
             module.exit_json(changed=False, purefb_messages={})
 

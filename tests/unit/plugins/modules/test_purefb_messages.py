@@ -698,7 +698,9 @@ def _array(alerts, refuse=None):
         return _response(items=found)
 
     def patch_alerts(names=None, alerts_settings=None):
-        return _response(items=[])
+        for name in names:
+            held[name].flagged = alerts_settings["flagged"]
+        return _response(items=[held[name] for name in names])
 
     blade.get_alerts.side_effect = get
     blade.patch_alerts.side_effect = patch_alerts
@@ -723,8 +725,9 @@ def _run(params, blade, check_mode=False):
 class TestPurefbMessagesUnflagWhatIsNotThere:
     """unflag removes a flag: an alert that does not exist has none.
 
+    An entry is read as the array reads it: a comma separates references.
     A reference that matches no alert is left out and the task reports no
-    change for it. An entry that cannot be the reference of one alert is
+    change for it. A reference that cannot be the reference of one alert is
     left out with a warning before the array is contacted. flag is no
     removal and fails as before.
     """
@@ -852,19 +855,19 @@ class TestPurefbMessagesUnflagWhatIsNotThere:
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
-        "entry,reason",
+        "entry,left_out",
         [
-            ("1,13", LIST_OR_PATTERN),
-            ("1,", LIST_OR_PATTERN),
-            (",1", LIST_OR_PATTERN),
-            ("*", LIST_OR_PATTERN),
-            ("1*", LIST_OR_PATTERN),
-            ("", "it is empty"),
-            ("  ", "it is empty"),
+            ("*", "'*' ({0})".format(LIST_OR_PATTERN)),
+            ("1*", "'1*' ({0})".format(LIST_OR_PATTERN)),
+            ("*,1*", "'*', '1*' ({0})".format(LIST_OR_PATTERN)),
+            (",", "',' ({0})".format(LIST_OR_PATTERN)),
+            (" , ", "' , ' ({0})".format(LIST_OR_PATTERN)),
+            ("", "'' (it is empty)"),
+            ("  ", "'  ' (it is empty)"),
         ],
     )
     def test_entry_of_no_alert_is_left_out_before_the_array(
-        self, check_mode, entry, reason
+        self, check_mode, entry, left_out
     ):
         blade = _array([("1", True), ("13", True)])
 
@@ -874,21 +877,92 @@ class TestPurefbMessagesUnflagWhatIsNotThere:
         module.exit_json.assert_called_once_with(changed=False, purefb_messages={})
         module.warn.assert_called_once_with(
             "unflag entries left out, none is the name of one object: "
-            "{0!r} ({1}). Nothing was removed for them.".format(entry, reason)
+            "{0}. Nothing was removed for them.".format(left_out)
         )
         get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    def test_the_other_entries_are_unflagged(self):
-        blade = _array([("1", True), ("13", True), ("166", True)])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entries,references",
+        [
+            (["1,13"], ["1", "13"]),
+            ([" 1 , 13 "], ["1", "13"]),
+            (["1,"], ["1"]),
+            ([",1"], ["1"]),
+            (["1,,13", " 166 "], ["1", "13", "166"]),
+        ],
+    )
+    def test_comma_entry_names_each_alert_in_it(self, check_mode, entries, references):
+        """An entry is read as the array reads it, so the alerts it names
+        are unflagged, and no other."""
+        blade = _array([("1", True), ("13", True), ("166", True), ("3", True)])
 
-        module, dummy = _run({"unflag": ["1,13", " 166 ", "1*"]}, blade)
+        module, dummy = _run({"unflag": entries}, blade, check_mode)
 
-        assert module.warn.call_count == 1
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert sorted(result["purefb_messages"]) == sorted(references)
+        expected = [call.get_alerts(names=references)]
+        if not check_mode:
+            expected.append(
+                call.patch_alerts(names=references, alerts_settings={"flagged": False})
+            )
+        assert blade.mock_calls == expected
+
+    def test_comma_entry_is_unchanged_on_a_second_run(self):
+        blade = _array([("1", True), ("3", True), ("13", True)])
+
+        first, dummy = _run({"unflag": ["1,3"]}, blade)
+        second, dummy = _run({"unflag": ["1,3"]}, blade)
+
+        assert first.exit_json.call_args[1]["changed"] is True
+        assert second.exit_json.call_args[1]["changed"] is False
+        assert sorted(second.exit_json.call_args[1]["purefb_messages"]) == ["1", "3"]
+        second.warn.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_alerts(names=["1", "3"]),
+            call.patch_alerts(names=["1", "3"], alerts_settings={"flagged": False}),
+            call.get_alerts(names=["1", "3"]),
+        ]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_pattern_inside_a_comma_entry_is_left_out_with_one_warning(
+        self, check_mode
+    ):
+        blade = _array([("1", True), ("13", True)])
+
+        module, dummy = _run({"unflag": ["1,*", "1*"]}, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(
+            "unflag entries left out, none is the name of one object: "
+            "'*', '1*' ({0}). Nothing was removed for them.".format(LIST_OR_PATTERN)
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert list(module.exit_json.call_args[1]["purefb_messages"]) == ["1"]
+        expected = [call.get_alerts(names=["1"])]
+        if not check_mode:
+            expected.append(
+                call.patch_alerts(names=["1"], alerts_settings={"flagged": False})
+            )
+        assert blade.mock_calls == expected
+
+    def test_missing_alert_inside_a_comma_entry_is_left_out(self):
+        blade = _array([("1", True), ("13", True)])
+
+        module, dummy = _run({"unflag": ["1,999999"]}, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is True
         assert blade.mock_calls == [
-            call.get_alerts(names=["166"]),
-            call.patch_alerts(names=["166"], alerts_settings={"flagged": False}),
+            call.get_alerts(names=["1", "999999"]),
+            call.get_alerts(names=["1"]),
+            call.get_alerts(names=["999999"]),
+            call.patch_alerts(names=["1"], alerts_settings={"flagged": False}),
         ]
 
     def test_flag_takes_its_entries_as_given(self):

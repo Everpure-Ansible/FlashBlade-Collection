@@ -49,6 +49,10 @@ options:
     - For snapshot, NFS, SMB and WORM policies I(copy) creates I(target) as a
       new policy with the same settings and rules as I(name).
     - Network access policies cannot be copied.
+    - With I(absent) a policy, rule, user or member that does not exist is
+      reported as unchanged. A value that cannot be the name of one policy,
+      account, rule or user, because it is empty or holds a comma or C(*),
+      is reported as unchanged with a warning, and nothing is removed.
     default: present
     type: str
     choices: [ absent, present, copy ]
@@ -175,6 +179,7 @@ options:
       C(realm::name).
     - The name of an object store access policy never carries a realm, see
       I(account).
+    - Required when I(state=absent).
     type: str
   enabled:
     description:
@@ -258,6 +263,8 @@ options:
       anonymous (*).
     - Required to create an SMB client policy, which is created with its
       first rule.
+    - With I(state=absent) every rule of the policy whose client is exactly
+      I(client) is removed, and no other rule.
     type: str
     version_added: "1.9.0"
   fileid_32bit:
@@ -329,6 +336,8 @@ options:
      - The user or group who is the subject of this rule, and their domain
      - Required to create an SMB share policy, which is created with its
        first rule. That rule must allow or deny at least I(read).
+     - With I(state=absent) the rule of exactly this principal, letter case
+       aside, is removed.
     type: str
     version_added: '1.12.0'
   change:
@@ -377,8 +386,8 @@ options:
     description:
     - Specifies which product interfaces the network access policy rule
       applies to, whether it is permitting or denying access.
-    - Required for I(policy_type=network); only used when a rule is created
-      or updated.
+    - Required for I(policy_type=network) unless I(state=absent); only used
+      when a rule is created or updated.
     type: list
     elements: str
     choices: [ "management-ssh", "management-rest-api", "management-web-ui", "snmp", "local-network-superuser-password-access" ]
@@ -456,6 +465,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - Network access policies take no context. A task for one is refused
+      when I(context) names another array than the one that receives the
+      request.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -771,8 +783,12 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     _findstr,
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils import (
     TimeConversionError,
@@ -954,7 +970,106 @@ def _lookup(module, res, what, name):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
-    module.fail_json(msg="Failed to read {0} {1}. Error: {2}".format(what, name, error))
+    _read_refused(module, res, "{0} {1}".format(what, name), error)
+
+
+def _read_refused(module, res, what, error):
+    """Fail the task for a read the array refused.
+
+    A context that names an array that is not in the fleet is said as such,
+    for every state; any other refusal is reported with the array's message.
+    """
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to read {0}. Error: {1}".format(what, error)
+    )
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array that receives the requests, failing
+    with the array's message when it cannot be read."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to read the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to read the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
+
+
+def _refuse_context_of_another_array(module, blade, context):
+    """Fail a network access policy task whose context names another array.
+
+    The network-access-policies endpoints take no fleet context, so every
+    request of such a task goes to the array that receives it. A task that
+    names another array in I(context) would read, change and remove rules
+    of the wrong array, so it is refused before anything is read.
+    """
+    local = _local_array_name(module, blade)
+    if not same_object_name(local, context):
+        module.fail_json(
+            msg="Network access policies take no context. The requests of "
+            "this task go to array {0}, not to {1}, the array named in "
+            "context.".format(local, context)
+        )
+
+
+def _stored_name(item, given):
+    """Return the name of I(item) as the array stores it, to remove it under.
+
+    The array finds a name in another letter case and with blanks around it,
+    but a removing request can refuse that spelling. I(given), the name the
+    task gave, is the fallback for an item without a name.
+    """
+    name = getattr(item, "name", None)
+    return name if isinstance(name, str) and name else given
+
+
+def _settle_removal(module):
+    """Settle from the task alone what a removing task cannot remove.
+
+    Called before the array is contacted, so check mode and a real run
+    agree. A removal that names no policy fails. A name that cannot be the
+    name of one policy, account, rule or user ends the task unchanged with
+    the warning of the collection: the array would read a comma as a list of
+    names and ``*`` as a pattern, and neither may select what is removed.
+    The names that pass are kept without the blanks around them.
+
+    A I(client) is a pattern in its own right and a I(principal) is a name
+    the array resolves, so neither is checked as a name here: the rules to
+    remove are picked from what the array returns. A I(client) with a quote
+    is the client of no rule and would only break the filter of the read.
+    """
+    policy_type = module.params["policy_type"]
+    if module.params["name"] is None:
+        module.fail_json(
+            msg="policy_type is {0} but all of the following are missing: "
+            "name".format(policy_type)
+        )
+    names = ["name"]
+    members = []
+    if policy_type == "access":
+        names = ["account", "name"]
+        # an empty rule or user is not given, as for every other state
+        members = ["rule", "user"]
+    absent_unless_one_object_name(module, names)
+    absent_unless_one_object_name(module, members, skip_empty=True)
+    for option in names + members:
+        if module.params[option]:
+            module.params[option] = one_object_name(module.params[option])
+    if (
+        policy_type in ("nfs", "smb_client", "network")
+        and module.params["client"]
+        and "'" in module.params["client"]
+    ):
+        module.exit_json(changed=False)
 
 
 def _answered(module, res, what):
@@ -971,7 +1086,7 @@ def _answered(module, res, what):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return False
-    module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
+    _read_refused(module, res, what, error)
 
 
 def _client_filter_matches(client, wanted):
@@ -1014,19 +1129,22 @@ def _client_rules_answered(module, res, getter, ctx, what):
             for rule in unfiltered.items
         ):
             return False
-    module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
+    _read_refused(module, res, what, error)
 
 
 def _current_policy(module, res, what):
     """Return the policy I(name) from the read an update or delete function
     makes after main() has found the policy.
 
-    A refused read fails with the array's message, and so does a policy that
-    was removed in the meantime.
+    A refused read fails with the array's message. So does a policy that
+    was removed in the meantime, except for a removing task: there is then
+    nothing left to remove and the task ends unchanged.
     """
     name = module.params["name"]
     policy = _lookup(module, res, what, name)
     if policy is None:
+        if module.params["state"] == "absent":
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Failed to read {0} {1}. Error: the policy no longer "
             "exists.".format(what, name)
@@ -1473,10 +1591,12 @@ def _smb_client_rule_from_params(module, versions):
     )
 
 
-def delete_smb_share_policy(module, blade):
+def delete_smb_share_policy(module, blade, policy=None):
     """Delete SMB Share Policy, or Rule
 
     If principal is provided then delete the principal rule if it exists.
+    The policy is deleted under the name the array stores it by, the name of
+    I(policy), the policy main() found.
     """
 
     changed = False
@@ -1484,31 +1604,27 @@ def delete_smb_share_policy(module, blade):
     policy_delete = True
     if module.params["principal"]:
         policy_delete = False
-        if (
-            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-            and module.params["context"]
+        # The rules are read without a filter and the rule of the principal
+        # is picked here. In a filter on the principal the array takes * for
+        # a pattern, so the read could return the rule of another principal,
+        # and a quote in the principal would break the filter.
+        res = blade.get_smb_share_policies_rules(
+            policy_names=[module.params["name"]],
+            **_context_kwargs(module, versions),
+        )
+        rules = []
+        if _answered(
+            module,
+            res,
+            "the rules of SMB share policy {0}".format(module.params["name"]),
         ):
-            prin_rule = blade.get_smb_share_policies_rules(
-                policy_names=[module.params["name"]],
-                filter="principal='" + module.params["principal"] + "'",
-                context_names=[module.params["context"]],
-            )
-        else:
-            prin_rule = blade.get_smb_share_policies_rules(
-                policy_names=[module.params["name"]],
-                filter="principal='" + module.params["principal"] + "'",
-            )
-        # A filter that matches nothing is a 200 with no items, so guard the
-        # lookup or the second delete of the same principal raises IndexError.
-        if (
-            _answered(
-                module,
-                prin_rule,
-                "the rules of SMB share policy {0}".format(module.params["name"]),
-            )
-            and prin_rule.total_item_count != 0
-        ):
-            rule = list(prin_rule.items)[0]
+            # the array matches a principal without regard to case
+            rules = [
+                rule
+                for rule in list(res.items)
+                if same_object_name(rule.principal, module.params["principal"])
+            ]
+        for rule in rules:
             changed = True
             if not module.check_mode:
                 # Share rule names are the principal, unique only within the
@@ -1531,16 +1647,17 @@ def delete_smb_share_policy(module, blade):
     if policy_delete:
         changed = True
         if not module.check_mode:
+            stored = _stored_name(policy, module.params["name"])
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                 and module.params["context"]
             ):
                 res = blade.delete_smb_share_policies(
-                    names=[module.params["name"]],
+                    names=[stored],
                     context_names=[module.params["context"]],
                 )
             else:
-                res = blade.delete_smb_share_policies(names=[module.params["name"]])
+                res = blade.delete_smb_share_policies(names=[stored])
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to delete SMB share policy {0}. Error: {1}".format(
@@ -1797,10 +1914,12 @@ def update_smb_share_policy(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_smb_client_policy(module, blade):
+def delete_smb_client_policy(module, blade, policy=None):
     """Delete SMB CLient Policy, or Rule
 
-    If client is provided then delete the client rule if it exists.
+    If client is provided then delete the rules of that client, if any.
+    The policy is deleted under the name the array stores it by, the name of
+    I(policy), the policy main() found.
     """
 
     changed = False
@@ -1822,6 +1941,7 @@ def delete_smb_client_policy(module, blade):
                 policy_names=[module.params["name"]],
                 filter="client='" + module.params["client"] + "'",
             )
+        rules = []
         if _client_rules_answered(
             module,
             res,
@@ -1829,75 +1949,36 @@ def delete_smb_client_policy(module, blade):
             _context_kwargs(module, versions),
             "the rules of SMB client policy {0}".format(module.params["name"]),
         ):
-            if res.total_item_count == 0:
-                pass
-            elif res.total_item_count == 1:
-                rule = list(res.items)[0]
-                if module.params["client"] == rule.client:
-                    changed = True
-                    if not module.check_mode:
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.delete_smb_client_policies_rules(
-                                names=[rule.name],
-                                context_names=[module.params["context"]],
-                            )
-                        else:
-                            res = blade.delete_smb_client_policies_rules(
-                                names=[rule.name]
-                            )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to delete rule for client {0} in policy {1}. "
-                                "Error: {2}".format(
-                                    module.params["client"],
-                                    module.params["name"],
-                                    get_error_message(res),
-                                )
-                            )
-            else:
-                rules = list(res.items)
-                for cli in rules:
-                    if cli.client == "*":
-                        changed = True
-                        if not module.check_mode:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.delete_smb_client_policies_rules(
-                                    names=[cli.name],
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.delete_smb_client_policies_rules(
-                                    names=[cli.name]
-                                )
-                            if res.status_code != 200:
-                                module.fail_json(
-                                    msg="Failed to delete rule for client {0} in policy {1}. "
-                                    "Error: {2}".format(
-                                        module.params["client"],
-                                        module.params["name"],
-                                        get_error_message(res),
-                                    )
-                                )
+            rules = _rules_of_client(module, res)
+        for rule in rules:
+            changed = True
+            if not module.check_mode:
+                res = blade.delete_smb_client_policies_rules(
+                    names=[rule.name], **_context_kwargs(module, versions)
+                )
+                if res.status_code != 200:
+                    module.fail_json(
+                        msg="Failed to delete rule for client {0} in policy {1}. "
+                        "Error: {2}".format(
+                            module.params["client"],
+                            module.params["name"],
+                            get_error_message(res),
+                        )
+                    )
     if policy_delete:
         changed = True
         if not module.check_mode:
+            stored = _stored_name(policy, module.params["name"])
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                 and module.params["context"]
             ):
                 res = blade.delete_smb_client_policies(
-                    names=[module.params["name"]],
+                    names=[stored],
                     context_names=[module.params["context"]],
                 )
             else:
-                res = blade.delete_smb_client_policies(names=[module.params["name"]])
+                res = blade.delete_smb_client_policies(names=[stored])
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to delete SMB client policy {0}. Error: {1}".format(
@@ -2361,10 +2442,41 @@ def update_smb_client_policy(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_nfs_policy(module, blade):
+def _rules_of_client(module, res):
+    """Return the rules of a read filtered by I(client) whose client is the
+    client of the task.
+
+    In the filter the array takes ``*`` for any run of characters, so the
+    read also returns rules of other clients: a client of ``**`` selects
+    the rule of ``*``. Only a rule of the client the task names is removed,
+    and every such rule is.
+    """
+    return _last_rule_first(
+        rule for rule in list(res.items) if rule.client == module.params["client"]
+    )
+
+
+def _last_rule_first(rules):
+    """Return client rules in the order to remove them: highest index first.
+
+    A client rule is named after its policy and its index, and the array
+    renames the rules behind a rule that is removed. Removed from the end,
+    every rule still has the name it was read with when its turn comes.
+    """
+
+    def index(rule):
+        value = getattr(rule, "index", None)
+        return value if isinstance(value, int) else 0
+
+    return sorted(rules, key=index, reverse=True)
+
+
+def delete_nfs_policy(module, blade, policy=None):
     """Delete NFS Export Policy, or Rule
 
-    If client is provided then delete the client rule if it exists.
+    If client is provided then delete the rules of that client, if any.
+    The policy is deleted under the name the array stores it by, the name of
+    I(policy), the policy main() found.
     """
 
     changed = False
@@ -2386,6 +2498,7 @@ def delete_nfs_policy(module, blade):
                 policy_names=[module.params["name"]],
                 filter="client='" + module.params["client"] + "'",
             )
+        rules = []
         if _client_rules_answered(
             module,
             res,
@@ -2393,75 +2506,36 @@ def delete_nfs_policy(module, blade):
             _context_kwargs(module, versions),
             "the rules of NFS export policy {0}".format(module.params["name"]),
         ):
-            if res.total_item_count == 0:
-                pass
-            elif res.total_item_count == 1:
-                rule = list(res.items)[0]
-                if module.params["client"] == rule.client:
-                    changed = True
-                    if not module.check_mode:
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.delete_nfs_export_policies_rules(
-                                names=[rule.name],
-                                context_names=[module.params["context"]],
-                            )
-                        else:
-                            res = blade.delete_nfs_export_policies_rules(
-                                names=[rule.name]
-                            )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to delete rule for client {0} in policy {1}. "
-                                "Error: {2}".format(
-                                    module.params["client"],
-                                    module.params["name"],
-                                    get_error_message(res),
-                                )
-                            )
-            else:
-                rules = list(res.items)
-                for cli in rules:
-                    if cli.client == "*":
-                        changed = True
-                        if not module.check_mode:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.delete_nfs_export_policies_rules(
-                                    names=[cli.name],
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.delete_nfs_export_policies_rules(
-                                    names=[cli.name]
-                                )
-                            if res.status_code != 200:
-                                module.fail_json(
-                                    msg="Failed to delete rule for client {0} in policy {1}. "
-                                    "Error: {2}".format(
-                                        module.params["client"],
-                                        module.params["name"],
-                                        get_error_message(res),
-                                    )
-                                )
+            rules = _rules_of_client(module, res)
+        for rule in rules:
+            changed = True
+            if not module.check_mode:
+                res = blade.delete_nfs_export_policies_rules(
+                    names=[rule.name], **_context_kwargs(module, versions)
+                )
+                if res.status_code != 200:
+                    module.fail_json(
+                        msg="Failed to delete rule for client {0} in policy {1}. "
+                        "Error: {2}".format(
+                            module.params["client"],
+                            module.params["name"],
+                            get_error_message(res),
+                        )
+                    )
     if policy_delete:
         changed = True
         if not module.check_mode:
+            stored = _stored_name(policy, module.params["name"])
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                 and module.params["context"]
             ):
                 res = blade.delete_nfs_export_policies(
-                    names=[module.params["name"]],
+                    names=[stored],
                     context_names=[module.params["context"]],
                 )
             else:
-                res = blade.delete_nfs_export_policies(names=[module.params["name"]])
+                res = blade.delete_nfs_export_policies(names=[stored])
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to delete export policy {0}. Error: {1}".format(
@@ -2613,7 +2687,7 @@ def delete_network_access_policy(module, blade):
             msg="Network access policies cannot be deleted. Specify `client` "
             "to delete a rule from policy {0}.".format(module.params["name"])
         )
-    for rule in _network_rules_for_client(blade, module):
+    for rule in _last_rule_first(_network_rules_for_client(blade, module)):
         changed = True
         if not module.check_mode:
             res = blade.delete_network_access_policies_rules(names=[rule.name])
@@ -2629,21 +2703,26 @@ def delete_network_access_policy(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_worm_data_policy(module, blade):
-    """Delete WORM data Policy"""
+def delete_worm_data_policy(module, blade, policy=None):
+    """Delete WORM data Policy
+
+    The policy is deleted under the name the array stores it by, the name of
+    I(policy), the policy main() found.
+    """
 
     changed = True
     versions = get_rest_api_version(blade)
     if not module.check_mode:
+        stored = _stored_name(policy, module.params["name"])
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
             and module.params["context"]
         ):
             res = blade.delete_worm_data_policies(
-                names=[module.params["name"]], context_names=[module.params["context"]]
+                names=[stored], context_names=[module.params["context"]]
             )
         else:
-            res = blade.delete_worm_data_policies(names=[module.params["name"]])
+            res = blade.delete_worm_data_policies(names=[stored])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete WORM data policy {0}. Error: {1}".format(
@@ -3193,7 +3272,7 @@ def create_nfs_policy(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_os_policy(module, blade):
+def delete_os_policy(module, blade, policy=None, user_exists=True):
     """Delete Object Store Access Policy, Rule, or User
 
     If rule is provided then delete the rule if it exists.
@@ -3201,11 +3280,17 @@ def delete_os_policy(module, blade):
     If no user or rule provided delete the whole policy.
     Cannot delete a policy with attached users, so delete all users
     if the force_delete option is selected.
+
+    The policy, a rule and a user are removed under the names the array
+    stores them by: I(policy) is the policy main() found. I(user_exists) is
+    False when main() found that the user of the task does not exist, so
+    there is no grant to remove.
     """
 
     changed = False
     versions = get_rest_api_version(blade)
     policy_name = module.params["account"] + "/" + module.params["name"]
+    stored_policy = _stored_name(policy, policy_name)
     policy_delete = True
     if module.params["rule"]:
         policy_delete = False
@@ -3222,28 +3307,29 @@ def delete_os_policy(module, blade):
             res = blade.get_object_store_access_policies_rules(
                 policy_names=[policy_name], names=[module.params["rule"]]
             )
-        if (
-            _answered(
-                module,
-                res,
-                "rule {0} of policy {1}".format(module.params["rule"], policy_name),
-            )
-            and res.total_item_count != 0
+        rules = []
+        if _answered(
+            module,
+            res,
+            "rule {0} of policy {1}".format(module.params["rule"], policy_name),
         ):
+            rules = list(res.items)
+        if rules:
             changed = True
             if not module.check_mode:
+                stored_rule = _stored_name(rules[0], module.params["rule"])
                 if (
                     LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                     and module.params["context"]
                 ):
                     res = blade.delete_object_store_access_policies_rules(
-                        policy_names=[policy_name],
-                        names=[module.params["rule"]],
+                        policy_names=[stored_policy],
+                        names=[stored_rule],
                         context_names=[module.params["context"]],
                     )
                 else:
                     res = blade.delete_object_store_access_policies_rules(
-                        policy_names=[policy_name], names=[module.params["rule"]]
+                        policy_names=[stored_policy], names=[stored_rule]
                     )
                 if res.status_code != 200:
                     module.fail_json(
@@ -3255,42 +3341,45 @@ def delete_os_policy(module, blade):
     if module.params["user"]:
         member_name = module.params["account"] + "/" + module.params["user"]
         policy_delete = False
-        if (
-            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-            and module.params["context"]
-        ):
-            res = blade.get_object_store_access_policies_object_store_users(
-                policy_names=[policy_name],
-                member_names=[member_name],
-                context_names=[module.params["context"]],
-            )
-        else:
-            res = blade.get_object_store_access_policies_object_store_users(
-                policy_names=[policy_name], member_names=[member_name]
-            )
-        if (
-            _answered(
+        members = []
+        if user_exists:
+            if (
+                LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+                and module.params["context"]
+            ):
+                res = blade.get_object_store_access_policies_object_store_users(
+                    policy_names=[policy_name],
+                    member_names=[member_name],
+                    context_names=[module.params["context"]],
+                )
+            else:
+                res = blade.get_object_store_access_policies_object_store_users(
+                    policy_names=[policy_name], member_names=[member_name]
+                )
+            if _answered(
                 module,
                 res,
                 "user {0} of policy {1}".format(member_name, policy_name),
-            )
-            and res.total_item_count != 0
-        ):
+            ):
+                members = list(res.items)
+        if members:
             changed = True
             if not module.check_mode:
-                member_name = module.params["account"] + "/" + module.params["user"]
+                stored_member = _stored_name(
+                    getattr(members[0], "member", None), member_name
+                )
                 if (
                     LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                     and module.params["context"]
                 ):
                     res = blade.delete_object_store_access_policies_object_store_users(
-                        policy_names=[policy_name],
-                        member_names=[member_name],
+                        policy_names=[stored_policy],
+                        member_names=[stored_member],
                         context_names=[module.params["context"]],
                     )
                 else:
                     res = blade.delete_object_store_access_policies_object_store_users(
-                        policy_names=[policy_name], member_names=[member_name]
+                        policy_names=[stored_policy], member_names=[stored_member]
                     )
                 if res.status_code != 200:
                     module.fail_json(
@@ -3316,10 +3405,12 @@ def delete_os_policy(module, blade):
                     and module.params["context"]
                 ):
                     res = blade.delete_object_store_access_policies(
-                        names=[policy_name], context_names=[module.params["context"]]
+                        names=[stored_policy], context_names=[module.params["context"]]
                     )
                 else:
-                    res = blade.delete_object_store_access_policies(names=[policy_name])
+                    res = blade.delete_object_store_access_policies(
+                        names=[stored_policy]
+                    )
                 if res.status_code != 200:
                     module.fail_json(
                         msg="Failed to delete policy {0}. Error: {1}".format(
@@ -3337,13 +3428,13 @@ def delete_os_policy(module, blade):
                         ):
                             res = blade.delete_object_store_access_policies_object_store_users(
                                 member_names=[user.member.name],
-                                policy_names=[policy_name],
+                                policy_names=[stored_policy],
                                 context_names=[module.params["context"]],
                             )
                         else:
                             res = blade.delete_object_store_access_policies_object_store_users(
                                 member_names=[user.member.name],
-                                policy_names=[policy_name],
+                                policy_names=[stored_policy],
                             )
                         if res.status_code != 200:
                             module.fail_json(
@@ -3359,12 +3450,12 @@ def delete_os_policy(module, blade):
                         and module.params["context"]
                     ):
                         res = blade.delete_object_store_access_policies(
-                            names=[policy_name],
+                            names=[stored_policy],
                             context_names=[module.params["context"]],
                         )
                     else:
                         res = blade.delete_object_store_access_policies(
-                            names=[policy_name]
+                            names=[stored_policy]
                         )
                     if res.status_code != 200:
                         module.fail_json(
@@ -3764,12 +3855,14 @@ def copy_os_policy_rule(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_snap_policy(module, blade):
+def delete_snap_policy(module, blade, policy=None):
     """Delete snapshot policy
 
     If any rule parameters are provided then delete any rules that match
     all of the parameters provided.
-    If no rule parameters are provided delete the entire policy
+    If no rule parameters are provided delete the entire policy, under the
+    name the array stores it by: the name of I(policy), the policy main()
+    found.
     """
 
     changed = False
@@ -3783,14 +3876,22 @@ def delete_snap_policy(module, blade):
     ):
         rule_delete = True
     if rule_delete:
-        current_rules = _current_policy(
+        wanted_at = None
+        if module.params["at"]:
+            try:
+                wanted_at = time_to_milliseconds(module.params["at"])
+            except TimeConversionError:
+                # no rule has a time that cannot be read: nothing to remove
+                module.exit_json(changed=False)
+        current_policy = _current_policy(
             module,
             blade.get_policies(
                 names=[module.params["name"]], **_context_kwargs(module, versions)
             ),
             "snapshot policy",
-        ).rules
-        for rule in current_rules:
+        )
+        stored = _stored_name(current_policy, module.params["name"])
+        for rule in current_policy.rules or []:
             current_rule = {
                 "at": rule.at,
                 "every": rule.every,
@@ -3800,7 +3901,7 @@ def delete_snap_policy(module, blade):
             if not module.params["at"]:
                 delete_at = rule.at
             else:
-                delete_at = time_to_milliseconds(module.params["at"])
+                delete_at = wanted_at
             if module.params["keep_for"]:
                 delete_keep_for = module.params["keep_for"]
             else:
@@ -3829,14 +3930,14 @@ def delete_snap_policy(module, blade):
                     ):
                         res = blade.patch_policies(
                             destroy_snapshots=module.params["destroy_snapshots"],
-                            names=[module.params["name"]],
+                            names=[stored],
                             policy=attr,
                             context_names=[module.params["context"]],
                         )
                     else:
                         res = blade.patch_policies(
                             destroy_snapshots=module.params["destroy_snapshots"],
-                            names=[module.params["name"]],
+                            names=[stored],
                             policy=attr,
                         )
                     if res.status_code != 200:
@@ -3848,16 +3949,17 @@ def delete_snap_policy(module, blade):
     else:
         changed = True
         if not module.check_mode:
+            stored = _stored_name(policy, module.params["name"])
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
                 and module.params["context"]
             ):
                 res = blade.delete_policies(
-                    names=[module.params["name"]],
+                    names=[stored],
                     context_names=[module.params["context"]],
                 )
             else:
-                res = blade.delete_policies(names=[module.params["name"]])
+                res = blade.delete_policies(names=[stored])
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to delete policy {0}. Error: {1}".format(
@@ -4017,23 +4119,28 @@ def update_snap_policy(module, blade):
 
     changed = False
     versions = get_rest_api_version(blade)
-    if (
-        module.params["keep_for"]
-        and not module.params["every"]
-        or module.params["every"]
-        and not module.params["keep_for"]
-    ):
-        module.fail_json(msg="`keep_for` and `every` are required.")
-    if module.params["timezone"] and not module.params["at"]:
-        module.fail_json(msg="`timezone` requires `at` to be provided.")
-    if module.params["at"] and not module.params["every"]:
-        module.fail_json(msg="`at` requires `every` to be provided.")
+    if module.params["state"] == "present":
+        # What a rule needs decides nothing for a state=absent call, which
+        # reaches here to detach members.
+        if (
+            module.params["keep_for"]
+            and not module.params["every"]
+            or module.params["every"]
+            and not module.params["keep_for"]
+        ):
+            module.fail_json(msg="`keep_for` and `every` are required.")
+        if module.params["timezone"] and not module.params["at"]:
+            module.fail_json(msg="`timezone` requires `at` to be provided.")
+        if module.params["at"] and not module.params["every"]:
+            module.fail_json(msg="`at` requires `every` to be provided.")
     ctx = _context_kwargs(module, versions)
     current_policy = _current_policy(
         module,
         blade.get_policies(names=[module.params["name"]], **ctx),
         "snapshot policy",
     )
+    # members are detached under the name the array stores the policy by
+    stored = _stored_name(current_policy, module.params["name"])
     current_rules = current_policy.rules or []
     # Rules and the enabled state are only reconciled for state=present; a
     # state=absent call reaches here to detach members and must not re-enable
@@ -4143,8 +4250,8 @@ def update_snap_policy(module, blade):
     if module.params["filesystem"]:
         # The array matches names without regard to case and returns the
         # stored spelling, so members are compared lower-cased.
-        current_filesystems = [
-            str(member.member.name).lower()
+        member_filesystems = [
+            member.member.name
             for member in _policy_members(
                 module,
                 blade.get_policies_file_systems(
@@ -4153,6 +4260,7 @@ def update_snap_policy(module, blade):
                 "file systems",
             )
         ]
+        current_filesystems = [str(member).lower() for member in member_filesystems]
         if module.params["state"] == "present":
             for new_fs in module.params["filesystem"]:
                 if new_fs.lower() in current_filesystems:
@@ -4174,15 +4282,21 @@ def update_snap_policy(module, blade):
                             )
                         )
         else:
+            # A member is detached under the name the array stores it by,
+            # which the read returned; the array ignores blanks around a name.
+            stored_filesystems = dict(
+                (str(member).lower(), member) for member in member_filesystems
+            )
             for old_fs in module.params["filesystem"]:
-                if old_fs.lower() not in current_filesystems:
+                key = old_fs.strip().lower()
+                if key not in current_filesystems:
                     continue
-                current_filesystems.remove(old_fs.lower())
+                current_filesystems.remove(key)
                 changed = True
                 if not module.check_mode:
                     res = blade.delete_policies_file_systems(
-                        policy_names=[module.params["name"]],
-                        member_names=[old_fs],
+                        policy_names=[stored],
+                        member_names=[stored_filesystems[key]],
                         **ctx,
                     )
                     if res.status_code != 200:
@@ -4197,6 +4311,8 @@ def update_snap_policy(module, blade):
         # addressed by that name and its remote. Keep the remote of every
         # link the policy is attached to, keyed by the lower-cased name.
         current_links = {}
+        # the name the array stores each local file system by, to detach under
+        stored_links = {}
         for member in _policy_members(
             module,
             blade.get_policies_file_system_replica_links(
@@ -4206,6 +4322,7 @@ def update_snap_policy(module, blade):
         ):
             local, remote = _member_link(member)
             current_links[str(local).lower()] = remote
+            stored_links[str(local).lower()] = local
         if module.params["state"] == "present":
             for new_rl in module.params["replica_link"]:
                 if new_rl.lower() in current_links:
@@ -4229,16 +4346,17 @@ def update_snap_policy(module, blade):
                         )
         else:
             for old_rl in module.params["replica_link"]:
-                if old_rl.lower() not in current_links:
+                key = old_rl.strip().lower()
+                if key not in current_links:
                     continue
                 changed = True
-                remote = current_links.pop(old_rl.lower())
+                remote = current_links.pop(key)
                 if not remote:
                     remote = _replica_link(module, blade, old_rl, ctx).remote.name
                 if not module.check_mode:
                     res = blade.delete_policies_file_system_replica_links(
-                        policy_names=[module.params["name"]],
-                        local_file_system_names=[old_rl],
+                        policy_names=[stored],
+                        local_file_system_names=[stored_links[key] or old_rl],
                         remote_names=[remote],
                         **ctx,
                     )
@@ -4309,31 +4427,54 @@ def rename_snap_policy(module, blade):
     module.exit_json(changed=changed)
 
 
-def _copy_rule_policy(module, blade, source, versions, ctx):
+def _source_rules(module, blade, source, ctx):
+    """Return the rules of the NFS or SMB policy I(source), to copy them.
+
+    A refused read fails the task with the array's message. It is made
+    before the target is created and in check mode too: a source whose
+    rules cannot be read is never copied as a policy without rules.
+    """
+    policy_type = module.params["policy_type"]
+    if policy_type == "nfs":
+        rule_getter = blade.get_nfs_export_policies_rules
+    elif policy_type == "smb_client":
+        rule_getter = blade.get_smb_client_policies_rules
+    else:
+        rule_getter = blade.get_smb_share_policies_rules
+    res = rule_getter(policy_names=[source.name], **ctx)
+    if res.status_code != 200:
+        _read_refused(
+            module,
+            res,
+            "the rules of policy {0}".format(module.params["name"]),
+            get_error_message(res),
+        )
+    return list(res.items)
+
+
+def _copy_rule_policy(module, blade, source, versions, ctx, rules):
     """Create the target of a copy for NFS and SMB policies.
 
     The target is created empty, disabled if the source is disabled, and then
-    every source rule is re-created on it in evaluation order. Returns the
-    last SDK response so the caller can report a failure.
+    every rule of I(rules), the rules of the source, is re-created on it in
+    evaluation order. Returns the last SDK response so the caller can report
+    a failure.
     """
     policy_type = module.params["policy_type"]
     target = module.params["target"]
     if policy_type == "nfs":
         poster = blade.post_nfs_export_policies
         patcher = blade.patch_nfs_export_policies
-        rule_getter = blade.get_nfs_export_policies_rules
         rule_poster = blade.post_nfs_export_policies_rules
         policy_model = NfsExportPolicy
     elif policy_type == "smb_client":
         poster = blade.post_smb_client_policies
         patcher = blade.patch_smb_client_policies
-        rule_getter = blade.get_smb_client_policies_rules
         rule_poster = blade.post_smb_client_policies_rules
         policy_model = SmbClientPolicy
     else:
         poster = blade.post_smb_share_policies
         patcher = blade.patch_smb_share_policies
-        rule_getter = blade.get_smb_share_policies_rules
         rule_poster = blade.post_smb_share_policies_rules
         policy_model = SmbSharePolicy
     res = poster(names=[target], **ctx)
@@ -4343,8 +4484,7 @@ def _copy_rule_policy(module, blade, source, versions, ctx):
         res = patcher(names=[target], policy=policy_model(enabled=False), **ctx)
         if res.status_code != 200:
             return res
-    rules_res = rule_getter(policy_names=[source.name], **ctx)
-    rules = list(rules_res.items) if rules_res.status_code == 200 else []
+    rules = list(rules)
     if policy_type != "smb_share":
         # Client rules are evaluated in index order; share rules have no index.
         rules.sort(key=lambda rule: rule.index)
@@ -4416,6 +4556,9 @@ def copy_policy(module, blade, source):
         )
     if getters[policy_type](names=[target], **ctx).status_code == 200:
         module.fail_json(msg="Target policy {0} already exists".format(target))
+    source_rules = []
+    if policy_type in ("nfs", "smb_client", "smb_share"):
+        source_rules = _source_rules(module, blade, source, ctx)
     if not module.check_mode:
         if policy_type == "snapshot":
             policy_kwargs = {"enabled": source.enabled}
@@ -4458,7 +4601,7 @@ def copy_policy(module, blade, source):
                 names=[target], policy=WormDataPolicy(**policy_kwargs), **ctx
             )
         else:
-            res = _copy_rule_policy(module, blade, source, versions, ctx)
+            res = _copy_rule_policy(module, blade, source, versions, ctx, source_rules)
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to copy policy {0} to {1}. Error: {2}".format(
@@ -4563,28 +4706,43 @@ def main():
         )
     )
 
-    required_together = [["keep_for", "every"]]
     required_if = [
         ["policy_type", "access", ["account", "name"]],
         ["policy_type", "nfs", ["name"]],
         ["policy_type", "smb_client", ["name"]],
         ["policy_type", "smb_share", ["name"]],
-        ["policy_type", "network", ["interfaces"]],
     ]
 
     module = AnsibleModule(
         argument_spec,
-        required_together=required_together,
         required_if=required_if,
         supports_check_mode=True,
     )
 
+    state = module.params["state"]
+    if state != "absent":
+        # What a rule needs to be created or changed decides nothing for a
+        # removal, which matches on the options the task gives.
+        if (module.params["keep_for"] is None) != (module.params["every"] is None):
+            module.fail_json(msg="parameters are required together: keep_for, every")
+        if (
+            module.params["policy_type"] == "network"
+            and module.params["interfaces"] is None
+        ):
+            module.fail_json(
+                msg="policy_type is network but all of the following are "
+                "missing: interfaces"
+            )
+
     if not HAS_PYTZ:
         module.fail_json(msg="pytz is required for this module")
 
-    state = module.params["state"]
+    if state == "absent":
+        _settle_removal(module)
     blade = get_system(module)
     versions = get_rest_api_version(blade)
+    # the context the task names, before a default is put in its place
+    task_context = module.params["context"]
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
         and not module.params["context"]
@@ -4594,7 +4752,7 @@ def main():
         # fleet context, so leave context unset - no context_names is then sent.
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
     ctx = _context_kwargs(module, versions)
     name = module.params["name"]
     # A new name is only acted on with state=present.
@@ -4602,10 +4760,11 @@ def main():
     if module.params["policy_type"] == "access":
         if not HAS_PYPURECLIENT:
             module.fail_json(msg="py-pure-client sdk is required for this module")
-        if "::" in name:
+        if "::" in name and state != "absent":
             # An access policy is in the realm of its account and never
             # carries a realm of its own; the array refuses such a name
-            # without a reason, so say what to write instead.
+            # without a reason, so say what to write instead. A removing
+            # task goes on: the array has no policy of that name.
             module.fail_json(
                 msg="Access policy name {0} cannot carry a realm. An access "
                 "policy is in the realm of its account: for a policy in a "
@@ -4619,7 +4778,9 @@ def main():
             "access policy",
             policy_name,
         )
-        if module.params["user"]:
+        user_exists = True
+        # A removing task without the policy has nothing to detach a user from.
+        if module.params["user"] and (policy or state != "absent"):
             member_name = module.params["account"] + "/" + module.params["user"]
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
@@ -4630,7 +4791,13 @@ def main():
                 )
             else:
                 res = blade.get_object_store_users(names=[member_name])
-            if res.status_code != 200:
+            if state == "absent":
+                # A user that does not exist is not attached to the policy:
+                # nothing to detach. Any other refusal of the read fails.
+                user_exists = _answered(
+                    module, res, "object store user {0}".format(member_name)
+                )
+            elif res.status_code != 200:
                 module.fail_json(
                     msg="User {0} does not exist in account {1}. Error: {2}".format(
                         module.params["user"],
@@ -4645,7 +4812,7 @@ def main():
         elif state == "present" and not policy:
             create_os_policy(module, blade)
         elif state == "absent" and policy:
-            delete_os_policy(module, blade)
+            delete_os_policy(module, blade, policy, user_exists)
         elif state == "copy":
             if not module.params["target"] or not module.params["rule"]:
                 module.fail_json(
@@ -4731,7 +4898,7 @@ def main():
         elif state == "present":
             create_nfs_policy(module, blade)
         elif state == "absent" and policy:
-            delete_nfs_policy(module, blade)
+            delete_nfs_policy(module, blade, policy)
         elif state == "copy":
             copy_policy(module, blade, policy)
     elif module.params["policy_type"] == "smb_client":
@@ -4785,7 +4952,7 @@ def main():
         elif state == "present":
             create_smb_client_policy(module, blade)
         elif state == "absent" and policy:
-            delete_smb_client_policy(module, blade)
+            delete_smb_client_policy(module, blade, policy)
         elif state == "copy":
             copy_policy(module, blade, policy)
     elif module.params["policy_type"] == "smb_share":
@@ -4816,7 +4983,7 @@ def main():
         elif state == "present":
             create_smb_share_policy(module, blade)
         elif state == "absent" and policy:
-            delete_smb_share_policy(module, blade)
+            delete_smb_share_policy(module, blade, policy)
         elif state == "copy":
             copy_policy(module, blade, policy)
     elif module.params["policy_type"] == "network":
@@ -4835,6 +5002,8 @@ def main():
         # the context defaulted for fleet members above must not be sent.
         # A read the array refuses is reported as such: the policy cannot be
         # created, so "does not exist" would send the user the wrong way.
+        if task_context and LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions):
+            _refuse_context_of_another_array(module, blade, task_context)
         policy, new_policy = _find_policies(
             module,
             blade.get_network_access_policies,
@@ -4875,7 +5044,9 @@ def main():
                     )
                 )
             )
-        _check_worm_autocommit_version(module, versions)
+        if state != "absent":
+            # the autocommit options decide nothing for a removal
+            _check_worm_autocommit_version(module, versions)
         if not HAS_PYPURECLIENT:
             module.fail_json(msg="py-pure-client sdk is required for this module")
         policy, new_policy = _find_policies(
@@ -4889,7 +5060,7 @@ def main():
         elif state == "present":
             create_worm_data_policy(module, blade)
         elif state == "absent" and policy:
-            delete_worm_data_policy(module, blade)
+            delete_worm_data_policy(module, blade, policy)
         elif state == "copy":
             copy_policy(module, blade, policy)
     else:
@@ -4913,7 +5084,7 @@ def main():
             if module.params["filesystem"] or module.params["replica_link"]:
                 update_snap_policy(module, blade)
             else:
-                delete_snap_policy(module, blade)
+                delete_snap_policy(module, blade, policy)
         elif state == "copy":
             copy_policy(module, blade, policy)
 

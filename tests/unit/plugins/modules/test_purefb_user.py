@@ -88,6 +88,7 @@ from plugins.modules.purefb_user import (
     get_policy_names,
     role_change,
     requested_policy_names,
+    refuse_policy_pattern,
     policy_change,
     converge_policies,
     validate_account_params,
@@ -2749,23 +2750,85 @@ ONE_POLICY_ENTRY = (
     "management_access_policies entry {0} must be the name of one management "
     "access policy: the array reads * as a pattern."
 )
-# The accounts a task can give management access policies to
+STATIC_REMOTE = {"ad_user": True, "authorization_model": "static"}
+# The tasks that send their management access policies to the array
 POLICY_TASKS = [
     ("existing local user", {}, "local"),
+    (
+        "existing local user with a new password",
+        {"password": "a-password", "old_password": "an-old-password"},
+        "local",
+    ),
+    ("existing local user with a new token", {"api": True}, "local"),
     ("new local user", {"password": "a-password"}, None),
     ("new service account", {"admin_type": "service-account"}, None),
     ("existing service account", {"admin_type": "service-account"}, "service"),
+    ("remote user made static", STATIC_REMOTE, "dynamic"),
+    ("remote user the array does not know yet", STATIC_REMOTE, None),
+    ("static remote user", STATIC_REMOTE, "static"),
+]
+PUREUSER_WARNING = "Management access policies for 'pureuser' cannot be modified."
+NO_TOKEN = "No API token created"
+# The tasks that do not send their policies: the account, the options, the
+# requests after the read of the account, the result and the warnings
+UNSENT_POLICY_TASKS = [
     (
-        "remote user made static",
-        {"ad_user": True, "authorization_model": "static"},
+        "pureuser",
+        {"name": "pureuser"},
+        "pureuser",
+        [],
+        {"changed": False, "user_info": NO_TOKEN},
+        [PUREUSER_WARNING],
+    ),
+    (
+        "pureuser with a new password",
+        {
+            "name": "pureuser",
+            "password": "a-password",
+            "old_password": "an-old-password",
+        },
+        "pureuser",
+        [
+            call.patch_admins(
+                names=["pureuser"],
+                admin={"password": "a-password", "old_password": "an-old-password"},
+            )
+        ],
+        {"changed": True, "user_info": NO_TOKEN},
+        [PUREUSER_WARNING],
+    ),
+    (
+        "existing local user given a password without the old one",
+        {"password": "a-password"},
+        "local",
+        [],
+        {"changed": False, "user_info": NO_TOKEN},
+        [],
+    ),
+    (
+        "existing service account addressed as a remote user",
+        STATIC_REMOTE,
+        "service",
+        [],
+        {"changed": False},
+        [],
+    ),
+    (
+        "local user addressed as a remote user",
+        STATIC_REMOTE,
+        "local",
+        [],
+        {"changed": False},
+        [],
+    ),
+    (
+        "remote user given a password without the old one",
+        {"password": "a-password"},
         "dynamic",
+        [],
+        {"changed": False, "user_info": NO_TOKEN},
+        [],
     ),
-    (
-        "static remote user",
-        {"ad_user": True, "authorization_model": "static"},
-        "static",
-    ),
-    ("pureuser", {"name": "pureuser"}, "pureuser"),
 ]
 
 
@@ -2792,7 +2855,7 @@ def _policy_array(kind):
 
 class TestPoliciesNameOnePolicyEach:
     """state=present gives an account the management access policies the
-    task names: an entry with a * names none and is refused"""
+    task names: an entry with a * names none and is never sent"""
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
@@ -2808,9 +2871,11 @@ class TestPoliciesNameOnePolicyEach:
     @pytest.mark.parametrize(
         "label, params, kind", POLICY_TASKS, ids=[task[0] for task in POLICY_TASKS]
     )
-    def test_pattern_in_policies_is_refused_before_the_array_is_contacted(
+    def test_pattern_in_policies_fails_the_task_before_its_first_write(
         self, label, params, kind, policies, refused, check_mode
     ):
+        """The account is read and nothing else is sent: no password, token
+        or policy request goes before the refusal"""
         blade = _policy_array(kind)
 
         module, get_system = _task(
@@ -2820,12 +2885,64 @@ class TestPoliciesNameOnePolicyEach:
         module.fail_json.assert_called_once_with(msg=ONE_POLICY_ENTRY.format(refused))
         module.exit_json.assert_not_called()
         module.warn.assert_not_called()
-        get_system.assert_not_called()
-        assert blade.mock_calls == []
+        assert blade.mock_calls == [call.get_admins(names=["qa-admin"])]
 
-    def test_validate_account_params_refuses_a_pattern(self):
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policies", [["*"], ["read*"], ["readonly", "*admin"]])
+    @pytest.mark.parametrize(
+        "label, params, kind, sent, result, warnings",
+        UNSENT_POLICY_TASKS,
+        ids=[task[0] for task in UNSENT_POLICY_TASKS],
+    )
+    def test_task_that_does_not_send_its_policies_ends_as_before(
+        self, label, params, kind, sent, result, warnings, policies, check_mode
+    ):
+        """The entry is not used by these tasks, so it does not fail them"""
+        blade = _policy_array(kind)
+
+        module, get_system = _task(
+            blade, check_mode=check_mode, management_access_policies=policies, **params
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(**result)
+        assert [entry[1][0] for entry in module.warn.mock_calls] == warnings
+        name = params.get("name", "qa-admin")
+        assert blade.mock_calls == [call.get_admins(names=[name])] + (
+            [] if check_mode else sent
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_remote_user_addressed_as_a_local_one_keeps_its_message(self, check_mode):
+        blade = _policy_array("dynamic")
+
+        module, get_system = _task(
+            blade, check_mode=check_mode, management_access_policies=["*"]
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="User qa-admin is a remote user; use ad_user true with "
+            "authorization_model static to manage its policies"
+        )
+        assert _writes(blade) == []
+
+    def test_refuse_policy_pattern_names_the_first_entry_with_a_pattern(self):
+        module = _module(management_access_policies=["readonly", "r*", "*"])
+        assert _fails(refuse_policy_pattern, module) == ONE_POLICY_ENTRY.format("r*")
+
+    @pytest.mark.parametrize(
+        "policies", [None, [], ["readonly"], ["readonly,ops_admin", " Readonly "]]
+    )
+    def test_refuse_policy_pattern_passes_names(self, policies):
+        module = _module(management_access_policies=policies)
+        assert _fails(refuse_policy_pattern, module) is None
+
+    def test_validate_account_params_does_not_look_for_a_pattern(self):
+        """A pattern is settled where the policies are sent, not before the
+        array is contacted"""
         module = _module(management_access_policies=["readonly", "r*"])
-        assert _fails(validate_account_params, module) == ONE_POLICY_ENTRY.format("r*")
+        assert _fails(validate_account_params, module) is None
 
     @pytest.mark.parametrize("policies", [["readonly"], ["tenant-a-ops", "Readonly"]])
     def test_validate_account_params_passes_names(self, policies):
@@ -2922,3 +3039,4 @@ class TestSecretOptions:
         assert "a-password" not in message
         assert "an-old-password" not in message
         module.warn.assert_not_called()
+        assert _writes(blade) == []

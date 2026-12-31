@@ -79,10 +79,11 @@ options:
       name.
     - A server uses one DNS configuration. A list that names more than one
       is refused for I(state=present).
-    - An empty list (C([])) on an existing server removes the DNS
-      configuration from the server. Leave the option out to keep the DNS
-      configuration the server has. On a server that is created an empty
-      list is the same as leaving the option out.
+    - An empty list (C([])) on an existing server asks the array to remove
+      the DNS configuration from the server. When the server has one, the
+      task reports a change and sends the empty list. Leave the option out
+      to keep the DNS configuration the server has. On a server that is
+      created an empty list is the same as leaving the option out.
     type: list
     elements: str
   directory_service:

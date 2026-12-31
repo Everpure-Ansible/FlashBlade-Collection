@@ -3,9 +3,9 @@ bugfixes:
     warning, before the array is contacted, as purefb_local_group does.
 trivial:
   - purefb_eula - the description no longer says that the signatory can be changed.
-  - purefb_server - the ``dns`` option documents that an empty list removes the DNS configuration from an
-    existing server.
+  - purefb_server - the ``dns`` option documents what an empty list does on an existing server and on a new one.
   - purefb_server - the example of ``create_local_directory_service`` uses a name the array accepts.
   - documentation - the spelling of "existing" is corrected in module examples and descriptions, the README
     and the changelog.
+  - documentation - the idempotency note of the README says that existing passwords cannot be validated.
   - tests - ``netaddr`` is installed for the unit tests, and the unit tests use neutral realm names.

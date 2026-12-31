@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_network - ``services`` ``sts`` is refused for an interface in a realm, which would have no server,
+    before the array is contacted.

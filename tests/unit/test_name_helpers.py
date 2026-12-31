@@ -124,6 +124,13 @@ class TestNameHelpersReachTheModules:
         )
         client.get_arrays.assert_called_once_with()
 
+    def test_context_check_compares_versions_with_the_version_class(self):
+        """Also in a run that starts with the test file of a module, which
+        replaces the module_utils of the collection with stand-ins."""
+        version = _common().LooseVersion
+        assert inspect.isclass(version)
+        assert version("2.9") < version("2.17") < version("2.100")
+
     def test_every_imported_module_has_the_name_helpers_themselves(self):
         """Every module of plugins/modules that the test files of this run imported."""
         common = _common()

@@ -11,6 +11,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
+from plugins.module_utils.version import LooseVersion
 from plugins.module_utils.common import (
     FLEET_API_VERSION,
     _findstr,
@@ -620,6 +621,68 @@ class TestFailIfContextWithoutFleet:
         client = array_client(ValidResponse([ArrayItem("array1"), ArrayItem("array2")]))
         assert fail_if_context_without_fleet(module, client, "2.16") is None
         module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("context", [" ", "   ", "\t"])
+    def test_context_of_blanks_names_no_array(self, context):
+        """Only an empty context is no context: blanks are not the name of
+        the array, and the task does not go on."""
+        module = context_module(context)
+        client = self._local()
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, client, "2.16")
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format(context, "2.16")
+        )
+        assert client.mock_calls == [call.get_arrays()]
+
+    def test_version_is_taken_as_a_version_object_as_well(self):
+        """The same answers as for the string of the version."""
+        module = context_module("array2")
+        client = self._local()
+        assert (
+            fail_if_context_without_fleet(module, client, LooseVersion("2.17")) is None
+        )
+        assert client.mock_calls == []
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(
+                module, client, LooseVersion("2.16"), LooseVersion("2.17")
+            )
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format("array2", "2.16")
+        )
+        assert client.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("minimum", ["2.0", "2.12", "2.16"])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    def test_minimum_before_fleets_is_the_version_of_fleets(self, minimum, api_version):
+        """No request carries a context before fleets start, whatever
+        version a module names: the task is checked all the same."""
+        module = context_module("array2")
+        client = self._local()
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, client, api_version, minimum)
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format("array2", api_version)
+        )
+        assert client.mock_calls == [call.get_arrays()]
+        own = context_module("array1")
+        assert (
+            fail_if_context_without_fleet(own, self._local(), api_version, minimum)
+            is None
+        )
+        with_fleets = context_module("array2")
+        client = self._local()
+        assert (
+            fail_if_context_without_fleet(with_fleets, client, "2.17", minimum) is None
+        )
+        assert client.mock_calls == []
+
+    def test_task_without_a_context_does_not_look_at_the_version(self):
+        """Unchanged for a test whose REST version is a stand-in."""
+        module = context_module("")
+        client = self._local()
+        assert fail_if_context_without_fleet(module, client, Mock(), Mock()) is None
+        assert client.mock_calls == []
 
 
 # Values that are the name of one object, with the name they give

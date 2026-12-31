@@ -225,9 +225,12 @@ def fail_if_context_without_fleet(
         module: Ansible module object of the task, with the option context
         blade: FlashBlade client object
         api_version: Highest REST API version the array supports, as
-            ``get_rest_api_version()`` returns it
+            ``get_rest_api_version()`` returns it. A LooseVersion is taken
+            as well.
         minimum: REST API version from which the module sends the context
-            (default: the version fleets start with)
+            (default: the version fleets start with). No request carries a
+            context before fleets start, so an earlier version is taken as
+            the version fleets start with.
 
     Returns:
         None, when the task has no context, when the array is not older
@@ -239,7 +242,13 @@ def fail_if_context_without_fleet(
         of the array could not be read.
     """
     context = module.params.get("context")
-    if not context or LooseVersion(minimum) <= LooseVersion(api_version):
+    if not context:
+        return
+    api_version = str(api_version)
+    minimum = str(minimum)
+    if LooseVersion(minimum) < LooseVersion(FLEET_API_VERSION):
+        minimum = FLEET_API_VERSION
+    if LooseVersion(minimum) <= LooseVersion(api_version):
         return
     res = blade.get_arrays()
     name = None

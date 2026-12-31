@@ -57,6 +57,19 @@ def pytest_configure(config):
             setattr(sys.modules[".".join(parts[: depth - 1])], parts[depth - 1], module)
 
 
+def pytest_sessionstart(session):
+    """Import plugins/module_utils/common.py before any test file is imported.
+
+    The test files of the modules replace the module_utils of the collection
+    with stand-ins. Imported after one of them, common.py is built with a
+    stand-in for LooseVersion, and the check of a context that the modules
+    under test get from it, see real_name_helpers(), cannot compare REST
+    versions. That is the case when the test file of a module is run alone
+    or first. Imported here, common.py is the same in every run.
+    """
+    importlib.import_module("plugins.module_utils.common")
+
+
 @pytest.fixture(autouse=True)
 def real_name_helpers():
     """Give every module under test the name helpers themselves.

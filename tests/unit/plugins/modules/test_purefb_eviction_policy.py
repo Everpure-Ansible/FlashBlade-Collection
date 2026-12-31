@@ -2386,3 +2386,64 @@ class TestPurefbEvictionPolicyFileSystemsOfOnePolicy:
             module.fail_json.call_args[1]["msg"]
         )
         assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "file_systems",
+        [
+            ["tenant1:: fs_a", "tenant1::fs_b"],
+            ["tenant1 ::fs_a", "tenant1::fs_b"],
+            [" tenant1 :: fs_a , tenant1 ::fs_b "],
+            ["TENANT1 :: FS_A", "tenant1::fs_b"],
+        ],
+    )
+    def test_attached_file_system_of_a_realm_is_found_with_blanks_in_its_name(
+        self, file_systems, check_mode
+    ):
+        """The realm and the name after it are each taken without the blanks
+        around them, so the file system is not attached again and detached"""
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a", "tenant1::fs_b"]})
+        module, _get_system = _run_array(
+            _base_params(name=REALM_POLICY, file_systems=file_systems),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["policy"]["file_systems"] == ["tenant1::fs_a", "tenant1::fs_b"]
+
+    def test_file_system_of_a_realm_is_attached_under_its_name_without_blanks(self):
+        blade = _members_array({REALM_POLICY: ["tenant1::fs_a", "tenant1::fs_b"]})
+        module, _get_system = _run_array(
+            _base_params(
+                name=REALM_POLICY,
+                file_systems=["tenant1:: fs_a", "tenant1 :: fs_new"],
+            ),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert _attached(blade) == [([REALM_POLICY], ["tenant1::fs_new"])]
+        assert _detached(blade) == [([REALM_POLICY], ["tenant1::fs_b"])]
+
+    @pytest.mark.parametrize(
+        "name, entry",
+        [
+            (REALM_POLICY, "tenant1::"),
+            (REALM_POLICY, "tenant1::  "),
+            ("edge_cache", "::fs_new"),
+            ("edge_cache", " :: fs_new"),
+        ],
+    )
+    def test_entry_with_an_empty_part_is_sent_as_before(self, name, entry):
+        """Unchanged: such an entry is left to the array, as it is given
+        apart from the blanks around it"""
+        blade = _members_array({name: []})
+        module, _get_system = _run_array(
+            _base_params(name=name, file_systems=[entry]), blade
+        )
+        module.fail_json.assert_not_called()
+        assert _attached(blade) == [([name], [entry.strip()])]
+        assert _detached(blade) == []

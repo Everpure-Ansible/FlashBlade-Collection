@@ -103,8 +103,9 @@ options:
       file system of another realm or of no realm is refused, and so is a
       file system in a realm for a policy that is not in one.
     - Each entry is the name of one file system. Blanks around a name are
-      ignored, and an entry that holds several names separated by commas is
-      taken as those names.
+      ignored, also around the realm and around the file system of
+      C(realm::filesystem), and an entry that holds several names separated
+      by commas is taken as those names.
     - An entry that is empty or holds a C(*) fails the task. It is never
       taken as an empty list.
     type: list
@@ -297,6 +298,21 @@ def _names_several_policies(value):
     return len([part for part in value.split(",") if part.strip()]) > 1
 
 
+def _file_system_name(name):
+    """Return the name of a file system without the blanks inside realm::name.
+
+    A file system in a realm is named realm::filesystem. The blanks around
+    the realm and around the file system are no part of either, so both are
+    taken without them and the name compares with the name the array
+    returns for an attached file system. A name with an empty realm or an
+    empty file system is left as it is given.
+    """
+    realm, separator, file_system = name.partition("::")
+    if separator and realm.strip() and file_system.strip():
+        return "{0}::{1}".format(realm.strip(), file_system.strip())
+    return name
+
+
 def _check_file_systems(module):
     """Settle from the task alone what its file systems are attached to.
 
@@ -310,12 +326,13 @@ def _check_file_systems(module):
     Each entry of file_systems is compared with the attached file systems
     by its name. The array ignores the blanks around a name and reads a
     comma as the separator of names, so an entry is taken without its
-    blanks and an entry with a comma as the names it holds. A file system
-    that is attached is then found under every form of its name, and is
-    never attached again and then detached. An entry that holds a * is a
-    pattern and an entry without a name is no file system: both fail the
-    task, and neither is taken for an empty list, which detaches the
-    policy from every file system.
+    blanks and an entry with a comma as the names it holds. A name given as
+    realm::filesystem is taken without the blanks around its two parts as
+    well. A file system that is attached is then found under every form of
+    its name, and is never attached again and then detached. An entry that
+    holds a * is a pattern and an entry without a name is no file system:
+    both fail the task, and neither is taken for an empty list, which
+    detaches the policy from every file system.
 
     This is decided before the array is contacted, in check mode too.
     """
@@ -341,7 +358,7 @@ def _check_file_systems(module):
         elif None in found:
             reason = "it holds a control character"
         else:
-            names.extend(found)
+            names.extend(_file_system_name(name) for name in found)
             continue
         module.fail_json(
             msg=(

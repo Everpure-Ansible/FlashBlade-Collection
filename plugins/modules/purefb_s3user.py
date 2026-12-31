@@ -38,6 +38,12 @@ options:
       not exist.
     - C(absent) and C(remove_key) report no change, with a message, when the
       array says that the object store account does not exist.
+    - C(absent) and C(remove_key) report no change, with a warning, for a
+      I(name) or an I(account) that no object can have, which is one that is
+      empty or holds a comma or a C(*). C(remove_key) does the same for such
+      a I(key_name), for a I(key_name) with the prefix of another realm than
+      the one of I(account), and for an access key that belongs to another
+      user. Nothing is removed.
     - The array gives the same answer for an account that the identity of the
       task is not shown. With an I(account) in a realm that the identity is
       not shown the task fails. A realm-scoped administrator is not shown the
@@ -51,7 +57,7 @@ options:
     description:
     - The name of object store user
     - A task names one user. A list of names, or a name with a C(*), is
-      refused.
+      refused when I(state) is C(present) or C(keystate).
     type: str
     required: true
   account:
@@ -79,9 +85,11 @@ options:
     - Access key to be modified
     - Required when I(state) is C(keystate) or C(remove_key).
     - A task names one access key. A list of names, or a name with a C(*),
-      is refused.
+      is refused when I(state) is C(keystate).
     - The access key must belong to the user named by I(name) and I(account).
-      The task fails, and changes nothing, when it belongs to another user.
+      When it belongs to another user nothing is changed. With
+      I(state=keystate) the task fails, and with I(state=remove_key) it
+      reports no change with a warning.
     - The access key of a user of an account in a realm is named
       C(realm::<access key ID>). An access key ID given without a realm prefix
       is looked up in the realm of I(account).
@@ -115,6 +123,8 @@ options:
   imported_secret:
     description:
     - Access key secret for access key to import
+    - I(imported_key) and I(imported_secret) are given together. A task that
+      removes the user or an access key does not look at them.
     type: str
     version_added: "1.4.0"
   policy:
@@ -288,8 +298,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -301,6 +314,8 @@ FULL_ACCESS = "pure:policy/full-access"
 # How a failed task describes a new user that it could not remove again.
 NOT_ALL_POLICIES = "without all the policies of the task"
 KEY_NOT_DISABLED = "with that access key enabled"
+# The states that only remove something: what is not there is not removed.
+REMOVING_STATES = ("absent", "remove_key")
 
 
 def _context_kwargs(module, api_version):
@@ -349,6 +364,100 @@ def _one_name(module, option):
             "the array reads a comma as a separator of names and * as a "
             "pattern.".format(option, value)
         )
+
+
+def _name_parts(module):
+    """Return the parts of the name of the user of the task.
+
+    Each part comes under the label a warning gives it. The array names a
+    user account/user and an account in a realm realm::account. Each part
+    has to be a name: an empty part is hidden by the others when the whole
+    name is looked at.
+    """
+    parts = {"name": module.params["name"]}
+    realm, separator, account = module.params["account"].rpartition("::")
+    if separator:
+        parts["realm in account"] = realm
+    parts["account"] = account
+    return parts
+
+
+def _check_imported_pair(module):
+    """Fail unless imported_key and imported_secret are given together.
+
+    Only a task that creates or changes something takes the pair: a task
+    that removes the user or an access key does not look at it.
+    """
+    given = [
+        option
+        for option in ("imported_key", "imported_secret")
+        if module.params[option] is not None
+    ]
+    if len(given) == 1:
+        module.fail_json(
+            msg="parameters are required together: imported_key, imported_secret"
+        )
+
+
+def _no_key_name_reason(key):
+    """Say why a value cannot be the name of one access key, or return ''."""
+    if not key.strip():
+        return "it is empty"
+    if one_object_name(key) is None:
+        if "," in key or "*" in key:
+            return "the array reads a comma as a separator of names and * as a pattern"
+        return "it holds a control character"
+    prefix, separator, key_id = key.rpartition("::")
+    if not key_id.strip():
+        return "it holds no access key ID"
+    if separator and not prefix.strip():
+        return "its realm prefix is empty"
+    return ""
+
+
+def _absent_unless_own_key_name(module):
+    """End state=remove_key without a change for a key the user cannot hold.
+
+    No access key has a name that is empty or holds a comma, a * or a
+    control character, and a user holds only access keys of its own realm,
+    named realm::<access key ID>, or without a prefix outside of any realm.
+    A key_name that is no such name, or whose prefix names another scope
+    than the one of the account, names nothing the user holds: the task
+    reports no change with one warning. The task alone decides this, so it
+    is settled before the array is contacted and check mode agrees with a
+    real run. The warning does not show the value of key_name.
+
+    For a name the user can hold, the blanks around it are dropped.
+    """
+    key = module.params["key_name"]
+    if key is None:
+        return
+    warning = ""
+    reason = _no_key_name_reason(key)
+    prefix, separator, key_id = key.rpartition("::")
+    realm = _realm_of(module.params["account"])
+    if reason:
+        warning = "key_name is not the name of one access key: {0}.".format(reason)
+    elif separator and not _same_name(prefix.strip(), realm):
+        if realm:
+            scope = (
+                "the user is in realm {0} and its access keys are named "
+                "{0}::<access key ID>"
+            ).format(realm)
+        else:
+            scope = (
+                "the user is not in a realm and its access keys are named "
+                "without a realm prefix"
+            )
+        warning = (
+            "key_name is not the name of an access key of object store user "
+            "{0}: {1}.".format(_user_name(module), scope)
+        )
+    if warning:
+        module.warn("{0} Nothing was removed.".format(warning))
+        module.exit_json(changed=False)
+        return
+    module.params["key_name"] = prefix.strip() + separator + key_id.strip()
 
 
 def _one_policy_each(module):
@@ -410,7 +519,8 @@ def _checked_item(module, res, what):
 
     Only the array's "does not exist" answer reads as absent. Any other
     failure fails the task with the array's message, so a refused or failed
-    read is never taken for a missing object.
+    read is never taken for a missing object. A context that names no array
+    of the fleet is reported as that.
     """
     if res.status_code == 200:
         items = list(res.items)
@@ -418,6 +528,9 @@ def _checked_item(module, res, what):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     module.fail_json(msg="Failed to read {0}. Error: {1}".format(what, error))
 
 
@@ -439,18 +552,28 @@ def _list_keys(module, blade, api_version):
     return list(res.items)
 
 
-def _get_own_key(module, blade, api_version):
+def _get_own_key(module, blade, api_version, removing=False):
     """Return the access key that key_name names when it belongs to the user.
 
     None when the array has no such key. A key of another user is never
-    acted on: the task fails before the check-mode branch, so check mode and
-    a real run agree.
+    acted on, and that is settled before the check-mode branch, so check
+    mode and a real run agree. A task that changes the key fails. A task
+    that removes it (removing) finds that the user has no such key: it
+    reports no change, with a warning that names the owner and does not
+    show the key.
     """
     key = _get_key(module, blade, api_version, module.params["key_name"])
     if key is None:
         return None
     user = _user_name(module)
     if not _same_name(_owner(key), user):
+        if removing:
+            module.warn(
+                "The access key that key_name names belongs to object store "
+                "user {0}, not to {1}. Nothing was removed.".format(_owner(key), user)
+            )
+            module.exit_json(changed=False)
+            return None
         module.fail_json(
             msg="Access key {0} belongs to object store user {1}, not to {2}. "
             "Nothing was changed.".format(module.params["key_name"], _owner(key), user)
@@ -1080,7 +1203,7 @@ def remove_key(module, blade):
     """Remove Access Key from User"""
     changed = False
     api_version = get_rest_api_version(blade)
-    key = _get_own_key(module, blade, api_version)
+    key = _get_own_key(module, blade, api_version, removing=True)
     if key is not None:
         changed = True
         if not module.check_mode:
@@ -1127,18 +1250,22 @@ def change_key(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_s3user(module, blade, internal=False, reason=None):
+def delete_s3user(module, blade, internal=False, reason=None, stored=None):
     """Delete Object Store Account
 
     With internal the user is the one this task has just created and whose
     access key the array refused, for the reason given. The caller fails the
     task with that reason. A removal the array refuses as well fails here
     and says both, and that the user is left on the array.
+
+    stored is the name the array returned for a user that was read. Such a
+    user is deleted under that name: the array finds a user named in another
+    letter case and refuses to delete it under that spelling.
     """
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
-        user = module.params["account"] + "/" + module.params["name"]
+        user = stored or module.params["account"] + "/" + module.params["name"]
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
             and module.params["context"]
@@ -1192,7 +1319,6 @@ def main():
         )
     )
 
-    required_together = [["imported_key", "imported_secret"]]
     required_if = [
         ["state", "remove_key", ["key_name"]],
         ["state", "keystate", ["key_name"]],
@@ -1200,17 +1326,31 @@ def main():
 
     module = AnsibleModule(
         argument_spec,
-        required_together=required_together,
         required_if=required_if,
         supports_check_mode=True,
     )
 
+    state = module.params["state"]
+    removing = state in REMOVING_STATES
+    if not removing:
+        _check_imported_pair(module)
+
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    state = module.params["state"]
+    # A removing task that names what cannot be there ends here, before the
+    # array is contacted: no account and no user has a name that is empty
+    # or holds a comma or a *.
+    absent_unless_one_object_name(module, _name_parts(module), removing=removing)
+    if removing:
+        # the array ignores blanks around a name; the name of the user is
+        # put together from two of them
+        for option in ("name", "account"):
+            module.params[option] = module.params[option].strip()
     for option in ("name", "account"):
         _one_name(module, option)
+    if state == "remove_key":
+        _absent_unless_own_key_name(module)
     if state == "present":
         _one_policy_each(module)
     blade = get_system(module)
@@ -1284,7 +1424,7 @@ def main():
         policies = _checked_policies(module, blade, api_version, s3acc, held)
 
     if state == "absent" and s3user:
-        delete_s3user(module, blade)
+        delete_s3user(module, blade, stored=s3user.name)
     elif state == "present" and s3user:
         update_s3user(module, blade)
     elif not s3user and state == "present":

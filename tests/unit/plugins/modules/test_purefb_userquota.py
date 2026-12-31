@@ -101,6 +101,8 @@ NO_NAMES = (
     "principal names for the NFS service."
 )
 ZERO_QUOTA = "Quota must be greater than zero."
+SYNTAX = "Syntax error in query."
+NO_QUOTA = "Quota does not exist."
 
 
 def _base_params(**overrides):
@@ -163,11 +165,18 @@ def _quota(file_system, user, quota):
 
 
 def _filter_user(text):
-    """The user a filter of the module selects: a uid or a user name."""
+    """The user a filter of the module selects: a uid or a user name.
+
+    The array takes a name in single or in double quotes. None for a value
+    it cannot read: the quote that encloses the name is inside it as well.
+    """
     key, _sep, value = text.partition("=")
     if key == "user.id":
         return int(value)
-    assert key == "user.name" and value.startswith("'") and value.endswith("'")
+    assert key == "user.name" and len(value) > 1 and value[0] in "'\""
+    assert value[-1] == value[0]
+    if value[0] in value[1:-1]:
+        return None
     return value[1:-1]
 
 
@@ -191,7 +200,15 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
     a list of names and a * as a pattern and answers with every match; the
     quota endpoints take one file system, so they refuse a list and know no
     file system by the name of a pattern. The empty name a leading or a
-    trailing comma leaves is ignored by both reads.
+    trailing comma leaves is ignored by both reads. A read finds a name
+    whatever its letter case and whatever white space is around it; a write
+    takes the file system by the name the array has for it.
+
+    A read of quotas without a filter lists every quota of the file system.
+    A filter on the user name reads * as a pattern and compares without
+    regard to letter case. It takes the name in single or in double quotes;
+    a quote of the enclosing kind inside the name is a syntax error. A
+    backslash is a character like any other.
 
     fleet "member" puts the array in a fleet, REFUSED makes the fleet read
     fail the way it does for a realm-scoped administrator. blade.fail maps
@@ -207,9 +224,27 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         return name in file_systems and name not in hidden
 
     def _selected(name, part):
+        part = part.strip()
         if "*" in part:
-            return fnmatchcase(name, part)
-        return name == part
+            return fnmatchcase(name.lower(), part.lower())
+        return name.lower() == part.lower()
+
+    def _stored(name):
+        """The visible file system a quota read addresses by one name."""
+        for known in file_systems:
+            if known not in hidden and known.lower() == name.strip().lower():
+                return known
+        return None
+
+    def _users(name, user):
+        """The users of the quotas of a file system that a filter selects."""
+        users = [who for (fsys, who) in blade.quotas if fsys == name]
+        if isinstance(user, int):
+            return [who for who in users if who == user]
+        named = [who for who in users if isinstance(who, str)]
+        if "*" in user:
+            return [who for who in named if fnmatchcase(who.lower(), user.lower())]
+        return [who for who in named if who.lower() == user.lower()]
 
     def _get_file_systems(**kwargs):
         name = kwargs["names"][0]
@@ -227,16 +262,22 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         name = kwargs["file_system_names"][0]
         if "get" in blade.fail:
             return _error(blade.fail["get"])
-        names = [part for part in name.split(",") if part]
+        names = [part for part in name.split(",") if part.strip()]
         if len(names) > 1:
             return _error(MANY_FS)
-        if not names or not _visible(names[0]):
+        name = _stored(names[0]) if names else None
+        if name is None:
             return _error(NO_FS)
-        name = names[0]
-        user = _filter_user(kwargs["filter"])
-        if (name, user) not in blade.quotas:
-            return _response([])
-        return _response([_quota(name, user, blade.quotas[(name, user)])])
+        if "filter" not in kwargs:
+            users = [who for (fsys, who) in blade.quotas if fsys == name]
+        else:
+            user = _filter_user(kwargs["filter"])
+            if user is None:
+                return _error(SYNTAX)
+            users = _users(name, user)
+        return _response(
+            [_quota(name, who, blade.quotas[(name, who)]) for who in users]
+        )
 
     def _post(**kwargs):
         name = kwargs["file_system_names"][0]
@@ -260,7 +301,10 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         name = kwargs["file_system_names"][0]
         if "delete" in blade.fail or not _visible(name):
             return _error(blade.fail.get("delete", NO_FS))
-        del blade.quotas[(name, _write_user(kwargs))]
+        users = _users(name, _write_user(kwargs))
+        if not users:
+            return _error(NO_QUOTA)
+        del blade.quotas[(name, users[0])]
         return _response()
 
     blade.get_file_systems = Mock(side_effect=_get_file_systems)
@@ -354,6 +398,14 @@ def _no_writes(blade):
     blade.post_quotas_users.assert_not_called()
     blade.patch_quotas_users.assert_not_called()
     blade.delete_quotas_users.assert_not_called()
+
+
+def _unchanged_with_one_warning(module):
+    """The task ended ok and unchanged after one warning; returns its text."""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
 
 
 def _not_contacted(blade):
@@ -887,20 +939,71 @@ class TestZeroQuota:
         else:
             assert _kwargs(blade.post_quotas_users)["quota"] == {"quota": size}
 
-    @pytest.mark.parametrize("quota", ["-1G", "-0", "abc", ""])
-    def test_no_size_is_not_taken_for_zero(self, quota):
-        """A value that is no size fails where the quota is read, as before."""
+
+class TestQuotaIsASize:
+    """A quota that is no size is refused by the module, with state present"""
+
+    NO_SIZE = ["-1G", "-0", "abc", "", "10Gb", "5 apples"]
+    USERS = [{"uid": 1234}, {"uid": 0}, {"uname": "bar"}]
+
+    @staticmethod
+    def _message(quota):
+        return (
+            "quota {0} is not allowed: it is not a size. A quota is a number of "
+            "bytes greater than zero, or such a number with a unit: K, M, G, T "
+            "or P.".format(quota)
+        )
+
+    @pytest.mark.parametrize("quota", NO_SIZE)
+    @pytest.mark.parametrize("user", USERS)
+    @pytest.mark.parametrize("has_quota", [False, True])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_before_the_array_is_contacted(
+        self, quota, user, has_quota, check_mode
+    ):
+        """The same failure for a create and an update, in check mode as well."""
+        key = list(user.values())[0]
+        quotas = {(FS, key): GIB} if has_quota else {}
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=check_mode, quota=quota, **user)
+        _run(module, blade)
+        assert _failure(module) == self._message(quota)
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("quota", NO_SIZE)
+    @pytest.mark.parametrize("user", USERS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_does_not_look_at_the_quota(self, quota, user, check_mode):
+        key = list(user.values())[0]
+        blade = _blade(quotas={(FS, key): GIB})
+        module = _module(check_mode=check_mode, state="absent", quota=quota, **user)
+        _run(module, blade)
+        assert _changed(module) is True
+        assert blade.quotas == ({(FS, key): GIB} if check_mode else {})
+
+    @pytest.mark.parametrize("quota", NO_SIZE)
+    def test_absent_without_a_quota_on_the_array(self, quota):
+        blade = _blade()
+        module = _module(uid=1234, state="absent", quota=quota)
+        _run(module, blade)
+        assert _changed(module) is False
+        _no_writes(blade)
+
+    @pytest.mark.parametrize(
+        "quota, size", [("1.5G", 3 * GIB // 2), ("1K", 1024), ("7", 7)]
+    )
+    def test_a_size_is_taken(self, quota, size):
         blade = _blade()
         module = _module(uid=1234, quota=quota)
-        with pytest.raises(ValueError):
-            _run(module, blade)
-        module.fail_json.assert_not_called()
-        assert blade.logins == 1
-        _no_writes(blade)
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _kwargs(blade.post_quotas_users)["quota"] == {"quota": size}
 
 
 class TestNameIsOneFileSystem:
-    """A name the array reads as a list or as a pattern is refused"""
+    """A name the array reads as a list or as a pattern is refused, unless
+    the task only removes a quota: then there is nothing to remove"""
 
     FILE_SYSTEMS = (FS, REALM_FS, OTHER_REALM_FS)
     NAMES = [
@@ -916,37 +1019,33 @@ class TestNameIsOneFileSystem:
     ]
 
     @pytest.mark.parametrize("name", NAMES)
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_refused_before_the_array_is_contacted(self, name, state, check_mode):
+    def test_refused_before_the_array_is_contacted(self, name, check_mode):
         quotas = {(fsys, 1234): GIB for fsys in self.FILE_SYSTEMS}
         blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
-        module = _module(
-            check_mode=check_mode, name=name, uid=1234, quota="9G", state=state
-        )
+        module = _module(check_mode=check_mode, name=name, uid=1234, quota="9G")
         _run(module, blade)
         assert _failure(module) == (
             "name {0} is not the name of one filesystem: the array reads a "
             "comma as a separator of names and * as a pattern.".format(name)
         )
+        module.warn.assert_not_called()
         _not_contacted(blade)
         assert blade.quotas == quotas
 
     @pytest.mark.parametrize("name", [FS + "," + REALM_FS, FS + ",", "fo*"])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_refused_for_a_user_name(self, name, state):
+    def test_refused_for_a_user_name(self, name):
         quotas = {(fsys, "bar"): GIB for fsys in self.FILE_SYSTEMS}
         blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
-        module = _module(name=name, uname="bar", quota="9G", state=state)
+        module = _module(name=name, uname="bar", quota="9G")
         _run(module, blade)
         assert "is not the name of one filesystem" in _failure(module)
         _not_contacted(blade)
         assert blade.quotas == quotas
 
     @pytest.mark.parametrize("name", [FS + "," + REALM_FS, "tenant1::fo*"])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_refused_for_a_realm_administrator(self, name, state, check_mode):
+    def test_refused_for_a_realm_administrator(self, name, check_mode):
         quotas = {(FS, 1234): 3 * GIB, (REALM_FS, 1234): GIB}
         blade = _blade(
             file_systems=(FS, REALM_FS),
@@ -954,12 +1053,63 @@ class TestNameIsOneFileSystem:
             fleet=REFUSED,
             hidden=(FS,),
         )
-        module = _module(
-            check_mode=check_mode, name=name, uid=1234, quota="9G", state=state
-        )
+        module = _module(check_mode=check_mode, name=name, uid=1234, quota="9G")
         _run(module, blade)
         assert "is not the name of one filesystem" in _failure(module)
         _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("name", NAMES + ["", "   ", "fo*,", "foo\nbar"])
+    @pytest.mark.parametrize("user", [{"uid": 1234}, {"uname": "bar"}])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_has_nothing_to_remove(self, name, user, check_mode):
+        """No file system has such a name, so it has no quota to delete."""
+        key = list(user.values())[0]
+        quotas = {(fsys, key): GIB for fsys in self.FILE_SYSTEMS}
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
+        module = _module(
+            check_mode=check_mode, name=name, quota="9G", state="absent", **user
+        )
+        _run(module, blade)
+        warning = _unchanged_with_one_warning(module)
+        assert "is not the name of one object" in warning
+        assert warning.endswith("Nothing was removed.")
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize(
+        "name, shown",
+        [
+            ("fo*", "name 'fo*'"),
+            ("tenant1::fo*", "name 'fo*'"),
+            ("tenant*::foo", "realm of name 'tenant*'"),
+            ("tenant1::", "name ''"),
+            ("::foo", "realm of name ''"),
+            ("tenant1,tenant2::foo", "realm of name 'tenant1,tenant2'"),
+        ],
+    )
+    def test_absent_names_the_part_that_is_no_name(self, name, shown):
+        """A name in a realm has two parts and each is the name of one object."""
+        quotas = {(fsys, 1234): GIB for fsys in self.FILE_SYSTEMS}
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=quotas)
+        module = _module(name=name, uid=1234, state="absent")
+        _run(module, blade)
+        assert _unchanged_with_one_warning(module).startswith(shown + " is not")
+        _not_contacted(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("fsys", FILE_SYSTEMS)
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_takes_one_name(self, fsys, check_mode):
+        """The realm separator is no list: the quota of that file system goes."""
+        quotas = {(known, 1234): GIB for known in self.FILE_SYSTEMS}
+        blade = _blade(file_systems=self.FILE_SYSTEMS, quotas=dict(quotas))
+        module = _module(check_mode=check_mode, name=fsys, uid=1234, state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        if not check_mode:
+            del quotas[(fsys, 1234)]
         assert blade.quotas == quotas
 
     @pytest.mark.parametrize("fsys", FILE_SYSTEMS)
@@ -972,6 +1122,230 @@ class TestNameIsOneFileSystem:
         assert blade.logins == 1
         blade.get_file_systems.assert_called_once_with(names=[fsys])
         _no_writes(blade)
+
+
+class TestAbsentUser:
+    """state absent deletes the quota of the one user the task names"""
+
+    QUOTAS = {(FS, "bar"): GIB, (FS, "baz"): 2 * GIB, (FS, 1234): 3 * GIB}
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize(
+        "uname", ["bar,baz", "bar,", ",bar", "ba*", "bar*", "*", "", "  ", "bar\nbaz"]
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_name_of_no_user_ends_the_removal_unchanged(self, uname, check_mode):
+        """Also a pattern that matches one user: the task does not name it."""
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        warning = _unchanged_with_one_warning(module)
+        assert warning.startswith("uname {0!r} is not the name of one".format(uname))
+        _not_contacted(blade)
+        assert blade.quotas == self.QUOTAS
+
+    @pytest.mark.parametrize("uname", ["bar,baz", "bar,", "ba*", "*"])
+    def test_only_a_removing_task_is_settled_by_the_user_name(self, uname):
+        """state present reads such a name as before."""
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(uname=uname, quota="1G")
+        _run(module, blade)
+        module.warn.assert_not_called()
+        assert blade.logins == 1
+        for request in blade.get_quotas_users.call_args_list:
+            assert request[1]["filter"] == "user.name='{0}'".format(uname)
+
+    @pytest.mark.parametrize("uname", ["nobody", "ba", "o'nobody"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_user_without_a_quota_is_unchanged(self, uname, check_mode):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        _no_writes(blade)
+        assert blade.quotas == self.QUOTAS
+
+    @pytest.mark.parametrize("uname", ["bar", " bar ", "bar  "])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_white_space_around_the_user_name_is_ignored(self, uname, check_mode):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _kwargs(blade.get_quotas_users)["filter"] == "user.name='bar'"
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.delete_quotas_users) == {
+                "file_system_names": [FS],
+                "user_names": ["bar"],
+            }
+            assert blade.quotas == {(FS, "baz"): 2 * GIB, (FS, 1234): 3 * GIB}
+
+    @pytest.mark.parametrize("name", ["FOO", " foo ", "  Foo"])
+    @pytest.mark.parametrize("user", [{"uid": 1234}, {"uname": "bar"}])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_quota_goes_under_the_name_the_array_has_for_the_file_system(
+        self, name, user, check_mode
+    ):
+        key = list(user.values())[0]
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, name=name, state="absent", **user)
+        _run(module, blade)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_called_once_with(names=[name])
+        assert _kwargs(blade.get_quotas_users)["file_system_names"] == [FS]
+        if check_mode:
+            _no_writes(blade)
+            assert blade.quotas == self.QUOTAS
+        else:
+            assert _kwargs(blade.delete_quotas_users)["file_system_names"] == [FS]
+            assert (FS, key) not in blade.quotas
+            assert len(blade.quotas) == 2
+
+    def test_file_system_named_in_another_form_keeps_the_name_of_the_task(self):
+        """Only letter case and white space are taken from the array."""
+        blade = _blade(file_systems=(REALM_FS,), quotas={(REALM_FS, 1234): GIB})
+        blade.get_file_systems = Mock(return_value=_response([_named(FS)]))
+        module = _module(name=REALM_FS, uid=1234, state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _kwargs(blade.delete_quotas_users)["file_system_names"] == [REALM_FS]
+
+    @pytest.mark.parametrize(
+        "uname, name_filter",
+        [
+            # a single quote goes in double quotes
+            ("o'brien", 'user.name="o\'brien"'),
+            # a backslash and a double quote are characters like any other
+            ("corp\\dole", "user.name='corp\\dole'"),
+            ('d"ole', "user.name='d\"ole'"),
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_user_name_with_a_quote_or_backslash_is_selected_with_a_filter(
+        self, uname, name_filter, check_mode
+    ):
+        """The quotas of the file system are not listed for such a name."""
+        quotas = dict(self.QUOTAS)
+        quotas[(FS, uname)] = 4 * GIB
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        assert _kwargs(blade.get_quotas_users) == {
+            "file_system_names": [FS],
+            "filter": name_filter,
+        }
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.delete_quotas_users) == {
+                "file_system_names": [FS],
+                "user_names": [uname],
+            }
+            assert blade.quotas == self.QUOTAS
+
+    @pytest.mark.parametrize(
+        "api_version, sent", [("2.17", True), ("2.30", True), ("2.16", False)]
+    )
+    def test_user_name_with_a_quote_is_selected_with_the_context(
+        self, api_version, sent
+    ):
+        blade = _blade(quotas={(FS, "o'brien"): GIB})
+        module = _module(uname="o'brien", state="absent", context="array2")
+        _run(module, blade, api_version=api_version)
+        assert _changed(module) is True
+        expected = {"file_system_names": [FS], "filter": 'user.name="o\'brien"'}
+        if sent:
+            expected["context_names"] = ["array2"]
+        assert _kwargs(blade.get_quotas_users) == expected
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_user_name_no_filter_can_hold_is_looked_for_in_the_quotas(self, check_mode):
+        """A name with both kinds of quote: the array refuses either filter,
+        so the quotas of the file system are read instead."""
+        uname = "o'bri\"en"
+        quotas = dict(self.QUOTAS)
+        quotas[(FS, uname)] = 4 * GIB
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _kwargs(blade.get_quotas_users) == {"file_system_names": [FS]}
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.delete_quotas_users) == {
+                "file_system_names": [FS],
+                "user_names": [uname],
+            }
+            assert blade.quotas == self.QUOTAS
+
+    @pytest.mark.parametrize(
+        "api_version, sent", [("2.17", True), ("2.30", True), ("2.16", False)]
+    )
+    def test_quotas_are_listed_with_the_context(self, api_version, sent):
+        uname = "o'bri\"en"
+        blade = _blade(quotas={(FS, uname): GIB})
+        module = _module(uname=uname, state="absent", context="array2")
+        _run(module, blade, api_version=api_version)
+        assert _changed(module) is True
+        expected = {"file_system_names": [FS]}
+        if sent:
+            expected["context_names"] = ["array2"]
+        assert _kwargs(blade.get_quotas_users) == expected
+
+    @pytest.mark.parametrize("uname", ["o'brien", "o'bri\"en"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_read_fails_with_the_array_message(self, uname, check_mode):
+        """Filtered or listed, a read the array refuses is no absence."""
+        blade = _blade(quotas={(FS, uname): GIB})
+        blade.fail["get"] = NOT_PERMITTED
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read quota for username {0} on filesystem foo. "
+            "Error: {1}".format(uname, NOT_PERMITTED)
+        )
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_state_present_still_selects_such_a_user_with_a_filter(self, check_mode):
+        blade = _blade(quotas={(FS, "o'brien"): GIB})
+        module = _module(check_mode=check_mode, uname="o'brien", quota="2G")
+        _run(module, blade)
+        assert _failure(module).endswith("Error: " + SYNTAX)
+        assert _kwargs(blade.get_quotas_users)["filter"] == "user.name='o'brien'"
+        _no_writes(blade)
+
+    def test_quota_spelled_as_given_is_preferred_among_the_listed(self):
+        """What the filter does for a name it can hold: any letter case."""
+        blade = _blade(quotas={(FS, "O'BRI\"EN"): GIB, (FS, "o'bri\"en"): 2 * GIB})
+        module = _module(check_mode=True, uname="o'bri\"en", state="absent")
+        assert _lookup(module, blade).quota == 2 * GIB
+        other = _module(check_mode=True, uname="O'Bri\"en", state="absent")
+        assert _lookup(other, blade).quota == GIB
+
+    def test_user_name_in_another_letter_case_is_sent_as_given(self):
+        """The filter of the array compares names without regard to letter
+        case. The delete names the user as the task does."""
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(uname="BAR", state="absent")
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _kwargs(blade.delete_quotas_users)["user_names"] == ["BAR"]
 
 
 class TestRealm:
@@ -1049,13 +1423,23 @@ class TestRealm:
         _no_writes(blade)
         assert blade.quotas == {(OTHER_REALM_FS, 1234): 5 * GIB}
 
+    @staticmethod
+    def _missing(module, name, state):
+        """What a task for a file system that is not there ends with."""
+        if state == "absent":
+            # A file system that is not there has no quota to delete
+            assert _changed(module) is False
+            module.warn.assert_not_called()
+        else:
+            assert _failure(module) == "Filesystem {0} does not exist.".format(name)
+
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_bare_name_is_not_completed_with_a_realm(self, state, check_mode):
         blade = _blade(file_systems=(REALM_FS,), quotas={(REALM_FS, 1234): GIB})
         module = _module(check_mode=check_mode, uid=1234, quota="9G", state=state)
         _run(module, blade)
-        assert _failure(module) == "Filesystem foo does not exist."
+        self._missing(module, FS, state)
         blade.get_file_systems.assert_called_once_with(names=[FS])
         blade.get_quotas_users.assert_not_called()
         _no_writes(blade)
@@ -1063,7 +1447,7 @@ class TestRealm:
 
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_unknown_realm_fails(self, state, check_mode):
+    def test_unknown_realm_has_no_file_system(self, state, check_mode):
         blade = _blade(file_systems=(FS, REALM_FS))
         module = _module(
             check_mode=check_mode,
@@ -1073,7 +1457,7 @@ class TestRealm:
             state=state,
         )
         _run(module, blade)
-        assert _failure(module) == "Filesystem zznorealm::foo does not exist."
+        self._missing(module, "zznorealm::foo", state)
         _no_writes(blade)
 
     @pytest.mark.parametrize("name", [FS, OTHER_REALM_FS])
@@ -1097,7 +1481,7 @@ class TestRealm:
             check_mode=check_mode, name=name, uid=1234, quota="9G", state=state
         )
         _run(module, blade)
-        assert _failure(module) == "Filesystem {0} does not exist.".format(name)
+        self._missing(module, name, state)
         blade.get_file_systems.assert_called_once_with(names=[name])
         blade.get_quotas_users.assert_not_called()
         _no_writes(blade)
@@ -1167,6 +1551,37 @@ class TestContext:
         blade.get_arrays.assert_not_called()
         assert "context_names" not in _kwargs(blade.post_quotas_users)
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_refused_read_of_the_array_name_fails_the_task(self, state, check_mode):
+        """A member of a fleet, no context: the array does not say its name"""
+        blade = _blade(quotas={(FS, 1234): GIB}, fleet="member")
+        blade.get_arrays = Mock(return_value=_error(NOT_PERMITTED, 403))
+        quota = "2G" if state == "present" else None
+        module = _module(check_mode=check_mode, uid=1234, state=state, quota=quota)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: " + NOT_PERMITTED
+        )
+        blade.get_file_systems.assert_not_called()
+        blade.get_quotas_users.assert_not_called()
+        _no_writes(blade)
+        assert blade.quotas == {(FS, 1234): GIB}
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_fleet_member_that_lists_no_array_fails_the_task(self, state):
+        blade = _blade(quotas={(FS, 1234): GIB}, fleet="member")
+        blade.get_arrays = Mock(return_value=_response([]))
+        quota = "2G" if state == "present" else None
+        module = _module(uid=1234, state=state, quota=quota)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: the array returned "
+            "no array."
+        )
+        blade.get_quotas_users.assert_not_called()
+        _no_writes(blade)
+
     def test_fleet_is_not_read_below_rest_2_17(self):
         blade = _blade(fleet="member")
         module = _module(uid=1234, quota="1G")
@@ -1222,15 +1637,28 @@ class TestMain:
         assert _failure(module) == "py-pure-client sdk is required for this module"
         _not_contacted(blade)
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_missing_file_system_fails_before_any_quota_request(
-        self, state, check_mode
-    ):
+    def test_missing_file_system_fails_before_any_quota_request(self, check_mode):
         blade = _blade(file_systems=())
-        module = _module(check_mode=check_mode, uid=1234, quota="1G", state=state)
+        module = _module(check_mode=check_mode, uid=1234, quota="1G")
         _run(module, blade)
         assert _failure(module) == "Filesystem foo does not exist."
+        blade.get_quotas_users.assert_not_called()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("user", [{"uid": 1234}, {"uname": "bar"}])
+    @pytest.mark.parametrize("quota", [None, "1G", "abc"])
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_on_a_missing_file_system_is_unchanged(
+        self, user, quota, check_mode
+    ):
+        """A file system that does not exist has no quota to delete."""
+        blade = _blade(file_systems=())
+        module = _module(check_mode=check_mode, state="absent", quota=quota, **user)
+        _run(module, blade)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_called_once_with(names=[FS])
         blade.get_quotas_users.assert_not_called()
         _no_writes(blade)
 

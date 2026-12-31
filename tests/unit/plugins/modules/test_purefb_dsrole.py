@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 import multiprocessing
 import ctypes
@@ -822,11 +823,14 @@ class TestPurefbDsrole:
     # ---------------- main(): empty names and lists of names ----------------
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    @pytest.mark.parametrize("name", ["", None])
+    @pytest.mark.parametrize(
+        "name, state", [("", "present"), (None, "present"), (None, "absent")]
+    )
     def test_main_refuses_empty_name_without_role(self, name, state, check_mode):
         """An empty name with no role to stand in for it is refused before
-        any request"""
+        any request. A removing task with a name that is given and empty is
+        in TestAbsentNames; one with neither name nor role does not get past
+        the argument check of a real task."""
         blade = _blade(mapping=None)
         params = _base_params(name=name, state=state)
         if state == "absent":
@@ -862,10 +866,10 @@ class TestPurefbDsrole:
         _no_writes(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     def test_main_refuses_list_of_names(self, state, check_mode):
         """A name the array reads as two mappings is refused before any
-        request, so no second mapping is read, changed or deleted"""
+        request, so no second mapping is read or changed"""
         # The array answers such a lookup with every mapping named in it.
         blade = _blade(mapping=_mapping())
         blade.get_directory_services_roles.return_value = _response(
@@ -914,7 +918,7 @@ class TestPurefbDsrole:
     # ---------------- main(): realms ----------------
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present"])
     def test_main_refuses_realm_qualified_name(self, state, check_mode):
         """A realm-qualified mapping name is refused before any request"""
         blade = _blade(mapping=None)
@@ -1003,4 +1007,241 @@ class TestPurefbDsrole:
         assert "Fetch Directory Service Role cc44-map failed" in msg
         assert NOT_PERMITTED in msg
         module.exit_json.assert_not_called()
+        _no_writes(blade)
+
+
+NO_NAME = "Missing or invalid parameter."
+
+# Values that no mapping can have as its name.
+NO_OBJECT_NAMES = [
+    "cc44-map,cc44-other",
+    "cc44-map,",
+    ",cc44-map",
+    "cc44-map*",
+    "cc44-*",
+    "*",
+    "  ",
+    "cc44-map\ncc44-other",
+    "realm1::a,realm1::b",
+    "realm1::*",
+]
+
+
+def _no_object_warning(name):
+    """The warning of the collection for a value that is no name."""
+    if not name.strip():
+        reason = "it is empty"
+    elif "," in name or "*" in name:
+        reason = "the array reads a comma as a separator of names and * as a pattern"
+    else:
+        reason = "it holds a control character"
+    return "name {0!r} is not the name of one object: {1}. Nothing was removed.".format(
+        name, reason
+    )
+
+
+def _array(*names, **fields):
+    """A stand-in array that holds mappings under the stored names given.
+
+    A read takes a comma as a list of names and * as a pattern, matches
+    without regard to letter case and to blanks around a name and answers
+    with the stored names, as the array does. A delete removes the one
+    mapping it is given the stored name of and expands nothing; under
+    another spelling it answers with success and deletes nothing.
+    """
+    stored = list(names)
+    blade = Mock()
+
+    def _asked(kwargs):
+        parts = [part.strip() for name in kwargs["names"] for part in name.split(",")]
+        return [part for part in parts if part]
+
+    def _matches(part):
+        pattern = re.escape(part.lower()).replace("\\*", ".*")
+        return [name for name in stored if re.fullmatch(pattern, name.lower())]
+
+    def _get(**kwargs):
+        asked = _asked(kwargs)
+        if not asked:
+            return _response(400, error=NO_NAME)
+        items = []
+        for part in asked:
+            found = _matches(part)
+            if not found:
+                return _response(400, error=MISSING)
+            items.extend(_mapping(name=name, **fields) for name in found)
+        return _response(200, items)
+
+    def _delete(**kwargs):
+        asked = _asked(kwargs)
+        if len(asked) != 1:
+            return _response(400, error="Cannot process more than one name at a time.")
+        if asked[0] in stored:
+            stored.remove(asked[0])
+        elif not _matches(asked[0]) or "*" in asked[0]:
+            return _response(400, error=MISSING)
+        return _response(200)
+
+    blade.get_directory_services_roles.side_effect = _get
+    blade.delete_directory_services_roles.side_effect = _delete
+    blade.patch_directory_services_roles.return_value = _response(200)
+    blade.stored = stored
+    return blade
+
+
+def _absent(name, **overrides):
+    """Parameters of a task that removes the mapping called name."""
+    params = dict(policies=None, group=None, group_base=None, state="absent")
+    params.update(overrides)
+    return _base_params(name=name, **params)
+
+
+class TestAbsentNames:
+    """A removing task reports ok for what is not there and removes only
+    the mapping that has the name given."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("role", [None, "readonly"])
+    @pytest.mark.parametrize("name", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(self, name, role, check_mode):
+        blade = _array("cc44-map", "cc44-other", "readonly")
+        module = _run(_absent(name, role=role), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_object_warning(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert blade.stored == ["cc44-map", "cc44-other", "readonly"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_empty_name_without_role_ends_the_removal_unchanged(self, check_mode):
+        blade = _array("cc44-map")
+        module = _run(_absent(""), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_object_warning(""))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_empty_name_with_role_clears_the_built_in_mapping(self, check_mode):
+        blade = _array("readonly", "cc44-map", group="readonly-users")
+        with patch(MODULE + ".DirectoryServiceRole") as mock_role:
+            module = _run(_absent("", role="readonly"), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_directory_services_roles.assert_called_once_with(names=["readonly"])
+        blade.delete_directory_services_roles.assert_not_called()
+        if check_mode:
+            blade.patch_directory_services_roles.assert_not_called()
+        else:
+            mock_role.assert_called_once_with(group_base="", group="")
+            assert blade.patch_directory_services_roles.call_args[1]["names"] == [
+                "readonly"
+            ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["cc44*", "cc44-map*", "*map", "cc44-map,"])
+    def test_name_that_reads_one_mapping_removes_nothing(self, name, check_mode):
+        blade = _array("cc44-map")
+        module = _run(_absent(name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_writes(blade)
+        assert blade.stored == ["cc44-map"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["realm1::cc44-map", "realm1::", "::cc44-map", " realm1::readonly "]
+    )
+    def test_realm_qualified_name_ends_the_removal_unchanged(self, name, check_mode):
+        """No mapping is in a realm, so there is nothing to remove"""
+        blade = _array("cc44-map", "readonly")
+        module = _run(_absent(name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert name in result["msg"]
+        assert "array-level" in result["msg"]
+        assert "Nothing was removed." in result["msg"]
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_only_a_removing_task_is_settled_by_its_name(self):
+        blade = _array("cc44-map", "cc44-other")
+        module = _run(_base_params(name="cc44-map,cc44-*"), blade, check_mode=True)
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "more than one mapping" in module.fail_json.call_args[1]["msg"]
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["cc44-none", " cc44-none ", "CC44-NONE"])
+    def test_missing_mapping_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = _array("cc44-map", "cc44-other")
+        module = _run(_absent(name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_writes(blade)
+        assert blade.stored == ["cc44-map", "cc44-other"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["cc44-map", "CC44-MAP", " cc44-map ", " Cc44-Map"]
+    )
+    def test_mapping_is_removed_under_the_stored_name(self, name, check_mode):
+        blade = _array("cc44-map", "cc44-other")
+        module = _run(_absent(name), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            _no_writes(blade)
+            assert blade.stored == ["cc44-map", "cc44-other"]
+        else:
+            blade.delete_directory_services_roles.assert_called_once_with(
+                names=["cc44-map"]
+            )
+            assert blade.stored == ["cc44-other"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_policies_are_not_judged_for_a_removal_below_rest_2_19(
+        self, exists, check_mode
+    ):
+        """policies is read for state=present only, so the REST version it
+        needs does not stop a removal"""
+        blade = _array(*(["cc44-map"] if exists else []))
+        module = _run(
+            _absent("cc44-map", policies=["readonly"]),
+            blade,
+            api_version="2.18",
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=exists)
+        if exists and not check_mode:
+            blade.delete_directory_services_roles.assert_called_once_with(
+                names=["cc44-map"]
+            )
+        else:
+            _no_writes(blade)
+
+    def test_policies_still_need_rest_2_19_to_be_set(self):
+        blade = _array("cc44-map")
+        module = _run(_base_params(), blade, api_version="2.18")
+        module.fail_json.assert_called_once()
+        assert "policies requires" in module.fail_json.call_args[1]["msg"]
         _no_writes(blade)

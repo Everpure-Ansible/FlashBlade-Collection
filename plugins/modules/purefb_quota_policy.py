@@ -57,6 +57,12 @@ options:
     - Whether the quota policy should exist or not.
     - I(state=absent) detaches the policy from every file system before
       deleting it, as the array refuses to delete an attached policy.
+    - I(state=absent) reports no change for a policy that does not exist,
+      and on an array that is older than Purity//FB 4.8.0, which has no
+      quota policies, unless I(context) is given. No policy has a I(name)
+      that is empty or holds a comma, a C(*) or a control character such as
+      a line break, so for such a name the task reports no change, with a
+      warning, and deletes nothing. The other options are not used.
     type: str
     default: present
     choices: [ absent, present ]
@@ -128,8 +134,8 @@ options:
         description:
         - Space limit of the rule, for example C(10G) or C(500M). Must be
           greater than zero.
+        - Required with I(state=present).
         type: str
-        required: true
       enforced:
         description:
         - If C(true) the limit is a hard quota and writes beyond it fail.
@@ -337,6 +343,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -372,6 +380,22 @@ def _usage_kwargs(module):
     if module.params["ignore_usage"]:
         return {"ignore_usage": True}
     return {}
+
+
+def _check_rules_have_a_limit(module):
+    """Refuse rules without a quota_limit where the rules are used.
+
+    The argument check does not ask for quota_limit, because state=absent
+    uses no rule. For any other state a rule needs one, and the task fails
+    before the array is contacted.
+    """
+    if module.params["state"] == "absent":
+        return
+    for rule in module.params["rules"] or []:
+        if rule.get("quota_limit") is None:
+            module.fail_json(
+                msg="missing required arguments: quota_limit found in rules"
+            )
 
 
 def _normalise_rules(module):
@@ -546,12 +570,56 @@ def _rule_hint(module, rule):
     return ""
 
 
+def _named_objects(module):
+    """Return what name names, part by part, for the check of a removal.
+
+    name is realm::name for a policy in a realm, and each part is the name
+    of one object.
+    """
+    realm, separator, name = module.params["name"].rpartition("::")
+    parts = {"realm of name": realm} if separator else {}
+    parts["name"] = name
+    return parts
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
+
+
 def _get_policy(module, blade, name):
+    """Return the quota policy called name, None when the array has none.
+
+    Only the array's answer that the policy does not exist means absent. Any
+    other answer that is not a success, such as a read the array refuses to
+    the identity in use, is no proof of that and fails the task with the
+    array's message. A context that names no array of the fleet is reported
+    as that.
+    """
     res = blade.get_user_group_quota_policies(names=[name], **_context_kwargs(module))
     if res.status_code == 200:
         items = list(res.items)
-        if items:
-            return items[0]
+        return items[0] if items else None
+    error = get_error_message(res)
+    if "does not exist" in str(error).lower():
+        return None
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to get quota policy {0}. Error: {1}".format(name, error)
+    )
     return None
 
 
@@ -1034,7 +1102,7 @@ def main():
                     id=dict(type="int"),
                     name=dict(type="str"),
                     sid=dict(type="str"),
-                    quota_limit=dict(type="str", required=True),
+                    quota_limit=dict(type="str"),
                     enforced=dict(type="bool", default=True),
                     notifications=dict(
                         type="str", default="account", choices=["account", "none"]
@@ -1055,12 +1123,23 @@ def main():
         supports_check_mode=True,
     )
 
+    _check_rules_have_a_limit(module)
+
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # No policy has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such a policy is absent, which is settled
+    # before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, _named_objects(module))
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # An array of that version has no quota policies. With a context
+            # the task is for another array, which this one cannot ask.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -1072,10 +1151,10 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
 
-    desired_rules = _normalise_rules(module)
-    state = module.params["state"]
+    # state=absent uses no rule, so the rules of such a task are not looked at
+    desired_rules = _normalise_rules(module) if state == "present" else None
     name = module.params["name"]
     new_name = _resolve_rename(module) if state == "present" else None
     if state == "present":

@@ -176,6 +176,27 @@ def _check_name(module):
         )
 
 
+def _check_quota(module):
+    """Refuse a quota of 0.
+
+    The array takes no quota of 0, so the task is refused before anything is
+    read, in check mode as well. A quota that is not a size is left to the
+    code that reads it, and state absent reads no quota.
+    """
+    quota = module.params["quota"]
+    if module.params["state"] != "present" or quota is None:
+        return
+    try:
+        size = int(human_to_bytes(quota))
+    except ValueError:
+        return
+    if size == 0:
+        module.fail_json(
+            msg="quota {0} is not allowed: a quota must be greater than "
+            "zero.".format(quota)
+        )
+
+
 def get_quota(module, blade):
     """Return Filesystem User Quota or None, fail on a read the array refuses"""
     versions = get_rest_api_version(blade)
@@ -276,7 +297,7 @@ def create_quota(module, blade):
         if res.status_code != 200:
             if module.params["uid"] is not None:
                 module.fail_json(
-                    msg="Failed to create quote for UID {0} on filesystem {1}. Error: {2}".format(
+                    msg="Failed to create quota for UID {0} on filesystem {1}. Error: {2}".format(
                         module.params["uid"],
                         module.params["name"],
                         get_error_message(res),
@@ -284,7 +305,7 @@ def create_quota(module, blade):
                 )
             else:
                 module.fail_json(
-                    msg="Failed to create quote for username {0} on filesystem {1}. Error: {2}".format(
+                    msg="Failed to create quota for username {0} on filesystem {1}. Error: {2}".format(
                         module.params["uname"],
                         module.params["name"],
                         get_error_message(res),
@@ -346,7 +367,7 @@ def update_quota(module, blade):
                     )
                 if res.status_code != 200:
                     module.fail_json(
-                        msg="Failed to update quota for UID {0} on filesystem {1}. Error: {2}".format(
+                        msg="Failed to update quota for username {0} on filesystem {1}. Error: {2}".format(
                             module.params["uname"],
                             module.params["name"],
                             get_error_message(res),
@@ -438,6 +459,7 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     _check_name(module)
+    _check_quota(module)
     state = module.params["state"]
     blade = get_system(module)
     versions = get_rest_api_version(blade)

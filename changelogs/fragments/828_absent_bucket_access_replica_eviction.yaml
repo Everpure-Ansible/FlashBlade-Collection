@@ -1,0 +1,21 @@
+bugfixes:
+  - purefb_bucket_access - ``state=absent`` with a bucket ``name`` that is empty or holds a comma, ``*`` or a
+    control character reports no change, with a warning, instead of failing.
+  - purefb_bucket_access - ``state=absent`` with a ``rule`` that holds a comma, ``*`` or a control character
+    reports no change, with a warning, before the array is contacted.
+  - purefb_bucket_access - ``state=present`` with a ``rule`` that has no value fails instead of creating a rule
+    named ``None``.
+  - purefb_bucket_access - a ``context`` that names an array that is not in the fleet fails with a message that
+    says so.
+  - purefb_bucket_replica - ``state=absent`` with a bucket ``name`` or a ``target`` that holds a comma, ``*`` or a
+    control character, or with an empty ``name``, reports no change, with a warning, and deletes no link.
+  - purefb_bucket_replica - ``state=absent`` deletes the replica link under the stored name of its local bucket.
+  - purefb_bucket_replica - a ``context`` that names an array that is not in the fleet fails with a message that
+    says so.
+  - purefb_eviction_policy - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+    character reports no change, with a warning, and detaches and deletes no policy.
+  - purefb_eviction_policy - ``state=absent`` detaches and deletes the policy under the name the array stores.
+  - purefb_eviction_policy - ``state=absent`` reports no change on an array older than REST 2.21, which has no
+    data eviction policies.
+  - purefb_eviction_policy - a ``context`` that names an array that is not in the fleet fails with a message that
+    says so.

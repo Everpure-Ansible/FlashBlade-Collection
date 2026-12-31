@@ -506,7 +506,7 @@ class TestPurefbSnmpAgentMain:
                 "privacy_passphrase": {"type": "str", "no_log": True},
                 "privacy_protocol": {"type": "str", "choices": ["AES", "DES"]},
                 "version": {"type": "str", "choices": ["v2c", "v3"]},
-                "community": {"type": "str"},
+                "community": {"type": "str", "no_log": True},
             },
         )
         assert kwargs == {
@@ -579,6 +579,44 @@ class TestPurefbSnmpAgentMain:
         assert _run(module, blade).outcome == "exit"
         assert _result(module) == {"changed": True}
         assert _sent(blade)["v3"][option] == "p" * length
+
+
+SECRET_OPTIONS = ["auth_passphrase", "community", "privacy_passphrase"]
+
+
+class TestPurefbSnmpAgentSecrets:
+    """The secrets of a task stay out of its invocation and its messages."""
+
+    def _spec(self):
+        return _run(_module(), _blade()).ansible_module.call_args[0][0]
+
+    def test_every_secret_option_is_no_log(self):
+        spec = self._spec()
+        marked = sorted(option for option in spec if spec[option].get("no_log"))
+        assert marked == SECRET_OPTIONS
+
+    @pytest.mark.parametrize("option", SECRET_OPTIONS)
+    def test_secret_option_is_a_no_log_string(self, option):
+        assert self._spec()[option] == {"type": "str", "no_log": True}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "read, write",
+        [(None, None), (None, _error()), (_error(), None), (_valid([]), None)],
+    )
+    @pytest.mark.parametrize("held", ["v3", "v2c"])
+    def test_community_is_in_no_message_warning_or_result(
+        self, held, read, write, check_mode
+    ):
+        module = _module(check_mode=check_mode, version="v2c", community=COMMUNITY)
+        blade = _blade(agent=_agent(version=held), read=read, write=write)
+        _run(module, blade)
+        said = [
+            module.exit_json.call_args_list,
+            module.fail_json.call_args_list,
+            module.warn.call_args_list,
+        ]
+        assert COMMUNITY not in repr(said)
 
 
 class TestReadable:

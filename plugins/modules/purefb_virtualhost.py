@@ -72,7 +72,11 @@ options:
     - Exact list of object store servers allowed to use this virtual host.
     - Servers are attached and detached so that the attached set matches
       this list. New servers are attached before any other is detached.
-    - Server names are not case sensitive.
+    - Server names are not case sensitive, and white space around a name is
+      not part of it.
+    - Check mode looks up each server that would be attached to an existing
+      virtual host and warns about one that does not exist, as the array
+      refuses to attach it in a real run.
     - A realm-scoped virtual host can only be attached to servers of its
       own realm, named C(realm::server), and an array-scoped virtual host
       only to servers outside of any realm. Any other server is refused
@@ -132,8 +136,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
-    - An array before REST 2.17 takes no context. The request is carried
-      out on the array that receives it.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -226,8 +231,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -545,6 +552,52 @@ def _require_servers(module, blade, servers, ctx):
         module.fail_json(
             msg="Object Store Virtual Host {0} was not created: servers {1} "
             "could not all be found.".format(module.params["name"], ", ".join(names))
+        )
+
+
+def _check_servers_to_attach(module, blade, servers, ctx):
+    """Warn in check mode about a server that would be attached to an
+    existing virtual host and that the array does not have.
+
+    The array refuses to attach a server that does not exist. A real run
+    gets that answer from the request that attaches it; check mode sends
+    nothing, so it looks each server up. A server that is missing can be
+    one that an earlier task of the play creates, which check mode did not
+    create either, so the task goes on and reports the change with a
+    warning. An entry that cannot be the name of one server, such as one
+    with a comma, is not looked up: the array would read it as a list of
+    names or as a pattern. A look-up that the array refuses says nothing
+    about the server; the warning gives the answer of the array. The
+    wildcard is not a server object and is left to the array.
+    """
+    name = module.params["name"]
+    for srv in servers:
+        if srv == WILDCARD_SERVER:
+            continue
+        server = one_object_name(srv)
+        if server is None:
+            module.warn(
+                "Server {0}, which would be attached to Object Store Virtual "
+                "Host {1}, is not the name of one server and was not looked "
+                "up. A real run leaves it to the array.".format(srv, name)
+            )
+            continue
+        res = blade.get_servers(names=[server], **ctx)
+        if res.status_code == 200 and list(res.items):
+            continue
+        error = ""
+        if res.status_code != 200:
+            error = get_error_message(res)
+        if error and "does not exist" not in str(error).lower():
+            module.warn(
+                "Server {0}, which would be attached to Object Store Virtual "
+                "Host {1}, could not be looked up. Error: {2}".format(srv, name, error)
+            )
+            continue
+        module.warn(
+            "Server {0}, which would be attached to Object Store Virtual Host "
+            "{1}, does not exist. A real run fails unless the server is "
+            "created first.".format(srv, name)
         )
 
 
@@ -902,13 +955,18 @@ def update_host(module, blade, vhost, api_version, ctx):
                 # must never be combined with the add/remove lists. Server
                 # names are not case sensitive on the array: a name that
                 # differs only in case is the attached server, not a new
-                # one, and must not be attached and then detached.
+                # one, and must not be attached and then detached. The same
+                # holds for a name given with white space around it.
                 wanted = _unique(servers)
-                current_keys = set(srv.lower() for srv in current_servers)
-                wanted_keys = set(srv.lower() for srv in wanted)
-                add = sorted(srv for srv in wanted if srv.lower() not in current_keys)
+                current_keys = set(srv.strip().lower() for srv in current_servers)
+                wanted_keys = set(srv.strip().lower() for srv in wanted)
+                add = sorted(
+                    srv for srv in wanted if srv.strip().lower() not in current_keys
+                )
                 remove = sorted(
-                    srv for srv in current_servers if srv.lower() not in wanted_keys
+                    srv
+                    for srv in current_servers
+                    if srv.strip().lower() not in wanted_keys
                 )
             # Every refusal happens here, before any request and in check
             # mode as well.
@@ -937,7 +995,9 @@ def update_host(module, blade, vhost, api_version, ctx):
     # that has no attached server.
     if add or remove:
         changed = True
-        if not module.check_mode:
+        if module.check_mode:
+            _check_servers_to_attach(module, blade, add, ctx)
+        else:
             _change_servers(module, blade, ctx, current_servers, add, remove)
 
     if new_hostname:
@@ -990,12 +1050,14 @@ def main():
     _absent_unless_one_host(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    # Below the REST version of the context no request carries it, so a
+    # context that names another array fails the task here, for every state
+    # and before anything is read or written.
+    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     # A delete uses none of hostname, servers and rename, so only a task
     # that creates or changes is held to them. One delete keeps the refusal:
-    # an array before REST 2.17 takes no context, so with a context the
-    # requests of the task are carried out on the array that receives them,
-    # and a delete that was refused would remove the virtual host of that
-    # name there.
+    # a delete with a context on an array before REST 2.17, which takes no
+    # context. A context that gets here names that array itself.
     context_not_sent = bool(module.params["context"]) and LooseVersion(
         CONTEXT_API_VERSION
     ) > LooseVersion(api_version)

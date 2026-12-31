@@ -52,6 +52,9 @@ options:
       remove from the group (I(state=absent)).
     - Certificates already in the group are left alone, so repeated runs
       report no change.
+    - The array refuses to add a certificate that does not exist. Check
+      mode reads each certificate to add and warns about one that does not
+      exist.
     - When I(certificates) is not given, I(state=absent) deletes the whole
       group. A value of null, such as a variable that has no value, is read
       as not given.
@@ -289,6 +292,41 @@ def _check_realm(module, blade):
     )
 
 
+def _check_certificates(module, blade, certificates):
+    """Warn in check mode about a certificate that would be added and that
+    the array does not have.
+
+    The array refuses to add a certificate that does not exist. A real run
+    gets that answer from the request that adds it; check mode sends
+    nothing, so it reads each certificate. A certificate that is missing
+    can be one that an earlier task of the play creates, which check mode
+    did not create either, so the task goes on and reports the change with
+    a warning. The members of the certificate groups are read by the name
+    of the certificate: like the request that adds a member, that read
+    takes the name as it is and not as a pattern, and it answers a
+    certificate the array does not have with "Certificate does not exist.".
+    A read that the array refuses for another reason says nothing about
+    the certificate; the warning gives the answer of the array.
+    """
+    group = module.params["name"]
+    for certificate in certificates:
+        res = blade.get_certificate_groups_certificates(certificate_names=[certificate])
+        if res.status_code == 200:
+            continue
+        error = get_error_message(res)
+        if "does not exist" in str(error).lower():
+            module.warn(
+                "Certificate {0}, which would be added to certificate group "
+                "{1}, does not exist. A real run fails unless the certificate "
+                "is created first.".format(certificate, group)
+            )
+        else:
+            module.warn(
+                "Certificate {0}, which would be added to certificate group "
+                "{1}, could not be read. Error: {2}".format(certificate, group, error)
+            )
+
+
 def _group_exists(module, blade):
     """Return True when the certificate group exists.
 
@@ -340,6 +378,7 @@ def create_certgrp(module, blade):
     changed = True
     if module.check_mode:
         _check_realm(module, blade)
+        _check_certificates(module, blade, _names(module.params["certificates"]))
     else:
         res = blade.post_certificate_groups(names=[module.params["name"]])
         if res.status_code != 200:
@@ -391,7 +430,9 @@ def update_certgrp(module, blade):
         to_add = [cert for cert in wanted if cert.lower() not in members]
         if to_add:
             changed = True
-            if not module.check_mode:
+            if module.check_mode:
+                _check_certificates(module, blade, to_add)
+            else:
                 res = blade.post_certificate_groups_certificates(
                     certificate_names=to_add,
                     certificate_group_names=[module.params["name"]],

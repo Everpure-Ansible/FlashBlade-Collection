@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -81,6 +83,24 @@ from plugins.modules.purefb_bladename import (
     GET_CONTEXT_API_VERSION,
     PATCH_CONTEXT_API_VERSION,
 )
+
+MODULE = "plugins.modules.purefb_bladename"
+# What the array says for a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+@pytest.fixture(autouse=True)
+def message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in.
+    """
+    common = sys.modules["plugins.module_utils.common"]
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
 
 
 def _params(**overrides):
@@ -476,11 +496,14 @@ class TestPurefbBladename:
     def test_main_get_arrays_error_fails(
         self, mock_ansible_module, mock_get_system, mock_version
     ):
-        """An error from GET arrays (for example an unknown context) is surfaced"""
+        """An error from GET arrays is surfaced"""
         mock_version.return_value = "2.30"
         module = _module(context="no-such-member")
         mock_ansible_module.return_value = module
         blade = _blade(get_status=400)
+        blade.get_arrays.return_value.errors = [
+            Mock(message="Operation not permitted.")
+        ]
         mock_get_system.return_value = blade
 
         _run_main()
@@ -670,3 +693,91 @@ class TestPurefbBladename:
             mock_blade.reset_mock()
             mock_ansible_module.reset_mock()
             mock_get_system.reset_mock()
+
+
+def _first_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for a response."""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+def _task(module, blade, check_mode=False, api_version="2.30"):
+    """Run main() against the stand-in array."""
+    module.check_mode = check_mode
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".Array", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_first_message
+    ):
+        _run_main()
+
+
+class TestPurefbBladenameContextNotInFleet:
+    """A context that names no array of the fleet is reported as that."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.22", "2.30"])
+    @pytest.mark.parametrize("context", ["array2", "ARRAY2", "array1,array2"])
+    def test_context_outside_the_fleet_fails_with_the_fleet_message(
+        self, context, api_version, check_mode
+    ):
+        module = _module(name="new-blade-name", context=context)
+        blade = _blade(get_status=400)
+
+        _task(module, blade, check_mode, api_version)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: "
+            "Cannot find array in fleet".format(context)
+        )
+        blade.get_arrays.assert_called_once_with(context_names=[context])
+        blade.patch_arrays.assert_not_called()
+
+    def test_another_refusal_with_a_context_keeps_its_message(self):
+        module = _module(name="new-blade-name", context="array2")
+        blade = _blade(get_status=400)
+        blade.get_arrays.return_value.errors = [
+            Mock(message="Operation not permitted.")
+        ]
+
+        _task(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get array details. Error: Operation not permitted."
+        )
+        blade.patch_arrays.assert_not_called()
+
+    def test_refusal_without_a_context_keeps_its_message(self):
+        module = _module(name="new-blade-name")
+        blade = _blade(get_status=400)
+
+        _task(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get array details. Error: Cannot find array in fleet"
+        )
+        blade.get_arrays.assert_called_once_with()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_context_in_the_fleet_is_carried_by_every_request(self, check_mode):
+        module = _module(name="new-blade-name", context="array2")
+        blade = _blade()
+
+        _task(module, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_arrays.assert_called_once_with(context_names=["array2"])
+        if check_mode:
+            blade.patch_arrays.assert_not_called()
+        else:
+            blade.patch_arrays.assert_called_once_with(
+                array={"name": "new-blade-name"}, context_names=["array2"]
+            )

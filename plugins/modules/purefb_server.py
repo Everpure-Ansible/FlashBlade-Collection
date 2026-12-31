@@ -74,6 +74,11 @@ options:
       also where the realm of the server has one of the same name. Write the
       realm of a DNS configuration in the same case as in I(name); the array
       does not accept it in another case.
+    - On an existing server the entries are compared with its DNS
+      configurations without regard to case and to white space around a
+      name.
+    - A server uses one DNS configuration. A list that names more than one
+      is refused for I(state=present).
     type: list
     elements: str
   directory_service:
@@ -204,6 +209,8 @@ MIN_REQUIRED_API_VERSION = "2.16"
 LOCAL_DS_API_VERSION = "2.24"
 VHOST_SERVERS_API_VERSION = "2.20"
 WILDCARD_SERVER = "*"
+# A server uses one DNS configuration
+MAX_DNS = 1
 LDS_OPTIONS = ("local_directory_service", "create_local_directory_service")
 LDS_OPTIONS_MSG = "parameters are mutually exclusive: {0}".format("|".join(LDS_OPTIONS))
 
@@ -242,6 +249,38 @@ def _same_names(first, second):
     """Compare two lists of names as the array matches them, whatever the
     case"""
     return set(name.lower() for name in first) == set(name.lower() for name in second)
+
+
+def _dns_names(module):
+    """Return the DNS configurations that dns names, each once and as the
+    task first gives it.
+
+    The array matches a name whatever its case and the white space around
+    it, so entries that differ only in that name one DNS configuration.
+    """
+    names = []
+    seen = set()
+    for name in module.params["dns"] or []:
+        key = name.strip().lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(name)
+    return names
+
+
+def _one_dns(module):
+    """Refuse a dns list that names more than one DNS configuration.
+
+    A server uses one DNS configuration: a request that names more is not
+    sent, and nothing the array holds can match such a list. It is refused
+    before the array is contacted and in check mode as well.
+    """
+    names = _dns_names(module)
+    if len(names) > MAX_DNS:
+        module.fail_json(
+            msg="dns names {0} DNS configurations ({1}): a server uses "
+            "one.".format(len(names), ", ".join(names))
+        )
 
 
 def _absent_unless_one_server(module):
@@ -534,14 +573,17 @@ def update_server(module, blade, server_info):
         module, stored_name, _names(_field(server_info, "directory_services"))
     )
     if module.params["dns"] is not None:
-        if not _same_names(module.params["dns"], _names(_field(server_info, "dns"))):
+        # The array takes no notice of white space around a name, so an
+        # entry given with it is the DNS configuration the server has.
+        if not _same_names(
+            [name.strip() for name in module.params["dns"]],
+            _names(_field(server_info, "dns")),
+        ):
             changed = True
             if not module.check_mode:
                 res = blade.patch_servers(
                     names=[module.params["name"]],
-                    server=Server(
-                        dns=[Reference(name=d) for d in module.params["dns"]]
-                    ),
+                    server=Server(dns=[Reference(name=d) for d in _dns_names(module)]),
                 )
                 if res.status_code != 200:
                     module.fail_json(
@@ -595,9 +637,8 @@ def add_server(module, blade):
         module, module.params["name"], [module.params["name"] + "_nfs"], new=True
     )
     if not module.check_mode:
-        if module.params["dns"]:
-            for dns in module.params["dns"]:
-                final_dns.append(Reference(name=dns))
+        for dns in _dns_names(module):
+            final_dns.append(Reference(name=dns))
         server_kwargs = {}
         if final_dns:
             server_kwargs["dns"] = final_dns
@@ -667,6 +708,9 @@ def main():
     # A task that creates or changes names one server: decided from the
     # name alone, before the array is contacted
     _single_name(module)
+    if state == "present":
+        # A delete takes no notice of dns
+        _one_dns(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):

@@ -1,0 +1,21 @@
+---
+bugfixes:
+  - purefb_ssh_ca_policy - ``state=present`` refuses a ``name`` that is empty or holds a comma, ``*`` or a control
+    character before the array is contacted.
+  - purefb_ssh_ca_policy - ``state=present`` refuses an ``admins`` entry that holds a ``*`` before the array is
+    contacted.
+  - purefb_ssh_ca_policy - an attached admin that ``admins`` lists with blanks around its name is no longer detached
+    and attached again, and blanks no longer pass the checks of ``admins``.
+  - purefb_user - ``state=present`` refuses a ``management_access_policies`` entry that holds a ``*`` before the
+    array is contacted.
+  - purefb_mgmt_auth_policy - an attached member that ``members`` lists with blanks around its name is no longer
+    detached and attached again.
+  - purefb_mgmt_policy - a new policy without ``rules`` is refused below REST API 2.26, in check mode too, instead
+    of being reported as changed in check mode.
+  - purefb_mgmt_role - a permission whose ``resource`` is written in another letter case or with blanks is no
+    longer removed and added again.
+  - purefb_mgmt_role - permissions are added and changed before others are removed, so a permission the array
+    refuses leaves the role as it was.
+  - purefb_mgmt_role - ``state=present`` fails for a policy to attach that does not exist, in check mode too.
+  - purefb_password_policy - a task that would enable or disable only one of ``max_login`` and ``lockout`` fails
+    before the array is changed, in check mode too.

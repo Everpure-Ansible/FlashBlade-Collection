@@ -36,7 +36,10 @@ options:
       keytabs from them. Every run rotates the keys again.
       M(everpure.flashblade.purefb_ad) with I(state=rotate) does the same for
       the account it names.
-    - C(absent) deletes one keytab.
+    - C(absent) deletes one keytab. No keytab has a I(name) that is empty or
+      holds a comma, C(*) or a control character such as a line break, so for
+      such a name the task reports no change, with a warning, and deletes
+      nothing.
     default: import
     type: str
     choices: [ absent, import, export, rotate ]
@@ -194,8 +197,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -514,15 +519,18 @@ def rotate_keytab(module, blade):
 
 
 def delete_keytab(module, blade):
-    """Delete keytab"""
+    """Delete keytab
+
+    main() has ended the task for a name that is not the name of one keytab,
+    so the read is answered with that keytab or with none. The keytab is
+    deleted under the name the array returned for it.
+    """
     changed = False
-    name = module.params["name"]
+    name = one_object_name(module.params["name"])
     keytabs = _get_keytabs(module, blade, name)
-    if len(keytabs) > 1 or len([part for part in name.split(",") if part.strip()]) > 1:
-        # The array reads a comma in a name as a separator, deletes one keytab
-        # in a request and answers "does not exist" for a list with one name
-        # that is gone. Deleting the first keytab only, or taking that answer
-        # for the whole list, would report keytabs absent that are still there.
+    if len(keytabs) > 1:
+        # Deleting the first keytab only would report keytabs absent that
+        # are still there.
         module.fail_json(
             msg="{0} names more than one keytab. state=absent deletes one "
             "keytab: name one.".format(name)
@@ -623,6 +631,10 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
+    # No keytab has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such a keytab is absent, which is settled
+    # before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, ["name"])
     blade = get_system(module)
 
     if state == "import":

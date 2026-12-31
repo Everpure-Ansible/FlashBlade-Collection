@@ -2012,15 +2012,17 @@ class TestSwitchWithoutAServerNamesTheDefaultServer:
     def test_interface_in_a_realm_is_never_given_the_default_server(
         self, mock_get, mock_patch
     ):
-        """An sts request of an interface in a realm goes out as the task
-        states it."""
+        """An sts request of an interface in a realm is refused, see
+        TestStsInARealm."""
         mock_get.return_value = _realm_iface(
             name="realm1::vip1", attached=None, services=["egress-only"]
         )
         module = _module(name="realm1::vip1", services="sts")
         blade = _blade()
         _modify(module, blade)
-        mock_patch.assert_called_once_with(services=["sts"])
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -2171,18 +2173,20 @@ class TestInterfaceWithoutAServerIsGivenTheDefaultServer:
     def test_interface_in_a_realm_is_never_given_the_default_server(
         self, mock_get, mock_patch, server
     ):
-        """The default server is an array-level server. A data interface in
-        a realm is covered by TestRealmDataInterfaceFoundWithoutAServer."""
+        """The default server is an array-level server, so the task is
+        refused. A data interface in a realm is covered by
+        TestRealmDataInterfaceFoundWithoutAServer and an sts interface by
+        TestStsInARealm."""
         mock_get.return_value = _realm_iface(
             name="realm1::vip1", attached=None, services=["sts"]
         )
         module = _module(name="realm1::vip1", services="sts", attached_server=server)
         blade = _blade()
         _modify(module, blade)
-        module.fail_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
         module.warn.assert_not_called()
         blade.patch_network_interfaces.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=False)
+        module.exit_json.assert_not_called()
 
     @pytest.mark.parametrize(
         "params",
@@ -2691,7 +2695,7 @@ class TestRealmDataInterfaceFoundWithoutAServer:
         blade.patch_network_interfaces.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
 
-    @pytest.mark.parametrize("current", ["egress-only", "replication", "sts"])
+    @pytest.mark.parametrize("current", ["egress-only", "replication"])
     @pytest.mark.parametrize("params", [{}, {"attached_server": ""}])
     def test_other_service_without_a_server_is_left_alone(
         self, mock_get, mock_patch, params, current
@@ -3037,3 +3041,511 @@ class TestMainAbsent:
         module.fail_json.assert_called_once_with(
             msg="Failed to delete network vip1. Error: Operation not permitted."
         )
+
+
+# ---------------------------------------------------------------------------
+# The sts service for an interface in a realm
+# ---------------------------------------------------------------------------
+
+
+def _sts_refused(name):
+    """The refusal of the sts service for the interface in a realm called name."""
+    return (
+        "Interface {0} would be an sts interface without a server, which is "
+        "not supported for an interface in a realm: an sts interface can "
+        "only use the default server _array_server, which an interface in a "
+        "realm cannot use. Use services egress-only for an interface without "
+        "a server.".format(name)
+    )
+
+
+STS_IN_A_REALM = _sts_refused("realm1::vip1")
+STS_FOUND_WITHOUT_SERVER = (
+    "Interface realm1::vip1 is an sts interface without a server, which is "
+    "not supported for an interface in a realm: set services to egress-only "
+    "for an interface without a server, or remove the interface with state "
+    "absent."
+)
+
+
+def _realm_sts_iface(attached=None, address="10.0.0.10"):
+    """An sts interface in a realm, without a server unless one is given."""
+    return _realm_iface(
+        name="realm1::vip1", address=address, attached=attached, services=["sts"]
+    )
+
+
+@patch(MODULE_PATH + ".get_error_message", _message)
+@patch(MODULE_PATH + ".LooseVersion", _version)
+@patch(MODULE_PATH + ".NetworkInterfacePatch")
+@patch(MODULE_PATH + ".get_iface")
+class TestStsInARealm:
+    """An sts interface can only use the default server, which an interface
+    in a realm cannot use, so the sts service is refused for an interface
+    in a realm and nothing is sent that makes or leaves one without a
+    server. Another service, a named server and a delete are sent."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("server", [None, ""])
+    @patch(MODULE_PATH + ".NetworkInterface")
+    def test_create_is_refused(self, mock_ni, mock_get, mock_patch, server, check_mode):
+        module = _module(name="realm1::vip1", services="sts", attached_server=server)
+        module.check_mode = check_mode
+        blade = _blade()
+        _run(create_iface, module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        mock_ni.assert_not_called()
+        blade.post_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("server", [None, ""])
+    @pytest.mark.parametrize(
+        "current,attached",
+        [
+            ("egress-only", None),
+            ("replication", None),
+            ("data", None),
+            ("data", "realm1::srv1"),
+        ],
+    )
+    def test_switch_to_sts_is_refused(
+        self, mock_get, mock_patch, current, attached, server, check_mode
+    ):
+        mock_get.return_value = _realm_iface(
+            name="realm1::vip1", attached=attached, services=[current]
+        )
+        module = _module(name="realm1::vip1", services="sts", attached_server=server)
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        module.warn.assert_not_called()
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("attached", [None, "realm1::srv1"])
+    @pytest.mark.parametrize("address", ["10.0.0.10", "10.0.0.11"])
+    def test_restated_sts_is_refused(
+        self, mock_get, mock_patch, address, attached, check_mode
+    ):
+        """A task that states the service is refused whether or not it has
+        anything to change, as the task alone decides it."""
+        mock_get.return_value = _realm_sts_iface(attached=attached)
+        module = _module(name="realm1::vip1", services="sts", address=address)
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("address", ["10.0.0.10", "10.0.0.11"])
+    def test_detach_is_refused(self, mock_get, mock_patch, address, check_mode):
+        """With services left out, an empty attached_server would leave the
+        sts interface without a server."""
+        mock_get.return_value = _realm_sts_iface(attached="realm1::srv1")
+        module = _module(name="realm1::vip1", attached_server="", address=address)
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"address": "10.0.0.11"},
+            {"attached_server": ""},
+            {"address": "10.0.0.11", "attached_server": ""},
+        ],
+    )
+    def test_interface_found_without_a_server_is_not_changed_as_it_is(
+        self, mock_get, mock_patch, params, check_mode
+    ):
+        mock_get.return_value = _realm_sts_iface()
+        module = _module(name="REALM1::VIP1", **params)
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once_with(msg=STS_FOUND_WITHOUT_SERVER)
+        module.warn.assert_not_called()
+        mock_patch.assert_not_called()
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_interface_found_without_a_server_gives_a_warning(
+        self, mock_get, mock_patch, check_mode
+    ):
+        """A task that has nothing to send is not refused."""
+        mock_get.return_value = _realm_sts_iface()
+        module = _module(name="realm1::vip1")
+        module.check_mode = check_mode
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(STS_FOUND_WITHOUT_SERVER)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params,sent",
+        [
+            ({"services": "egress-only"}, {"services": ["egress-only"]}),
+            (
+                {"services": "egress-only", "address": "10.0.0.11"},
+                {"services": ["egress-only"], "address": "10.0.0.11"},
+            ),
+            ({"services": "replication"}, {"services": ["replication"]}),
+            (
+                {"services": "data", "attached_server": "srv1"},
+                {
+                    "services": ["data"],
+                    "attached_servers": [{"name": "realm1::srv1"}],
+                },
+            ),
+            (
+                {"attached_server": "srv1"},
+                {"attached_servers": [{"name": "realm1::srv1"}]},
+            ),
+        ],
+    )
+    def test_another_service_or_a_named_server_is_sent_as_before(
+        self, mock_get, mock_patch, params, sent, check_mode
+    ):
+        mock_get.return_value = _realm_sts_iface()
+        module = _module(name="realm1::vip1", **params)
+        module.check_mode = check_mode
+        blade = _server_blade("realm1::srv1")
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if check_mode:
+            blade.patch_network_interfaces.assert_not_called()
+        else:
+            mock_patch.assert_called_once_with(**sent)
+            blade.patch_network_interfaces.assert_called_once_with(
+                names=["realm1::vip1"], network_interface=mock_patch.return_value
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_switch_to_data_without_a_server_keeps_its_own_refusal(
+        self, mock_get, mock_patch
+    ):
+        mock_get.return_value = _realm_sts_iface()
+        module = _module(name="realm1::vip1", services="data")
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_called_once()
+        assert (
+            "would be a data interface without a server"
+            in module.fail_json.call_args[1]["msg"]
+        )
+        blade.patch_network_interfaces.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "params,sent",
+        [({}, None), ({"address": "10.0.0.11"}, {"address": "10.0.0.11"})],
+    )
+    def test_interface_that_has_a_server_is_handled_as_before(
+        self, mock_get, mock_patch, params, sent
+    ):
+        mock_get.return_value = _realm_sts_iface(attached="realm1::srv1")
+        module = _module(name="realm1::vip1", **params)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if sent:
+            mock_patch.assert_called_once_with(**sent)
+        else:
+            blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=bool(sent))
+
+    @pytest.mark.parametrize(
+        "params,sent",
+        [
+            ({}, None),
+            ({"attached_server": ""}, None),
+            ({"address": "10.0.0.11"}, {"address": "10.0.0.11"}),
+        ],
+    )
+    def test_answer_without_the_servers_field_is_handled_as_before(
+        self, mock_get, mock_patch, params, sent
+    ):
+        """Only an empty list of servers says that the interface has none."""
+        iface = _unreported_iface(["sts"])
+        iface.name = "realm1::vip1"
+        mock_get.return_value = iface
+        module = _module(name="realm1::vip1", **params)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if sent:
+            mock_patch.assert_called_once_with(**sent)
+        else:
+            blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=bool(sent))
+
+    @pytest.mark.parametrize("params", [{}, {"services": "sts"}])
+    def test_array_level_sts_interface_is_handled_as_before(
+        self, mock_get, mock_patch, params
+    ):
+        """An array-level sts interface found without a server is given the
+        default server when the task states the service, and left alone
+        when it does not."""
+        mock_get.return_value = _bare_iface(["sts"])
+        module = _module(**params)
+        blade = _blade()
+        _modify(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if params:
+            mock_patch.assert_called_once_with(attached_servers=DEFAULT_SERVER_REF)
+        else:
+            blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=bool(params))
+
+    @patch(MODULE_PATH + ".NetworkInterface")
+    def test_array_level_create_is_sent_as_before(self, mock_ni, mock_get, mock_patch):
+        module = _module(services="sts")
+        blade = _blade()
+        _run(create_iface, module, blade)
+        module.fail_json.assert_not_called()
+        mock_ni.assert_called_once_with(
+            address="10.0.0.10", services=["sts"], type="vip"
+        )
+        blade.post_network_interfaces.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+@patch(MODULE_PATH + ".get_error_message", _message)
+@patch(MODULE_PATH + ".LooseVersion", _version)
+@patch(MODULE_PATH + ".NetworkInterfacePatch")
+@patch(MODULE_PATH + ".get_iface")
+@patch(MODULE_PATH + ".get_rest_api_version")
+@patch(MODULE_PATH + ".get_system")
+@patch(MODULE_PATH + ".AnsibleModule")
+class TestMainStsInARealm:
+    """Through main(): the name and the service of the task decide the
+    refusal, before the array is contacted."""
+
+    def _main(self, mocks, iface, check_mode=False, **params):
+        mock_am, mock_gs, mock_ver, mock_get = mocks
+        module = _module(**params)
+        module.check_mode = check_mode
+        blade = _server_blade("realm1::srv1")
+        mock_am.return_value = module
+        mock_gs.return_value = blade
+        mock_ver.return_value = "2.30"
+        mock_get.return_value = iface
+        try:
+            main()
+        except SystemExit:
+            pass
+        return module, blade
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "server", [None, "", "_array_server", "srv1", "realm1::srv1"]
+    )
+    @pytest.mark.parametrize(
+        "name", ["realm1::vip1", "REALM1::VIP1", " realm1::vip1 ", "Realm1::Vip1"]
+    )
+    @pytest.mark.parametrize(
+        "iface",
+        [
+            None,
+            _realm_iface(name="realm1::vip1", attached=None, services=["egress-only"]),
+            _realm_iface(name="realm1::vip1", attached=None, services=["data"]),
+            _realm_iface(name="realm1::vip1", attached="realm1::srv1"),
+            _realm_iface(name="realm1::vip1", attached=None, services=["sts"]),
+        ],
+        ids=["missing", "egress-only", "data-no-server", "data", "sts"],
+    )
+    def test_sts_is_refused_before_the_array_is_contacted(
+        self,
+        mock_am,
+        mock_gs,
+        mock_ver,
+        mock_get,
+        mock_patch,
+        iface,
+        name,
+        server,
+        check_mode,
+    ):
+        """Create, every switch and the restated service, under the name as
+        the task gives it."""
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            iface,
+            check_mode=check_mode,
+            name=name,
+            services="sts",
+            attached_server=server,
+        )
+        module.fail_json.assert_called_once_with(msg=_sts_refused(name))
+        mock_gs.assert_not_called()
+        mock_get.assert_not_called()
+        mock_ver.assert_not_called()
+        assert blade.method_calls == []
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    def test_name_that_is_not_one_interface_keeps_its_own_refusal(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            None,
+            name="realm1::vip*",
+            services="sts",
+        )
+        module.fail_json.assert_called_once()
+        assert (
+            "name must be the name of one network interface"
+            in module.fail_json.call_args[1]["msg"]
+        )
+        mock_gs.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("attached", [None, "realm1::srv1"])
+    def test_delete_is_sent_whatever_the_task_says_about_the_service(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, attached, check_mode
+    ):
+        """Removing the interface is the repair."""
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _realm_sts_iface(attached=attached),
+            check_mode=check_mode,
+            name="REALM1::VIP1",
+            state="absent",
+            services="sts",
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        if check_mode:
+            blade.delete_network_interfaces.assert_not_called()
+        else:
+            blade.delete_network_interfaces.assert_called_once_with(
+                names=["realm1::vip1"]
+            )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_interface_found_without_a_server_gives_a_warning(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _realm_sts_iface(),
+            check_mode=check_mode,
+            name="realm1::vip1",
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(STS_FOUND_WITHOUT_SERVER)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "iface,params",
+        [
+            (_realm_sts_iface(), {"address": "10.0.0.11"}),
+            (_realm_sts_iface(), {"attached_server": ""}),
+        ],
+        ids=["address", "empty-server"],
+    )
+    def test_interface_found_without_a_server_is_not_changed_as_it_is(
+        self,
+        mock_am,
+        mock_gs,
+        mock_ver,
+        mock_get,
+        mock_patch,
+        iface,
+        params,
+        check_mode,
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            iface,
+            check_mode=check_mode,
+            name="realm1::vip1",
+            **params
+        )
+        module.fail_json.assert_called_once_with(msg=STS_FOUND_WITHOUT_SERVER)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_detach_is_refused(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, check_mode
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _realm_sts_iface(attached="realm1::srv1"),
+            check_mode=check_mode,
+            name="realm1::vip1",
+            attached_server="",
+        )
+        module.fail_json.assert_called_once_with(msg=STS_IN_A_REALM)
+        blade.patch_network_interfaces.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    def test_switch_to_egress_only_is_sent(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _realm_sts_iface(),
+            name="realm1::vip1",
+            services="egress-only",
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        mock_patch.assert_called_once_with(services=["egress-only"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("name", ["vip1", "VIP1", " vip1 "])
+    def test_array_level_interface_is_not_refused(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, name
+    ):
+        """An array-level egress-only interface is switched to sts with the
+        default server, as before."""
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _bare_iface(["egress-only"]),
+            name=name,
+            services="sts",
+        )
+        module.fail_json.assert_not_called()
+        mock_gs.assert_called_once()
+        mock_patch.assert_called_once_with(
+            services=["sts"], attached_servers=DEFAULT_SERVER_REF
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("services", [None, "data", "egress-only", "replication"])
+    def test_other_services_in_a_realm_reach_the_array(
+        self, mock_am, mock_gs, mock_ver, mock_get, mock_patch, services
+    ):
+        module, blade = self._main(
+            (mock_am, mock_gs, mock_ver, mock_get),
+            _realm_iface(name="realm1::vip1", attached="realm1::srv1"),
+            check_mode=True,
+            name="realm1::vip1",
+            services=services,
+        )
+        mock_gs.assert_called_once()
+        assert STS_IN_A_REALM not in str(module.fail_json.call_args)

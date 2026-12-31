@@ -75,6 +75,14 @@ options:
       - C(egress-only) requires REST 2.19 (Purity//FB 4.6.1) and carries no
         server; C(sts) requires REST 2.17 (Purity//FB 4.5.6) and always
         uses the default C(_array_server).
+      - C(sts) is refused for an interface in a realm, before the array is
+        contacted and in check mode as well. An interface in a realm cannot
+        use the default C(_array_server), so it would have no server.
+      - An C(sts) interface in a realm that the array reports without a
+        server is not changed as it is. A task for it fails when it states
+        an empty I(attached_server) or changes the address, and gives a
+        warning when it has nothing to change. Set I(services) to
+        C(egress-only), or remove the interface with I(state=absent).
       - Moving an interface off the C(data) service disables RDMA on it, and
         moving it to C(egress-only) also detaches any server, as the array
         requires.
@@ -530,12 +538,52 @@ def _data_without_server_found(module, iface_name, refused):
     module.warn(msg)
 
 
+def _refuse_sts_in_realm(module, iface_name):
+    """Fail for an sts interface in a realm, which would have no server.
+
+    An sts interface can only use the default server. That is an
+    array-level server, which an interface in a realm cannot use, and this
+    module names no other server for the sts service. The name and the
+    service of the task decide this, so main() refuses such a task before
+    the array is contacted, in check mode as well.
+    """
+    module.fail_json(
+        msg="Interface {0} would be an sts interface without a server, which "
+        "is not supported for an interface in a realm: an sts interface can "
+        "only use the default server {1}, which an interface in a realm "
+        "cannot use. Use services egress-only for an interface without a "
+        "server.".format(iface_name, DEFAULT_SERVER)
+    )
+
+
+def _sts_without_server_found(module, iface_name, refused):
+    """Report an sts interface in a realm that the array holds without a server.
+
+    The module cannot give it a server. A task that states an empty server
+    asks for the interface as it is, and a task that changes something else
+    would send a request for an interface that stays without a server, so
+    both are refused, in check mode as well. A task that has nothing to
+    send goes on with a warning. Another service, or state=absent, is sent.
+    """
+    msg = (
+        "Interface {0} is an sts interface without a server, which is not "
+        "supported for an interface in a realm: set services to egress-only "
+        "for an interface without a server, or remove the interface with "
+        "state absent.".format(iface_name)
+    )
+    if refused:
+        module.fail_json(msg=msg)
+    module.warn(msg)
+
+
 def create_iface(module, blade):
     """Create Network Interface"""
     changed = True
     name = module.params["name"]
     services = module.params["services"] or "data"
     server = _wanted_server(module, name)
+    if _realm_of(name) and services == "sts":
+        _refuse_sts_in_realm(module, name)
     if _realm_of(name) and services == "data" and not server:
         _refuse_data_without_server(module, name)
     if server:
@@ -672,6 +720,21 @@ def modify_iface(module, blade, api_version=None):
                 iface.name,
                 bool(module.params["services"]) or wanted_server == "" or bool(patch),
             )
+    # An sts interface in a realm has no server it can use. main() refuses
+    # a task that states the sts service before the array is contacted. A
+    # task that leaves the service out is refused here when it detaches the
+    # server of such an interface. One that the array already reports
+    # without a server is not changed as it is: the task is refused when it
+    # states an empty server or holds a change, and warned about when it
+    # has nothing to send. Another service is sent, as is a named server.
+    if _realm_of(iface.name) and "sts" in wanted_services:
+        detached = "attached_servers" in patch and not patch["attached_servers"]
+        if module.params["services"] or detached:
+            _refuse_sts_in_realm(module, iface.name)
+        if not wanted_server and _without_server(iface):
+            _sts_without_server_found(
+                module, iface.name, wanted_server == "" or bool(patch)
+            )
     note = ""
     if patch.get("attached_servers"):
         _require_server(module, blade, wanted_server)
@@ -805,6 +868,14 @@ def main():
     _absent_unless_one_interface(module)
     # A task that creates or changes names one interface.
     _single_name(module)
+    # An sts interface in a realm would have no server. The name and the
+    # service of the task say so, whether or not the interface exists.
+    if (
+        state == "present"
+        and module.params["services"] == "sts"
+        and _realm_of(module.params["name"])
+    ):
+        _refuse_sts_in_realm(module, module.params["name"])
     blade = get_system(module)
     iface = get_iface(module, blade)
 

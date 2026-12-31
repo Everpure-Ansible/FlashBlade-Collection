@@ -437,10 +437,12 @@ def _fleet_to_join(module, blade, fleets):
     That is the fleet this array belongs to, because the fleet key the join
     needs is the key of that fleet. I(fleets) are the fleets the array
     listed. A I(name) that is given has to be that fleet, letter case and
-    the white space around it aside, and is sent as it is given. Any other
-    name fails the task here, before the other array is contacted and
-    before a fleet key is created. Without a name the fleet is read from
-    the array.
+    the white space around it aside, and is sent as it is given. The array
+    drops an empty entry of a list of names, so a name with a comma before
+    or after it holds that one name and is sent as it is given, too. Any
+    other name fails the task here, before the other array is contacted
+    and before a fleet key is created. Without a name the fleet is read
+    from the array.
     """
     name = module.params["name"]
     if not name:
@@ -453,7 +455,9 @@ def _fleet_to_join(module, blade, fleets):
             msg="This array is not a member of a fleet. "
             "Create one with state=create first."
         )
-    if not any(same_object_name(fleet, name) for fleet in local):
+    # the names the task holds, as the array reads a list of names
+    named = [entry for entry in name.split(",") if entry.strip()]
+    if len(named) != 1 or not any(same_object_name(fleet, named[0]) for fleet in local):
         module.fail_json(
             msg="Fleet {0} not found. This array is a member of fleet {1}.".format(
                 name, local[0]

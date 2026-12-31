@@ -1819,7 +1819,8 @@ class TestPurefbTgroupPresentNamesOneGroup:
 
     def test_module_runs_with_the_name_helper_of_the_collection(self):
         real_common = sys.modules["plugins.module_utils.common"]
-        assert sys.modules[MOD].one_object_name is real_common.one_object_name
+        for helper in ("one_object_name", "same_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("change", CHANGES)
@@ -1829,8 +1830,9 @@ class TestPurefbTgroupPresentNamesOneGroup:
             ("tg*", "tg1"),
             ("tg1,tg2", "tg1"),
             ("tg1,tg9", "tg1"),
-            ("tg1,", "tg1"),
-            (",tg1", "tg1"),
+            ("tg9,tg1", "tg1"),
+            ("tg*,", "tg1"),
+            (",tg1*", "tg1"),
             ("app-*", "app-stack"),
             ("*", "app-stack"),
         ],
@@ -1850,7 +1852,53 @@ class TestPurefbTgroupPresentNamesOneGroup:
         assert _writes(blade) == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["", "  ", "tg1\ntg2"])
+    @pytest.mark.parametrize("name", ["tg1,", ",tg1", " tg1 , ", "TG1,", ",,tg1,"])
+    def test_one_name_beside_a_comma_is_the_group_of_that_name(self, name, check_mode):
+        """The array drops an empty entry of a list of names, so the answer
+        is the group the task names, and that group is changed."""
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, name=name, parent="root", array=[PEER]
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_topology_groups_members.assert_called_once_with(
+            topology_group_names=["tg1"]
+        )
+        if check_mode:
+            assert _writes(blade) == []
+            return
+        assert _writes(blade) == [
+            "patch_topology_groups",
+            "post_topology_groups_members",
+        ]
+        # every write goes to the group under the name it is stored by
+        assert blade.patch_topology_groups.call_args[1]["names"] == ["tg1"]
+        assert blade.post_topology_groups_members.call_args[1][
+            "topology_group_names"
+        ] == ["tg1"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["tg1,", ",tg1", "tg1,,"])
+    def test_one_name_beside_a_comma_answered_with_another_group_fails(
+        self, name, check_mode
+    ):
+        """Only the group stored under the one name the task holds is taken."""
+        blade = self._held()
+        blade.get_topology_groups.side_effect = None
+        blade.get_topology_groups.return_value = _resp(
+            items=[_tgroup("tg2"), _tgroup("tg1")]
+        )
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, name=name, array=[PEER]
+        )
+        module.fail_json.assert_called_once_with(msg=NOT_NAMED.format(name, "tg2"))
+        blade.get_topology_groups_members.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", "  ", "tg1\ntg2", ",", " , "])
     def test_group_answered_for_a_name_no_group_has_is_not_changed(
         self, name, check_mode
     ):

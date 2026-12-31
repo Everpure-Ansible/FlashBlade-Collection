@@ -3,7 +3,8 @@ bugfixes:
     that holds ``*`` before the array is contacted; such a pattern renamed, recovered or changed the first realm
     that matched, or attached the first policy that matched.
   - purefb_tgroup - ``state=present`` with a ``name`` that holds a comma or ``*`` fails without a change when the
-    array answers it with an existing topology group, instead of renaming, moving or adding members to that group.
+    array answers it with a topology group the task does not name, instead of renaming, moving or adding members to
+    that group.
   - purefb_tgroup - ``state=present`` refuses a ``rename`` that holds a comma or ``*`` before the array is contacted.
   - purefb_fleet - ``state=present`` with ``member_url`` fails for a ``name`` that is not the fleet the array is a
     member of, before the array at ``member_url`` is contacted and before a fleet key is created.

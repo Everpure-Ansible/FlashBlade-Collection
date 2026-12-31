@@ -38,8 +38,8 @@ options:
     - The name of the topology group.
     - The array reads a comma in a name as the separator of a list of names
       and C(*) as a pattern. With I(state=present) the task fails without a
-      change when the array answers such a name with an existing topology
-      group, because the task does not name that group.
+      change when the array answers such a name with a topology group that
+      the task does not name.
     type: str
     required: true
   state:
@@ -192,6 +192,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     drop_unless_one_object_name,
     get_rest_api_version,
     one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -343,6 +344,23 @@ def get_tgroup(module, blade, name=None):
         return None
     fail_on_error(res, module, "Failed to read topology group {0}".format(tgroup_name))
     return None
+
+
+def _names_tgroup(name, tgroup):
+    """Say whether the task names the topology group the array answered with.
+
+    The array reads a comma in a name as the separator of a list of names
+    and * as a pattern, so its answer to such a name can be a group the
+    task does not name. A name that is one name is answered with the group
+    of that name. The array drops an empty entry of a list, so a name with
+    a comma before or after it holds one name as well: the task names the
+    group when the group is stored under that name, letter case and the
+    white space around it aside.
+    """
+    if one_object_name(name) is not None:
+        return True
+    named = [entry for entry in name.split(",") if entry.strip()]
+    return len(named) == 1 and same_object_name(named[0], tgroup.name)
 
 
 def get_tgroup_members(module, blade, name=None):
@@ -682,7 +700,7 @@ def main():
     if (
         current_tgroup is not None
         and state == "present"
-        and one_object_name(module.params["name"]) is None
+        and not _names_tgroup(module.params["name"], current_tgroup)
     ):
         # The array reads a comma as the separator of a list of names and *
         # as a pattern, so the group it answered with is not one the task

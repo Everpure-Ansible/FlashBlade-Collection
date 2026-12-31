@@ -2001,6 +2001,28 @@ class TestFleetMemberUrlFleetName:
             module.fail_json.assert_not_called()
             module.exit_json.assert_called_once_with(changed=True)
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["fleet1,", ",fleet1", " FLEET1 , ", "fleet1,,"])
+    def test_add_member_with_one_name_beside_a_comma_joins_that_fleet(
+        self, name, check_mode
+    ):
+        """The array drops an empty entry of a list of names, so the name
+        holds the fleet of this array and no other: sent as it is given."""
+        blade = _fleet_blade()
+        remote = _remote("array2")
+        module = _run_member_url(
+            _member_url_params(name=name), blade, remote, check_mode=check_mode
+        )[0]
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_fleets.assert_called_once_with()
+        if check_mode:
+            _assert_no_write(blade)
+            remote.post_fleets_members.assert_not_called()
+            return
+        blade.post_fleets_fleet_key.assert_called_once_with()
+        assert remote.post_fleets_members.call_args[1]["fleet_names"] == [name]
+
     def test_add_member_with_an_empty_name_joins_the_fleet_of_this_array(self):
         blade = _fleet_blade()
         remote = _remote("array2")
@@ -2013,7 +2035,20 @@ class TestFleetMemberUrlFleetName:
     @pytest.mark.parametrize("token", ["fb", "fa"])
     @pytest.mark.parametrize(
         "name",
-        ["other", "fleet", "fleet11", "fleet1,", "fleet1,fleet2", "fleet*", "*", " "],
+        [
+            "other",
+            "fleet",
+            "fleet11",
+            "other,",
+            "fleet1,fleet2",
+            "other,fleet1",
+            "fleet1,fleet1",
+            "fleet*",
+            "fleet1*,",
+            "*",
+            " ",
+            ",",
+        ],
     )
     def test_add_member_to_a_fleet_this_array_is_not_in_fails(
         self, name, token, check_mode

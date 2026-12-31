@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
@@ -143,14 +144,64 @@ def _key(name="ca-signer", public_key=OPENSSH_KEY, algorithm="ed25519", key_size
     return key
 
 
-def _use(name="ca-policy", resource_type="ssh-certificate-authority-policies"):
+def _use(
+    name="ca-policy",
+    resource_type="ssh-certificate-authority-policies",
+    key="ca-signer",
+):
+    """One use of a public key: ``key`` is used by the object ``name``"""
     ref = Mock(spec=["name", "resource_type"])
     ref.name = name
     ref.resource_type = resource_type
     use = Mock(spec=["name", "use"])
-    use.name = "ca-signer"
+    use.name = key
     use.use = ref
     return use
+
+
+def _array(keys=("ca-signer", "ca-signer-2"), uses=()):
+    """A stand-in array that reads names the way the array does.
+
+    A read takes a comma as a separator of names and ``*`` as a pattern,
+    without regard to letter case and to blanks around a name, and answers
+    with every key that matches. A list with a name that matches nothing is
+    answered with a 400.
+    """
+    stored = [_key(name=name) for name in keys]
+
+    def matches(names):
+        found = []
+        for name in names:
+            for part in name.split(","):
+                part = part.strip().lower()
+                if not part:
+                    continue
+                hits = [key for key in stored if fnmatch.fnmatchcase(key.name, part)]
+                if not hits:
+                    return None
+                found.extend(hits)
+        return found or None
+
+    def get_public_keys(names):
+        found = matches(names)
+        if found is None:
+            return _absent()
+        return _response(items=found)
+
+    def get_public_keys_uses(names):
+        found = matches(names)
+        if found is None:
+            return _absent()
+        wanted = [key.name for key in found]
+        return _response(items=[use for use in uses if use.name in wanted])
+
+    blade = Mock()
+    blade.get_versions.return_value.items = ["2.14", "2.30"]
+    blade.get_public_keys.side_effect = get_public_keys
+    blade.get_public_keys_uses.side_effect = get_public_keys_uses
+    blade.delete_public_keys.return_value = _response()
+    blade.delete_ssh_certificate_authority_policies.return_value = _response()
+    return blade
 
 
 def _module(params, check_mode=False):
@@ -625,6 +676,205 @@ class TestMain:
         )
         blade.post_public_keys.assert_not_called()
         assert "Failed to read public key" in module.fail_json.call_args[1]["msg"]
+
+
+NO_NAMES = [
+    "ca-signer,ca-signer-2",
+    "ca-signer,",
+    ",ca-signer",
+    "ca-signer*",
+    "ca-signer-2*",
+    "ca-*",
+    "*",
+    "",
+    "  ",
+    "ca-signer\nca-signer-2",
+]
+
+
+@patch(MODULE + ".get_error_message", _error_message)
+@patch(MODULE + ".LooseVersion")
+@patch(MODULE + ".get_system")
+@patch(MODULE + ".AnsibleModule")
+@patch(MODULE + ".HAS_PYPURECLIENT", True)
+class TestAbsentNamesOneKey:
+    """state=absent deletes the key the task names, and no other"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(
+        self, mock_ansible_module, mock_get_system, mock_loose_version
+    ):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", NO_NAMES)
+    def test_name_of_no_key_ends_the_removal_unchanged(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_loose_version,
+        name,
+        check_mode,
+        force,
+    ):
+        module = _module(
+            _base_params(state="absent", name=name, force=force), check_mode=check_mode
+        )
+        blade = _array(uses=[_use(), _use(name="policy-2", key="ca-signer-2")])
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith(
+            "name {0!r} is not the name of one object: ".format(name)
+        )
+        assert warning.endswith("Nothing was removed.")
+        mock_get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["ca-signer,ca-signer-2", "ca-*", ""])
+    def test_only_a_removing_task_is_settled_by_its_name(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, name
+    ):
+        module = _module(_base_params(name=name), check_mode=True)
+        blade = _array()
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        module.warn.assert_not_called()
+        mock_get_system.assert_called_once()
+        blade.get_public_keys.assert_called_once_with(names=[name])
+        blade.delete_public_keys.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["no-such-key", "realm1::ca-signer"])
+    def test_missing_key_is_absent_without_a_warning(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, name, check_mode
+    ):
+        module = _module(_base_params(state="absent", name=name), check_mode=check_mode)
+        blade = _array()
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        assert blade.mock_calls == [call.get_public_keys(names=[name])]
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [" ca-signer ", "CA-SIGNER", "Ca-Signer\n"])
+    def test_key_is_deleted_under_the_name_the_array_returned(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, name, check_mode
+    ):
+        module = _module(_base_params(state="absent", name=name), check_mode=check_mode)
+        blade = _array()
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        expected = [
+            call.get_public_keys(names=[name.strip()]),
+            call.get_public_keys_uses(names=["ca-signer"]),
+        ]
+        if not check_mode:
+            expected.append(call.delete_public_keys(names=["ca-signer"]))
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_force_deletes_the_policies_of_the_named_key_only(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, check_mode
+    ):
+        """A use that the array reports for a key of another name is left
+        alone: its policy is not deleted."""
+        module = _module(
+            _base_params(state="absent", name="CA-Signer", force=True),
+            check_mode=check_mode,
+        )
+        blade = _blade(_response(items=[_key()]))
+        blade.get_public_keys_uses.return_value = _response(
+            items=[
+                _use(),
+                _use(name="policy-2", key="ca-signer-2"),
+                _use(name="policy-3", key="CA-SIGNER"),
+            ]
+        )
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        expected = [
+            call.get_public_keys(names=["CA-Signer"]),
+            call.get_public_keys_uses(names=["ca-signer"]),
+        ]
+        if not check_mode:
+            expected += [
+                call.delete_ssh_certificate_authority_policies(names=["ca-policy"]),
+                call.delete_ssh_certificate_authority_policies(names=["policy-3"]),
+                call.delete_public_keys(names=["ca-signer"]),
+            ]
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        assert module.warn.call_count == (0 if check_mode else 2)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_use_of_another_key_does_not_count_as_a_use_of_the_named_key(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, check_mode
+    ):
+        module = _module(_base_params(state="absent"), check_mode=check_mode)
+        blade = _blade(_response(items=[_key()]))
+        blade.get_public_keys_uses.return_value = _response(
+            items=[_use(name="policy-2", key="ca-signer-2")]
+        )
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        blade.delete_ssh_certificate_authority_policies.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_used_key_without_force_is_refused_under_its_stored_name(
+        self, mock_ansible_module, mock_get_system, mock_loose_version, check_mode
+    ):
+        module = _module(
+            _base_params(state="absent", name=" CA-SIGNER "), check_mode=check_mode
+        )
+        blade = _array(uses=[_use()])
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        blade.delete_public_keys.assert_not_called()
+        blade.delete_ssh_certificate_authority_policies.assert_not_called()
+        module.exit_json.assert_not_called()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert msg.startswith("Public key ca-signer is used by ca-policy ")
+
+    def test_present_reads_the_uses_under_the_name_of_the_task(
+        self, mock_ansible_module, mock_get_system, mock_loose_version
+    ):
+        module = _module(_base_params(name="CA-Signer"))
+        blade = _array(uses=[_use()])
+        _run_main(
+            module, blade, mock_ansible_module, mock_get_system, mock_loose_version
+        )
+        assert blade.mock_calls == [
+            call.get_public_keys(names=["CA-Signer"]),
+            call.get_public_keys_uses(names=["CA-Signer"]),
+        ]
+        assert module.exit_json.call_args[1]["public_key"]["uses"] == [
+            {"name": "ca-policy", "resource_type": "ssh-certificate-authority-policies"}
+        ]
 
 
 @patch(MODULE + ".get_system")

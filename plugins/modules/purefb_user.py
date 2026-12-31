@@ -37,6 +37,16 @@ options:
   state:
     description:
     - Create, delete or update local user account
+    - C(absent) deletes a local user or service account. For a remote user
+      (I(ad_user=true)) it deletes the API token, the SSH public key and the
+      cached entry of the user, each when the user has one.
+    - C(absent) looks at no option but I(name) and I(ad_user). The array
+      matches I(name) without regard to letter case and to blanks around
+      it, and an account that the array does not have is reported as
+      absent. No account has a I(name) that is empty or holds a comma,
+      C(*) or a control character such as a line break inside, so for such
+      a name the task reports no change, with a warning, and deletes
+      nothing. A realm-qualified name is reported as absent as well.
     default: present
     type: str
     choices: [ absent, present ]
@@ -45,9 +55,10 @@ options:
     description:
     - The name of the user account
     - A name has 1 to 32 characters (lower-case letters, digits and C(-))
-      and begins and ends with a letter or digit.
+      and begins and ends with a letter or digit. With I(state=absent) the
+      name is not held to this rule, see I(state).
     - User accounts are array-level objects, so a realm-qualified name
-      (C(realm::name)) is refused.
+      (C(realm::name)) is refused with I(state=present).
     - One line break at the end of the name, as a YAML block scalar leaves
       it, is ignored.
     type: str
@@ -320,8 +331,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 import re
 import time
@@ -393,6 +406,28 @@ def validate_name(module):
             msg="name must contain a minimum of 1 and a maximum of 32 characters "
             "(alphanumeric or `-`). All letters must be lowercase."
         )
+
+
+def settle_removal_name(module):
+    """Settle the name of a removing task before the array is contacted.
+
+    A removal names an account and nothing else, so the name is not held to
+    the rule for the name of a new account: whether the array has an account
+    of that name is the array's answer, which it gives without regard to
+    letter case and to blanks around the name.
+
+    No account has a name that is empty or holds a comma, ``*`` or a control
+    character, and the array reads such a name as a list or a pattern of
+    names: that account is absent and the task ends unchanged with a
+    warning. User accounts are array-level objects, so a realm-qualified
+    name (``realm::name``) names no account either and the task ends
+    unchanged. Any other name is kept without the white space around it.
+    """
+    absent_unless_one_object_name(module, ["name"])
+    name = one_object_name(module.params["name"])
+    if "::" in name:
+        module.exit_json(changed=False)
+    module.params["name"] = name
 
 
 def validate_public_key(module):
@@ -661,11 +696,17 @@ def validate_account_params(module):
 
 
 def check_version_gates(module, api_version):
-    """Fail before any write when an option needs a newer REST version"""
+    """Fail before any write when an option needs a newer REST version.
+
+    A removal uses none of the gated options, so only the version that the
+    module itself needs is checked for it.
+    """
     if LooseVersion(MIN_LOCAL_USER) > LooseVersion(api_version):
         module.fail_json(
             msg="Purity//FB must be upgraded to support managing local users."
         )
+    if module.params["state"] == "absent":
+        return
     gates = [
         (
             module.params["management_access_policies"] is not None,
@@ -981,52 +1022,85 @@ def update_ad_user(module, blade, user):
     module.exit_json(changed=changed, user_info=api_token)
 
 
+def get_cache_entry(module, blade, name):
+    """Return the cached entry of a remote user, or None when it has none.
+
+    The array answers a GET for a name it has no cached entry for with a 400
+    "Unable to find specified user." and for a local account with an empty
+    list, so only those read as None. Any other failure fails the task with
+    the message of the array rather than reading as "nothing cached".
+    """
+    res = blade.get_admins_cache(names=[name])
+    if res.status_code == 200:
+        items = list(res.items)
+        return items[0] if items else None
+    error = get_error_message(res)
+    lowered = str(error).lower()
+    if error and ("unable to find" in lowered or "does not exist" in lowered):
+        return None
+    module.fail_json(
+        msg="Failed to read the admin cache entry of {0}. Error: {1}".format(
+            name, error
+        )
+    )
+
+
 def delete_ad_user(module, blade, user):
-    """Delete AD User Account references"""
-    changed = False
-    if not module.check_mode:
-        if user:
-            changed = True
-            if has_api_token(user):
-                res = blade.delete_admins_api_tokens(
-                    admin_names=[module.params["name"]]
-                )
-                if res.status_code != 200:
-                    module.fail_json(
-                        msg="AD Account {0} API token deletion failed. Error: {1}".format(
-                            module.params["name"], get_error_message(res)
-                        )
+    """Delete AD User Account references.
+
+    The API token, the public key and the cached entry of the user are
+    deleted, each when the user has one, under the name the array returned.
+    What is there is read first, so a user that has none of them is
+    unchanged and check mode reports what a real run does.
+    """
+    name = getattr(user, "name", None) or module.params["name"]
+    token = bool(user) and has_api_token(user)
+    public_key = bool(user) and bool(getattr(user, "public_key", None))
+    cached = get_cache_entry(module, blade, name)
+    changed = bool(token or public_key or cached)
+    if changed and not module.check_mode:
+        if token:
+            res = blade.delete_admins_api_tokens(admin_names=[name])
+            if res.status_code != 200:
+                module.fail_json(
+                    msg="AD Account {0} API token deletion failed. Error: {1}".format(
+                        name, get_error_message(res)
                     )
-            if getattr(user, "public_key", None):
-                res = blade.patch_admins(
-                    names=[module.params["name"]],
-                    admin=AdminPatch(public_key=""),
                 )
-                if res.status_code != 200:
-                    module.fail_json(
-                        msg="AD Account {0} public key deletion failed. Error: {1}".format(
-                            module.params["name"], get_error_message(res)
-                        )
-                    )
-        res = blade.delete_admins_cache(names=[module.params["name"]])
-        if res.status_code != 200:
-            module.fail_json(
-                msg="Admin Cache deleteion failed for AD user {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
-                )
+        if public_key:
+            res = blade.patch_admins(
+                names=[name],
+                admin=AdminPatch(public_key=""),
             )
+            if res.status_code != 200:
+                module.fail_json(
+                    msg="AD Account {0} public key deletion failed. Error: {1}".format(
+                        name, get_error_message(res)
+                    )
+                )
+        if cached:
+            res = blade.delete_admins_cache(
+                names=[getattr(cached, "name", None) or name]
+            )
+            if res.status_code != 200:
+                module.fail_json(
+                    msg="Admin Cache deleteion failed for AD user {0}. Error: {1}".format(
+                        name, get_error_message(res)
+                    )
+                )
     module.exit_json(changed=changed)
 
 
-def delete_local_user(module, blade):
-    """Delete Local User Account"""
+def delete_local_user(module, blade, user):
+    """Delete Local User Account under the name the array returned for it"""
     changed = True
+    name = getattr(user, "name", None) or module.params["name"]
     if not module.check_mode:
-        res = blade.delete_admins(names=[module.params["name"]])
+        res = blade.delete_admins(names=[name])
         if res.status_code != 200:
             module.fail_json(
                 msg="User Account {0} deletion failed. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    name, get_error_message(res)
                 )
             )
     module.exit_json(changed=changed)
@@ -1061,21 +1135,26 @@ def main():
         mutually_exclusive=[["role", "management_access_policies"]],
     )
 
-    validate_name(module)
-    validate_public_key(module)
-    validate_account_params(module)
+    state = module.params["state"]
+    if state == "absent":
+        # A removal names an account and nothing else: the rule for the name
+        # of a new account and the options of an account are not looked at.
+        settle_removal_name(module)
+    else:
+        validate_name(module)
+        validate_public_key(module)
+        validate_account_params(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     check_version_gates(module, api_version)
 
-    state = module.params["state"]
     user = get_user(module, blade)
     local_user = getattr(user, "is_local", False)
 
     if state == "present" and not local_user and module.params["ad_user"]:
         update_ad_user(module, blade, user)
     if state == "absent" and local_user:
-        delete_local_user(module, blade)
+        delete_local_user(module, blade, user)
     if state == "absent" and not local_user:
         if user is None and not module.params["ad_user"]:
             # Nothing to delete: the local user does not exist

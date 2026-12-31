@@ -97,6 +97,20 @@ EXISTS = "Manager {0} already exists."
 STORED_AS = "SNMP manager {0} is stored as {1}. Use the stored spelling of the name."
 # (name the array holds, name of the task): they differ only in letter case.
 OTHER_SPELLINGS = [("manager1", "MANAGER1"), ("Manager1", "manager1")]
+# the states that create, change or test a manager
+NOT_REMOVING = ["present", "test"]
+NOT_REMOVED = (
+    "SNMP manager {0} does not exist. The array holds {1}, which was not "
+    "removed: use the stored spelling of the name to remove it."
+)
+# the warnings of the name check of the collection for a removing task
+LIST_OR_PATTERN = (
+    "name {0!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name {0!r} is not the name of one object: it is empty. Nothing was removed."
+)
 
 
 class ExitJson(Exception):
@@ -286,9 +300,13 @@ def _run(module, blade, sdk=True):
     arguments, so the body of a POST or a PATCH can be compared.
     """
     with ExitStack() as stack:
-        stack.enter_context(patch(MOD + ".AnsibleModule", return_value=module))
+        module.ansible_module = stack.enter_context(
+            patch(MOD + ".AnsibleModule", return_value=module)
+        )
         stack.enter_context(patch(MOD + ".purefb_argument_spec", return_value={}))
-        stack.enter_context(patch(MOD + ".get_system", return_value=blade))
+        module.get_system = stack.enter_context(
+            patch(MOD + ".get_system", return_value=blade)
+        )
         stack.enter_context(
             patch(MOD + ".get_error_message", side_effect=_error_message)
         )
@@ -736,11 +754,13 @@ class TestPurefbSnmpMgrOtherSpelling:
 
     The array reads a manager by the exact spelling of its name and takes
     no second spelling of a name it holds, so the module refuses the name
-    once the managers are listed: check mode and the real run agree.
+    once the managers are listed: check mode and the real run agree. A
+    removal is not refused: the array holds no manager of that name, so
+    there is nothing to remove.
     """
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("state", NOT_REMOVING)
     @pytest.mark.parametrize("stored, name", OTHER_SPELLINGS)
     def test_other_spelling_is_refused(self, stored, name, state, check_mode):
         module = _module(check_mode=check_mode, state=state, name=name)
@@ -829,3 +849,181 @@ class TestPurefbSnmpMgrChecks:
     )
     def test_masked_value_is_not_readable(self, value, readable):
         assert _readable(value) == readable
+
+
+class TestPurefbSnmpMgrRemovalName:
+    """state=absent removes the one manager that the task names, or nothing."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "same_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name",
+        ["manager1,manager2", "manager1,", ",manager1", "manager*", "manager1*", "*"],
+    )
+    def test_list_or_pattern_removes_nothing(self, name, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade([_v2c_manager(), _v2c_manager("manager2")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(LIST_OR_PATTERN.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    def test_empty_name_removes_nothing(self, name, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade([_v2c_manager()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(EMPTY_NAME.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("state", NOT_REMOVING)
+    def test_only_a_removing_task_is_settled_by_its_name(self, state):
+        """A list is the name of no manager to the other states, as before."""
+        module = _module(check_mode=True, state=state, name="manager1,manager2")
+        blade = _blade([_v2c_manager(), _v2c_manager("manager2")])
+        _run(module, blade)
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
+        blade.get_snmp_managers.assert_called_once_with()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "stored, name",
+        OTHER_SPELLINGS + [("manager1", " manager1 "), ("Manager1", " MANAGER1")],
+    )
+    def test_other_spelling_removes_nothing(self, stored, name, check_mode):
+        """The array holds no manager of that name; the one it holds stays."""
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade([_v2c_manager("manager0"), _v2c_manager(stored)])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(NOT_REMOVED.format(name, stored))
+        blade.get_snmp_managers.assert_called_once_with()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", OTHER_NAMES + ["manager", "manager11"])
+    def test_missing_manager_is_unchanged_without_a_warning(self, name, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade([_v2c_manager()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        _nothing_sent(blade)
+
+    def test_named_manager_is_removed_without_a_warning(self):
+        module = _module(state="absent")
+        blade = _blade([_v2c_manager(), _v2c_manager("Manager2")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        blade.delete_snmp_managers.assert_called_once_with(names=["manager1"])
+
+
+# Option values that a create or a change is refused for. The passphrases
+# are too short, too long or lack their protocol; a version lacks what it
+# needs.
+SECRET = "a-passphrase-of-forty-characters-0123456"
+V3 = {"version": "v3", "host": "192.0.2.12", "user": "user1"}
+UNUSABLE = [
+    dict(V3, auth_protocol="SHA", auth_passphrase="short"),
+    dict(V3, auth_protocol="SHA", auth_passphrase=SECRET),
+    dict(V3, privacy_protocol="AES", privacy_passphrase="short"),
+    {"version": "v2c"},
+    {"version": "v2c", "community": "public"},
+    {"version": "v3"},
+    {"version": "v3", "host": "192.0.2.12"},
+    {"auth_passphrase": SECRET},
+    {"privacy_passphrase": SECRET},
+    {"auth_protocol": "MD5"},
+]
+
+
+class TestPurefbSnmpMgrRemovalValues:
+    """What decides nothing for a removal does not fail it."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("values", UNUSABLE)
+    def test_values_do_not_fail_a_removal(self, values, check_mode):
+        module = _module(check_mode=check_mode, state="absent", **values)
+        blade = _blade([_v2c_manager()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        if check_mode:
+            _nothing_sent(blade)
+        else:
+            blade.delete_snmp_managers.assert_called_once_with(names=["manager1"])
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("values", UNUSABLE)
+    def test_values_do_not_fail_a_removal_of_nothing(self, values, check_mode):
+        module = _module(check_mode=check_mode, state="absent", **values)
+        blade = _blade([_v2c_manager("manager2")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("state", NOT_REMOVING)
+    @pytest.mark.parametrize("values", UNUSABLE)
+    def test_values_still_fail_the_other_states(self, values, state):
+        module = _module(state=state, **values)
+        blade = _blade([_v2c_manager("manager2")])
+        assert _run(module, blade) == "fail"
+        message = _failure(module)
+        assert SECRET not in message and "short" not in message
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("state", NOT_REMOVING)
+    @pytest.mark.parametrize(
+        "values, message",
+        [
+            (
+                {"version": "v2c"},
+                "version is v2c but all of the following are missing: community, host",
+            ),
+            (
+                {"version": "v2c", "community": "public"},
+                "version is v2c but all of the following are missing: host",
+            ),
+            (
+                {"version": "v3", "host": "192.0.2.12"},
+                "version is v3 but all of the following are missing: user",
+            ),
+            (
+                {"auth_passphrase": SECRET},
+                "parameters are required together: auth_passphrase, auth_protocol",
+            ),
+            (
+                {"privacy_protocol": "AES"},
+                "parameters are required together: privacy_passphrase, "
+                "privacy_protocol",
+            ),
+        ],
+    )
+    def test_missing_options_are_named_before_the_array_is_contacted(
+        self, values, message, state
+    ):
+        module = _module(state=state, **values)
+        blade = _blade([_v2c_manager()])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == message
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_the_argument_check_is_left_to_the_module(self):
+        """It depends on the state, which the argument specification cannot say."""
+        module = _module(state="absent")
+        blade = _blade()
+        assert _run(module, blade) == "exit"
+        kwargs = module.ansible_module.call_args[1]
+        assert kwargs == {"supports_check_mode": True}

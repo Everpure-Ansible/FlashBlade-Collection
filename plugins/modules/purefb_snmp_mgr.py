@@ -34,13 +34,21 @@ options:
     - Name of SNMP Manager
     - The array reads a manager by the exact spelling of its name and keeps
       the names unique without regard to letter case. A name that differs
-      only in letter case from a manager the array holds is refused, for
-      every state and in check mode too.
+      only in letter case from a manager the array holds is refused for
+      C(present) and C(test), in check mode too.
+    - With I(state=absent) such a name is the name of no manager. Nothing is
+      removed, the task reports no change and a warning names the manager
+      the array holds.
+    - With I(state=absent) a value that cannot be the name of one manager,
+      because it is empty or holds a comma or C(*), removes nothing. The
+      task reports no change and a warning.
     required: true
     type: str
   state:
     description:
     - Create, delete or test SNMP manager
+    - C(absent) reports a manager that does not exist as unchanged and does
+      not check the other options.
     - C(test) sends a test trap to the manager and returns the results as
       C(test_response). In check mode no test trap is sent,
       C(test_response) is empty and a message says that the manager was
@@ -175,13 +183,46 @@ except ImportError:
 
 
 from ansible.module_utils.basic import AnsibleModule
+from ansible.module_utils.common.validation import (
+    check_required_if,
+    check_required_together,
+)
 from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import (
     get_system,
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
+    same_object_name,
 )
+
+# What a manager that is created, changed or tested needs. None of it decides
+# anything for a removal, so it is checked for the other states only.
+REQUIRED_TOGETHER = [
+    ["auth_passphrase", "auth_protocol"],
+    ["privacy_passphrase", "privacy_protocol"],
+]
+REQUIRED_IF = [
+    ["version", "v2c", ["community", "host"]],
+    ["version", "v3", ["host", "user"]],
+]
+
+
+def _check_required(module):
+    """Fail when an option that the options given need is missing.
+
+    The messages name options only, never a value: the community string and
+    the passphrases are secrets.
+    """
+    given = dict(
+        (option, value) for option, value in module.params.items() if value is not None
+    )
+    try:
+        check_required_together(REQUIRED_TOGETHER, given)
+        check_required_if(REQUIRED_IF, given)
+    except TypeError as err:
+        module.fail_json(msg=str(err))
 
 
 def _readable(value):
@@ -428,23 +469,14 @@ def main():
         )
     )
 
-    required_together = [
-        ["auth_passphrase", "auth_protocol"],
-        ["privacy_passphrase", "privacy_protocol"],
-    ]
-    required_if = [
-        ["version", "v2c", ["community", "host"]],
-        ["version", "v3", ["host", "user"]],
-    ]
-
-    module = AnsibleModule(
-        argument_spec,
-        required_together=required_together,
-        required_if=required_if,
-        supports_check_mode=True,
-    )
+    module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
+    # A removal of something that no manager can be called removes nothing.
+    absent_unless_one_object_name(module, ["name"])
+    if state != "absent":
+        _check_required(module)
+
     blade = get_system(module)
 
     if not HAS_PYPURECLIENT:
@@ -453,6 +485,20 @@ def main():
     name = module.params["name"]
     stored_names = [mgr.name for mgr in _list_managers(module, blade)]
     mgr_configured = name in stored_names
+    if not mgr_configured and state == "absent":
+        # The array reads a manager by the exact spelling of its name, so it
+        # holds no manager of this name and nothing is removed. A manager
+        # whose name differs in letter case or in white space around it is
+        # another name to that read and is left alone.
+        for stored_name in stored_names:
+            if same_object_name(stored_name, name):
+                module.warn(
+                    "SNMP manager {0} does not exist. The array holds {1}, which "
+                    "was not removed: use the stored spelling of the name to "
+                    "remove it.".format(name, stored_name)
+                )
+                break
+        module.exit_json(changed=False)
     if not mgr_configured:
         # The array reads a manager by the exact spelling of its name, and
         # refuses to create another spelling of a name it holds.
@@ -462,7 +508,7 @@ def main():
                     msg="SNMP manager {0} is stored as {1}. "
                     "Use the stored spelling of the name.".format(name, stored_name)
                 )
-    if module.params["version"] == "v3":
+    if state != "absent" and module.params["version"] == "v3":
         if module.params["auth_passphrase"] and not (
             8 <= len(module.params["auth_passphrase"]) <= 32
         ):

@@ -36,20 +36,28 @@ description:
   underscore (for example C(fs_perf_metrics)) is treated as one of the
   policies shipped with Purity//FB and requires I(force=true) to be
   modified or deleted. The system-managed C(_internal_pure1_policy) is
-  never modified or deleted.
+  never modified or deleted. Both are recognised by the name the array
+  stores, whatever letter case the task uses.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
     description:
     - Name of the telemetry metrics policy.
+    - The array matches the name without regard to letter case and ignores
+      white space around it.
+    - With I(state=absent) a value that cannot be the name of one policy,
+      because it is empty or holds a comma or C(*), removes nothing. The
+      task reports no change and a warning.
     type: str
     required: true
   state:
     description:
     - Whether the policy should exist or not.
     - I(state=absent) detaches the policy from its member arrays and
-      deletes it together with its rules.
+      deletes it together with its rules. A policy that does not exist is
+      reported as unchanged, also on an array whose REST API version has no
+      telemetry metrics policies, and the other options are not checked.
     type: str
     default: present
     choices: [ absent, present ]
@@ -237,8 +245,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -285,15 +296,23 @@ def _ms_to_human(ms):
     return str(ms)
 
 
+def _fail_read(module, res, what):
+    """Fail the task with the answer of the array to a read it refused.
+
+    A refused read says nothing about what the task names. A context that
+    names no array of the fleet is reported as that.
+    """
+    module.fail_json(
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "{0} Error: {1}".format(what, get_error_message(res))
+    )
+
+
 def _get_collections(module, blade):
     """Return the metrics collections keyed by their REST name."""
     res = blade.get_telemetry_metrics_collections(**_context_kwargs(module))
     if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to list telemetry metrics collections. Error: {0}".format(
-                get_error_message(res)
-            )
-        )
+        _fail_read(module, res, "Failed to list telemetry metrics collections.")
     return dict((item.name, item) for item in res.items)
 
 
@@ -356,11 +375,21 @@ def _desired_rules(module, collections):
 
 
 def _get_policy(module, blade, name):
+    """Return the policy called name, or None when it does not exist.
+
+    Only the array's "does not exist" says that the policy is not there.
+    Any other refusal fails the task with the message of the array.
+    """
     res = blade.get_telemetry_metrics_policies(names=[name], **_context_kwargs(module))
     if res.status_code == 200:
         items = list(res.items)
         if items:
             return items[0]
+        return None
+    if "does not exist" not in str(get_error_message(res, "")).lower():
+        _fail_read(
+            module, res, "Failed to read telemetry metrics policy {0}.".format(name)
+        )
     return None
 
 
@@ -370,10 +399,10 @@ def _get_members(module, blade, name):
         policy_names=[name], **_context_kwargs(module)
     )
     if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to list arrays for telemetry metrics policy {0}. Error: {1}".format(
-                name, get_error_message(res)
-            )
+        _fail_read(
+            module,
+            res,
+            "Failed to list arrays for telemetry metrics policy {0}.".format(name),
         )
     members = []
     for item in res.items:
@@ -411,13 +440,22 @@ def _builtin_names(collections):
 
 
 def _check_protected(module, name, collections):
-    """Refuse to touch the Pure1 policy, and shipped policies without force."""
-    if name == PURE1_POLICY:
+    """Refuse to touch the Pure1 policy, and shipped policies without force.
+
+    name is the name of the policy as the array stores it. It is compared as
+    the array compares names, without regard to letter case and to white
+    space around it, so no spelling of a protected name gets past.
+    """
+    if same_object_name(name, PURE1_POLICY):
         module.fail_json(
             msg="Telemetry metrics policy {0} is system-managed and cannot be "
             "modified or deleted.".format(name)
         )
-    if name in _builtin_names(collections) and not module.params["force"]:
+    if not module.params["force"] and [
+        builtin
+        for builtin in _builtin_names(collections)
+        if same_object_name(name, builtin)
+    ]:
         module.fail_json(
             msg=(
                 "Telemetry metrics policy {0} matches a policy shipped with "
@@ -596,7 +634,7 @@ def update_policy(module, blade, policy, collections):
     if not (rules_changed or patch_kwargs):
         module.exit_json(changed=False, policy=_policy_to_dict(policy, members))
 
-    _check_protected(module, name, collections)
+    _check_protected(module, getattr(policy, "name", None) or name, collections)
     if module.check_mode:
         module.exit_json(changed=True)
 
@@ -633,8 +671,14 @@ def update_policy(module, blade, policy, collections):
     )
 
 
-def delete_policy(module, blade, collections):
-    name = module.params["name"]
+def delete_policy(module, blade, policy, collections):
+    """Delete the policy the read returned, under the name the array stores.
+
+    The stored name is the name of one policy. It is what the guard for the
+    protected policies looks at and what the delete is sent with, so the
+    spelling of the task decides neither.
+    """
+    name = policy.name
     _check_protected(module, name, collections)
     members = _get_members(module, blade, name)
     if not module.check_mode:
@@ -679,7 +723,15 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    if module.params["targets"] is not None and not module.params["targets"]:
+    # A removal of something that no policy can be called removes nothing.
+    absent_unless_one_object_name(module, ["name"])
+    state = module.params["state"]
+
+    if (
+        state != "absent"
+        and module.params["targets"] is not None
+        and not module.params["targets"]
+    ):
         module.fail_json(
             msg="targets cannot be empty; a telemetry metrics policy needs at "
             "least one target."
@@ -688,6 +740,9 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # Such an array has no telemetry metrics policies.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -696,7 +751,6 @@ def main():
         )
 
     collections = _get_collections(module, blade)
-    state = module.params["state"]
     policy = _get_policy(module, blade, module.params["name"])
 
     if state == "present" and module.params["rename"] and policy is None:
@@ -717,7 +771,7 @@ def main():
     if state == "absent":
         if policy is None:
             module.exit_json(changed=False)
-        delete_policy(module, blade, collections)
+        delete_policy(module, blade, policy, collections)
     elif policy is None:
         create_policy(module, blade, collections)
     else:

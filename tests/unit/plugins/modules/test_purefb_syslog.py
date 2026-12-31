@@ -107,6 +107,20 @@ SAME = {"protocol": "tcp", "address": "192.0.2.10", "port": "514"}
 UNTIDY = [" syslog1", "syslog1 ", "syslog1\n", "\tSYSLOG1 "]
 # names the array reads as a list of names
 LISTS = ["syslog1,syslog2", "syslog1,", ",syslog1", "syslog1, SYSLOG1"]
+# the states that create, change or test a server
+NOT_REMOVING = ["present", "test"]
+# the warnings of the name check of the collection for a removing task
+LIST_OR_PATTERN = (
+    "name {0!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name {0!r} is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_CHARACTER = (
+    "name {0!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
+)
 
 
 class ExitJson(Exception):
@@ -481,13 +495,18 @@ class TestPurefbSyslogUntidyName:
             syslog_server={"uri": "udp://192.0.2.20", "services": ["management"]},
         )
 
+    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("name", ["", " ", "\n"])
-    def test_blank_name_is_no_server(self, name):
-        module = _module(name=name, state="absent")
+    def test_blank_name_is_no_server(self, name, check_mode):
+        """Nothing is removed and nothing is read: no server has no name."""
+        module = _module(check_mode=check_mode, name=name, state="absent")
         blade = _blade()
-        assert _run(module, blade).outcome == "exit"
+        run = _run(module, blade)
+        assert run.outcome == "exit"
         assert _result(module) == {"changed": False}
-        _no_write(blade)
+        module.warn.assert_called_once_with(EMPTY_NAME.format(name))
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("name", ["", " ", "\n"])
     def test_test_of_a_blank_name_fails(self, name):
@@ -499,10 +518,11 @@ class TestPurefbSyslogUntidyName:
 
 
 class TestPurefbSyslogNameList:
-    """A name the array reads as a list of names is refused."""
+    """A name the array reads as a list of names is refused, unless the task
+    removes the server."""
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("state", NOT_REMOVING)
     @pytest.mark.parametrize("name", LISTS)
     def test_list_of_names_is_refused_before_any_request(self, name, state, check_mode):
         module = _module(check_mode=check_mode, name=name, state=state, **SAME)
@@ -515,7 +535,7 @@ class TestPurefbSyslogNameList:
         _no_test(blade)
         _no_write(blade)
 
-    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("state", NOT_REMOVING)
     def test_refused_whoever_may_read_the_servers(self, state):
         """The name is refused before the read that the array may refuse."""
         module = _module(name="syslog1,syslog2", state=state, **SAME)
@@ -920,3 +940,93 @@ class TestPurefbSyslogArguments:
             "required_if": [["state", "present", ["address", "protocol"]]],
             "supports_check_mode": True,
         }
+
+
+class TestPurefbSyslogRemovalName:
+    """state=absent removes the one server that the task names, or nothing."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", LISTS + ["syslog*", "syslog1*", "*", "sys*,"])
+    def test_list_or_pattern_removes_nothing(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, state="absent", **SAME)
+        blade = _blade(servers=[_server(), _server("syslog2")])
+        run = _run(module, blade)
+        assert run.outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(LIST_OR_PATTERN.format(name))
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_pattern_with_one_match_removes_nothing(self, check_mode):
+        module = _module(check_mode=check_mode, name="syslog*", state="absent")
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(LIST_OR_PATTERN.format("syslog*"))
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_name_with_a_line_break_inside_removes_nothing(self, check_mode):
+        name = "syslog1\nsyslog2"
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(servers=[_server(), _server("syslog2")])
+        run = _run(module, blade)
+        assert run.outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(CONTROL_CHARACTER.format(name))
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_removal_is_settled_whoever_may_read_the_servers(self):
+        """The name settles the task before the read that the array may refuse."""
+        module = _module(name="syslog1,syslog2", state="absent")
+        blade = _blade(read=_error())
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        blade.get_syslog_servers.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["syslog2", "realm1::syslog1", "syslog"])
+    def test_missing_server_is_unchanged_without_a_warning(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade()
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["syslog1", "SYSLOG1", " syslog1 "])
+    def test_named_server_is_removed_without_a_warning(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(servers=[_server(), _server("syslog2")])
+        assert _run(module, blade).outcome == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_syslog_servers.assert_called_once_with(names=["syslog1"])
+
+    @pytest.mark.parametrize("state", NOT_REMOVING)
+    @pytest.mark.parametrize("name", ["syslog*", "*"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name, state):
+        """A pattern is the name of no server to the other states, as before."""
+        module = _module(check_mode=True, name=name, state=state, **SAME)
+        blade = _blade()
+        run = _run(module, blade)
+        module.warn.assert_not_called()
+        run.get_system.assert_called_once()
+        blade.get_syslog_servers.assert_called_once_with()
+        if state == "test":
+            assert _failure(module) == NOT_CONFIGURED.format(name)
+        else:
+            assert _result(module) == {"changed": True}

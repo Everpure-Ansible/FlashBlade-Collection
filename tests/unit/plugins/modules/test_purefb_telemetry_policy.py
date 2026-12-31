@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
@@ -91,6 +92,49 @@ ARRAY = "flashblade1"
 DEVICE = "_device_perf_metrics"
 FS_SPACE = "_fs_space_metrics"
 BUCKET_SPACE = "_bucket_space_metrics"
+PURE1 = "_internal_pure1_policy"
+# What the array says for a policy it does not hold, for a read it refuses
+# and for a request whose context names no array of the fleet.
+NOT_FOUND = "Telemetry Metrics Policy does not exist."
+REFUSED = "Operation not permitted."
+NOT_IN_FLEET = "Cannot find array in fleet"
+LIST_OR_PATTERN = (
+    "name {0!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name {0!r} is not the name of one object: it is empty. Nothing was removed."
+)
+WRITES = (
+    "post_telemetry_metrics_policies",
+    "patch_telemetry_metrics_policies",
+    "delete_telemetry_metrics_policies",
+    "post_telemetry_metrics_policies_rules",
+    "patch_telemetry_metrics_policies_rules",
+    "delete_telemetry_metrics_policies_rules",
+)
+
+
+def _error_message(response, default="Unknown error"):
+    """What get_error_message of module_utils returns for a response."""
+    for error in getattr(response, "errors", None) or []:
+        if getattr(error, "message", None):
+            return error.message
+    return default
+
+
+@pytest.fixture(autouse=True)
+def messages_of_the_collection():
+    """Give the module the functions that word a refused request.
+
+    The module imports them from module_utils, which this file replaces with
+    a stand-in. A test that wants another message patches it itself.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MODULE + ".get_error_message", side_effect=_error_message), patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
 
 
 def _ref(name):
@@ -153,12 +197,21 @@ def _policy(name="pol1", targets=("tgt1",), rules=None, enabled=True, version="v
     return policy
 
 
-def _response(status=200, items=None):
+def _response(status=200, items=None, message=None):
     response = Mock()
     response.status_code = status
     response.items = items or []
     response.errors = []
+    if message is not None:
+        error = Mock(spec=["message"])
+        error.message = message
+        response.errors = [error]
     return response
+
+
+def _missing():
+    """The answer of the array for a policy it does not hold."""
+    return _response(status=400, message=NOT_FOUND)
 
 
 def _member(policy_name, array=ARRAY):
@@ -171,13 +224,21 @@ def _member(policy_name, array=ARRAY):
 def _blade(policies=(), collections=None, members=(ARRAY,)):
     blade = Mock()
     blade.get_versions.return_value.items = ["2.30"]
-    by_name = dict((policy.name, policy) for policy in policies)
+    by_name = dict((policy.name.lower(), policy) for policy in policies)
 
     def get_policies(**kwargs):
-        found = [by_name[name] for name in kwargs["names"] if name in by_name]
-        if found:
-            return _response(items=found)
-        return _response(status=400)
+        # As the array reads names: a comma separates names, an empty entry
+        # is dropped, letter case and white space around a name do not
+        # count, * is no pattern and one missing name refuses the request.
+        wanted = [
+            part.strip().lower()
+            for name in kwargs["names"]
+            for part in name.split(",")
+            if part.strip()
+        ]
+        if wanted and not [name for name in wanted if name not in by_name]:
+            return _response(items=[by_name[name] for name in wanted])
+        return _missing()
 
     blade.get_telemetry_metrics_policies.side_effect = get_policies
     blade.get_telemetry_metrics_collections.return_value = _response(
@@ -223,7 +284,9 @@ def _run_main(params, blade, check_mode=False, version_ok=True):
     module.check_mode = check_mode
     with ExitStack() as stack:
         stack.enter_context(patch(MODULE + ".AnsibleModule", return_value=module))
-        stack.enter_context(patch(MODULE + ".get_system", return_value=blade))
+        module.get_system = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=blade)
+        )
         stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
         loose = stack.enter_context(patch(MODULE + ".LooseVersion"))
         loose.return_value.__gt__ = Mock(return_value=not version_ok)
@@ -417,11 +480,11 @@ class TestPurefbTelemetryPolicyMain:
         def created(**kwargs):
             by_name = {"pol1": _policy()}
             found = [by_name[name] for name in kwargs["names"] if name in by_name]
-            return _response(items=found) if found else _response(status=400)
+            return _response(items=found) if found else _missing()
 
         # first lookup: missing; after the POST the policy exists
         blade.get_telemetry_metrics_policies.side_effect = [
-            _response(status=400),
+            _missing(),
             created(names=["pol1"]),
         ]
         module = _run_main(params, blade)
@@ -445,7 +508,7 @@ class TestPurefbTelemetryPolicyMain:
     def test_create_policy_with_arrays(self, mock_post_model):
         blade = _blade()
         blade.get_telemetry_metrics_policies.side_effect = [
-            _response(status=400),
+            _missing(),
             _response(items=[_policy()]),
         ]
         params = _base_params(targets=["tgt1"], arrays=["fb-a", "fb-b"])
@@ -462,7 +525,7 @@ class TestPurefbTelemetryPolicyMain:
     def test_create_default_array_lookup_uses_context(self):
         blade = _blade()
         blade.get_telemetry_metrics_policies.side_effect = [
-            _response(status=400),
+            _missing(),
             _response(items=[_policy()]),
         ]
         module = _run_main(_base_params(targets=["tgt1"], context="peer1"), blade)
@@ -868,3 +931,372 @@ class TestPurefbTelemetryPolicyMain:
         module = _run_main(_base_params(targets=["tgt1"]), blade)
         module.fail_json.assert_called_once()
         assert "collections" in module.fail_json.call_args[1]["msg"]
+
+
+def _requests(blade):
+    """The requests a task sent to the array, as (method, keyword arguments)."""
+    return [
+        (name, kwargs)
+        for name, args, kwargs in blade.mock_calls
+        if name.startswith(("get_", "post_", "patch_", "delete_"))
+    ]
+
+
+def _no_write(blade):
+    for method in WRITES:
+        getattr(blade, method).assert_not_called()
+
+
+class TestPurefbTelemetryPolicyRemovalName:
+    """state=absent removes the one policy that the task names, or nothing."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "same_object_name"):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "pol1,pol2",
+            "pol1,",
+            ",pol1",
+            "pol1, pol2",
+            "fs_space_metrics,device_perf_metrics",
+            "pol1,fs_space_metrics",
+            "pol*",
+            "pol1*",
+            "*",
+        ],
+    )
+    def test_list_or_pattern_removes_nothing(self, name, check_mode, force):
+        blade = _blade(
+            policies=[
+                _policy(),
+                _policy(name="pol2"),
+                _policy(name="fs_space_metrics"),
+                _policy(name="device_perf_metrics"),
+            ]
+        )
+        module = _run_main(
+            _base_params(name=name, state="absent", force=force), blade, check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(LIST_OR_PATTERN.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    def test_empty_name_removes_nothing(self, name, check_mode):
+        blade = _blade(policies=[_policy()])
+        module = _run_main(_base_params(name=name, state="absent"), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(EMPTY_NAME.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode):
+        blade = _blade(policies=[_policy(), _policy(name="pol2")])
+        module = _run_main(
+            _base_params(name="pol1,pol2", targets=["tgt1"]), blade, check_mode
+        )
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
+        blade.get_telemetry_metrics_policies.assert_called_once_with(
+            names=["pol1,pol2"]
+        )
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["POL1", " pol1 ", "Pol1"])
+    def test_other_spelling_is_removed_under_the_stored_name(self, name, check_mode):
+        blade = _blade(policies=[_policy(), _policy(name="pol2")])
+        module = _run_main(_base_params(name=name, state="absent"), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_telemetry_metrics_policies_arrays.assert_called_once_with(
+            policy_names=["pol1"]
+        )
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_telemetry_metrics_policies.assert_called_once_with(
+                names=["pol1"], detach_member_array_names=[ARRAY]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["pol9", "POL9", "realm1::pol1"])
+    def test_missing_policy_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = _blade(policies=[_policy()])
+        module = _run_main(_base_params(name=name, state="absent"), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_write(blade)
+
+
+class TestPurefbTelemetryPolicyProtected:
+    """The protected policies are recognised by the name the array stores."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "FS_SPACE_METRICS",
+            " fs_space_metrics ",
+            "Fs_Space_Metrics",
+            "fs_space_metrics",
+        ],
+    )
+    def test_delete_of_a_shipped_policy_needs_force(self, name, check_mode):
+        blade = _blade(policies=[_policy(name="fs_space_metrics")])
+        module = _run_main(_base_params(name=name, state="absent"), blade, check_mode)
+        module.fail_json.assert_called_once_with(
+            msg="Telemetry metrics policy fs_space_metrics matches a policy "
+            "shipped with Purity//FB. Set force: true to modify or delete it."
+        )
+        module.exit_json.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("name", ["FS_SPACE_METRICS", " fs_space_metrics "])
+    def test_forced_delete_of_a_shipped_policy_names_it_as_stored(self, name):
+        blade = _blade(policies=[_policy(name="fs_space_metrics")], members=())
+        module = _run_main(_base_params(name=name, state="absent", force=True), blade)
+        module.fail_json.assert_not_called()
+        blade.delete_telemetry_metrics_policies.assert_called_once_with(
+            names=["fs_space_metrics"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("force", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["_INTERNAL_PURE1_POLICY", " _internal_pure1_policy ", PURE1]
+    )
+    def test_delete_of_the_pure1_policy_is_refused(self, name, check_mode, force):
+        blade = _blade(policies=[_policy(name=PURE1)])
+        module = _run_main(
+            _base_params(name=name, state="absent", force=force), blade, check_mode
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Telemetry metrics policy _internal_pure1_policy is system-managed "
+            "and cannot be modified or deleted."
+        )
+        module.exit_json.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["FS_SPACE_METRICS", " fs_space_metrics "])
+    def test_change_of_a_shipped_policy_needs_force(self, name, check_mode):
+        blade = _blade(policies=[_policy(name="fs_space_metrics")])
+        module = _run_main(_base_params(name=name, targets=["tgt2"]), blade, check_mode)
+        module.fail_json.assert_called_once()
+        assert "Set force: true" in module.fail_json.call_args[1]["msg"]
+        _no_write(blade)
+
+    @pytest.mark.parametrize(
+        "name", ["_INTERNAL_PURE1_POLICY", " _internal_pure1_policy "]
+    )
+    def test_change_of_the_pure1_policy_is_refused(self, name):
+        blade = _blade(policies=[_policy(name=PURE1)])
+        module = _run_main(_base_params(name=name, targets=["tgt2"], force=True), blade)
+        module.fail_json.assert_called_once()
+        assert "system-managed" in module.fail_json.call_args[1]["msg"]
+        _no_write(blade)
+
+    def test_unchanged_shipped_policy_in_another_case_needs_no_force(self):
+        blade = _blade(policies=[_policy(name="fs_space_metrics")])
+        module = _run_main(
+            _base_params(name="FS_SPACE_METRICS", targets=["tgt1"]), blade
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_own_policy_is_not_protected(self):
+        """A name that only starts like a shipped one is no shipped policy."""
+        blade = _blade(policies=[_policy(name="fs_space_metrics2")], members=())
+        module = _run_main(
+            _base_params(name="FS_SPACE_METRICS2", state="absent"), blade
+        )
+        module.fail_json.assert_not_called()
+        blade.delete_telemetry_metrics_policies.assert_called_once_with(
+            names=["fs_space_metrics2"]
+        )
+
+
+class TestPurefbTelemetryPolicyRemovalValues:
+    """What decides nothing for a removal does not fail it."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_targets_do_not_fail_a_removal_of_nothing(self, check_mode):
+        blade = _blade()
+        module = _run_main(_base_params(state="absent", targets=[]), blade, check_mode)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_write(blade)
+
+    def test_empty_targets_do_not_fail_a_removal(self):
+        blade = _blade(policies=[_policy()])
+        module = _run_main(_base_params(state="absent", targets=[]), blade)
+        module.fail_json.assert_not_called()
+        blade.delete_telemetry_metrics_policies.assert_called_once_with(
+            names=["pol1"], detach_member_array_names=[ARRAY]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_telemetry_policies_has_nothing_to_remove(self, check_mode):
+        blade = _blade(policies=[_policy()])
+        module = _run_main(
+            _base_params(state="absent"), blade, check_mode, version_ok=False
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _requests(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_telemetry_policies_still_fails_a_create(self, check_mode):
+        blade = _blade()
+        module = _run_main(
+            _base_params(targets=["tgt1"]), blade, check_mode, version_ok=False
+        )
+        module.fail_json.assert_called_once()
+        assert "Minimum version required: 2.29" in module.fail_json.call_args[1]["msg"]
+        assert _requests(blade) == []
+
+
+class TestPurefbTelemetryPolicyRefusedRead:
+    """A read the array refuses says nothing about the policy."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_refused_read_of_the_policy_fails(self, state, check_mode):
+        blade = _blade(policies=[_policy()])
+        blade.get_telemetry_metrics_policies.side_effect = None
+        blade.get_telemetry_metrics_policies.return_value = _response(
+            status=403, message=REFUSED
+        )
+        module = _run_main(
+            _base_params(state=state, targets=["tgt1"]), blade, check_mode
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read telemetry metrics policy pol1. "
+            "Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_refused_read_without_a_message_fails(self, state):
+        blade = _blade(policies=[_policy()])
+        blade.get_telemetry_metrics_policies.side_effect = None
+        blade.get_telemetry_metrics_policies.return_value = _response(status=500)
+        module = _run_main(_base_params(state=state, targets=["tgt1"]), blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read telemetry metrics policy pol1. Error: Unknown error"
+        )
+        _no_write(blade)
+
+    def test_empty_answer_is_a_missing_policy(self):
+        blade = _blade()
+        blade.get_telemetry_metrics_policies.side_effect = None
+        blade.get_telemetry_metrics_policies.return_value = _response(items=[])
+        module = _run_main(_base_params(state="absent"), blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet(self, state, check_mode):
+        blade = _blade(policies=[_policy()])
+        blade.get_telemetry_metrics_collections.return_value = _response(
+            status=400, message=NOT_IN_FLEET
+        )
+        module = _run_main(
+            _base_params(state=state, targets=["tgt1"], context="array9"),
+            blade,
+            check_mode,
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        blade.get_telemetry_metrics_policies.assert_not_called()
+        _no_write(blade)
+
+    def test_context_that_is_not_in_the_fleet_on_a_later_read(self):
+        blade = _blade(policies=[_policy()])
+        blade.get_telemetry_metrics_policies.side_effect = None
+        blade.get_telemetry_metrics_policies.return_value = _response(
+            status=400, message=NOT_IN_FLEET
+        )
+        module = _run_main(_base_params(state="absent", context="array9"), blade)
+        module.fail_json.assert_called_once_with(
+            msg="Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        _no_write(blade)
+
+    def test_other_refusal_of_the_collections_keeps_its_message(self):
+        blade = _blade()
+        blade.get_telemetry_metrics_collections.return_value = _response(
+            status=403, message=REFUSED
+        )
+        module = _run_main(_base_params(state="absent", context="array9"), blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to list telemetry metrics collections. "
+            "Error: Operation not permitted."
+        )
+
+
+class TestPurefbTelemetryPolicyContext:
+    """Every request of a task goes to the array its context names."""
+
+    def _flows(self):
+        return [
+            (_base_params(state="absent"), [_policy()]),
+            (_base_params(state="absent", name="POL1"), [_policy()]),
+            (
+                _base_params(
+                    targets=["tgt2"],
+                    rename="pol2",
+                    rules=[
+                        {"collection": DEVICE, "resolution": "5m"},
+                        {"collection": BUCKET_SPACE, "resolution": None},
+                    ],
+                ),
+                [_policy()],
+            ),
+            (
+                _base_params(
+                    targets=["tgt1"],
+                    rules=[{"collection": DEVICE, "resolution": None}],
+                ),
+                [],
+            ),
+        ]
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_every_request_carries_the_context_or_none_does(self, context):
+        for params, policies in self._flows():
+            params["context"] = context
+            blade = _blade(policies=policies)
+            module = _run_main(params, blade)
+            module.fail_json.assert_not_called()
+            requests = _requests(blade)
+            assert [name for name, kwargs in requests if name in WRITES]
+            for name, kwargs in requests:
+                if context:
+                    assert kwargs.get("context_names") == [context], name
+                else:
+                    assert "context_names" not in kwargs, name

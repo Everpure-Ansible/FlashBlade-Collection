@@ -1,11 +1,14 @@
 bugfixes:
   - purefb_policy - an NFS or SMB client rule task creates or updates the rule of exactly its ``client``, not the
     first rule that a ``*`` in the client matches.
+  - purefb_policy - an NFS rule task for a netgroup creates or updates the rule of that netgroup as written, not the
+    rule of a netgroup that differs in letter case.
   - purefb_policy - an SMB share rule task creates or updates the rule of exactly its ``principal``, not a rule that
-    a ``*`` in the principal matches.
+    a ``*`` in the principal matches or the first of several rules that differ in letter case.
   - purefb_policy - a network access rule task for a client with several rules updates the rule with its
     ``interfaces``, or adds one, instead of changing the first rule of the client.
-  - purefb_policy - ``before_rule`` is honoured for a new rule of client ``*`` in a policy that has other rules.
+  - purefb_policy - a rule that is directly before the rule named by ``before_rule`` is in place, so a task repeated
+    no longer reports a change on every run.
   - purefb_policy - ``state=present`` and ``state=copy`` fail for a ``name`` or ``account`` that holds a ``*``,
     instead of acting on the first policy the pattern matches.
   - purefb_policy - a ``context`` that names another array fails the task on an array whose Purity//FB version has no
@@ -13,3 +16,5 @@ bugfixes:
   - purefb_policy - check mode fails for a snapshot policy rule that a real run refuses.
   - purefb_policy - a new access policy rule without ``actions`` or ``object_resources`` fails in check mode too, and
     before the policy is created.
+  - purefb_policy - a new WORM data policy without ``min_retention``, ``max_retention`` or ``default_retention``, and
+    a retention period that is not valid, fail with a message instead of a traceback, in check mode too.

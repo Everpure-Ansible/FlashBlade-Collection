@@ -2507,3 +2507,115 @@ class TestPurefbServerDnsWithWhiteSpace:
             )
         else:
             blade.patch_servers.assert_not_called()
+
+
+def _run_create(params, blade, check_mode=False):
+    """Run main() for a new server with the body of the request as a plain
+    dictionary."""
+    with patch(MOD + ".ServerPost", side_effect=lambda **kwargs: kwargs), patch(
+        MOD + ".Reference", side_effect=lambda **kwargs: kwargs
+    ):
+        return _run_main(params, blade, check_mode=check_mode)
+
+
+class TestPurefbServerOneDns:
+    """A server uses one DNS configuration: a list that names more than one
+    is refused before the array is contacted, and entries that name the same
+    one are sent once"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize(
+        "dns, shown",
+        [
+            (["dns1", "dns2"], "2 DNS configurations (dns1, dns2)"),
+            (["management", "dns2"], "2 DNS configurations (management, dns2)"),
+            (["dns1", " DNS1 ", "dns2"], "2 DNS configurations (dns1, dns2)"),
+            (["dns1", "dns2", "dns3"], "3 DNS configurations (dns1, dns2, dns3)"),
+            (["dns1", ""], "2 DNS configurations (dns1, )"),
+        ],
+    )
+    def test_more_than_one_dns_is_refused_before_the_array_is_contacted(
+        self, dns, shown, exists, check_mode
+    ):
+        blade = Mock()
+        blade.get_servers.return_value = (
+            _response(200, [_server()]) if exists else _absent()
+        )
+
+        module = _run_main(_base_params(dns=dns), blade, check_mode=check_mode)
+
+        module.fail_json.assert_called_once_with(
+            msg="dns names {0}: a server uses one.".format(shown)
+        )
+        module.exit_json.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_delete_takes_no_notice_of_dns(self, check_mode):
+        blade = _delete_blade()
+
+        module = _run_main(
+            _base_params(state="absent", dns=["dns1", "dns2"]),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "dns", [["dns2", "dns2"], ["dns2", " DNS2 "], ["dns2", "dns2", "Dns2"]]
+    )
+    def test_one_dns_named_more_than_once_is_sent_once_on_update(self, dns, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _response(200, [_server()])
+        blade.patch_servers.return_value = _response(200)
+
+        module = _run_update(_base_params(dns=dns), blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_servers.assert_not_called()
+        else:
+            blade.patch_servers.assert_called_once_with(
+                names=["myserver"], server={"dns": [{"name": "dns2"}]}
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "dns", [["dns2", "dns2"], [" dns2 ", "DNS2"], ["dns2"], [" dns2 "]]
+    )
+    def test_one_dns_named_more_than_once_is_sent_once_on_create(self, dns, check_mode):
+        blade = Mock()
+        blade.get_servers.return_value = _absent()
+        blade.post_servers.return_value = _response(200)
+
+        module = _run_create(_base_params(dns=dns), blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.post_servers.assert_not_called()
+        else:
+            blade.post_servers.assert_called_once_with(
+                names=["myserver"],
+                server={"dns": [{"name": dns[0]}]},
+                create_ds="myserver_nfs",
+            )
+
+    @pytest.mark.parametrize("dns", [None, []])
+    def test_create_without_dns_sends_none_as_before(self, dns):
+        blade = Mock()
+        blade.get_servers.return_value = _absent()
+        blade.post_servers.return_value = _response(200)
+
+        module = _run_create(_base_params(dns=dns), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.post_servers.assert_called_once_with(
+            names=["myserver"], server={}, create_ds="myserver_nfs"
+        )

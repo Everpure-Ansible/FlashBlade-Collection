@@ -40,13 +40,18 @@ options:
     description:
       - Subnet Name.
       - The name of a subnet takes no realm prefix. A name of the form
-        C(realm::name) is refused.
+        C(realm::name) is refused for I(state=present).
       - An existing subnet is found whatever the letter case of the name.
     required: true
     type: str
   state:
     description:
       - Create, delete or modifies a subnet.
+      - C(absent) deletes one subnet. No subnet has a I(name) that is empty
+        or holds a comma, C(*) or a control character such as a line break,
+        so for such a name the task reports no change, with a warning, and
+        deletes nothing. No subnet has a name of the form C(realm::name)
+        either, so for such a name the task reports no change.
     required: false
     default: present
     choices: [ "present", "absent" ]
@@ -158,6 +163,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
 )
 
@@ -165,6 +171,10 @@ REALM_NAME_MSG = (
     "Subnet name {0} is not valid: a subnet is an array-level object and its "
     "name takes no realm prefix. Use the purefb_resource_access module to "
     "share a subnet with a realm."
+)
+NO_REALM_SUBNET_MSG = (
+    "Subnets are array-level objects, so no subnet is named {0}. Nothing was "
+    "removed."
 )
 ONE_NAME_MSG = (
     "name must be the name of one subnet: in {0} the array reads a comma as "
@@ -196,6 +206,21 @@ def _refuse_addresses(module):
             module.fail_json(msg=BAD_GATEWAY_MSG.format(module.params["gateway"]))
 
 
+def _absent_unless_one_subnet(module):
+    """End a delete for a name that no subnet can have, with no change
+
+    A subnet whose name is empty or holds a comma, * or a control character
+    does not exist, and neither does one with a realm prefix, as subnets
+    are array-level objects: there is nothing to delete. Nothing is read
+    for this, and a task that does not delete is left to _refuse_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    if module.params["state"] == "absent" and "::" in module.params["name"]:
+        module.exit_json(
+            changed=False, msg=NO_REALM_SUBNET_MSG.format(module.params["name"])
+        )
+
+
 def _refuse_name(module):
     """Refuse a name that cannot be the name of one subnet, before any request
 
@@ -204,7 +229,8 @@ def _refuse_name(module):
     and a lookup of such a name answers like any missing subnet, so check
     mode would predict a create that the array refuses. In a request the
     array reads a comma as a separator of names: such a name reaches several
-    subnets while only the first one is compared.
+    subnets while only the first one is compared. A delete for such a name
+    has ended before this, see _absent_unless_one_subnet().
     """
     name = module.params["name"]
     if "::" in name:
@@ -410,11 +436,17 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    if not HAS_NETADDR:
+    state = module.params["state"]
+    # No subnet has a name that is empty, holds a comma, * or a control
+    # character, or carries a realm prefix: for state=absent such a subnet
+    # is absent, which is settled before the array is contacted.
+    _absent_unless_one_subnet(module)
+
+    # Only present parses the prefix and the gateway
+    if state == "present" and not HAS_NETADDR:
         module.fail_json(msg="netaddr module is required")
 
     _refuse_name(module)
-    state = module.params["state"]
     if state == "present":
         # Only present uses the prefix and the gateway
         _refuse_addresses(module)

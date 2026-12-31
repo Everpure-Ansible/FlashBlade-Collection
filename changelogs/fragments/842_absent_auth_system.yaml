@@ -1,0 +1,18 @@
+bugfixes:
+  - purefb_alert - ``state=absent`` reports no change for an ``address`` that is not an alert watcher, with a
+    warning for one that is empty or holds a comma or ``*``.
+  - purefb_maintenance - ``state=absent`` reports no change on an array older than maintenance windows.
+  - purefb_oidc - ``state=absent`` with a ``name`` that holds a comma or ``*`` deletes nothing and reports no
+    change with a warning, where it could delete several providers.
+  - purefb_oidc - ``state=absent`` reports no change for a realm-qualified ``name`` and on an array older than
+    OIDC identity providers.
+  - purefb_oidc - ``state=absent`` fails when the array refuses to read the provider.
+  - purefb_phonehome - ``edge_management`` and ``edge_agent_update`` set to ``false`` no longer fail on an array
+    older than Pure1 Edge Services.
+  - purefb_proxy - ``state=absent`` no longer requires ``host`` and ``port`` together.
+  - purefb_saml - ``state=absent`` reports no change for a ``name`` that no provider can have, with a warning
+    for one that is empty or holds a comma or ``*``.
+  - purefb_saml - ``state=absent`` does not validate the other options.
+  - purefb_software - ``state=absent`` does not validate ``timeout``.
+  - purefb_timeout - ``state=absent`` does not validate ``timeout``.
+  - purefb_timeout - a ``context`` that names no array of the fleet is reported as that.

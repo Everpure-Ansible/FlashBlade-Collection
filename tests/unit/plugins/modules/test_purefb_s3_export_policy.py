@@ -7,10 +7,14 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -92,6 +96,26 @@ WRITES = (
     "patch_s3_export_policies_rules",
     "delete_s3_export_policies_rules",
 )
+# what the array answers to a GET of a pattern that matches nothing
+NO_MATCH = "S3 export policy was not found."
+# what the array answers to a request for an array that is not in the fleet
+NOT_IN_FLEET = "Cannot find array in fleet"
+# the reasons the name check of the collection gives in its warning
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _error_text(res, default="Unknown error"):
@@ -139,11 +163,13 @@ def _rule(name, effect="allow", resources=("*",)):
 def _array(policies):
     """get_s3_export_policies of an array holding policies.
 
-    Names are matched without regard to case and returned as stored; a name
-    the array does not hold is a 400, in a realm and outside of one alike.
-    A comma separates names: the answer holds every policy named, once, or
-    is the same 400 when one of them is missing. A blank name is a 400 of
-    its own.
+    Names are matched without regard to case and to blanks around them and
+    returned as stored; a name the array does not hold is a 400, in a realm
+    and outside of one alike. A comma separates names: the answer holds
+    every policy named, once, or is the same 400 when one of them is
+    missing. A name with a * is a pattern: the answer holds every policy it
+    matches, or is a 400 of its own when it matches none. A blank name is a
+    400 of its own.
     """
     by_name = {policy.name.lower(): policy for policy in policies}
 
@@ -152,23 +178,42 @@ def _array(policies):
             return _refused("Missing or invalid parameter.")
         found = []
         for name in names[0].split(","):
+            name = name.strip().lower()
             if not name:
                 continue
-            policy = by_name.get(name.lower())
-            if policy is None:
-                return _refused()
-            if policy not in found:
-                found.append(policy)
+            if "*" in name:
+                matches = [
+                    by_name[key] for key in by_name if fnmatch.fnmatchcase(key, name)
+                ]
+                if not matches:
+                    return _refused(NO_MATCH)
+            else:
+                matches = [by_name[name]] if name in by_name else []
+                if not matches:
+                    return _refused()
+            found += [policy for policy in matches if policy not in found]
         return _found(*found) if found else _refused()
 
     return get
 
 
-def _run(params, policies=(), check_mode=False, rules=(), reads=None):
+def _run(
+    params,
+    policies=(),
+    check_mode=False,
+    rules=(),
+    reads=None,
+    too_old=False,
+    fleet=None,
+    login=None,
+):
     """Run main() against a mocked array and return (module, blade).
 
     The SDK models are replaced by their keyword arguments, so the body of a
-    request can be compared as a dict.
+    request can be compared as a dict. too_old stands for an array below
+    the REST version of S3 export policies. fleet is the answer to the read
+    of the arrays of an array that is in a fleet. login collects the calls
+    of get_system().
     """
     full = {
         "name": None,
@@ -187,6 +232,9 @@ def _run(params, policies=(), check_mode=False, rules=(), reads=None):
 
     blade = Mock()
     blade.get_fleets.return_value = _found()
+    if fleet is not None:
+        blade.get_fleets.return_value = _found(Mock())
+        blade.get_arrays.return_value = fleet
     blade.get_s3_export_policies.side_effect = reads or _array(policies)
     blade.get_s3_export_policies_rules.return_value = _found(*rules)
     for call in WRITES:
@@ -194,7 +242,7 @@ def _run(params, policies=(), check_mode=False, rules=(), reads=None):
 
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".LooseVersion") as loose, patch(
+    ) as get_system, patch(MOD + ".LooseVersion") as loose, patch(
         MOD + ".get_error_message", _error_text
     ), patch(
         MOD + ".HAS_PYPURECLIENT", True
@@ -205,11 +253,13 @@ def _run(params, policies=(), check_mode=False, rules=(), reads=None):
     ), patch(
         MOD + ".S3ExportPolicyRulePost", side_effect=lambda **kwargs: kwargs
     ):
-        loose.return_value.__gt__ = Mock(return_value=False)
+        loose.return_value.__gt__ = Mock(return_value=too_old)
         try:
             main()
         except SystemExit:
             pass
+    if login is not None:
+        login.extend(get_system.mock_calls)
     return module, blade
 
 
@@ -1046,6 +1096,7 @@ class TestPurefbS3ExportPolicy:
         mock_blade.get_fleets.return_value.items = [Mock()]
         local_array = Mock()
         local_array.name = "local-array"
+        mock_blade.get_arrays.return_value.status_code = 200
         mock_blade.get_arrays.return_value.items = [local_array]
         mock_get_system.return_value = mock_blade
 
@@ -1722,21 +1773,22 @@ class TestPurefbS3ExportPolicyRealms:
 
     def test_main_name_holding_a_comma_refused(self):
         """The array reads a comma as a separator of names and answers with
-        every policy named: such a name is refused before any lookup"""
+        every policy named: with state=present such a name is refused before
+        any lookup"""
         policies = [_policy("pol"), _policy("other"), _policy("realm1::pol")]
         for name in ("pol,other", "other,pol", "pol,", "pol,gone", "realm1::pol,pol"):
-            for state in ("present", "absent"):
-                for check_mode in (True, False):
-                    module, blade = _run(
-                        {"name": name, "state": state, "enabled": False},
-                        policies=policies,
-                        check_mode=check_mode,
-                    )
+            for check_mode in (True, False):
+                module, blade = _run(
+                    {"name": name, "state": "present", "enabled": False},
+                    policies=policies,
+                    check_mode=check_mode,
+                )
 
-                    msg = _failure(module)
-                    assert "name {0} holds a comma".format(name) in msg
-                    assert _lookups(blade) == []
-                    assert _writes(blade) == []
+                msg = _failure(module)
+                assert "name {0} holds a comma".format(name) in msg
+                module.warn.assert_not_called()
+                assert _lookups(blade) == []
+                assert _writes(blade) == []
 
     def test_main_rename_holding_a_comma_refused(self):
         """A new name holding a comma is refused whether or not name exists:
@@ -1781,3 +1833,325 @@ class TestPurefbS3ExportPolicyRealms:
         assert "Cannot rename S3 export policy pol" in msg
         assert "neither does a policy named new" in msg
         assert _writes(blade) == []
+
+
+# names that no S3 export policy can have, with the part the warning shows
+# and the reason it gives
+NO_POLICY_NAMES = [
+    ("pol,other", "name", "pol,other", LIST_OR_PATTERN),
+    ("pol,", "name", "pol,", LIST_OR_PATTERN),
+    (",pol", "name", ",pol", LIST_OR_PATTERN),
+    ("pol,gone", "name", "pol,gone", LIST_OR_PATTERN),
+    ("pol*", "name", "pol*", LIST_OR_PATTERN),
+    ("po*", "name", "po*", LIST_OR_PATTERN),
+    ("*", "name", "*", LIST_OR_PATTERN),
+    ("", "name", "", EMPTY),
+    ("  ", "name", "  ", EMPTY),
+    ("pol\nother", "name", "pol\nother", CONTROL_CHARACTER),
+    ("realm1::pol*", "name", "pol*", LIST_OR_PATTERN),
+    ("realm1::pol,", "name", "pol,", LIST_OR_PATTERN),
+    ("realm1::pol,pol", "name", "pol,pol", LIST_OR_PATTERN),
+    ("realm*::pol", "realm in name", "realm*", LIST_OR_PATTERN),
+    ("realm1,realm2::pol", "realm in name", "realm1,realm2", LIST_OR_PATTERN),
+    ("realm1::", "name", "", EMPTY),
+    ("::pol", "realm in name", "", EMPTY),
+    ("  ::pol", "realm in name", "  ", EMPTY),
+]
+
+
+class TestPurefbS3ExportPolicyAbsent:
+    """state=absent reports no change for a policy that is not there, or
+    cannot be there, and deletes nothing the task does not name"""
+
+    POLICIES = ("pol", "other", "realm1::pol", "realm2::pol")
+
+    def _policies(self):
+        return [_policy(name) for name in self.POLICIES]
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert s3ep.absent_unless_one_object_name is getattr(
+            real_common, "absent_unless_one_object_name"
+        )
+        assert s3ep.context_not_in_fleet is real_common.context_not_in_fleet
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name,label,shown,reason", NO_POLICY_NAMES)
+    def test_name_of_no_policy_ends_the_removal_unchanged(
+        self, check_mode, name, label, shown, reason
+    ):
+        """Decided from the task alone: nothing is read, nothing is deleted,
+        although the array would answer a list or a pattern with policies"""
+        login = []
+        module, blade = _run(
+            {"name": name, "state": "absent", "enabled": False, "rename": "other"},
+            policies=self._policies(),
+            check_mode=check_mode,
+            login=login,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, shown, reason)
+        )
+        assert login == []
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["pol,", "po*", "pol*", "*", "pol,other"])
+    def test_name_of_no_policy_on_an_older_array_or_outside_a_fleet(
+        self, check_mode, name
+    ):
+        """The name is judged before the array is contacted, so neither its
+        version nor the context is looked at"""
+        for kwargs, context in (({"too_old": True}, ""), ({}, "array9")):
+            module, blade = _run(
+                {"name": name, "state": "absent", "context": context},
+                reads=lambda names=None, **kw: _refused(NOT_IN_FLEET),
+                check_mode=check_mode,
+                **kwargs
+            )
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once()
+            assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["pol,other", "pol,", "pol*", "po*", "*", "", "realm1::", "::pol"]
+    )
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode, name):
+        """state=present keeps its own answer to such a name: a comma is
+        refused, any other name goes to the array as given"""
+        module, blade = _run(
+            {"name": name, "state": "present", "enabled": False},
+            policies=self._policies(),
+            check_mode=check_mode,
+        )
+
+        module.warn.assert_not_called()
+        if "," in name:
+            assert "name {0} holds a comma".format(name) in _failure(module)
+            assert _lookups(blade) == []
+        else:
+            assert _lookups(blade) == [name]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["gone", "realm1::gone", "realm9::pol", "GONE"])
+    def test_missing_policy_is_absent_without_a_warning(self, check_mode, name):
+        """A policy, or a realm, that does not exist: nothing to delete"""
+        module, blade = _run(
+            {"name": name, "state": "absent"},
+            policies=self._policies(),
+            check_mode=check_mode,
+        )
+
+        assert _changed(module) is False
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _lookups(blade) == [name]
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name,stored",
+        [
+            ("pol", "pol"),
+            ("POL", "pol"),
+            (" pol ", "pol"),
+            ("  POL", "pol"),
+            ("Realm1::Pol", "realm1::pol"),
+            (" realm1::pol ", "realm1::pol"),
+        ],
+    )
+    def test_policy_is_deleted_under_the_stored_name(self, check_mode, name, stored):
+        """Blanks around the name and another letter case name the policy the
+        array stores, and only that one is deleted"""
+        module, blade = _run(
+            {"name": name, "state": "absent"},
+            policies=self._policies(),
+            check_mode=check_mode,
+        )
+
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        assert _lookups(blade) == [name.strip()]
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == ["delete_s3_export_policies"]
+            blade.delete_s3_export_policies.assert_called_once_with(names=[stored])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_delete_goes_to_the_array_that_was_read(self, check_mode):
+        """A read that carries a context is followed by a delete that
+        carries it too"""
+        module, blade = _run(
+            {"name": "pol", "state": "absent", "context": "array2"},
+            policies=self._policies(),
+            check_mode=check_mode,
+        )
+
+        assert _changed(module) is True
+        blade.get_s3_export_policies.assert_called_once_with(
+            names=["pol"], context_names=["array2"]
+        )
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_s3_export_policies.assert_called_once_with(
+                names=["pol"], context_names=["array2"]
+            )
+
+    def test_delete_of_a_fleet_member_names_the_local_array(self):
+        """Without a context a fleet member is asked for its own policies,
+        and the delete names the same array"""
+        local = Mock()
+        local.name = "array1"
+        module, blade = _run(
+            {"name": "pol", "state": "absent"},
+            policies=self._policies(),
+            fleet=_found(local),
+        )
+
+        assert _changed(module) is True
+        blade.get_s3_export_policies.assert_called_once_with(
+            names=["pol"], context_names=["array1"]
+        )
+        blade.delete_s3_export_policies.assert_called_once_with(
+            names=["pol"], context_names=["array1"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["pol", "gone", "realm1::pol"])
+    def test_absent_on_an_array_older_than_the_policies(self, check_mode, name):
+        """Such an array has no S3 export policy: nothing to delete and
+        nothing is asked of it"""
+        module, blade = _run(
+            {"name": name, "state": "absent"},
+            policies=self._policies(),
+            check_mode=check_mode,
+            too_old=True,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_with_a_context_on_an_older_array_still_fails(self, check_mode):
+        """The array that receives the task cannot be asked about the
+        policies of another array"""
+        module, blade = _run(
+            {"name": "pol", "state": "absent", "context": "array2"},
+            check_mode=check_mode,
+            too_old=True,
+        )
+
+        assert "FlashBlade REST version not supported" in _failure(module)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_on_an_older_array_still_fails(self, check_mode):
+        module, blade = _run(
+            {"name": "pol", "state": "present"}, check_mode=check_mode, too_old=True
+        )
+
+        assert "FlashBlade REST version not supported" in _failure(module)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet(self, check_mode, state):
+        """Never 'absent, ok': the task fails and says which array is not in
+        the fleet"""
+        module, blade = _run(
+            {"name": "pol", "state": state, "context": "array9"},
+            reads=lambda names=None, **kw: _refused(NOT_IN_FLEET),
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        blade.get_s3_export_policies.assert_called_once_with(
+            names=["pol"], context_names=["array9"]
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_read_refused_for_another_reason_keeps_its_message(
+        self, check_mode, state, context
+    ):
+        """Only 'does not exist' means absent: any other refusal fails the
+        task with the message of the array"""
+        module, blade = _run(
+            {"name": "pol", "state": state, "context": context},
+            reads=lambda names=None, **kw: _refused("Operation not permitted."),
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == (
+            "Failed to read S3 export policy pol. Error: Operation not permitted."
+        )
+        assert _writes(blade) == []
+
+    def test_pattern_without_a_match_is_not_absent_for_state_present(self):
+        """The answer of the array to a pattern is no 'does not exist'"""
+        module, blade = _run({"name": "gone*", "state": "present"})
+
+        assert _failure(module) == (
+            "Failed to read S3 export policy gone*. Error: " + NO_MATCH
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [
+            (_refused("Operation not permitted."), "Operation not permitted."),
+            (_found(), "the array returned no array."),
+        ],
+    )
+    def test_fleet_member_that_does_not_give_its_name(
+        self, check_mode, state, answer, reason
+    ):
+        """The read of the name of the array is checked: it fails the task
+        with the reason, and no policy is read or changed"""
+        module, blade = _run(
+            {"name": "pol", "state": state},
+            policies=self._policies(),
+            check_mode=check_mode,
+            fleet=answer,
+        )
+
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: " + reason
+        )
+        blade.get_s3_export_policies.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_delete_refused_by_the_array_fails(self):
+        """A removal the array refuses stays a failure"""
+        module = Mock()
+        module.params = {"name": "pol", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.delete_s3_export_policies.return_value = _refused("Policy is in use.")
+
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                s3ep.delete_policy(module, blade)
+
+        assert _failure(module) == (
+            "Failed to delete S3 export policy pol. Error: Policy is in use."
+        )

@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -93,6 +96,25 @@ RFULL = "realm1::acme/analytics"
 READ = "pure:policy/object-read"
 LIST = "pure:policy/object-list"
 MISSING = "Object store account does not exist."
+# what the array answers to a request for an array that is not in the fleet
+NOT_IN_FLEET = "Cannot find array in fleet"
+# the reasons the name check of the collection gives in its warning
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+EMPTY_PART = "a part of the name is empty"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MODULE + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _base_params(**overrides):
@@ -123,6 +145,7 @@ def _response(status=200, items=None):
     response = Mock()
     response.status_code = status
     response.items = items if items is not None else []
+    response.errors = []
     return response
 
 
@@ -475,17 +498,23 @@ class TestPurefbObjectRole:
             in module.fail_json.call_args[1]["msg"]
         )
 
-    def test_create_unknown_remove_policy_fails_before_post(self):
+    def test_create_with_unknown_remove_policy_creates_the_role(self):
+        """A policy that does not exist is not attached: nothing to detach"""
         module = _module(remove_access_policies=["pure:policy/no-such"])
         blade = _blade(role=None, policies_valid=False)
+        blade.get_object_store_roles.side_effect = [
+            _response(400),
+            _response(200, [_role()]),
+        ]
 
         _run_main(module, blade)
 
-        blade.post_object_store_roles.assert_not_called()
-        assert (
-            "Access policy pure:policy/no-such does not exist"
-            in module.fail_json.call_args[1]["msg"]
-        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_object_store_access_policies.assert_called_once()
+        blade.post_object_store_roles.assert_called_once()
+        blade.delete_object_store_roles_object_store_access_policies.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
 
     def test_create_with_known_remove_policy_only_checks_it(self):
         module = _module(remove_access_policies=[LIST])
@@ -676,7 +705,9 @@ class TestPurefbObjectRole:
         assert result["changed"] is True
         assert result["role"]["access_policies"] == []
 
-    def test_remove_unknown_policy_fails_before_any_write(self):
+    def test_remove_unknown_policy_detaches_nothing(self):
+        """A policy that does not exist is not attached: the rest of the
+        task is carried out and nothing is detached"""
         module = _module(
             max_session_duration="2h", remove_access_policies=["pure:policy/no-such"]
         )
@@ -684,25 +715,42 @@ class TestPurefbObjectRole:
 
         _run_main(module, blade)
 
-        blade.patch_object_store_roles.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.patch_object_store_roles.assert_called_once()
         blade.post_object_store_roles_object_store_access_policies.assert_not_called()
         blade.delete_object_store_roles_object_store_access_policies.assert_not_called()
-        assert (
-            "Access policy pure:policy/no-such does not exist"
-            in module.fail_json.call_args[1]["msg"]
-        )
+        assert module.exit_json.call_args[1]["changed"] is True
 
-    def test_remove_unknown_bare_policy_fails_in_check_mode(self):
-        module = _module(check_mode=True, remove_access_policies=["no-such"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_remove_unknown_bare_policy_reports_no_change(self, check_mode):
+        module = _module(check_mode=check_mode, remove_access_policies=["no-such"])
         blade = _blade(role=_role(), attached=[READ], policies_valid=False)
 
         _run_main(module, blade)
 
-        module.exit_json.assert_not_called()
-        assert (
-            "Access policy acme/no-such does not exist"
-            in module.fail_json.call_args[1]["msg"]
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_object_store_access_policies.assert_called_once_with(
+            names=["acme/no-such"]
         )
+        _assert_nothing_written(blade)
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["role"]["access_policies"] == [READ]
+
+    def test_remove_policy_whose_lookup_is_refused_still_fails(self):
+        """Only 'does not exist' means that a policy is not there"""
+        module = _module(remove_access_policies=["no-such"])
+        blade = _blade(role=_role(), attached=[READ], policies_valid=False)
+
+        _run_main(module, blade, error="Operation not permitted.")
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to look up access policy acme/no-such. "
+            "Error: Operation not permitted."
+        )
+        _assert_nothing_written(blade)
 
     def test_remove_known_unattached_with_exclusive_detaches_only_extras(self):
         module = _module(
@@ -953,21 +1001,51 @@ class TestRealmChecks:
             (RACCOUNT, "realm1::acme/analytics"),
         ],
     )
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_qualified_role_name_fails_before_any_call(
-        self, check_mode, state, account, name
-    ):
-        module = _module(check_mode=check_mode, state=state, account=account, name=name)
+    def test_qualified_role_name_fails_before_any_call(self, check_mode, account, name):
+        module = _module(
+            check_mode=check_mode, state="present", account=account, name=name
+        )
         blade = _blade(role=None)
 
         _run_main(module, blade)
 
         module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
         module.fail_json.assert_called_once()
         msg = module.fail_json.call_args[1]["msg"]
         assert "Invalid role name " in msg and name in msg
         assert "realm::account" in msg
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "account, name",
+        [
+            (ACCOUNT, "realm1::analytics"),
+            (RACCOUNT, "realm1::analytics"),
+            (ACCOUNT, "acme/analytics"),
+            (RACCOUNT, "realm1::acme/analytics"),
+            (ACCOUNT, "analytics/"),
+            (ACCOUNT, "/analytics"),
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_qualified_role_name_is_no_role_to_delete(self, check_mode, account, name):
+        """No role has such a name, so state=absent has nothing to delete:
+        no change, one warning, and the array is not asked"""
+        module = _module(
+            check_mode=check_mode, state="absent", account=account, name=name
+        )
+        blade = _blade(role=_role())
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one role: a role name cannot "
+            "contain '::' or '/'. Nothing was removed.".format(name)
+        )
         assert blade.mock_calls == []
 
     # ---------------- policy of another account ----------------
@@ -1007,13 +1085,10 @@ class TestRealmChecks:
         assert "(" + account + "/policy)" in msg
         _assert_nothing_written(blade)
 
-    @pytest.mark.parametrize("key", ["access_policies", "remove_access_policies"])
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_create_with_policy_of_another_account_fails_before_post(
-        self, check_mode, key
-    ):
+    def test_create_with_policy_of_another_account_fails_before_post(self, check_mode):
         module = _module(
-            check_mode=check_mode, account=RACCOUNT, **{key: ["acme/reports"]}
+            check_mode=check_mode, account=RACCOUNT, access_policies=["acme/reports"]
         )
         blade = _blade(role=None)
 
@@ -1027,7 +1102,34 @@ class TestRealmChecks:
         _assert_nothing_written(blade)
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_remove_policy_of_another_account_fails(self, check_mode):
+    def test_create_with_remove_policy_of_another_account_creates_the_role(
+        self, check_mode
+    ):
+        """A policy of another account cannot be attached to the role, so
+        there is nothing to detach and the role is created"""
+        module = _module(
+            check_mode=check_mode,
+            account=RACCOUNT,
+            remove_access_policies=["acme/reports"],
+        )
+        blade = _blade(role=None)
+        blade.get_object_store_roles.side_effect = [
+            _response(400),
+            _response(200, [_role(account=RACCOUNT)]),
+        ]
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert blade.post_object_store_roles.call_count == (0 if check_mode else 1)
+        blade.delete_object_store_roles_object_store_access_policies.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_remove_policy_of_another_account_detaches_nothing(self, check_mode):
+        """acme/reports is not realm1::acme/reports: the attached policy of
+        the role's own account stays"""
         module = _module(
             check_mode=check_mode,
             account=RACCOUNT,
@@ -1039,12 +1141,12 @@ class TestRealmChecks:
 
         _run_main(module, blade)
 
-        module.exit_json.assert_not_called()
-        assert (
-            "belongs to object store account acme, not to realm1::acme"
-            in module.fail_json.call_args[1]["msg"]
-        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
         _assert_nothing_written(blade)
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["role"]["access_policies"] == [RACCOUNT + "/reports", READ]
 
     def test_missing_policy_named_without_the_realm_prefix_gets_a_hint(self):
         module = _module(
@@ -1262,9 +1364,10 @@ class TestRealmChecks:
 
     @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_qualified_role_name_fails_before_the_login(self, check_mode, state):
+    def test_qualified_role_name_is_settled_before_the_login(self, check_mode, state):
         """get_system() logs in, which is the first request to the array: the
-        role name is refused before it."""
+        role name is refused before it, and with state=absent reported as
+        no role to delete before it."""
         module = _module(check_mode=check_mode, state=state, name="realm1::analytics")
         with ExitStack() as stack:
             stack.enter_context(patch(MODULE + ".AnsibleModule", return_value=module))
@@ -1276,8 +1379,13 @@ class TestRealmChecks:
 
         login.assert_not_called()
         version.assert_not_called()
-        module.exit_json.assert_not_called()
-        assert "Invalid role name " in module.fail_json.call_args[1]["msg"]
+        if state == "absent":
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once()
+        else:
+            module.exit_json.assert_not_called()
+            assert "Invalid role name " in module.fail_json.call_args[1]["msg"]
 
     @pytest.mark.parametrize("given", [RACCOUNT, "REALM1::ACME"])
     def test_without_ids_the_spelling_of_the_array_is_compared_without_case(
@@ -1544,3 +1652,857 @@ class TestSpelling:
             "Failed to look up access policy acme/reports. Error: Internal error"
         )
         _assert_nothing_written(blade)
+
+
+def _answer(items=()):
+    """A valid answer of the array: the items of the request."""
+    return SimpleNamespace(status_code=200, items=list(items), errors=[])
+
+
+def _refusal(message):
+    """An error answer of the array: it has errors and no items."""
+    return SimpleNamespace(status_code=400, errors=[SimpleNamespace(message=message)])
+
+
+def _message(response, default="Unknown error"):
+    """What module_utils.common.get_error_message returns."""
+    errors = list(getattr(response, "errors", None) or [])
+    return errors[0].message if errors else default
+
+
+class _Array:
+    """The object store accounts, roles and access policies of an array.
+
+    A read is answered the way the array answers it: names match without
+    regard to case and to blanks around them and come back as stored, a
+    comma separates names, a name with a * is a pattern, a name the array
+    does not hold is a 400 that says "does not exist" and a pattern without
+    a match a 400 that says "was not found". A request that changes or
+    removes something takes one name. A request for an array that is not in
+    the fleet is refused.
+    """
+
+    ACCOUNTS = ("acme", "other", "realm1::acme")
+    ROLES = ("acme/analytics", "acme/ingest", "other/analytics", RFULL)
+    POLICIES = (
+        READ,
+        LIST,
+        "acme/reports",
+        "acme/billing",
+        "other/reports",
+        "realm1::acme/reports",
+    )
+    LINKS = (
+        (FULL, READ),
+        (FULL, "acme/reports"),
+        (FULL, "acme/billing"),
+        ("acme/ingest", READ),
+        ("acme/ingest", "acme/reports"),
+        ("other/analytics", READ),
+        (RFULL, READ),
+        (RFULL, "realm1::acme/reports"),
+    )
+
+    def __init__(self):
+        self.accounts = {
+            name: SimpleNamespace(id="account-" + name, name=name)
+            for name in self.ACCOUNTS
+        }
+        self.roles = {}
+        for name in self.ROLES:
+            owner = self.accounts[name.rpartition("/")[0]]
+            self.roles[name] = SimpleNamespace(
+                name=name,
+                account=SimpleNamespace(id=owner.id, name=owner.name),
+                prn="prn::" + name,
+                max_session_duration=3600000,
+                trusted_entities=[],
+            )
+        self.policies = {}
+        for name in self.POLICIES:
+            account = SimpleNamespace()
+            if not name.startswith("pure:policy/"):
+                owner = self.accounts[name.rpartition("/")[0]]
+                account = SimpleNamespace(id=owner.id, name=owner.name)
+            self.policies[name] = SimpleNamespace(name=name, account=account)
+        self.links = list(self.LINKS)
+        self.fleet = []
+        self.refuse = {}
+        blade = Mock()
+        blade.get_fleets.side_effect = lambda **kwargs: _answer(
+            [SimpleNamespace(name="fleet1")] if self.fleet else []
+        )
+        blade.get_arrays.side_effect = lambda **kwargs: _answer(
+            [SimpleNamespace(name=self.fleet[0])]
+        )
+        blade.get_object_store_accounts.side_effect = self._reader(
+            "accounts", "Object store account"
+        )
+        blade.get_object_store_roles.side_effect = self._reader(
+            "roles", "Object store role"
+        )
+        blade.get_object_store_access_policies.side_effect = self._reader(
+            "policies", "Policy"
+        )
+        blade.get_object_store_roles_object_store_access_policies.side_effect = (
+            self._get_links
+        )
+        blade.post_object_store_roles.side_effect = self._post_role
+        blade.patch_object_store_roles.side_effect = self._patch_role
+        blade.delete_object_store_roles.side_effect = self._delete_role
+        blade.post_object_store_roles_object_store_access_policies.side_effect = (
+            self._post_link
+        )
+        blade.delete_object_store_roles_object_store_access_policies.side_effect = (
+            self._delete_link
+        )
+        self.blade = blade
+
+    def writes(self):
+        """The requests that change the array, in order."""
+        return [
+            (call[0], call[2])
+            for call in self.blade.mock_calls
+            if call[0].startswith(("post_", "patch_", "delete_"))
+        ]
+
+    def policies_of(self, role):
+        return [policy for member, policy in self.links if member == role]
+
+    def _refused(self, what, context_names):
+        if context_names is not None and context_names[0] not in self.fleet:
+            return _refusal(NOT_IN_FLEET)
+        if what in self.refuse:
+            return _refusal(self.refuse[what])
+        return None
+
+    @staticmethod
+    def _named(store, names, what):
+        """The stored names a read names, or the refusal of the array."""
+        if not names[0].strip():
+            return _refusal("Missing or invalid parameter.")
+        found = []
+        for name in names[0].split(","):
+            name = name.strip().lower()
+            if not name:
+                continue
+            if "*" in name:
+                hits = [key for key in store if fnmatch.fnmatchcase(key.lower(), name)]
+                if not hits:
+                    return _refusal(what + " was not found.")
+            else:
+                hits = [key for key in store if key.lower() == name]
+                if not hits:
+                    return _refusal(what + " does not exist.")
+            found += [key for key in hits if key not in found]
+        return found or _refusal(what + " does not exist.")
+
+    @staticmethod
+    def _one(store, names, what):
+        """The stored name a changing request names, or the refusal."""
+        name = names[0].strip().lower()
+        hits = [key for key in store if key.lower() == name]
+        if "," in name or "*" in name or not hits:
+            return _refusal(what + " does not exist.")
+        return hits[0]
+
+    def _reader(self, kind, what):
+        def read(names=None, context_names=None):
+            refused = self._refused(kind, context_names)
+            if refused:
+                return refused
+            store = getattr(self, kind)
+            found = self._named(store, names, what)
+            if not isinstance(found, list):
+                return found
+            return _answer(store[key] for key in found)
+
+        return read
+
+    def _get_links(self, member_names=None, context_names=None):
+        refused = self._refused("links", context_names)
+        if refused:
+            return refused
+        found = self._named(self.roles, member_names, "Member")
+        if not isinstance(found, list):
+            return found
+        return _answer(
+            SimpleNamespace(
+                member=SimpleNamespace(name=member),
+                policy=SimpleNamespace(name=policy),
+            )
+            for member, policy in self.links
+            if member in found
+        )
+
+    def _post_role(self, names=None, object_store_role=None, context_names=None):
+        refused = self._refused("post", context_names)
+        if refused:
+            return refused
+        if names[0].rpartition("/")[0] not in self.accounts:
+            return _refusal("Object store account does not exist.")
+        owner = self.accounts[names[0].rpartition("/")[0]]
+        self.roles[names[0]] = SimpleNamespace(
+            name=names[0],
+            account=SimpleNamespace(id=owner.id, name=owner.name),
+            prn="prn::" + names[0],
+            max_session_duration=3600000,
+            trusted_entities=[],
+        )
+        return _answer()
+
+    def _patch_role(self, names=None, object_store_role=None, context_names=None):
+        refused = self._refused("patch", context_names)
+        return refused or _answer()
+
+    def _delete_role(self, names=None, context_names=None):
+        refused = self._refused("delete", context_names)
+        if refused:
+            return refused
+        role = self._one(self.roles, names, "Object store role")
+        if not isinstance(role, str):
+            return role
+        del self.roles[role]
+        self.links = [link for link in self.links if link[0] != role]
+        return _answer()
+
+    def _post_link(self, member_names=None, policy_names=None, context_names=None):
+        refused = self._refused("attach", context_names)
+        if refused:
+            return refused
+        self.links.append((member_names[0], policy_names[0]))
+        return _answer()
+
+    def _delete_link(self, member_names=None, policy_names=None, context_names=None):
+        refused = self._refused("detach", context_names)
+        if refused:
+            return refused
+        role = self._one(self.roles, member_names, "Member")
+        policy = self._one(self.policies, policy_names, "Policy")
+        if not isinstance(role, str) or not isinstance(policy, str):
+            return role if not isinstance(role, str) else policy
+        if (role, policy) not in self.links:
+            return _refusal("Policy is not attached to the member.")
+        self.links.remove((role, policy))
+        return _answer()
+
+
+def _task(array, check_mode=False, too_old=False, **params):
+    """Run main() for a task against the array and return the module mock.
+
+    too_old stands for an array below the REST version of roles. The calls
+    of get_system() are kept as module.login.
+    """
+    module = _module(check_mode=check_mode, **params)
+    with ExitStack() as stack:
+        stack.enter_context(patch(MODULE + ".AnsibleModule", return_value=module))
+        login = stack.enter_context(
+            patch(MODULE + ".get_system", return_value=array.blade)
+        )
+        stack.enter_context(patch(MODULE + ".get_error_message", side_effect=_message))
+        loose = stack.enter_context(patch(MODULE + ".LooseVersion"))
+        stack.enter_context(
+            patch(MODULE + ".ObjectStoreRole", side_effect=lambda **kwargs: kwargs)
+        )
+        stack.enter_context(
+            patch(MODULE + ".ObjectStoreRolePost", side_effect=lambda **kwargs: kwargs)
+        )
+        stack.enter_context(patch(MODULE + ".HAS_PYPURECLIENT", True))
+        loose.return_value.__gt__ = Mock(return_value=too_old)
+        with pytest.raises(SystemExit):
+            main()
+    module.login = login
+    return module
+
+
+def _no_name_warning(label, shown, reason):
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        label, shown, reason
+    )
+
+
+def _left_out_warning(*groups):
+    """The warning for entries of remove_access_policies that name no policy;
+    groups are (reason, entry, ...)."""
+    return (
+        "remove_access_policies entries left out, none is the name of one "
+        "object: {0}. Nothing was removed for them.".format(
+            "; ".join(
+                "{0} ({1})".format(", ".join(repr(e) for e in group[1:]), group[0])
+                for group in groups
+            )
+        )
+    )
+
+
+# account and name of a role that cannot exist, with the part the warning
+# shows and the reason it gives
+NO_ROLE_NAMES = [
+    (ACCOUNT, "analytics,ingest", "name", "analytics,ingest", LIST_OR_PATTERN),
+    (ACCOUNT, "analytics,", "name", "analytics,", LIST_OR_PATTERN),
+    (ACCOUNT, ",analytics", "name", ",analytics", LIST_OR_PATTERN),
+    (ACCOUNT, "analytics*", "name", "analytics*", LIST_OR_PATTERN),
+    (ACCOUNT, "an*", "name", "an*", LIST_OR_PATTERN),
+    (ACCOUNT, "*", "name", "*", LIST_OR_PATTERN),
+    (ACCOUNT, "", "name", "", EMPTY),
+    (ACCOUNT, "  ", "name", "  ", EMPTY),
+    (ACCOUNT, "analytics\ningest", "name", "analytics\ningest", CONTROL_CHARACTER),
+    (ACCOUNT, "acme/an*", "name", "acme/an*", LIST_OR_PATTERN),
+    ("acme,other", ROLE, "account", "acme,other", LIST_OR_PATTERN),
+    ("acme,", ROLE, "account", "acme,", LIST_OR_PATTERN),
+    (",acme", ROLE, "account", ",acme", LIST_OR_PATTERN),
+    ("ac*", ROLE, "account", "ac*", LIST_OR_PATTERN),
+    ("*", ROLE, "account", "*", LIST_OR_PATTERN),
+    ("", ROLE, "account", "", EMPTY),
+    ("  ", ROLE, "account", "  ", EMPTY),
+    ("realm1::ac*", ROLE, "account", "ac*", LIST_OR_PATTERN),
+    ("realm1::acme,", ROLE, "account", "acme,", LIST_OR_PATTERN),
+    ("realm*::acme", ROLE, "realm in account", "realm*", LIST_OR_PATTERN),
+    ("realm1::", ROLE, "account", "", EMPTY),
+    ("::acme", ROLE, "realm in account", "", EMPTY),
+]
+
+
+class TestRemovingTasks:
+    """A task that removes reports no change for what is not there, or
+    cannot be there, and removes nothing it does not name exactly"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    # ---------------- state=absent: names ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("account,name,label,shown,reason", NO_ROLE_NAMES)
+    def test_name_of_no_role_ends_the_removal_unchanged(
+        self, check_mode, account, name, label, shown, reason
+    ):
+        """Decided from the task alone: nothing is read and nothing is
+        deleted, although the array would answer a list or a pattern with
+        accounts and roles"""
+        array = _Array()
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            account=account,
+            name=name,
+            max_session_duration="5 fortnights",
+            context="array9",
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name_warning(label, shown, reason))
+        module.login.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name",
+        [
+            (ACCOUNT, "an*"),
+            (ACCOUNT, "*"),
+            (ACCOUNT, "analytics,"),
+            ("ac*", ROLE),
+            ("acme,", ROLE),
+            ("", ROLE),
+        ],
+    )
+    def test_only_a_removing_task_is_settled_by_its_name(
+        self, check_mode, account, name
+    ):
+        """state=present is not ended: the names go to the array as given"""
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, state="present", account=account, name=name
+        )
+
+        module.warn.assert_not_called()
+        array.blade.get_object_store_accounts.assert_called_once_with(names=[account])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name",
+        [
+            (ACCOUNT, "gone"),
+            ("gone", ROLE),
+            ("realm1::gone", ROLE),
+            ("realm9::acme", ROLE),
+            (RACCOUNT, "ingest"),
+        ],
+    )
+    def test_missing_role_account_or_realm_is_absent_without_a_warning(
+        self, check_mode, account, name
+    ):
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, state="absent", account=account, name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert array.writes() == []
+        assert sorted(array.roles) == sorted(_Array.ROLES)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name,stored",
+        [
+            (ACCOUNT, ROLE, FULL),
+            ("ACME", "ANALYTICS", FULL),
+            (" acme ", " analytics ", FULL),
+            ("Realm1::Acme", "Analytics", RFULL),
+            (" realm1::acme ", "analytics", RFULL),
+        ],
+    )
+    def test_role_is_deleted_under_the_stored_name(
+        self, check_mode, account, name, stored
+    ):
+        """Blanks around a name and another letter case name the role the
+        array stores, and only that one is deleted"""
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, state="absent", account=account, name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_not_called()
+        if check_mode:
+            assert array.writes() == []
+            assert sorted(array.roles) == sorted(_Array.ROLES)
+        else:
+            assert array.writes() == [
+                ("delete_object_store_roles", {"names": [stored]})
+            ]
+            assert sorted(array.roles) == sorted(
+                role for role in _Array.ROLES if role != stored
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_delete_goes_to_the_array_that_was_read(self, check_mode):
+        """Reads that carry a context are followed by a delete that carries
+        it too"""
+        array = _Array()
+        array.fleet = ["array1", "array2"]
+
+        module = _task(array, check_mode=check_mode, state="absent", context="array2")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        array.blade.get_object_store_accounts.assert_called_once_with(
+            names=[ACCOUNT], context_names=["array2"]
+        )
+        array.blade.get_object_store_roles.assert_called_once_with(
+            names=[FULL], context_names=["array2"]
+        )
+        expected = [
+            (
+                "delete_object_store_roles",
+                {"names": [FULL], "context_names": ["array2"]},
+            )
+        ]
+        assert array.writes() == ([] if check_mode else expected)
+
+    def test_delete_of_a_fleet_member_names_the_local_array(self):
+        array = _Array()
+        array.fleet = ["array1", "array2"]
+
+        module = _task(array, state="absent")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert array.writes() == [
+            (
+                "delete_object_store_roles",
+                {"names": [FULL], "context_names": ["array1"]},
+            )
+        ]
+
+    # ---------------- state=absent: what a removal does not look at ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("duration", ["5 fortnights", "30m", "13h", ""])
+    @pytest.mark.parametrize("name,changed", [(ROLE, True), ("gone", False)])
+    def test_duration_is_not_validated_for_a_removal(
+        self, check_mode, duration, name, changed
+    ):
+        array = _Array()
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            name=name,
+            max_session_duration=duration,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("duration", ["5 fortnights", "30m", "13h"])
+    def test_duration_is_still_validated_for_state_present(self, check_mode, duration):
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, state="present", max_session_duration=duration
+        )
+
+        assert "max_session_duration" in module.fail_json.call_args[1]["msg"]
+        assert array.writes() == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_options_are_not_looked_at_for_a_removal(self, check_mode):
+        array = _Array()
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            access_policies=["nosuch", "rep*"],
+            remove_access_policies=["a,b", "", "rep*"],
+            exclusive=True,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_not_called()
+        array.blade.get_object_store_access_policies.assert_not_called()
+
+    # ---------------- state=absent: older array, context, refused reads ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [ROLE, "gone"])
+    def test_absent_on_an_array_older_than_roles(self, check_mode, name):
+        """Such an array has no object store role: nothing to delete and
+        nothing is asked of it"""
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, too_old=True, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_with_a_context_on_an_older_array_still_fails(self, check_mode):
+        array = _Array()
+
+        module = _task(
+            array, check_mode=check_mode, too_old=True, state="absent", context="array2"
+        )
+
+        module.exit_json.assert_not_called()
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet(self, check_mode, state):
+        """Never 'absent, ok': the task fails and says which array is not in
+        the fleet"""
+        array = _Array()
+
+        module = _task(array, check_mode=check_mode, state=state, context="array9")
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert array.writes() == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("context", ["", "array2"])
+    @pytest.mark.parametrize(
+        "kind,message",
+        [
+            ("accounts", "Failed to look up object store account acme"),
+            ("roles", "Failed to look up object store role acme/analytics"),
+        ],
+    )
+    def test_read_refused_for_another_reason_keeps_its_message(
+        self, check_mode, state, context, kind, message
+    ):
+        """Only 'does not exist' means absent"""
+        array = _Array()
+        array.fleet = ["array1", "array2"] if context else []
+        array.refuse[kind] = "Operation not permitted."
+
+        module = _task(array, check_mode=check_mode, state=state, context=context)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            message + ". Error: Operation not permitted."
+        )
+        assert array.writes() == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [
+            (_refusal("Operation not permitted."), "Operation not permitted."),
+            (_answer(), "the array returned no array."),
+        ],
+    )
+    def test_fleet_member_that_does_not_give_its_name(
+        self, check_mode, state, answer, reason
+    ):
+        """The read of the name of the array is checked: it fails the task
+        with the reason and nothing else is read or changed"""
+        array = _Array()
+        array.fleet = ["array1", "array2"]
+        array.blade.get_arrays.side_effect = None
+        array.blade.get_arrays.return_value = answer
+
+        module = _task(array, check_mode=check_mode, state=state)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to get the name of the array. Error: " + reason
+        )
+        array.blade.get_object_store_accounts.assert_not_called()
+        assert array.writes() == []
+
+    def test_delete_refused_by_the_array_fails(self):
+        array = _Array()
+        array.refuse["delete"] = "Role is in use."
+
+        module = _task(array, state="absent")
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete object store role acme/analytics. Error: Role is in use."
+        )
+
+    # ---------------- remove_access_policies ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "entry,reason",
+        [
+            ("rep*", LIST_OR_PATTERN),
+            ("acme/rep*", LIST_OR_PATTERN),
+            ("*", LIST_OR_PATTERN),
+            ("pure:policy/*", LIST_OR_PATTERN),
+            ("ac*/reports", LIST_OR_PATTERN),
+            ("reports,billing", LIST_OR_PATTERN),
+            ("reports,", LIST_OR_PATTERN),
+            (",reports", LIST_OR_PATTERN),
+            ("acme/reports,", LIST_OR_PATTERN),
+            ("", EMPTY),
+            ("  ", EMPTY),
+            ("reports\nbilling", CONTROL_CHARACTER),
+            ("acme/", EMPTY_PART),
+            ("/reports", EMPTY_PART),
+            ("::acme/reports", EMPTY_PART),
+            ("realm1::/reports", EMPTY_PART),
+            ("pure:policy/", EMPTY_PART),
+        ],
+    )
+    def test_entry_that_names_no_policy_detaches_nothing(
+        self, check_mode, entry, reason
+    ):
+        """Decided from the task alone: the entry is left out with one
+        warning and is not looked up, although the array would answer a
+        list or a pattern with policies that are attached to the role"""
+        array = _Array()
+
+        module = _task(array, check_mode=check_mode, remove_access_policies=[entry])
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(_left_out_warning((reason, entry)))
+        array.blade.get_object_store_access_policies.assert_not_called()
+        assert array.writes() == []
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["role"]["access_policies"] == array.policies_of(FULL)
+        assert array.policies_of(FULL) == [READ, "acme/reports", "acme/billing"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_entries_that_name_policies_are_detached_next_to_those_left_out(
+        self, check_mode
+    ):
+        array = _Array()
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            remove_access_policies=["reports", "rep*", "nosuch", "", "bil*", READ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(
+            _left_out_warning((LIST_OR_PATTERN, "rep*", "bil*"), (EMPTY, ""))
+        )
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert result["role"]["access_policies"] == ["acme/billing"]
+        expected = [
+            (
+                "delete_object_store_roles_object_store_access_policies",
+                {"member_names": [FULL], "policy_names": [policy]},
+            )
+            for policy in ("acme/reports", READ)
+        ]
+        assert array.writes() == ([] if check_mode else expected)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "entry,asked",
+        [
+            ("nosuch", "acme/nosuch"),
+            ("acme/nosuch", "acme/nosuch"),
+            ("pure:policy/nosuch", "pure:policy/nosuch"),
+            ("gone/reports", "gone/reports"),
+            ("realm9::acme/reports", "realm9::acme/reports"),
+            ("other/reports", "other/reports"),
+            ("realm1::acme/reports", "realm1::acme/reports"),
+        ],
+    )
+    def test_policy_that_is_not_there_or_of_another_account_detaches_nothing(
+        self, check_mode, entry, asked
+    ):
+        """A policy that does not exist, or that belongs to another account,
+        is not attached to the role: no change and no warning"""
+        array = _Array()
+
+        module = _task(array, check_mode=check_mode, remove_access_policies=[entry])
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        array.blade.get_object_store_access_policies.assert_called_once_with(
+            names=[asked]
+        )
+        assert array.writes() == []
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert result["role"]["access_policies"] == array.policies_of(FULL)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("entry", ["ACME/REPORTS", " reports ", "Reports"])
+    def test_policy_in_another_spelling_is_detached_under_the_stored_name(
+        self, check_mode, entry
+    ):
+        array = _Array()
+
+        module = _task(array, check_mode=check_mode, remove_access_policies=[entry])
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert result["role"]["access_policies"] == [READ, "acme/billing"]
+        expected = [
+            (
+                "delete_object_store_roles_object_store_access_policies",
+                {"member_names": [FULL], "policy_names": ["acme/reports"]},
+            )
+        ]
+        assert array.writes() == ([] if check_mode else expected)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_detach_goes_to_the_array_that_was_read(self, check_mode):
+        array = _Array()
+        array.fleet = ["array1", "array2"]
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            remove_access_policies=[READ],
+            context="array2",
+        )
+
+        assert module.exit_json.call_args[1]["changed"] is True
+        expected = [
+            (
+                "delete_object_store_roles_object_store_access_policies",
+                {
+                    "member_names": [FULL],
+                    "policy_names": [READ],
+                    "context_names": ["array2"],
+                },
+            )
+        ]
+        assert array.writes() == ([] if check_mode else expected)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_lookup_refused_for_a_removal_still_fails(self, check_mode):
+        """Only 'does not exist' means that a policy is not there"""
+        array = _Array()
+        array.refuse["policies"] = "Operation not permitted."
+
+        module = _task(array, check_mode=check_mode, remove_access_policies=["nosuch"])
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to look up access policy acme/nosuch. "
+            "Error: Operation not permitted."
+        )
+        assert array.writes() == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "entry,message",
+        [
+            ("nosuch", "Access policy acme/nosuch does not exist."),
+            ("other/reports", "belongs to object store account other, not to acme."),
+        ],
+    )
+    def test_policy_to_attach_must_still_exist_in_the_account(
+        self, check_mode, entry, message
+    ):
+        """What a creating option names is checked as before"""
+        array = _Array()
+
+        module = _task(
+            array,
+            check_mode=check_mode,
+            access_policies=[entry],
+            remove_access_policies=["gone"],
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert message in module.fail_json.call_args[1]["msg"]
+        assert array.writes() == []
+
+    def test_pattern_in_access_policies_is_left_to_the_array(self):
+        """Only the entries to detach are judged by their name"""
+        array = _Array()
+
+        module = _task(array, check_mode=True, access_policies=["nosuch*"])
+
+        module.warn.assert_not_called()
+        array.blade.get_object_store_access_policies.assert_called_once_with(
+            names=["acme/nosuch*"]
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to look up access policy acme/nosuch*. Error: Policy was not found."
+        )
+
+    def test_new_role_with_entries_that_name_no_policy_is_created(self):
+        """A task that creates is not ended by what it would detach"""
+        array = _Array()
+
+        module = _task(array, name="newrole", remove_access_policies=["rep*", "nosuch"])
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(
+            _left_out_warning((LIST_OR_PATTERN, "rep*"))
+        )
+        assert [write[0] for write in array.writes()] == ["post_object_store_roles"]
+        assert module.exit_json.call_args[1]["changed"] is True

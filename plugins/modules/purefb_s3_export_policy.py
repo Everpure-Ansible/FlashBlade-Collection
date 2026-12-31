@@ -42,6 +42,9 @@ options:
   state:
     description:
     - Define whether the S3 export policy should exist or not.
+    - With I(state=absent) a policy that does not exist reports no change. A
+      I(name) that no policy can have, which is one that is empty or holds a
+      comma or C(*), reports no change with a warning, and nothing is deleted.
     default: present
     choices: [ absent, present ]
     type: str
@@ -194,6 +197,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -223,6 +228,37 @@ def _leaf(name):
     if name and "::" in name:
         return name.rpartition("::")[2]
     return name or ""
+
+
+def _name_parts(name):
+    """Return the parts of the name of a policy, each under the label a
+    warning gives it.
+
+    A policy in a realm is named realm::policy. Each part has to be a name:
+    an empty part is hidden by the other when the whole name is looked at.
+    """
+    realm, separator, policy = name.rpartition("::")
+    if separator:
+        return {"realm in name": realm, "name": policy}
+    return {"name": name}
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
 
 
 def _check_one_name(module, option):
@@ -304,7 +340,8 @@ def _get_policy_by_name(module, blade, name):
     exist."), so only that answer reads as None. Any other failed read
     fails the task with the message of the array, so that it is never taken
     for a missing policy, which would lead to a create or to the lookup of
-    the new name of a rename.
+    the new name of a rename. A context that names no array of the fleet is
+    reported as that.
     """
     res = blade.get_s3_export_policies(names=[name], **_context_kwargs(module))
     if res.status_code == 200:
@@ -314,7 +351,8 @@ def _get_policy_by_name(module, blade, name):
     if "does not exist" in str(error).lower():
         return None
     module.fail_json(
-        msg="Failed to read S3 export policy {0}. Error: {1}".format(name, error)
+        msg=context_not_in_fleet(res, module.params["context"])
+        or "Failed to read S3 export policy {0}. Error: {1}".format(name, error)
     )
 
 
@@ -528,9 +566,22 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # No policy has a name that is empty or holds a comma, * or a control
+    # character, in either part of realm::policy. For state=absent such a
+    # policy is absent, which is settled before the array is contacted. Any
+    # other state is left alone.
+    absent_unless_one_object_name(module, _name_parts(module.params["name"]))
+    if state == "absent":
+        # the array ignores the blanks around a name
+        module.params["name"] = module.params["name"].strip()
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # an array of this version has no S3 export policy to delete
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
@@ -543,9 +594,8 @@ def main():
         # unset - no context_names is then sent.
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
 
-    state = module.params["state"]
     name = module.params["name"]
     _check_one_name(module, "name")
     # rename belongs to state=present only: with state=absent it is ignored,

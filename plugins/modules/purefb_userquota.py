@@ -225,6 +225,24 @@ def _check_quota(module):
         )
 
 
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
+
+
 def _quota_of_user(quotas, uname):
     """Return the quota of the user called uname, None when it has none.
 
@@ -245,22 +263,38 @@ def _quota_of_user(quotas, uname):
     return other_case
 
 
+def _user_name_filter(module):
+    """Return the filter that selects the quota of the user called uname.
+
+    The array takes the value of a filter in single or in double quotes and
+    reads a quote of the enclosing kind inside the value as its end, so it
+    refuses a name with a single quote that is written in single quotes.
+    That says nothing about the quota. For state absent such a name is
+    written in double quotes, so that the task can report whether the quota
+    is there. None for a name that holds both kinds of quote, which no
+    filter can express. Any other state keeps the single quotes.
+    """
+    uname = module.params["uname"]
+    if module.params["state"] == "absent" and "'" in uname:
+        if '"' in uname:
+            return None
+        return 'user.name="{0}"'.format(uname)
+    return "user.name='" + uname + "'"
+
+
 def get_quota(module, blade):
     """Return Filesystem User Quota or None, fail on a read the array refuses
 
-    A user is selected with a filter. The filter syntax of the array cannot
-    express a name that holds a single quote or a backslash and the array
-    refuses such a filter, which says nothing about the quota. For
-    state absent such a name is looked for in the user quotas of the file
-    system instead, so that the task can report whether the quota is there.
+    A user is selected with a filter, see _user_name_filter(). A name that
+    no filter can express is looked for in the user quotas of the file
+    system instead.
     """
     versions = get_rest_api_version(blade)
     uname = module.params["uname"]
-    listed = (
-        module.params["uid"] is None
-        and module.params["state"] == "absent"
-        and ("'" in uname or "\\" in uname)
-    )
+    name_filter = None
+    if module.params["uid"] is None:
+        name_filter = _user_name_filter(module)
+    listed = module.params["uid"] is None and name_filter is None
     # uid 0 (root) is a valid value, so test for presence rather than truth.
     if module.params["uid"] is not None:
         if (
@@ -292,13 +326,13 @@ def get_quota(module, blade):
         ):
             res = blade.get_quotas_users(
                 file_system_names=[module.params["name"]],
-                filter="user.name='" + module.params["uname"] + "'",
+                filter=name_filter,
                 context_names=[module.params["context"]],
             )
         else:
             res = blade.get_quotas_users(
                 file_system_names=[module.params["name"]],
-                filter="user.name='" + module.params["uname"] + "'",
+                filter=name_filter,
             )
     if res.status_code != 200:
         # Only an answered read can say that the user has no quota.
@@ -550,7 +584,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
     fsys = get_filesystem(module, blade)
     if not fsys:
         if state == "absent":

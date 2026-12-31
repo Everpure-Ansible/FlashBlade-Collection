@@ -14,8 +14,6 @@ bugfixes:
     of being reported as changed in check mode.
   - purefb_mgmt_role - a permission whose ``resource`` is written in another letter case or with blanks is no
     longer removed and added again.
-  - purefb_mgmt_role - permissions are added and changed before others are removed, so a task that fails on a
-    permission the array refuses has removed none.
   - purefb_mgmt_role - an attach of a policy that does not exist fails before the request is sent, and check mode
     warns that the real run fails unless the policy exists by then.
   - purefb_password_policy - a task that would enable or disable only one of ``max_login`` and ``lockout`` fails

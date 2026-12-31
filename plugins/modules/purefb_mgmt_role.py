@@ -95,8 +95,12 @@ options:
     - Declarative list of permissions on the role. Setting this list adds
       missing entries and removes any not listed. Identity key is
       I(resource); changing I(actions) on an existing resource is a PATCH.
-    - Permissions are added and changed before others are removed, so a
-      task that fails on a permission the array refuses has removed none.
+    - Permissions that the list leaves out are removed first. Then the
+      missing ones are added and the actions of the others are changed, so
+      the role gains nothing while it still holds a permission the list
+      leaves out. A task that the array refuses part-way, for example for
+      a I(resource) it does not know, leaves the role without the
+      permissions already removed and without those not yet added.
     - Omit (or set to C(null)) to leave the current permission list
       untouched.
     - Provide an empty list to remove every permission from the role.
@@ -566,10 +570,25 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
     if module.check_mode:
         return True
 
-    # Add and update before removing: a permission that the array refuses
-    # fails the task while the role still holds what it held. Until the
-    # last removal the role holds permissions of both the old and the new
-    # list, never one that neither of them names.
+    # Remove before adding and updating: at every point the role holds
+    # either no more than it held or no more than the list names, so a task
+    # that the array refuses part-way never leaves it with the permissions
+    # of both lists. The actions of a held permission are changed last. A
+    # held permission that the task lists in another spelling is neither
+    # removed nor added: it is the same permission.
+    for key in to_remove:
+        perm_name = current_by_key[key].name
+        res = blade.delete_management_access_policies_roles_permissions(
+            names=[perm_name],
+            **ctx_kwargs,
+        )
+        if res.status_code != 200:
+            module.fail_json(
+                msg=(
+                    "Failed to remove permission {0} from role {1}. Error: {2}"
+                ).format(perm_name, module.params["name"], get_error_message(res))
+            )
+
     for key in to_add:
         resource, actions = desired_by_key[key]
         res = blade.post_management_access_policies_roles_permissions(
@@ -600,19 +619,6 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
                 msg=("Failed to update permission {0} on role {1}. Error: {2}").format(
                     perm_name, module.params["name"], get_error_message(res)
                 )
-            )
-
-    for key in to_remove:
-        perm_name = current_by_key[key].name
-        res = blade.delete_management_access_policies_roles_permissions(
-            names=[perm_name],
-            **ctx_kwargs,
-        )
-        if res.status_code != 200:
-            module.fail_json(
-                msg=(
-                    "Failed to remove permission {0} from role {1}. Error: {2}"
-                ).format(perm_name, module.params["name"], get_error_message(res))
             )
 
     return True

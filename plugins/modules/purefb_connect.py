@@ -27,6 +27,8 @@ options:
   state:
     description:
     - Create or delete replication connection
+    - With C(absent) the bandwidth limits and the window times are not used
+      and not checked.
     default: present
     type: str
     choices: [ absent, present ]
@@ -164,6 +166,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -173,11 +176,20 @@ FAN_IN_MAXIMUM = 5
 FAN_OUT_MAXIMUM = 5
 
 
-def _checked(module, res, what):
-    """Return a response that answered 200, or fail with the answer of the array"""
+def _checked(module, res, what, remote=False):
+    """Return a response that answered 200, or fail with the answer of the array
+
+    A read of this array that is refused because the array named in context
+    is not in the fleet says so. The array at I(target_url) is never sent a
+    context, so its answers (remote) are reported as they are.
+    """
     if res.status_code != 200:
+        not_in_fleet = ""
+        if not remote:
+            not_in_fleet = context_not_in_fleet(res, module.params["context"])
         module.fail_json(
-            msg="Failed to read {0}. Error: {1}".format(what, get_error_message(res))
+            msg=not_in_fleet
+            or "Failed to read {0}. Error: {1}".format(what, get_error_message(res))
         )
     return res
 
@@ -210,6 +222,7 @@ def _remote_array_name(module, remote_system):
         module,
         remote_system.get_arrays(),
         "the array name from {0}".format(module.params["target_url"]),
+        remote=True,
     )
     return list(res.items)[0].name
 
@@ -348,6 +361,7 @@ def create_connection(module, blade):
         module,
         remote_system.get_array_connections(),
         "the array connections of remote array {0}".format(remote_array),
+        remote=True,
     ).total_item_count
     if remote_conn_cnt >= FAN_IN_MAXIMUM:
         module.fail_json(
@@ -607,17 +621,22 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    for option in ("window_start", "window_end"):
-        if module.params[option]:
-            try:
-                time_to_milliseconds(module.params[option])
-            except TimeConversionError as exc:
-                module.fail_json(
-                    msg="{0} {1} is not a valid time: {2}. Give the hour, "
-                    "for example 1AM or 11PM".format(option, module.params[option], exc)
-                )
-
     state = module.params["state"]
+    # A disconnect uses neither the window times nor the bandwidth limits,
+    # so they are checked for a connection that is created or updated only
+    if state == "present":
+        for option in ("window_start", "window_end"):
+            if module.params[option]:
+                try:
+                    time_to_milliseconds(module.params[option])
+                except TimeConversionError as exc:
+                    module.fail_json(
+                        msg="{0} {1} is not a valid time: {2}. Give the hour, "
+                        "for example 1AM or 11PM".format(
+                            option, module.params[option], exc
+                        )
+                    )
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -631,11 +650,11 @@ def main():
                 _checked(module, blade.get_arrays(), "the array name").items
             )[0].name
 
-    if module.params["default_limit"]:
+    if state == "present" and module.params["default_limit"]:
         default_limit = human_to_bytes(module.params["default_limit"])
         if default_limit != 0 and not (5242880 <= default_limit <= 30064771072):
             module.fail_json(msg="Default Bandwidth must be between 5MB and 28GB")
-    if module.params["window_limit"]:
+    if state == "present" and module.params["window_limit"]:
         window_limit = human_to_bytes(module.params["window_limit"])
         if window_limit != 0 and not (5242880 <= window_limit <= 30064771072):
             module.fail_json(msg="Window Bandwidth must be between 5MB and 28GB")

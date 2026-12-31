@@ -48,6 +48,15 @@ options:
       or is referenced by a preset; remove the members first.
     - Member names given with I(state=absent) that are not current members
       are ignored.
+    - I(state=absent) reports no change for what is not there. That is the
+      case for a topology group that does not exist, on an array that is not
+      a member of a fleet and on an array without topology groups. I(parent)
+      and I(rename) are not used. With a I(context) the task still fails
+      on such an array.
+    - A name that is empty or holds a comma or C(*) is not the name of one
+      topology group or member. With I(state=absent) such a I(name) reports
+      no change with a warning, and such an entry of I(array) or I(tgroup)
+      is left out with a warning.
     type: str
     default: present
     choices: [ absent, present ]
@@ -166,6 +175,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
+    drop_unless_one_object_name,
     get_rest_api_version,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
@@ -256,22 +268,46 @@ def fail_on_error(res, module, operation):
         # Purity//FB refuses context_names on the topology group endpoints
         if "context_names" in lowered and "not supported" in lowered:
             msg = "{0} {1}".format(msg, CONTEXT_HINT)
+        # An array that takes a context answers for one that is not in the fleet
+        msg = context_not_in_fleet(res, module.params["context"]) or msg
         module.fail_json(msg=msg, status_code=status_code, changed=False)
 
 
+def _outside_fleet(module, reason):
+    """End the task on an array that is in no fleet.
+
+    Such an array holds no topology group, so state=absent has nothing to
+    remove and ends without a change. With a context the task is about
+    another array, and no array is in the fleet of an array that has none:
+    that is a failure, which names the array given as context.
+    """
+    if module.params["state"] == "absent":
+        context = module.params["context"]
+        if not context:
+            module.exit_json(changed=False)
+        reason = "Array {0} named in context is not in the fleet. Error: {1}".format(
+            context, reason
+        )
+    module.fail_json(msg=reason)
+
+
 def check_fleet_membership(module, blade):
-    """Topology groups describe fleet topology; fail early outside a fleet."""
+    """Topology groups describe fleet topology; fail early outside a fleet.
+
+    A read that is refused fails in every state. For an array that is in no
+    fleet, or has no Fusion, see _outside_fleet().
+    """
     res = blade.get_fleets()
     status_code = getattr(res, "status_code", None)
     if status_code == 404:
-        module.fail_json(msg="Fusion is not enabled on this system.")
+        _outside_fleet(module, "Fusion is not enabled on this system.")
     if status_code != 200:
         module.fail_json(
             msg="Failed to read fleet membership. Error: {0}".format(_error_text(res))
         )
     if not list(res.items):
-        module.fail_json(
-            msg="Topology groups require the array to be a member of a fleet."
+        _outside_fleet(
+            module, "Topology groups require the array to be a member of a fleet."
         )
 
 
@@ -538,16 +574,17 @@ def update_tgroup(module, blade, tgroup, members):
     module.exit_json(changed=changed)
 
 
-def delete_tgroup(module, blade):
+def delete_tgroup(module, blade, tgroup):
+    """Delete the topology group the read returned, under the name it is stored by"""
     changed = True
     if not module.check_mode:
         res = blade.delete_topology_groups(
-            names=[module.params["name"]], **_context_kwargs(module)
+            names=[tgroup.name], **_context_kwargs(module)
         )
         fail_on_error(
             res,
             module,
-            "Failed to delete topology group {0}".format(module.params["name"]),
+            "Failed to delete topology group {0}".format(tgroup.name),
         )
     module.exit_json(changed=changed)
 
@@ -571,9 +608,30 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # A removing task names one topology group. The array reads a comma in
+    # a name as a list and * as a pattern, so such a name, like an empty
+    # one, is the name of no group: nothing is read and nothing is removed.
+    absent_unless_one_object_name(module, ["name"])
+    # The members to remove are named one by one as well. What the task
+    # gives decides whether members or the group are removed: a list whose
+    # entries are all left out never turns into the removal of the group.
+    remove_members_only = state == "absent" and bool(
+        module.params["array"] or module.params["tgroup"]
+    )
+    if remove_members_only:
+        for option in ("array", "tgroup"):
+            module.params[option] = drop_unless_one_object_name(module, option)
+        if not (module.params["array"] or module.params["tgroup"]):
+            module.exit_json(changed=False)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # An array without topology groups has none to remove. With a
+            # context the task is about another array, which cannot be asked.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -582,7 +640,6 @@ def main():
         )
     check_fleet_membership(module, blade)
 
-    state = module.params["state"]
     current_tgroup = get_tgroup(module, blade)
     if current_tgroup is None and state == "present" and module.params["rename"]:
         # A rename completed on an earlier run left the group under its new
@@ -591,18 +648,17 @@ def main():
     current_members = (
         get_tgroup_members(module, blade, current_tgroup.name) if current_tgroup else []
     )
-    validate_inputs(module, blade, current_tgroup, current_members)
+    if state == "present":
+        # A removal uses neither the parent nor a new name, and a member
+        # that cannot be there is not there: only additions are checked
+        validate_inputs(module, blade, current_tgroup, current_members)
 
     if current_tgroup and state == "present":
         update_tgroup(module, blade, current_tgroup, current_members)
-    elif (
-        current_tgroup
-        and state == "absent"
-        and (module.params["array"] or module.params["tgroup"])
-    ):
+    elif current_tgroup and remove_members_only:
         update_tgroup(module, blade, current_tgroup, current_members)
     elif current_tgroup and state == "absent":
-        delete_tgroup(module, blade)
+        delete_tgroup(module, blade, current_tgroup)
     elif current_tgroup is None and state == "absent":
         module.exit_json(changed=False)
     else:

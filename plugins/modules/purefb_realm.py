@@ -36,6 +36,10 @@ options:
     - This has to be unique among the realms of the array, including
       destroyed realms that are pending eradication.
     - A realm name cannot contain C(::) or a comma.
+    - The array reads C(*) in a name as a pattern that can match several
+      realms. With I(state=present) a I(name), I(rename), I(qos_policy) or
+      I(default_inbound_tls_policy) that holds C(*) is refused, so that the
+      task changes only the realm and attaches only the policy it names.
     - With I(state=absent) a name that no realm can have reports no change
       and nothing is destroyed or eradicated. That is a name that is empty or
       holds a comma or C(*), which the array reads as a list of names and as
@@ -272,6 +276,9 @@ REALM_DEFAULTS_API_VERSION = "2.20"
 REALM_QOS_API_VERSION = "2.20"
 TLS_OPTION = "default_inbound_tls_policy"
 NAME_OPTIONS = ("name", "rename", "qos_policy", "default_object_server", TLS_OPTION)
+# The options whose value the array reads as a pattern when it holds a *. A
+# server is read by its name alone, so default_object_server is not one.
+PATTERN_OPTIONS = ("name", "rename", "qos_policy", TLS_OPTION)
 
 
 def _same(first, second):
@@ -891,6 +898,15 @@ def main():
                 module.fail_json(
                     msg="{0} {1} is not a realm name: a realm name cannot "
                     "contain '::'.".format(option, module.params[option])
+                )
+        for option in PATTERN_OPTIONS:
+            if "*" in (module.params[option] or ""):
+                # a read answers a pattern with every object that matches,
+                # and the first of them is not the one the task names
+                module.fail_json(
+                    msg="{0} {1} is not a name: the array reads * as a "
+                    "pattern that can match several names. Give one "
+                    "name.".format(option, module.params[option])
                 )
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

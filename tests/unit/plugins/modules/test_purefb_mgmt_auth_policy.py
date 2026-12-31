@@ -1470,7 +1470,8 @@ class TestPurefbMgmtAuthPolicy:
         module.fail_json.assert_called_once_with(
             msg=(
                 "Duplicate member in members: {0} and {1} are the same {2}. "
-                "Member names are compared without regard to letter case."
+                "Member names are compared without regard to letter case "
+                "and to blanks around them."
             ).format(first, second, mtype)
         )
 
@@ -1518,7 +1519,7 @@ class TestPurefbMgmtAuthPolicy:
             msg=(
                 "Duplicate member in members: alice and ALICE are the same "
                 "admin. Member names are compared without regard to letter "
-                "case."
+                "case and to blanks around them."
             )
         )
         module.exit_json.assert_not_called()
@@ -2650,3 +2651,191 @@ class TestOneNameWhenChanging:
             blade.patch_management_authentication_policies.assert_called_once()
             sent = blade.patch_management_authentication_policies.call_args[1]
             assert sent["names"] == [" SSH-MFA "]
+
+
+# ---------------- members are compared as the array reads their names ----------------
+
+
+def _array_with_members(attached, elsewhere=None, policy="ssh-mfa"):
+    """The reading array with members, which accepts every write.
+
+    The members GET matches a policy and a member without regard to letter
+    case and to blanks around the name, and every answer carries the stored
+    spelling. ``attached`` lists (resource_type, stored name) of ``policy``;
+    ``elsewhere`` maps (resource_type, stored name) to another policy.
+    """
+    elsewhere = elsewhere or {}
+    blade = _reading_array()
+
+    def get_members(policy_names=None, member_names=None, member_types=None, **kwargs):
+        if policy_names is not None:
+            if policy_names[0].strip().lower() != policy:
+                return _ok_response([])
+            return _ok_response(
+                [_member_item(policy, rtype, name) for rtype, name in attached]
+            )
+        asked = (member_types[0], member_names[0].strip().lower())
+        for rtype, name in attached:
+            if (rtype, name.lower()) == asked:
+                return _ok_response([_member_item(policy, rtype, name)])
+        for (rtype, name), other in elsewhere.items():
+            if (rtype, name.lower()) == asked:
+                return _ok_response([_member_item(other, rtype, name)])
+        return _ok_response([])
+
+    def get_admins(names=None, **kwargs):
+        return _ok_response([_admin(names[0].strip().lower(), "local-user")])
+
+    array = Mock()
+    array.name = "fb1"
+    blade.get_management_authentication_policies_members = Mock(side_effect=get_members)
+    blade.get_admins = Mock(side_effect=get_admins)
+    blade.get_arrays.return_value = _ok_response([array])
+    for write in WRITES:
+        getattr(blade, write).return_value = _ok_response()
+    return blade
+
+
+def _sent(blade):
+    """The writes a blade received, in order."""
+    return [entry for entry in blade.mock_calls if entry[0] in WRITES]
+
+
+class TestMembersWrittenWithBlanks:
+    """A member the task writes with blanks around its name is the member
+    the array stores: it is not detached and attached again."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", [" alice ", "alice ", "\talice", " ALICE ", "alice\n"]
+    )
+    def test_attached_admin_written_with_blanks_is_no_change(self, name, check_mode):
+        blade = _array_with_members([("admins", "alice")])
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            members=[{"name": name, "type": "admin"}],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _sent(blade) == []
+        blade.get_admins.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [" fb1 ", " FB1", "fb1\n"])
+    def test_attached_array_written_with_blanks_is_no_change(self, name, check_mode):
+        blade = _array_with_members([("arrays", "fb1")])
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            members=[{"name": name, "type": "array"}],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _sent(blade) == []
+
+    def test_only_the_member_the_list_leaves_out_is_detached(self):
+        blade = _array_with_members([("admins", "alice"), ("admins", "bob")])
+
+        module, get_system = _removal(
+            blade,
+            state="present",
+            members=[
+                {"name": " Alice ", "type": "admin"},
+                {"name": " carol ", "type": "admin"},
+            ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [(entry[0], entry[2]["member_names"]) for entry in _sent(blade)] == [
+            ("delete_management_authentication_policies_members", ["bob"]),
+            ("post_management_authentication_policies_members", [" carol "]),
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "names", [["alice", " alice "], [" ALICE", "alice\n"], ["alice ", "alice"]]
+    )
+    def test_one_member_written_twice_is_a_duplicate(self, names, check_mode):
+        blade = _array_with_members([("admins", "alice")])
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            members=[{"name": name, "type": "admin"} for name in names],
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "Duplicate member in members: "
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy", [" ssh-mfa ", "SSH-MFA", " Ssh-Mfa"])
+    def test_member_of_the_policy_of_the_task_is_no_member_of_another_policy(
+        self, policy, check_mode
+    ):
+        """The policy is found by the array in any letter case and with
+        blanks, so a member that the array reports on it is not moved"""
+        blade = _array_with_members([("admins", "alice")])
+        # the members of the policy are read without carol, who is attached
+        # to it by the time carol is looked up
+        blade.get_management_authentication_policies_members.side_effect = (
+            _stored_members([], elsewhere={("admins", "carol"): "ssh-mfa"})
+        )
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name=policy,
+            members=[{"name": "carol", "type": "admin"}],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [entry[0] for entry in _sent(blade)] == (
+            [] if check_mode else ["post_management_authentication_policies_members"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_member_of_another_policy_is_still_refused(self, check_mode):
+        blade = _array_with_members(
+            [("admins", "alice")], elsewhere={("admins", "carol"): "ssh-key"}
+        )
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name=" SSH-MFA ",
+            members=[
+                {"name": " alice ", "type": "admin"},
+                {"name": "carol", "type": "admin"},
+            ],
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Cannot attach members already attached to another management "
+                "authentication policy: admin carol (attached to ssh-key). Set "
+                "replace_existing=true to move them."
+            )
+        )
+        assert _sent(blade) == []
+
+    def test_module_compares_names_with_the_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].same_object_name is real_common.same_object_name

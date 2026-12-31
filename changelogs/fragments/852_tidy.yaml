@@ -1,0 +1,11 @@
+bugfixes:
+  - purefb_local_user - ``state=absent`` with a ``name`` that has a realm prefix reports no change, with a
+    warning, before the array is contacted, as purefb_local_group does.
+trivial:
+  - purefb_eula - the description no longer says that the signatory can be changed.
+  - purefb_server - the ``dns`` option documents that an empty list removes the DNS configuration from an
+    existing server.
+  - purefb_server - the example of ``create_local_directory_service`` uses a name the array accepts.
+  - documentation - the spelling of "existing" is corrected in module examples and descriptions, the README
+    and the changelog.
+  - tests - ``netaddr`` is installed for the unit tests, and the unit tests use neutral realm names.

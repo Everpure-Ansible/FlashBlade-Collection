@@ -1470,7 +1470,8 @@ class TestPurefbMgmtAuthPolicy:
         module.fail_json.assert_called_once_with(
             msg=(
                 "Duplicate member in members: {0} and {1} are the same {2}. "
-                "Member names are compared without regard to letter case."
+                "Member names are compared without regard to letter case "
+                "and to blanks around them."
             ).format(first, second, mtype)
         )
 
@@ -1518,7 +1519,7 @@ class TestPurefbMgmtAuthPolicy:
             msg=(
                 "Duplicate member in members: alice and ALICE are the same "
                 "admin. Member names are compared without regard to letter "
-                "case."
+                "case and to blanks around them."
             )
         )
         module.exit_json.assert_not_called()

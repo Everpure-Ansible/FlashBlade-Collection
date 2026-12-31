@@ -96,7 +96,7 @@ options:
       missing entries and removes any not listed. Identity key is
       I(resource); changing I(actions) on an existing resource is a PATCH.
     - Permissions are added and changed before others are removed, so a
-      permission that the array refuses leaves the role as it was.
+      task that fails on a permission the array refuses has removed none.
     - Omit (or set to C(null)) to leave the current permission list
       untouched.
     - Provide an empty list to remove every permission from the role.
@@ -565,7 +565,9 @@ def _reconcile_permissions(module, blade, ctx_kwargs):
         return True
 
     # Add and update before removing: a permission that the array refuses
-    # fails the task while the role still holds what it held.
+    # fails the task while the role still holds what it held. Until the
+    # last removal the role holds permissions of both the old and the new
+    # list, never one that neither of them names.
     for key in to_add:
         resource, actions = desired_by_key[key]
         res = blade.post_management_access_policies_roles_permissions(

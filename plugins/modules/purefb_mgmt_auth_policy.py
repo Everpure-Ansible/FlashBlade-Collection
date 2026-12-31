@@ -350,7 +350,7 @@ def _validate_members(module):
                 msg=(
                     "Duplicate member in members: {0} and {1} are the same "
                     "{2}. Member names are compared without regard to "
-                    "letter case."
+                    "letter case and to blanks around them."
                 ).format(seen[key], member["name"], member["type"])
             )
         seen[key] = member["name"]

@@ -1078,13 +1078,18 @@ NO_ADDRESSES = [
     (ADDRESS + "\n" + OTHER, ADDRESS + "\n" + OTHER, CONTROL_CHARACTER),
     (ADDRESS + "\n" + OTHER + "\n", ADDRESS + "\n" + OTHER, CONTROL_CHARACTER),
 ]
-# addresses that are not an email address, or not the address as stored
+# addresses that are not an email address and not the address of a watcher
 NOT_THERE = [
     "user",
+    " user ",
     "user@example",
     "user example@example.com",
     "realm1::user@example.com",
     "user@realm1::example.com",
+    OTHER + ".org ",
+]
+# the address of the watcher with white space around it, which the array ignores
+PADDED = [
     ADDRESS + "\r\n",
     ADDRESS + "\n\n",
     ADDRESS + "\r",
@@ -1094,6 +1099,7 @@ NOT_THERE = [
     "\n" + ADDRESS,
     " " + ADDRESS,
     "\t" + ADDRESS,
+    "  " + ADDRESS.upper() + " ",
 ]
 
 
@@ -1124,15 +1130,14 @@ class TestPurefbAlertAbsentAddress:
     The address of an alert watcher is its name. An address that no alert
     watcher can have ends the task without a change before the array is
     contacted. Any other address is looked for among the addresses the
-    array lists, whatever its form.
+    array lists, whatever its form, as the array reads a name: without the
+    white space around it and without regard to letter case.
     """
 
     def test_module_runs_with_the_name_helpers_of_the_collection(self):
         real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            purefb_alert.absent_unless_one_object_name
-            is real_common.absent_unless_one_object_name
-        )
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(purefb_alert, helper) is getattr(real_common, helper)
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("address,shown,warning", NO_ADDRESSES)
@@ -1153,8 +1158,6 @@ class TestPurefbAlertAbsentAddress:
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("address", NOT_THERE)
     def test_address_that_is_not_listed_is_unchanged(self, check_mode, address):
-        """Only one line break at the end of the address is ignored: the
-        watcher of the address without the other white space stays."""
         module = _module(check_mode=check_mode, state="absent", address=address)
         blade = _blade([_watcher(), _watcher(OTHER)])
 
@@ -1164,6 +1167,24 @@ class TestPurefbAlertAbsentAddress:
         assert _result(module) == {"changed": False}
         module.warn.assert_not_called()
         assert blade.mock_calls == [call.get_alert_watchers()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("address", PADDED)
+    def test_white_space_around_the_address_is_ignored(self, check_mode, address):
+        """The array reads the address without the white space around it, so
+        the task names that watcher: it is deleted under the stored address."""
+        module = _module(check_mode=check_mode, state="absent", address=address)
+        blade = _blade([_watcher(), _watcher(OTHER)])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        expected = [call.get_alert_watchers()]
+        if not check_mode:
+            expected.append(call.delete_alert_watchers(names=[ADDRESS]))
+        assert blade.mock_calls == expected
 
     @pytest.mark.parametrize(
         "address,stored",

@@ -5,6 +5,8 @@ bugfixes:
     that has replica links to several arrays, instead of removing the first link, or the policy from it.
   - purefb_fs_replica - ``state=absent`` with a ``name``, ``target_array`` or ``policy`` that holds a comma or
     ``*`` reports no change, with a warning.
+  - purefb_fs_replica - ``state=absent`` with an empty ``policy`` reports no change, with a warning, instead of
+    deleting the replica link.
   - purefb_export - ``state=absent`` reports no change for an export on a server that does not exist, for names
     that cannot be those of an export and for a name that holds a quote.
   - purefb_export - ``state=absent`` with a ``name``, ``filesystem`` or ``server`` that is empty or holds a

@@ -1,0 +1,34 @@
+bugfixes:
+  - purefb_snmp_mgr - ``state=absent`` does not check ``version``, ``community``, ``host``, ``user`` and the
+    passphrases, which decide nothing for a removal.
+  - purefb_snmp_mgr - ``state=absent`` with a ``name`` that differs only in letter case from a stored manager reports
+    no change, with a warning, instead of failing.
+  - purefb_snmp_mgr - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with
+    a warning.
+  - purefb_syslog - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a
+    warning, instead of failing for a comma.
+  - purefb_syslog_settings - ``ca_certificate`` together with ``ca_certificate_group`` is refused only when both name
+    an object, so ``state=absent`` ignores them and one can be set while the other is cleared.
+  - purefb_syslog_settings - a ``name`` that is an empty string is no longer read as an omitted one, so such a task
+    does not set or clear a reference of the settings object of the array.
+  - purefb_syslog_settings - a task that only clears references reports no change for a ``name`` that is not the name
+    of the settings object, instead of failing.
+  - purefb_telemetry_policy - ``state=absent`` does not fail for an empty ``targets`` list or on an array whose REST
+    API version has no telemetry metrics policies.
+  - purefb_telemetry_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+    change, with a warning, and deletes no policy.
+  - purefb_telemetry_policy - a ``context`` that names an array that is not in the fleet fails with a message that
+    says so.
+  - purefb_telemetry_policy - a read of the policy that the array refuses fails the task instead of being taken for a
+    policy that does not exist.
+  - purefb_telemetry_policy - the guard for the policies shipped with Purity//FB and for ``_internal_pure1_policy``
+    looks at the name the array stores, so a name in another letter case or with blanks around it needs ``force``
+    too, and the policy is deleted under its stored name.
+  - purefb_telemetry_target - ``state=absent`` does not check ``endpoint``, ``source``, ``resource_attributes`` and
+    the certificate options, which decide nothing for a removal.
+  - purefb_telemetry_target - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+    change, with a warning, and deletes no target.
+  - purefb_telemetry_target - a ``context`` that names an array that is not in the fleet fails with a message that
+    says so, also for ``state=absent``, which reported no change.
+  - purefb_telemetry_target - a read of the target that the array refuses fails the task instead of being taken for a
+    target that does not exist.

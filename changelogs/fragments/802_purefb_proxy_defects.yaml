@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_proxy - ``state=present`` with an empty ``host`` is refused before the array is contacted
+    instead of sending a proxy address without a host.

@@ -1909,6 +1909,43 @@ class TestPurefbEvictionPolicyAbsent:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_data_eviction_policies_cannot_answer_for_a_context(
+        self, check_mode
+    ):
+        """The policy of the task is one of another array, which may hold it"""
+        blade = _array([])
+        module, _get_system = _run_array(
+            _base_params(state="absent", context="array1"),
+            blade,
+            check_mode=check_mode,
+            old_api=True,
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="FlashBlade REST version not supported. Minimum version required: 2.21"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_of_no_policy_is_settled_before_the_context_is_looked_at(
+        self, check_mode
+    ):
+        blade = _array([])
+        module, get_system = _run_array(
+            _base_params(name="edge*", state="absent", context="array1"),
+            blade,
+            check_mode=check_mode,
+            old_api=True,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            _warning_text("name", "edge*", LIST_OR_PATTERN)
+        )
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
     def test_array_without_data_eviction_policies_still_refuses_a_create(
         self, check_mode
     ):

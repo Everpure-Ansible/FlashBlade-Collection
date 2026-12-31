@@ -49,7 +49,9 @@ options:
     description:
     - Define whether the policy should exist or not.
     - An array older than Purity//FB REST API 2.21 has no data eviction
-      policies, so C(absent) reports no change there.
+      policies, so C(absent) reports no change there. With I(context) the
+      task fails instead, because the policies of the array named there
+      cannot be read through such an array.
     default: present
     choices: [ absent, present ]
     type: str
@@ -643,8 +645,10 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
-        if module.params["state"] == "absent":
+        if module.params["state"] == "absent" and not module.params["context"]:
             # An array without data eviction policies holds none to delete.
+            # With a context the policy is one of another array, which
+            # cannot be read through this one: that task fails below.
             module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "

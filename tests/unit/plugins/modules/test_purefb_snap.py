@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import importlib
+import re
 import sys
 import multiprocessing
 import ctypes
@@ -2266,3 +2267,247 @@ class TestLocalArrayName:
         )
         module.exit_json.assert_not_called()
         self._nothing_sent(blade)
+
+
+class TestContextOnAnArrayWithoutFleets:
+    """Below REST 2.17 an array has no fleets and no request carries a context.
+
+    Every request of the task is carried out on the array that receives it.
+    A context that names that array asks for just that. A context that names
+    another array fails the task, whatever its state and in check mode,
+    before a filesystem or a snapshot is read and before anything is written.
+    """
+
+    NO_FLEET = (
+        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+        "array array1 (REST API version {1}) has no fleets, which start with "
+        "REST API version 2.17."
+    )
+    # the task, the snapshot fs.snap as the array has it (exists, destroyed),
+    # and the requests that change something
+    TASKS = [
+        ({"state": "present"}, None, ["post_file_system_snapshots"]),
+        ({"state": "present"}, False, []),
+        ({"state": "present"}, True, ["patch_file_system_snapshots"]),
+        ({"state": "restore"}, False, ["post_file_systems"]),
+        ({"state": "restore", "suffix": None}, False, ["post_file_systems"]),
+        ({"state": "absent"}, False, ["patch_file_system_snapshots"]),
+        (
+            {"state": "absent", "eradicate": True},
+            False,
+            ["patch_file_system_snapshots", "delete_file_system_snapshots"],
+        ),
+        (
+            {"state": "absent", "eradicate": True},
+            True,
+            ["delete_file_system_snapshots"],
+        ),
+        ({"state": "absent"}, None, []),
+        (
+            {"state": "present", "detach_all_policies": True},
+            False,
+            ["delete_file_system_snapshots_policies"],
+        ),
+        (
+            {"state": "present", "detach_policies": ["policy1"]},
+            False,
+            ["delete_file_system_snapshots_policies"],
+        ),
+    ]
+    WRITES = ("post_", "patch_", "delete_")
+
+    @classmethod
+    def _run(cls, task, snapshot, context, api_version="2.16", check_mode=False):
+        snapshots = None
+        if snapshot is not None:
+            snap = _snapshot(destroyed=snapshot)
+            policy = Mock()
+            policy.name = "policy1"
+            snap.policies = [policy]
+            snapshots = [snap]
+        blade = _blade(snapshots=snapshots)
+        array = Mock()
+        array.name = "array1"
+        blade.get_arrays.return_value = _response([array])
+        for write in (
+            blade.patch_file_system_snapshots,
+            blade.delete_file_system_snapshots,
+            blade.delete_file_system_snapshots_policies,
+        ):
+            write.return_value = _response([])
+        module = _module(target_fs=None, context=context, **task)
+        module.check_mode = check_mode
+        _run_main(
+            module,
+            blade,
+            _filesystem(),
+            api_version=api_version,
+            expect=(ExitJson, FailJson),
+        )
+        return module, blade
+
+    def _written(self, blade):
+        return [
+            request[0]
+            for request in blade.mock_calls
+            if request[0].startswith(self.WRITES)
+        ]
+
+    @staticmethod
+    def _requests(blade):
+        """The requests of a run: the method, its arguments and the values
+        of those that are no stand-in for a model of the SDK. A suffix that
+        the module made up from the time of day reads the same in every run."""
+        return [
+            (
+                request[0],
+                sorted(request[2]),
+                sorted(
+                    (key, re.sub(r"snap-\d+", "snap-<time>", repr(value)))
+                    for key, value in request[2].items()
+                    if isinstance(value, (str, bool, int, list))
+                ),
+            )
+            for request in blade.mock_calls
+        ]
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MODULE].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize("task,snapshot,writes", TASKS)
+    def test_context_that_names_another_array_fails_before_any_request(
+        self, task, snapshot, writes, context, api_version, check_mode
+    ):
+        module, blade = self._run(task, snapshot, context, api_version, check_mode)
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == self.NO_FLEET.format(context, api_version)
+        # no filesystem and no snapshot was read: only the name of the array
+        assert blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize("task,snapshot,writes", TASKS)
+    def test_context_that_names_the_array_itself_is_carried_out_on_it(
+        self, task, snapshot, writes, context, api_version, check_mode
+    ):
+        """What the same task sends without a context, after one read of
+        the name of the array."""
+        module, blade = self._run(task, snapshot, context, api_version, check_mode)
+        plain, twin = self._run(task, snapshot, "", api_version, check_mode)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args == plain.exit_json.call_args
+        assert module.exit_json.call_args.kwargs["changed"] is bool(writes)
+        assert blade.mock_calls[0] == call.get_arrays()
+        assert self._requests(blade)[1:] == self._requests(twin)
+        assert twin.get_arrays.call_count == 0
+        assert self._written(blade) == ([] if check_mode else writes)
+        for request in blade.mock_calls:
+            assert "context_names" not in request[2]
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
+    @pytest.mark.parametrize("task,snapshot,writes", TASKS)
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(
+        self, task, snapshot, writes, api_version
+    ):
+        module, blade = self._run(task, snapshot, "", api_version)
+        module.fail_json.assert_not_called()
+        assert blade.get_arrays.call_count == 0
+        assert self._written(blade) == writes
+        for request in blade.mock_calls:
+            assert "context_names" not in request[2]
+
+    @pytest.mark.parametrize("api_version", ["2.17", "2.24", "2.30"])
+    @pytest.mark.parametrize("task,snapshot,writes", TASKS)
+    def test_array_with_fleets_is_left_to_answer_for_the_context(
+        self, task, snapshot, writes, api_version
+    ):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        module, blade = self._run(task, snapshot, "array2", api_version)
+        module.fail_json.assert_not_called()
+        assert blade.get_arrays.call_count == 0
+        assert self._written(blade) == writes
+        assert blade.mock_calls
+        for request in blade.mock_calls:
+            assert request[2]["context_names"] == ["array2"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("answer", ["refused", "empty", "no name"])
+    @pytest.mark.parametrize("state", ["present", "restore", "absent", "copy"])
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, state, answer, check_mode
+    ):
+        blade = _blade(snapshots=[_snapshot()])
+        refused = Mock(spec=["status_code", "errors"])
+        refused.status_code = 403
+        refused.errors = [Mock(message=REFUSED)]
+        unnamed = Mock()
+        unnamed.name = None
+        blade.get_arrays.return_value = {
+            "refused": refused,
+            "empty": _response([]),
+            "no name": _response([unnamed]),
+        }[answer]
+        module = _module(state=state, context="array2")
+        module.check_mode = check_mode
+        _run_main(module, blade, _filesystem(), api_version="2.16", expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to read the name of the array, which context array2 is "
+            "compared with. Error: "
+            + (REFUSED if answer == "refused" else "The array returned no name.")
+        )
+        assert blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "context, api_version, message",
+        [
+            ("array2", "2.16", NO_FLEET.format("array2", "2.16")),
+            ("array1", "2.16", "Minimum FlashBlade REST version for keep_for: 2.31"),
+            ("", "2.16", "Minimum FlashBlade REST version for keep_for: 2.31"),
+            ("array2", "2.30", "Minimum FlashBlade REST version for keep_for: 2.31"),
+        ],
+    )
+    def test_keep_for_is_refused_as_before_once_the_context_is_settled(
+        self, context, api_version, message, check_mode
+    ):
+        """The context is settled first; keep_for is judged as it was."""
+        module, blade = self._run(
+            {"state": "present", "keep_for": 60}, None, context, api_version, check_mode
+        )
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == message
+        assert self._written(blade) == []
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_keep_for_is_sent_as_before_where_the_array_takes_it(self, context):
+        module, blade = self._run(
+            {"state": "present", "keep_for": 60}, None, context, "2.31"
+        )
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args.kwargs["changed"] is True
+        assert self._written(blade) == ["post_file_system_snapshots"]
+        assert blade.get_arrays.call_count == 0
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_removal_of_what_no_name_names_is_settled_before_the_context(self, state):
+        """Unchanged: what the names of the task alone decide comes before
+        the array is contacted."""
+        options = {} if state == "absent" else {"detach_all_policies": True}
+        module = _module(
+            name="fs*", state=state, target_fs=None, context="array2", **options
+        )
+        blade = _blade()
+        got = _run_main(module, blade, _filesystem(), api_version="2.16")
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        got["get_system"].assert_not_called()
+        assert blade.mock_calls == []

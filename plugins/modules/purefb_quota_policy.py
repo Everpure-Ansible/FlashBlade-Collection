@@ -50,6 +50,10 @@ options:
     - Name of the quota policy.
     - A policy in a realm is named C(realm::name). The same name without the
       realm is a different policy at the array level.
+    - This is the name of one policy. The array reads a comma as a separator
+      of names, so with I(state=present) a name that lists several names
+      fails the task, changing nothing, when the array answers it with a
+      policy.
     type: str
     required: true
   state:
@@ -86,6 +90,9 @@ options:
     - The array matches names without regard to case and does not rename a
       policy to its own name, so a new name that differs from the name of
       the policy only in case is refused.
+    - A new name that holds a comma or a C(*), which the array reads as a
+      list of names or as a pattern, is refused before the array is
+      contacted.
     type: str
   import_from:
     description:
@@ -156,7 +163,13 @@ options:
       systems not listed are detached. When omitted the attachments are
       left untouched.
     - A file system can carry only one quota policy; the module fails when
-      a listed file system is attached to another policy.
+      a listed file system is attached to another policy. For a policy
+      that does not exist yet this is decided before the policy is
+      created, in check mode as well.
+    - Each entry is the name of one file system. An entry that is empty or
+      holds a comma or a C(*), which the array reads as a list of names or
+      as a pattern, is refused before the array is contacted. Blanks around
+      an entry are ignored.
     - New file systems are attached before the ones that are no longer
       listed are detached, so a file system the array refuses leaves the
       existing attachments in place.
@@ -347,6 +360,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -515,6 +529,99 @@ def _resolve_rename(module):
         # one spelling of the realm; main() sends the one the array keeps
         return "{0}::{1}".format(realm, rename.rpartition("::")[2])
     return rename
+
+
+def _check_rename_is_one_name(module):
+    """Refuse a new name that the array reads as a list or as a pattern.
+
+    Where the policy called name is gone, the policy that has the new name
+    is taken for it, as the rename of an earlier run. The array reads a
+    comma in a name as a separator of names and * as a pattern, so for such
+    a new name it answers with policies the task does not name, and enabled,
+    rules and file_systems would be applied to the first of them. No policy
+    can be given such a name either. The task alone decides this, so it is
+    refused before the array is contacted, in check mode as well.
+    """
+    rename = module.params["rename"]
+    if rename and ("," in rename or "*" in rename):
+        module.fail_json(
+            msg=(
+                "Cannot rename quota policy {0} to {1}: the new name is not "
+                "the name of one policy. The array reads a comma as a "
+                "separator of names and * as a pattern."
+            ).format(module.params["name"], rename)
+        )
+
+
+def _check_file_systems_are_names(module):
+    """Take every entry of file_systems as the name of one file system.
+
+    The array reads a comma in a name as a separator of names and * as a
+    pattern, and it ignores blanks around a name. An entry is compared with
+    the names of the file systems the policy is attached to, so an entry
+    that is a list, a pattern or a padded name is found on none of them:
+    the file systems it stands for would be attached again and then
+    detached. An entry that is no name is refused before the array is
+    contacted, in check mode as well, and the blanks around an entry are
+    removed.
+    """
+    file_systems = module.params["file_systems"]
+    if file_systems is None:
+        return
+    for entry in file_systems:
+        realm, separator, leaf = entry.rpartition("::")
+        for part in (realm, leaf) if separator else (leaf,):
+            if one_object_name(part) is not None:
+                continue
+            if not part.strip():
+                reason = "no file system and no realm has an empty name"
+            elif "," in part or "*" in part:
+                reason = (
+                    "the array reads a comma as a separator of names and * "
+                    "as a pattern"
+                )
+            else:
+                reason = "it holds a control character"
+            module.fail_json(
+                msg=(
+                    "file_systems entry {0!r} is not the name of one file "
+                    "system: {1}. Give each file system as an entry of its "
+                    "own."
+                ).format(entry, reason)
+            )
+    module.params["file_systems"] = [entry.strip() for entry in file_systems]
+
+
+def _lists_several_names(name):
+    """Return True when the array reads name as a list of several names.
+
+    The array reads a comma as a separator of names and drops an empty
+    entry, so a comma before or after one name leaves that name. Each side
+    of the :: of a name in a realm is looked at.
+    """
+    realm, separator, leaf = name.rpartition("::")
+    for part in (realm, leaf) if separator else (leaf,):
+        if len([entry for entry in part.split(",") if entry.strip()]) > 1:
+            return True
+    return False
+
+
+def _check_policy_is_the_one_named(module, name, policy):
+    """Fail when the array answered a list of names with a policy.
+
+    The array reads a comma in name as a separator of names and answers
+    with the policies of the list. The first of them is not the policy the
+    task names, so nothing is changed on it: no policy has a name that
+    holds a comma.
+    """
+    if _lists_several_names(name):
+        module.fail_json(
+            msg=(
+                "Quota policy {0} was returned for the name {1!r}, which is "
+                "not the name of one policy: the array reads a comma as a "
+                "separator of names. Nothing was changed."
+            ).format(getattr(policy, "name", None), name)
+        )
 
 
 def _check_file_system_scope(module):
@@ -928,15 +1035,16 @@ def _detach(module, blade, file_system):
         )
 
 
-def reconcile_members(module, blade, current, note=""):
-    """Attach and detach file systems to match the option; True when changed.
+def _plan_members(module, blade, current):
+    """Return the file systems to attach and to detach to match the option.
 
-    current is the list of file systems the policy is attached to now. note
-    is appended to every attach refusal, see create_policy.
+    current is the list of file systems the policy is attached to now. A
+    file system to attach that has another quota policy fails the task
+    here, before anything is written and in check mode as well.
     """
     desired = module.params["file_systems"]
     if desired is None:
-        return False
+        return [], []
     # the array matches names without regard to case: a file system written
     # in another case than the array keeps is the one that is attached
     attached = set(fs.lower() for fs in current)
@@ -945,23 +1053,32 @@ def reconcile_members(module, blade, current, note=""):
         wanted.setdefault(file_system.lower(), file_system)
     to_attach = [wanted[key] for key in sorted(wanted) if key not in attached]
     to_detach = [fs for fs in current if fs.lower() not in wanted]
-    if not (to_attach or to_detach):
-        return False
     for file_system in to_attach:
         other = _attached_policy(module, blade, file_system)
         if other and other.lower() != module.params["name"].lower():
             module.fail_json(
                 msg=(
                     "File system {0} is already attached to quota policy {1}; "
-                    "a file system can have only one quota policy.{2}"
-                ).format(file_system, other, note)
+                    "a file system can have only one quota policy."
+                ).format(file_system, other)
             )
+    return to_attach, to_detach
+
+
+def reconcile_members(module, blade, current):
+    """Attach and detach file systems to match the option; True when changed.
+
+    current is the list of file systems the policy is attached to now.
+    """
+    to_attach, to_detach = _plan_members(module, blade, current)
+    if not (to_attach or to_detach):
+        return False
     if module.check_mode:
         return True
     # attach first: a refused attachment then leaves the policy on the file
     # systems it had, not on none
     for file_system in to_attach:
-        _attach(module, blade, file_system, note)
+        _attach(module, blade, file_system)
     for file_system in to_detach:
         _detach(module, blade, file_system)
     return True
@@ -990,6 +1107,11 @@ def delete_policy(module, blade, policy):
 
 def create_policy(module, blade, desired_rules):
     name = module.params["name"]
+    # A new policy is attached to nothing yet. A file system that has
+    # another quota policy cannot take this one, which is found before the
+    # policy is created, so that check mode does not report a create that a
+    # real run leaves half done.
+    to_attach = _plan_members(module, blade, [])[0]
     if module.check_mode:
         module.exit_json(changed=True, policy={})
     body = {}
@@ -1023,13 +1145,13 @@ def create_policy(module, blade, desired_rules):
             desired,
             note=" The policy was created; fix rules and re-run.",
         )
-    # a new policy is not attached to anything yet
-    reconcile_members(
-        module,
-        blade,
-        [],
-        note=" The policy was created; fix the attachment and re-run.",
-    )
+    for file_system in to_attach:
+        _attach(
+            module,
+            blade,
+            file_system,
+            note=" The policy was created; fix the attachment and re-run.",
+        )
     module.exit_json(changed=True, policy=_policy_facts(module, blade))
 
 
@@ -1133,6 +1255,10 @@ def main():
     # character: for state=absent such a policy is absent, which is settled
     # before the array is contacted. Any other state is left alone.
     absent_unless_one_object_name(module, _named_objects(module))
+    if state == "present":
+        # decided by the task alone, so before the array is contacted
+        _check_rename_is_one_name(module)
+        _check_file_systems_are_names(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
@@ -1160,6 +1286,8 @@ def main():
     if state == "present":
         _check_file_system_scope(module)
     policy = _get_policy(module, blade, name)
+    if state == "present" and policy is not None:
+        _check_policy_is_the_one_named(module, name, policy)
     rename_to = None
     if new_name and new_name != name:
         renamed = _get_policy(module, blade, new_name)

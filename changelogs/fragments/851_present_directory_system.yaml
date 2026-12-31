@@ -1,0 +1,25 @@
+---
+bugfixes:
+  - purefb_ad - a task that joins, changes, tests or rotates the account of another server than the default one
+    fails on an array that has no other servers (REST below 2.16), where it acted on the account of the
+    default server.
+  - purefb_dns - with a ``context`` the certificate or certificate group is read on the fleet member (REST 2.31
+    and later) and is no longer looked for on the array that receives the request.
+  - purefb_dns - a ``context`` that names no array of the fleet is reported as that.
+  - purefb_dsrole - a policy that ``policies`` lists with blanks around its name is the policy that is attached
+    and is no longer attached again, which the array refused.
+  - purefb_local_group - blanks around a name in ``local_users`` are ignored, where the task failed.
+  - purefb_local_user - blanks around a group name in ``groups`` and ``primary_group`` are ignored, where the
+    task failed.
+  - purefb_ntp - an empty ``ntp_servers`` list reports no change on an array that uses the default server
+    already.
+  - purefb_ntp - a ``context`` that names no array of the fleet is reported as that.
+  - purefb_oidc - ``state=present`` refuses a ``name`` with a ``*`` or with a comma between two names, where it
+    changed the first provider the array returned for it.
+  - purefb_oidc - ``state=present`` fails when the array refuses to read the provider, where it went on to
+    create it.
+  - purefb_tz - a ``context`` that names more than one array fails, where the time zone of the first array
+    decided for all of them.
+  - purefb_tz - a ``context`` that names no array of the fleet is reported as that.
+trivial:
+  - purefb_ad - the documentation says that ``state=test`` runs the tests in check mode as well.

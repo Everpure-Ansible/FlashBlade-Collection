@@ -102,6 +102,7 @@ options:
     - List of local-user names that should be members of this group.
     - These are names of users of the same LDS, without a realm prefix.
       They are compared without regard to case, as the array matches them.
+      Blanks around a name are ignored.
     - When set, the module reconciles the group's user members against this
       list via C(/directory-services/local/groups/members) filtered to user
       members (nested-group and external members are unaffected).
@@ -561,11 +562,15 @@ def _reconcile_user_members(module, blade, local_ds_name, group_name, written=No
     The array matches user names without regard to case and returns the
     stored spelling, so the two lists are compared in lower case: a member
     named in another case is left as it is, and a name given twice counts
-    once. written, when given, is called after every write the array
-    accepted.
+    once. The array ignores blanks around a name it reads and takes a member
+    to add only under the name itself, so each name of the list is taken
+    without the blanks around it: a member that is there is neither added
+    again nor removed, and a new member is added under its name. written,
+    when given, is called after every write the array accepted.
     """
     desired = {}
     for user in module.params["local_users"] or []:
+        user = user.strip()
         desired.setdefault(user.lower(), user)
     current = {}
     for user in _get_current_user_members(

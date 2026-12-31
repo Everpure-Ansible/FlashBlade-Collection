@@ -1875,6 +1875,67 @@ class TestMemberNames:
         assert _changed(module) is True
         _no_write(blade)
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("entry", [" alice ", "alice ", "  ALICE"])
+    def test_member_named_with_blanks_around_is_not_a_change(self, entry, check_mode):
+        """The member the task lists is there: it is not added again and it
+        is never removed"""
+        blade = _array(groups=[_group("developers")], members=["alice"])
+        module = _run(blade, check_mode=check_mode, local_users=[entry])
+        assert _changed(module) is False
+        _no_write(blade)
+
+    def test_member_named_with_blanks_is_kept_while_others_change(self):
+        """A member that is added goes to the array without the blanks: the
+        array takes a member to add only under the name itself"""
+        blade = _array(groups=[_group("developers")], members=["alice", "bob"])
+        with patch(
+            MOD + ".ReferenceWritable", side_effect=lambda **kwargs: kwargs
+        ), patch(
+            MOD + ".LocalGroupMembershipPostMembers",
+            side_effect=lambda **kwargs: kwargs,
+        ), patch(
+            MOD + ".LocalGroupMembershipPost", side_effect=lambda **kwargs: kwargs
+        ):
+            module = _run(blade, local_users=[" alice ", " carol "])
+        assert _changed(module) is True
+        blade.post_directory_services_local_groups_members.assert_called_once_with(
+            local_membership={"members": [{"member": {"name": "carol"}}]},
+            group_names=["developers"],
+            local_directory_service_names=["myserver_local"],
+        )
+        blade.delete_directory_services_local_groups_members.assert_called_once_with(
+            group_names=["developers"],
+            member_names=["bob"],
+            member_types=["User"],
+            local_directory_service_names=["myserver_local"],
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_group_gets_its_members_without_the_blanks(self, check_mode):
+        blade = _array()
+        with patch(
+            MOD + ".ReferenceWritable", side_effect=lambda **kwargs: kwargs
+        ), patch(
+            MOD + ".LocalGroupMembershipPostMembers",
+            side_effect=lambda **kwargs: kwargs,
+        ), patch(
+            MOD + ".LocalGroupMembershipPost", side_effect=lambda **kwargs: kwargs
+        ):
+            module = _run(blade, check_mode=check_mode, local_users=[" alice ", "bob "])
+        assert _changed(module) is True
+        if check_mode:
+            _no_write(blade)
+            return
+        blade.post_directory_services_local_groups_members.assert_called_once_with(
+            local_membership={
+                "members": [{"member": {"name": "alice"}}, {"member": {"name": "bob"}}]
+            },
+            group_names=["developers"],
+            local_directory_service_names=["myserver_local"],
+        )
+        blade.delete_directory_services_local_groups_members.assert_not_called()
+
 
 class TestNewNameOfAGroupThatDoesNotExist:
     """When neither name exists the group is created under the new name"""

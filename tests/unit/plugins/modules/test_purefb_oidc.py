@@ -306,7 +306,7 @@ class TestPurefbOidcMain:
         module, blade = self._setup(mock_am, mock_gs, mock_lv, _base_params())
         created = _existing()
         blade.get_sso_oidc_idps.side_effect = [
-            _response(400),
+            _response(400, error=NOT_FOUND),
             _response(200, [created]),
         ]
         blade.post_sso_oidc_idps.return_value = _response(200, [created])
@@ -341,7 +341,10 @@ class TestPurefbOidcMain:
             ca_certificate_group="corporate-cas",
         )
         module, blade = self._setup(mock_am, mock_gs, mock_lv, params)
-        blade.get_sso_oidc_idps.side_effect = [_response(400), _response(400)]
+        blade.get_sso_oidc_idps.side_effect = [
+            _response(400, error=NOT_FOUND),
+            _response(400, error=NOT_FOUND),
+        ]
         blade.post_sso_oidc_idps.return_value = _response(200)
 
         _run()
@@ -365,7 +368,7 @@ class TestPurefbOidcMain:
         module, blade = self._setup(
             mock_am, mock_gs, mock_lv, _base_params(), check_mode=True
         )
-        blade.get_sso_oidc_idps.return_value = _response(400)
+        blade.get_sso_oidc_idps.return_value = _response(400, error=NOT_FOUND)
 
         _run()
 
@@ -382,7 +385,7 @@ class TestPurefbOidcMain:
         module, blade = self._setup(
             mock_am, mock_gs, mock_lv, _base_params(provider_url=None)
         )
-        blade.get_sso_oidc_idps.return_value = _response(400)
+        blade.get_sso_oidc_idps.return_value = _response(400, error=NOT_FOUND)
 
         _run()
 
@@ -392,7 +395,7 @@ class TestPurefbOidcMain:
 
     def test_create_fails_on_api_error(self, mock_am, mock_gs, mock_lv):
         module, blade = self._setup(mock_am, mock_gs, mock_lv, _base_params())
-        blade.get_sso_oidc_idps.return_value = _response(400)
+        blade.get_sso_oidc_idps.return_value = _response(400, error=NOT_FOUND)
         blade.post_sso_oidc_idps.return_value = _response(400)
 
         _run()
@@ -626,7 +629,7 @@ class TestPurefbOidcMain:
             mock_am, mock_gs, mock_lv, _base_params(rename="okta-prod")
         )
         blade.get_sso_oidc_idps.side_effect = [
-            _response(400),
+            _response(400, error=NOT_FOUND),
             _response(200, [_existing(name="okta-prod")]),
         ]
 
@@ -647,7 +650,7 @@ class TestPurefbOidcMain:
         params = _base_params(rename="okta-prod", enabled=False)
         module, blade = self._setup(mock_am, mock_gs, mock_lv, params)
         blade.get_sso_oidc_idps.side_effect = [
-            _response(400),
+            _response(400, error=NOT_FOUND),
             _response(200, [_existing(name="okta-prod")]),
             _response(200, [_existing(name="okta-prod", enabled=False)]),
         ]
@@ -952,6 +955,8 @@ def test_main_fails_without_sdk(mock_am, mock_gs, mock_lv):
 
 
 NO_MATCH = "Sso OIDC IdP configuration was not found."
+# what the array answers for a name that is empty or of blanks only
+NO_NAME = "Missing or invalid parameter."
 LIST_OR_PATTERN = (
     "name '{0}' is not the name of one object: the array reads a comma as a "
     "separator of names and * as a pattern. Nothing was removed."
@@ -1005,6 +1010,8 @@ def _array(*names, read_error=None, delete_error=None):
     def get(names=None):
         if read_error:
             return _response(400, error=read_error)
+        if not [part for entry in names for part in entry.split(",") if part.strip()]:
+            return _response(400, error=NO_NAME)
         found = matching(names)
         if not found:
             pattern = any("*" in entry for entry in names)
@@ -1085,7 +1092,7 @@ class TestPurefbOidcAbsentNames:
         module.warn.assert_called_once()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("name", ["okta,okt*", "", "  "])
+    @pytest.mark.parametrize("name", ["okta,", ",okta", "", "  "])
     def test_only_a_removing_task_is_settled_by_its_name(self, name):
         blade = _array("okta")
         params = _base_params(state="present", name=name)
@@ -1181,19 +1188,37 @@ class TestPurefbOidcAbsent:
             msg="Failed to read OIDC identity provider okta. Error: Unavailable."
         )
 
-    def test_refused_read_is_left_to_the_create_for_present(self):
-        """state=present is not changed: every 400 of the read is a provider
-        to create, and the array answers the create"""
-        blade = _array("okta", read_error=REFUSED)
-        blade.post_sso_oidc_idps.return_value = _response(400, error=REFUSED)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("error", [REFUSED, NO_NAME, NO_MATCH])
+    def test_refused_read_is_no_provider_to_create_for_present(self, check_mode, error):
+        """Only a provider the array says does not exist is created: after
+        any other refused read nothing is known, so nothing is created and
+        check mode predicts no create"""
+        blade = _array("okta", read_error=error)
 
         with patch(MODULE + ".OidcSsoPost"), patch(MODULE + ".OidcSsoPostIdp"):
-            module, dummy = _run_main(_base_params(), blade)
+            module, dummy = _run_main(_base_params(), blade, check_mode=check_mode)
 
-        blade.post_sso_oidc_idps.assert_called_once()
+        module.exit_json.assert_not_called()
         module.fail_json.assert_called_once_with(
-            msg="Failed to create OIDC identity provider okta. Error: " + REFUSED
+            msg="Failed to read OIDC identity provider okta. Error: " + error
         )
+        assert blade.mock_calls == [call.get_sso_oidc_idps(names=["okta"])]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", "  "])
+    def test_name_the_array_cannot_read_is_not_created(self, check_mode, name):
+        blade = _array("okta")
+
+        module, dummy = _run_main(_base_params(name=name), blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read OIDC identity provider {0}. Error: {1}".format(
+                name, NO_NAME
+            )
+        )
+        assert blade.mock_calls == [call.get_sso_oidc_idps(names=[name])]
 
     def test_refused_delete_still_fails(self):
         blade = _array("okta", delete_error="Provider is in use.")
@@ -1252,3 +1277,123 @@ class TestPurefbOidcAbsentOnAnOlderArray:
 
         module.exit_json.assert_called_once_with(changed=True)
         assert blade.removed == ["okta"]
+
+
+ONE_PROVIDER = (
+    "Invalid name '{0}': a task manages one OIDC identity provider. The "
+    "array reads * in a name as a pattern and a comma as a separator of "
+    "names, so this name could match other providers than the one meant. "
+    "Use the exact name of one provider."
+)
+CHANGES = [
+    {"enabled": False},
+    {"rename": "okta-prod"},
+    {"provider_url": "https://sso.example.com/realms/storage"},
+    {"ca_certificate": "sso-root-ca"},
+]
+
+
+class TestPurefbOidcPresentNames:
+    """state=present changes the provider the task names and no other"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("change", CHANGES)
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "okt*",
+            "*",
+            "ok*,",
+            "okta,auth0",
+            "auth0,okta",
+            "okta, auth0",
+            "okta,missing",
+            "okta,okt*",
+            "missing*",
+        ],
+    )
+    def test_pattern_or_list_is_refused_before_the_array_is_contacted(
+        self, name, change, check_mode
+    ):
+        blade = _array("okta", "auth0")
+        params = _base_params(name=name, **change)
+
+        module, get_system = _run_main(params, blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=ONE_PROVIDER.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["okta", " okta ", "OKTA", "okta,", ",okta"])
+    def test_one_name_changes_that_provider(self, name, check_mode):
+        """A plain name is as before, and so is what the array reads as
+        one name"""
+        blade = _array("okta", "auth0")
+        blade.patch_sso_oidc_idps.return_value = _response(200)
+        params = _base_params(name=name, enabled=False)
+
+        with patch(MODULE + ".OidcSsoPatch") as patch_model:
+            module, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert module.exit_json.call_args[1]["name"] == "okta"
+        requests = [call.get_sso_oidc_idps(names=[name])]
+        if not check_mode:
+            patch_model.assert_called_once_with(enabled=False)
+            requests += [
+                call.patch_sso_oidc_idps(names=["okta"], idp=patch_model.return_value),
+                call.get_sso_oidc_idps(names=["okta"]),
+            ]
+        assert blade.mock_calls == requests
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_provider_is_created_under_the_name_given(self, check_mode):
+        blade = _array("auth0")
+        blade.post_sso_oidc_idps.return_value = _response(200)
+
+        with patch(MODULE + ".OidcSsoPost") as post_model, patch(
+            MODULE + ".OidcSsoPostIdp"
+        ):
+            module, dummy = _run_main(_base_params(), blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        requests = [call.get_sso_oidc_idps(names=["okta"])]
+        if not check_mode:
+            requests += [
+                call.post_sso_oidc_idps(names=["okta"], idp=post_model.return_value),
+                call.get_sso_oidc_idps(names=["okta"]),
+            ]
+        assert blade.mock_calls == requests
+
+    @pytest.mark.parametrize("error", [NOT_FOUND, NO_MATCH, REFUSED])
+    def test_lookup_of_the_new_name_and_the_read_back_are_as_before(self, error):
+        """Only the read of name decides between a change and a create. A
+        new name the array does not return is free, and a read back that
+        the array refuses does not fail a task whose write went through"""
+        blade = Mock()
+        blade.get_sso_oidc_idps.side_effect = [
+            _response(200, [_existing()]),
+            _response(400, error=error),
+            _response(400, error=error),
+        ]
+        blade.patch_sso_oidc_idps.return_value = _response(200)
+
+        with patch(MODULE + ".OidcSsoPatch") as patch_model:
+            module, dummy = _run_main(_base_params(rename="okta-prod"), blade)
+
+        module.fail_json.assert_not_called()
+        patch_model.assert_called_once_with(name="okta-prod")
+        assert blade.mock_calls == [
+            call.get_sso_oidc_idps(names=["okta"]),
+            call.get_sso_oidc_idps(names=["okta-prod"]),
+            call.patch_sso_oidc_idps(names=["okta"], idp=patch_model.return_value),
+            call.get_sso_oidc_idps(names=["okta-prod"]),
+        ]
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert result["name"] == "okta-prod"

@@ -61,6 +61,8 @@ options:
     - With I(ca_certificate) or I(ca_certificate_group), C(test) runs the tests
       using that CA in place of the configured one and leaves the stored
       configuration unchanged
+    - C(test) changes nothing on the array, so it runs the tests in check mode
+      as well and returns their results
     default: present
     choices: [ absent, present, test, rotate ]
     type: str
@@ -159,7 +161,9 @@ options:
     - Servers require FlashBlade REST version 2.16 or later. An older array
       has the default server only and does not use this option. With
       I(state=absent) the account of any other server is not there, so the
-      task reports no change.
+      task reports no change. Any other task that names another server
+      fails there, because the account of the default server is not the
+      account it names.
     version_added: "1.23.0"
     type: str
   local_only:
@@ -464,6 +468,33 @@ def _server_cannot_exist(module, api_version):
         and LooseVersion(SERVERS_API_VERSION) > LooseVersion(api_version)
         and not _server_of(module.params["name"])
         and server.lower() != DEFAULT_SERVER
+    )
+
+
+def _refuse_server_that_cannot_exist(module, api_version):
+    """Fail a task that joins, changes, tests or rotates the account of a
+    server the array cannot have.
+
+    Servers need REST 2.16. On an older array the plain name is the name of
+    the account of the default server, so every request of the task would
+    address that account, which the task does not name. The task fails
+    before the account is read. The default server is the one the array
+    has, so a task that names it, in any letter case and with blanks around
+    it, goes on, as a task without a server does. A removing task does not
+    get here: it has ended without a change.
+    """
+    server = module.params["server"]
+    if not _server_cannot_exist(module, api_version) or same_object_name(
+        server, DEFAULT_SERVER
+    ):
+        return
+    module.fail_json(
+        msg=(
+            "Active Directory Account {0} of server {1} cannot be addressed: "
+            "servers require FlashBlade REST version {2} or later and this "
+            "array supports {3}. It has the default server only, whose "
+            "account {0} is not the account the task names."
+        ).format(module.params["name"], server, SERVERS_API_VERSION, api_version)
     )
 
 
@@ -1041,6 +1072,9 @@ def main():
     # The full name is settled before the first read, so that the lookup and
     # every later request address the same account.
     module.params["name"] = _account_name(module, api_version)
+    # Settled before the first read as well, in check mode too: the account
+    # of the default server is not the account of the server the task names.
+    _refuse_server_that_cannot_exist(module, api_version)
     if not module.params["computer"]:
         module.params["computer"] = _leaf(module.params["name"]).replace("_", "-")
     current_ad = _get_account(module, blade, module.params["name"])

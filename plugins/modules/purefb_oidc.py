@@ -59,6 +59,8 @@ options:
       reads as a pattern and as a separator of names, or realm-qualified)
       removes nothing and the task reports no change, with a warning unless
       the name is realm-qualified.
+    - With I(state=present) a name with a C(*), or with a comma between two
+      names, is refused, because a task manages one provider.
     type: str
     required: true
   state:
@@ -263,6 +265,12 @@ REFERENCE_FIELDS = {
     "ca_certificate": "provider_url_ca_certificate",
     "ca_certificate_group": "provider_url_ca_certificate_group",
 }
+NAME_PATTERN_MSG = (
+    "Invalid name '{0}': a task manages one OIDC identity provider. The "
+    "array reads * in a name as a pattern and a comma as a separator of "
+    "names, so this name could match other providers than the one meant. "
+    "Use the exact name of one provider."
+)
 REALM_NAME_MSG = (
     "Invalid {0} '{1}': OIDC identity providers are array-wide objects and "
     "their names cannot be realm-qualified (realm::name). Use the unqualified "
@@ -293,12 +301,31 @@ def _refuse_realm_names(module):
             module.fail_json(msg=REALM_NAME_MSG.format(option, value))
 
 
+def _refuse_name_patterns(module):
+    """Refuse a name the array reads as more than one provider, before any request
+
+    In a request the array reads * in a name as a pattern and a comma as a
+    separator of names. The lookup of such a name returns every provider
+    that matches: the first one would be taken for the provider of the task
+    and renamed, enabled, disabled or changed. A name with a comma in front
+    of or behind one name is read as that name and is left to the array. A
+    task that deletes never gets here with such a name: it has ended without
+    a change.
+    """
+    if module.params["state"] != "present":
+        return
+    name = module.params["name"]
+    names = [part for part in name.split(",") if part.strip()]
+    if "*" in name or len(names) > 1:
+        module.fail_json(msg=NAME_PATTERN_MSG.format(name))
+
+
 def _reference_name(obj, field):
     """Name held by a reference field, or None when the reference is unset."""
     return getattr(getattr(obj, field, None), "name", None)
 
 
-def _get_idp(module, blade, name):
+def _get_idp(module, blade, name, missing_only=False):
     """Return the identity provider called name, or None when it does not exist.
 
     The array answers 400 for a name that is not configured. Any other
@@ -307,7 +334,10 @@ def _get_idp(module, blade, name):
     A task that deletes takes a provider for missing only when the array
     says that it does not exist: any other refused read leaves unknown
     whether the provider is there and fails the task. It also deletes
-    nothing when the read returns more than one provider.
+    nothing when the read returns more than one provider. The same holds,
+    with missing_only, for the read of the name of a task that creates or
+    changes: a read the array refused for another reason is not followed by
+    a create, and check mode does not predict one.
     """
     removing = module.params["state"] == "absent"
     res = blade.get_sso_oidc_idps(names=[name])
@@ -321,7 +351,7 @@ def _get_idp(module, blade, name):
         return items[0] if items else None
     error = get_error_message(res)
     if res.status_code != 400 or (
-        removing and "does not exist" not in str(error).lower()
+        (removing or missing_only) and "does not exist" not in str(error).lower()
     ):
         module.fail_json(
             msg="Failed to read OIDC identity provider {0}. Error: {1}".format(
@@ -493,9 +523,12 @@ def main():
     # Decided before the array is contacted, in check mode too: a task that
     # deletes ends without a change for a name that no provider can have, so
     # a list of names or a pattern never reaches a request that deletes. Any
-    # other task with a realm-qualified name is refused.
+    # other task with a realm-qualified name is refused, and so is one whose
+    # name is a list of names or a pattern: the first provider the array
+    # returned for it would be changed.
     absent_unless_one_object_name(module, ["name"])
     _refuse_realm_names(module)
+    _refuse_name_patterns(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -513,7 +546,7 @@ def main():
     state = module.params["state"]
     name = module.params["name"]
     rename = module.params["rename"]
-    idp = _get_idp(module, blade, name)
+    idp = _get_idp(module, blade, name, missing_only=True)
 
     if state == "absent":
         if idp:

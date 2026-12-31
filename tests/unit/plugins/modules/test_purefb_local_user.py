@@ -12,7 +12,7 @@ import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import DEFAULT, Mock, patch, MagicMock
 
 import pytest
 
@@ -192,7 +192,7 @@ def _array(visible_lds=(), users=(), groups=None, memberships=None):
         return kwargs["filter"][len("local_directory_service.name='") : -1].lower()
 
     def asked(names):
-        return [n.lower() for n in names[0].split(",")]
+        return [n.strip().lower() for n in names[0].split(",")]
 
     def get_lds(names, **kwargs):
         if not names[0].strip():
@@ -224,12 +224,23 @@ def _array(visible_lds=(), users=(), groups=None, memberships=None):
     def get_members(member_names, **kwargs):
         return _ok(memberships.get((lds_of(kwargs), member_names[0].lower()), []))
 
+    def post_members(local_membership=None, **kwargs):
+        # In the body of a request the array takes a group only under the
+        # name itself: blanks around it are not ignored there, as measured.
+        if isinstance(local_membership, list):
+            for group in local_membership:
+                if isinstance(group, str) and group != group.strip():
+                    return _error("Local group was not found.")
+        # otherwise the answer a test has set, or success
+        return DEFAULT
+
     blade.get_directory_services_local_directory_services.side_effect = get_lds
     blade.get_directory_services_local_users.side_effect = get_users
     blade.get_directory_services_local_groups.side_effect = get_groups
     blade.get_directory_services_local_users_members.side_effect = get_members
     for write in (USERS_POST, USERS_PATCH, USERS_DELETE, MEMBERS_POST, MEMBERS_DELETE):
         getattr(blade, write).return_value = _ok([])
+    blade.post_directory_services_local_users_members.side_effect = post_members
     return blade
 
 
@@ -3371,3 +3382,219 @@ class TestNewNameOfAUserThatDoesNotExist:
         assert "new_name dave,erin is not valid" in module.fail_json.call_args[1]["msg"]
         blade.get_directory_services_local_directory_services.assert_not_called()
         assert _writes(blade) == []
+
+
+class TestGroupNamesWithBlanksAround:
+    """The array reads a group name without the blanks around it, so a group
+    the task names that way is the group the user is in: it is not added
+    again, and it is never taken away"""
+
+    def _blade(self, edges, primary_group="staff"):
+        lds = "myserver_local"
+        return _array(
+            visible_lds=[lds],
+            users=[_user("alice", lds, primary_group)],
+            groups={lds: ["staff", "admins", "developers", "old"]},
+            memberships={(lds, "alice"): edges},
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("primary_group", [" staff ", "staff ", "  STAFF"])
+    def test_primary_group_is_no_change(self, primary_group, check_mode):
+        blade = self._blade([_edge("staff", primary=True)])
+        module = _run(
+            _base_params(primary_group=primary_group, enabled=None),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("primary_group", ["staff", " staff "])
+    @pytest.mark.parametrize(
+        "groups", [[" developers "], ["developers "], ["  DEVELOPERS", "developers"]]
+    )
+    def test_group_of_the_user_is_no_change(self, groups, primary_group, check_mode):
+        blade = self._blade([_edge("staff", primary=True), _edge("developers")])
+        module = _run(
+            _base_params(primary_group=primary_group, groups=groups, enabled=None),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        assert module.exit_json.call_args[1]["changed"] is False
+
+    def test_group_of_the_user_is_kept_while_others_change(self):
+        """A group that is added goes to the array without the blanks: the
+        array takes a group to add only under the name itself"""
+        blade = self._blade(
+            [_edge("staff", primary=True), _edge("developers"), _edge("old")]
+        )
+        module = _run(
+            _base_params(
+                primary_group=" staff ",
+                groups=[" developers ", " admins "],
+                enabled=None,
+            ),
+            blade,
+        )
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == [MEMBERS_POST, MEMBERS_DELETE]
+        post = blade.post_directory_services_local_users_members.call_args[1]
+        assert post["local_membership"] == ["admins"]
+        deletes = blade.delete_directory_services_local_users_members.call_args_list
+        assert [call[1]["group_names"] for call in deletes] == [["old"]]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_former_primary_group_is_kept_when_listed(self):
+        blade = self._blade([_edge("staff", primary=True)])
+        module = _run(
+            _base_params(primary_group="admins", groups=[" Staff "], enabled=None),
+            blade,
+        )
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == [MEMBERS_POST, USERS_PATCH]
+        post = blade.post_directory_services_local_users_members.call_args[1]
+        assert post["local_membership"] == ["admins"]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_new_primary_group_the_user_is_in_is_not_added_again(self):
+        blade = self._blade([_edge("staff", primary=True), _edge("admins")])
+        module = _run(
+            _base_params(primary_group=" admins ", enabled=None),
+            blade,
+        )
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == [USERS_PATCH]
+        patched = blade.patch_directory_services_local_users.call_args[1]
+        assert patched["local_user"] == {"primary_group": "admins"}
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_primary_group_and_new_group_are_sent_without_the_blanks(
+        self, check_mode
+    ):
+        blade = self._blade([_edge("staff", primary=True)])
+        module = _run(
+            _base_params(
+                primary_group=" admins ", groups=[" developers "], enabled=None
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        if check_mode:
+            assert _writes(blade) == []
+            return
+        assert _writes(blade) == [MEMBERS_POST, USERS_PATCH, MEMBERS_DELETE]
+        post = blade.post_directory_services_local_users_members.call_args[1]
+        assert post["local_membership"] == ["developers", "admins"]
+        patched = blade.patch_directory_services_local_users.call_args[1]
+        assert patched["local_user"] == {"primary_group": "admins"}
+        deleted = blade.delete_directory_services_local_users_members.call_args[1]
+        assert deleted["group_names"] == ["staff"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_user_gets_its_groups_without_the_blanks(self, check_mode):
+        lds = "myserver_local"
+        blade = _array(
+            visible_lds=[lds], groups={lds: ["staff", "developers", "admins"]}
+        )
+        module = _run(
+            _base_params(
+                name="carol", primary_group=" Staff ", groups=[" developers ", "admins"]
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+            return
+        assert _writes(blade) == [USERS_POST, MEMBERS_POST]
+        created = blade.post_directory_services_local_users.call_args[1]
+        assert created["local_user"]["primary_group"] == "Staff"
+        post = blade.post_directory_services_local_users_members.call_args[1]
+        assert post["local_membership"] == ["admins", "developers"]
+
+
+class TestSecrets:
+    """The password of a local user stays out of the log, the messages and
+    the result"""
+
+    def test_password_is_marked_as_a_secret(self):
+        module = Mock()
+        module.exit_json = Mock(side_effect=SystemExit)
+        module.fail_json = Mock(side_effect=SystemExit)
+        module.params = _base_params(state="absent")
+        module.check_mode = True
+        blade = _array(visible_lds=["myserver_local"])
+        with ExitStack() as stack:
+            stack.enter_context(patch(MODULE + "purefb_argument_spec", return_value={}))
+            ansible_module = stack.enter_context(
+                patch(MODULE + "AnsibleModule", return_value=module)
+            )
+            stack.enter_context(patch(MODULE + "get_system", return_value=blade))
+            stack.enter_context(patch(MODULE + "HAS_PYPURECLIENT", True))
+            stack.enter_context(
+                patch(MODULE + "get_rest_api_version", return_value="2.30")
+            )
+            stack.enter_context(patch(MODULE + "LooseVersion", side_effect=_version))
+            stack.enter_context(
+                patch(MODULE + "get_error_message", side_effect=_message)
+            )
+            with pytest.raises(SystemExit):
+                main()
+
+        spec = ansible_module.call_args[0][0]
+        assert spec["password"]["no_log"] is True
+        assert [name for name, option in spec.items() if option.get("no_log")] == [
+            "password"
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("refused", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_password_reaches_no_message_and_no_result(
+        self, exists, refused, check_mode
+    ):
+        lds = "myserver_local"
+        blade = _array(
+            visible_lds=[lds],
+            users=[_user("alice", lds, "staff", enabled=True)] if exists else [],
+            groups={lds: ["staff"]},
+            memberships={(lds, "alice"): [_edge("staff", primary=True)]},
+        )
+        if refused:
+            answer = _error("The password does not meet the policy.")
+            blade.post_directory_services_local_users.return_value = answer
+            blade.patch_directory_services_local_users.return_value = answer
+        module = _run(
+            _base_params(
+                primary_group="staff",
+                password="p4ss-of-alice",
+                force_password_reset=True,
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert module.fail_json.call_count == (1 if refused and not check_mode else 0)
+        assert _writes(blade) == (
+            [] if check_mode else [USERS_PATCH if exists else USERS_POST]
+        )
+        said = module.fail_json.call_args_list + module.exit_json.call_args_list
+        said += module.warn.call_args_list
+        assert said
+        assert "p4ss-of-alice" not in repr(said)

@@ -143,9 +143,14 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - Requires REST API 2.25 (Purity//FB 4.8.0) or higher.
+    - The task fails when the array named here is not in the fleet.
     - When set, I(source) is not checked against the array receiving the
       request, because network interface names belong to the fleet member,
       which rejects an unknown interface itself.
+    - When set, I(ca_certificate) and I(ca_certificate_group) are read on
+      the fleet member. This needs REST API 2.31 (Purity//FB 4.8.9) or
+      higher; an older array does not check them and the fleet member
+      rejects an unknown one itself.
     type: str
     default: ""
     version_added: '1.30.0'
@@ -230,6 +235,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
     remove_duplicates,
@@ -530,6 +536,14 @@ def _fail_reference(module, res, label, kind, name):
     )
 
 
+def _fail_not_in_fleet(module, res):
+    """Fail when the array refused a request because the array that the
+    task names in context is not in its fleet, and say so."""
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
+
+
 def _check_certificate(module, blade, param):
     """Fail unless the named certificate or certificate group can be read.
 
@@ -541,13 +555,18 @@ def _check_certificate(module, blade, param):
     name = module.params[param]
     if not name:
         return name
+    # With a context the object belongs to the fleet member named there,
+    # so that is where it is read. main() calls this with a context only
+    # from the REST version at which these two reads take one.
+    ctx = _context_kwargs(module)
     if param == "ca_certificate_group":
-        res = blade.get_certificate_groups(names=[name])
+        res = blade.get_certificate_groups(names=[name], **ctx)
         label = "Certificate group"
     else:
-        res = blade.get_certificates(names=[name])
+        res = blade.get_certificates(names=[name], **ctx)
         label = "Certificate"
     if res.status_code != 200:
+        _fail_not_in_fleet(module, res)
         _fail_reference(module, res, label, label.lower(), name)
     for item in res.items:
         if _same_name(getattr(item, "name", None), name):
@@ -564,9 +583,14 @@ def _check_source(module, blade):
 
 
 # REST version at which get_dns, post_dns, patch_dns and delete_dns accept
-# the context_names keyword (Purity//FB 4.8.0). get_network_interfaces never
-# takes it, so the source check is skipped when a context is set.
+# the context_names keyword (Purity//FB 4.8.0). The source check is skipped
+# when a context is set: the network interface belongs to the fleet member.
 CONTEXT_API_VERSION = "2.25"
+# REST version at which get_certificates and get_certificate_groups accept
+# the context_names keyword (Purity//FB 4.8.9). Below it the check of a CA
+# option is skipped when a context is set, as the source check is: the
+# object belongs to the fleet member, which refuses an unknown one itself.
+CERT_CONTEXT_API_VERSION = "2.31"
 
 
 def _context_kwargs(module):
@@ -802,17 +826,20 @@ def main():
             _fail_if_ca_without_https(module, ca_param, nameservers)
         if LooseVersion(NON_MGMT_DNS) <= LooseVersion(api_version):
             _check_realm_references(module)
-        if ca_param:
-            stored_name = _check_certificate(module, blade, ca_param)
-            # The certificate is read on the array receiving the request.
-            # With a context the name belongs to the fleet member and is
-            # sent as given.
-            if not module.params["context"]:
-                module.params[ca_param] = stored_name
+        # The certificate is read on the array the task addresses: with a
+        # context that is the fleet member, which the read reaches from
+        # REST 2.31. On an older array the name is sent as given and the
+        # fleet member answers for it.
+        if ca_param and (
+            not module.params["context"]
+            or LooseVersion(CERT_CONTEXT_API_VERSION) <= LooseVersion(api_version)
+        ):
+            module.params[ca_param] = _check_certificate(module, blade, ca_param)
 
     if LooseVersion(NON_MGMT_DNS) <= LooseVersion(api_version):
         res = blade.get_dns(**_context_kwargs(module))
         if res.status_code != 200:
+            _fail_not_in_fleet(module, res)
             module.fail_json(
                 msg="Failed to read DNS configurations. Error: {0}".format(
                     get_error_message(res)

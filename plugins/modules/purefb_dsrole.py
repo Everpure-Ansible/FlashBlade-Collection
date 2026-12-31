@@ -83,7 +83,8 @@ options:
     - List of management access policy names granted by the mapping.
     - The mapping's policy set is reconciled to this list. Policies are
       attached before any are detached, and names are compared
-      case-insensitively. At least one policy is required.
+      case-insensitively and without the blanks around them. At least one
+      policy is required.
     - A policy whose rules are scoped to a realm grants access to that realm
       only. Management access policies are array-level objects, so every
       policy is named without a realm prefix and a realm-qualified name
@@ -317,14 +318,18 @@ def _current_policy_names(mapping):
 
 
 def _policy_diff(current, desired):
-    """Return (to_add, to_remove), comparing names case-insensitively.
+    """Return (to_add, to_remove), comparing names as the array does.
 
+    The array matches a policy name without regard to letter case or to
+    blanks around it and reports the stored spelling. A policy the task
+    lists in another case or with blanks around it is therefore the policy
+    that is attached: it is not attached again and not detached.
     Additions use the requested spelling, removals the array's spelling.
     """
-    current_by_key = {name.lower(): name for name in current}
+    current_by_key = {name.strip().lower(): name for name in current}
     desired_by_key = {}
     for name in desired:
-        desired_by_key.setdefault(name.lower(), name)
+        desired_by_key.setdefault(name.strip().lower(), name)
     to_add = [name for key, name in desired_by_key.items() if key not in current_by_key]
     to_remove = [
         name for key, name in current_by_key.items() if key not in desired_by_key

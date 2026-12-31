@@ -3151,6 +3151,64 @@ class TestContextOnAnArrayWithoutFleets:
         assert blade.mock_calls == ([call.get_arrays()] if context else [])
 
     @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["", "array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {},
+            {"type": "SMB"},
+            {"server": "srv1"},
+            {"filesystem": "nofs"},
+            {"export_policy": "tenant1::nfs1", "rename": "exp2"},
+        ],
+    )
+    def test_removal_on_an_array_older_than_exports_reports_no_change(
+        self, task, context, check_mode
+    ):
+        """REST 2.15 has no exports, and its client no request to ask for
+        one, so the export is absent. The task used to end in the
+        AttributeError of that client."""
+        module, blade = self._run(
+            dict(task, state="absent"), False, context, "2.15", check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        # nothing is asked but the name of the array a context is compared with
+        assert blade.mock_calls == ([call.get_arrays()] if context else [])
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    def test_removal_for_another_array_fails_on_an_array_older_than_exports(
+        self, context, check_mode
+    ):
+        """Unchanged: such an array cannot be asked about another array."""
+        module, blade = self._run(
+            {"state": "absent"}, False, context, "2.15", check_mode
+        )
+        assert _failed(module) == self.NO_FLEET.format(context, "2.15")
+        assert blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("name", ["exp*", "exp1,exp2", "", " "])
+    def test_removal_of_what_no_name_names_keeps_its_warning_on_such_an_array(
+        self, name
+    ):
+        """Unchanged: settled by the name alone, before the array is contacted."""
+        blade = _array_before_fleets([], "2.15")
+        module, body, login = _run(blade, api_version="2.15", state="absent", name=name)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        login.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_description_says_what_an_array_older_than_exports_does(self):
+        text = " ".join(sys.modules[MOD].DOCUMENTATION.split())
+        assert (
+            "I(state=present) fails on an older array. I(state=absent) reports "
+            "no change there, because such an array has no exports." in text
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("answer", ["refused", "empty"])
     @pytest.mark.parametrize("task,exists,write", TASKS)
     def test_name_of_the_array_that_cannot_be_read_fails_the_task(

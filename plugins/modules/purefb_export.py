@@ -38,7 +38,8 @@ description:
       a comma or a C(*) ends such a task with a warning. I(rename) and the
       policies are not used.
     - Exports require FlashBlade REST API version 2.16 or later.
-      I(state=present) fails on an older array.
+      I(state=present) fails on an older array. I(state=absent) reports no
+      change there, because such an array has no exports.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -1091,9 +1092,11 @@ def main():
         # What is left is a context that names this array itself: the task
         # is carried out on it, with requests that take no context.
         module.params["context"] = ""
-        if state == "present" and LooseVersion(EXPORT_API_VERSION) > LooseVersion(
-            api_version
-        ):
+        if LooseVersion(EXPORT_API_VERSION) > LooseVersion(api_version):
+            if state == "absent":
+                # An array that is older than exports has none, and no
+                # request to ask for one: the export is absent.
+                module.exit_json(changed=False)
             module.fail_json(
                 msg="FlashBlade REST version not supported. "
                 "Minimum version required: {0}".format(EXPORT_API_VERSION)

@@ -81,6 +81,7 @@ options:
       - Required with I(state=present) to add I(policy) to a replica link,
         or to use I(replicate_now), for a file system that has replica links
         to more than one array. Without it the task fails, changing nothing.
+        A I(policy) that is on every one of them already is no change.
       - An existing replica link is found by the name or the management
         address of its array whatever the status of the array connection.
     required: false
@@ -369,19 +370,32 @@ def get_local_rl(module, blade):
     of the file system is the one. Where the file system has several links,
     nothing in the task picks the link that a policy is added to or that
     replicates now: the task fails, in check mode as well, and nothing is
-    changed, as a removing task does. A task that adds no policy and does
-    not replicate changes no link and goes on with the first one.
+    changed, as a removing task does. A task that changes no link goes on
+    with the first one: a task that adds no policy and does not replicate,
+    and a task whose policy is on every link already.
     """
     links = _local_links(module, blade)
     if not links:
         return None
     if not module.params["target_array"]:
-        if len(links) > 1 and (
-            module.params["policy"] or module.params["replicate_now"]
-        ):
+        if len(links) > 1 and _changes_a_link(module, blade, links):
             module.fail_json(msg=_several_links_message(module, links))
         return links[0]
     return _link_to_target(module, blade, links)
+
+
+def _changes_a_link(module, blade, links):
+    """Return True when the task would change one of several replica links.
+
+    To replicate now changes a link. To add a policy changes one unless the
+    policy is on every link already: that is no change whichever link is
+    meant, as a policy that is on none of them is no change for a removal.
+    """
+    if module.params["replicate_now"]:
+        return True
+    if not module.params["policy"]:
+        return False
+    return not all(_rl_has_policy(module, blade, link) for link in links)
 
 
 def _link_to_target(module, blade, links):

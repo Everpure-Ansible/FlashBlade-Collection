@@ -1798,23 +1798,58 @@ class TestPresentNamesTheLinkOfTheTask:
         return [_link(remote, link_type=link_type) for remote in cls.LINKS]
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("attached_to", [[], ["arrayB"], ["arrayC"], LINKS])
+    @pytest.mark.parametrize(
+        "attached_to, reads", [([], 1), (["arrayB"], 2), (["arrayC"], 1)]
+    )
     @pytest.mark.parametrize("extra", [{}, {"link_type": "full-replica"}])
     def test_policy_and_several_links_fails_without_target_array(
-        self, extra, attached_to, check_mode
+        self, extra, attached_to, reads, check_mode
     ):
-        """The policy used to be added to the first link the array listed."""
+        """The policy used to be added to the first link the array listed,
+        and a policy on the first link alone used to be no change."""
         module = _module(_params(policy="daily", **extra), check_mode=check_mode)
-        blade = _blade(links=self._links(), attached_to=list(attached_to))
+        blade = _blade(links=self._links(), attached_to=attached_to)
         _run_main(module, blade)
         module.exit_json.assert_not_called()
         assert _fail_msg(module) == SEVERAL_LINKS
         assert _written(blade) == []
-        # decided by the links alone: the policy is not looked at
+        # the links are asked for the policy until one is found without it
         assert [request[0] for request in blade.method_calls] == [
             "get_file_systems",
             "get_file_system_replica_links",
+        ] + ["get_file_system_replica_links_policies"] * reads
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("extra", [{}, {"link_type": "full-replica"}])
+    def test_policy_that_is_on_every_link_is_no_change(self, extra, check_mode):
+        """Unchanged result: nothing is to be added, whichever link is meant,
+        as a policy that is on no link is no change for a removal."""
+        module = _module(_params(policy="daily", **extra), check_mode=check_mode)
+        blade = _blade(links=self._links(), attached_to=list(self.LINKS))
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _written(blade) == []
+        asked = [
+            request[2]["remote_names"]
+            for request in blade.method_calls
+            if request[0] == "get_file_system_replica_links_policies"
         ]
+        # every link once, then the link the task goes on with, as before
+        assert asked == [["arrayB"], ["arrayC"], ["arrayB"]]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_on_every_link_does_not_settle_replicate_now(self, check_mode):
+        """To replicate now changes a link, so the task names it."""
+        module = _module(
+            _params(policy="daily", replicate_now=True), check_mode=check_mode
+        )
+        blade = _blade(links=self._links(), attached_to=list(self.LINKS))
+        _run_main(module, blade)
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == SEVERAL_LINKS
+        assert _written(blade) == []
+        blade.get_file_system_replica_links_policies.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_replicate_now_and_several_links_fails_without_target_array(
@@ -1951,6 +1986,7 @@ class TestPresentNamesTheLinkOfTheTask:
             "or to use I(replicate_now), for a file system that has replica "
             "links to more than one array." in text
         )
+        assert "A I(policy) that is on every one of them already is no change." in text
 
 
 class TestAbsentRemovesUnderTheStoredNames:

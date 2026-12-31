@@ -7,10 +7,14 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -70,6 +74,8 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
+# The real vendored LooseVersion, so the version gate is exercised for real.
+from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_fs_junction import (
     main,
     _context_kwargs,
@@ -89,6 +95,26 @@ from plugins.modules.purefb_fs_junction import (
 REALM_REFUSED = "Realms for File system (projects) and File system (alpha) don't match"
 
 NAME_REFUSED = "Cannot create the filesystem junction since it already exists"
+
+MOD = "plugins.modules.purefb_fs_junction"
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _base_params(**overrides):
@@ -137,11 +163,15 @@ def _module(params, check_mode=False):
     return module
 
 
-def _blade(existing=None, get_status=200, holders=None, holders_status=200):
+def _blade(
+    existing=None, get_status=200, holders=None, holders_status=200, get_error=None
+):
     """Return a client mock.
 
     A lookup by names answers with ``existing``; the lookup by filter, which
-    searches every scope for the leaf name, answers with ``holders``.
+    searches every scope for the leaf name, answers with ``holders``. A
+    refused lookup by names carries ``get_error`` as the message of the
+    array.
     """
     blade = Mock()
     blade.get_versions.return_value.items = ["2.25", "2.30"]
@@ -149,7 +179,11 @@ def _blade(existing=None, get_status=200, holders=None, holders_status=200):
     def _get(**kwargs):
         if "filter" in kwargs:
             return Mock(status_code=holders_status, items=list(holders or []))
-        return Mock(status_code=get_status, items=[existing] if existing else [])
+        return Mock(
+            status_code=get_status,
+            items=[existing] if existing else [],
+            errors=[Mock(message=get_error)] if get_error else [],
+        )
 
     blade.get_file_system_junctions.side_effect = _get
     post_response = Mock()
@@ -299,7 +333,7 @@ class TestPurefbFsJunction:
     def test_get_junction_fails_on_error(self, mock_get_error_message):
         """A failed read fails the task instead of reading as absent"""
         module = _module(_base_params(context="nosucharray"))
-        blade = _blade(get_status=400)
+        blade = _blade(get_status=400, get_error=NOT_IN_FLEET)
 
         try:
             _get_junction(module, blade)
@@ -308,7 +342,7 @@ class TestPurefbFsJunction:
 
         module.fail_json.assert_called_once_with(
             msg=(
-                "Failed to read file system junction projects-alpha. "
+                "Array nosucharray named in context is not in the fleet. "
                 "Error: Cannot find array in fleet"
             )
         )
@@ -947,7 +981,7 @@ class TestPurefbFsJunction:
         mock_loose_version.return_value.__gt__ = Mock(return_value=False)
         module = _module(_base_params(state="absent", context="nosucharray"))
         mock_ansible_module.return_value = module
-        blade = _blade(get_status=400)
+        blade = _blade(get_status=400, get_error=NOT_IN_FLEET)
         mock_get_system.return_value = blade
 
         _run_main()
@@ -957,10 +991,9 @@ class TestPurefbFsJunction:
         )
         blade.delete_file_system_junctions.assert_not_called()
         module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once()
-        assert (
-            "Failed to read file system junction projects-alpha"
-            in module.fail_json.call_args[1]["msg"]
+        module.fail_json.assert_called_once_with(
+            msg="Array nosucharray named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
         )
 
     @patch("plugins.modules.purefb_fs_junction.LooseVersion")
@@ -1849,3 +1882,283 @@ class TestPurefbFsJunction:
             assert blade.get_file_system_junctions.call_count == 1
             module.exit_json.assert_not_called()
             module.fail_json.assert_called_once_with(msg=expected)
+
+
+# ---------------- state=absent: what is not there is removed already ----------------
+
+
+def _answer(items=None, status=200, message=None):
+    """An answer of the array, with its message when it refuses."""
+    answer = Mock()
+    answer.status_code = status
+    answer.items = list(items or [])
+    answer.errors = [Mock(message=message)] if message else []
+    return answer
+
+
+def _error_message(response, default="Unknown error"):
+    """The message module_utils.common.get_error_message takes from a response."""
+    errors = list(response.errors or [])
+    return errors[0].message if errors else default
+
+
+def _array(*names):
+    """A client whose junction read takes names as the array takes them.
+
+    A comma separates names, * is a pattern, and letter case and the blanks
+    around a name are ignored. A name that matches nothing is answered with
+    no item, an empty one is refused.
+    """
+    blade = Mock()
+    stored = [_junction(name=name) for name in names]
+
+    def _get(**kwargs):
+        wanted = [
+            part.strip().lower()
+            for name in kwargs["names"]
+            for part in name.split(",")
+            if part.strip()
+        ]
+        if not wanted:
+            return _answer(status=400, message="Missing or invalid parameter.")
+        return _answer(
+            [
+                junction
+                for junction in stored
+                if [w for w in wanted if fnmatch.fnmatchcase(junction.name.lower(), w)]
+            ]
+        )
+
+    blade.get_file_system_junctions.side_effect = _get
+    blade.delete_file_system_junctions.return_value = _answer()
+    return blade
+
+
+def _run(blade, check_mode=False, api_version="2.30", **params):
+    """Run main() against a client and return the AnsibleModule mock."""
+    module = _module(_base_params(**params), check_mode=check_mode)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ), patch(MOD + ".get_system", return_value=blade) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MOD + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MOD + ".get_error_message", _error_message
+    ):
+        _run_main()
+    module.get_system = get_system
+    return module
+
+
+def _warning(label, value, reason):
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        label, value, reason
+    )
+
+
+class TestPurefbFsJunctionAbsent:
+    """A removal of what is not there, or cannot be there, changes nothing"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, label, shown, reason",
+        [
+            ("junction1,junction2", "name", "junction1,junction2", LIST_OR_PATTERN),
+            ("junction1,", "name", "junction1,", LIST_OR_PATTERN),
+            (",junction1", "name", ",junction1", LIST_OR_PATTERN),
+            ("junction1*", "name", "junction1*", LIST_OR_PATTERN),
+            ("*", "name", "*", LIST_OR_PATTERN),
+            ("", "name", "", EMPTY),
+            ("  ", "name", "  ", EMPTY),
+            ("junction1\njunction2", "name", "junction1\njunction2", CONTROL_CHARACTER),
+            ("realm1::junction1,", "name", "junction1,", LIST_OR_PATTERN),
+            ("realm1::junction*", "name", "junction*", LIST_OR_PATTERN),
+            ("realm1::", "name", "", EMPTY),
+            ("realm1::  ", "name", "  ", EMPTY),
+            ("::junction1", "realm in name", "", EMPTY),
+            ("realm*::junction1", "realm in name", "realm*", LIST_OR_PATTERN),
+        ],
+    )
+    def test_name_of_no_junction_ends_the_removal_unchanged(
+        self, check_mode, name, label, shown, reason
+    ):
+        """Nothing is read: the first junction of a list or pattern stays"""
+        blade = _array("junction1", "junction2", "realm1::junction1")
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning(label, shown, reason))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_a_removal_is_settled_by_its_name(self, check_mode):
+        """state=present goes on to the array with such a name, as before"""
+        blade = _array("junction1", "junction2")
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            name="junction1,junction2",
+            origin_fs="projects",
+            destination_fs="alpha",
+            path="/alpha",
+        )
+
+        module.warn.assert_not_called()
+        module.get_system.assert_called_once()
+        blade.get_file_system_junctions.assert_called_once_with(
+            names=["junction1,junction2"]
+        )
+        blade.delete_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["junction9", "realm1::junction9", "realm9::j1"])
+    def test_missing_junction_is_absent_without_a_warning(self, check_mode, name):
+        blade = _array("junction1", "realm1::junction1")
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.delete_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            ("junction1", "junction1"),
+            (" junction1 ", "junction1"),
+            ("JUNCTION1", "junction1"),
+            (" Realm1::Junction1 ", "realm1::junction1"),
+        ],
+    )
+    def test_junction_is_deleted_under_the_name_the_array_stores(self, name, stored):
+        """Blanks around the name and another letter case name the junction"""
+        for check_mode in (True, False):
+            blade = _array("junction1", "junction2", "realm1::junction1")
+            module = _run(blade, check_mode=check_mode, state="absent", name=name)
+
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_not_called()
+            blade.get_file_system_junctions.assert_called_once_with(names=[name])
+            if check_mode:
+                blade.delete_file_system_junctions.assert_not_called()
+            else:
+                blade.delete_file_system_junctions.assert_called_once_with(
+                    names=[stored]
+                )
+
+    # ---------------- an array that is older than junctions ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.24"])
+    def test_absent_on_an_array_older_than_junctions_is_unchanged(
+        self, check_mode, api_version
+    ):
+        """Such an array holds no junction: nothing is read or removed"""
+        blade = _array()
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            api_version=api_version,
+            state="absent",
+            name="junction1",
+        )
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_with_context_on_an_older_array_still_fails(self, check_mode):
+        """The junction would be on another array, which cannot be asked"""
+        blade = _array()
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            api_version="2.24",
+            state="absent",
+            name="junction1",
+            context="array2",
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="FlashBlade REST version not supported. "
+            "Minimum version required: 2.25 (Purity//FB 4.8.0+)"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_on_an_array_older_than_junctions_still_fails(self, check_mode):
+        blade = _array()
+        module = _run(blade, check_mode=check_mode, api_version="2.24")
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="FlashBlade REST version not supported. "
+            "Minimum version required: 2.25 (Purity//FB 4.8.0+)"
+        )
+        assert blade.mock_calls == []
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_is_named(self, check_mode, state):
+        """The failure stays, and says what is wrong with the task"""
+        blade = _array("junction1")
+        blade.get_file_system_junctions.side_effect = None
+        blade.get_file_system_junctions.return_value = _answer(
+            status=400, message=NOT_IN_FLEET
+        )
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            state=state,
+            name="junction1",
+            context="Array9",
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array Array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        blade.get_file_system_junctions.assert_called_once_with(
+            names=["junction1"], context_names=["Array9"]
+        )
+        blade.delete_file_system_junctions.assert_not_called()
+        blade.post_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "context, message",
+        [("array2", "Operation not permitted."), ("", NOT_IN_FLEET)],
+    )
+    def test_read_refused_for_another_reason_keeps_its_message(
+        self, state, context, message
+    ):
+        """Only a context the array does not find is reported as that"""
+        blade = _array("junction1")
+        blade.get_file_system_junctions.side_effect = None
+        blade.get_file_system_junctions.return_value = _answer(
+            status=403, message=message
+        )
+        module = _run(blade, state=state, name="junction1", context=context)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read file system junction junction1. "
+            "Error: {0}".format(message)
+        )
+        blade.delete_file_system_junctions.assert_not_called()

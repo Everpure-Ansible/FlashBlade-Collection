@@ -30,10 +30,13 @@ description:
   holding it is not consulted and may corrupt its data when another client
   is granted the lock, so only clear locks whose client has gone away, and
   only with the agreement of the owner of the data.
-- A I(file_system) that does not exist fails the task. A I(path) or
-  I(inode) is not checked by the module. The array rejects a lock request
-  for one that does not exist. For open files, and for locks with
-  I(recursive=true), a I(path) that does not exist matches nothing.
+- With I(state=query) a I(file_system) that does not exist fails the task.
+  A I(path) or I(inode) is not checked by the module. The array rejects a
+  lock request for one that does not exist, which fails a query. For open
+  files, and for locks with I(recursive=true), a I(path) that does not
+  exist matches nothing.
+- With I(state=absent) there is nothing to clear on a I(file_system),
+  I(path) or I(inode) that does not exist, and the task reports no change.
 - The array serves these requests to an administrator whose access covers
   the array. Purity//FB 4.8.8 refuses them to an administrator whose
   access is limited to a realm, also for the file systems of that realm,
@@ -50,7 +53,8 @@ options:
     - C(query) returns the matching locks, lock clients, sessions and open
       files without changing anything.
     - C(absent) clears the matching objects of I(target), or starts an NLM
-      reclamation when I(nlm_reclaim=true).
+      reclamation when I(nlm_reclaim=true). It reports no change when
+      nothing matches.
     type: str
     default: query
     choices: [ absent, query ]
@@ -72,6 +76,11 @@ options:
     - Name of the file system whose locks or open files to list or clear.
     - A file system in a realm is named C(realm::name). The bare name matches
       only a file system outside every realm.
+    - With I(state=absent) and I(target) C(locks) or C(open_files), a name
+      that no file system can have ends the task without a change and with
+      a warning, before the array is contacted. That is a name, or one side
+      of its C(::), that is blank or holds a comma or C(*), which the array
+      reads as a list of names and as a pattern.
     - The array can answer a lock request narrowed to a file system in a
       realm as if the file system did not exist. The task then fails with a
       message that says the file system exists and names the realm it is in.
@@ -319,6 +328,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -348,6 +359,41 @@ def _context_kwargs(module):
     if module.params["context"]:
         return {"context_names": [module.params["context"]]}
     return {}
+
+
+def _fail(module, res, msg):
+    """Fail the task for a request the array refused.
+
+    A context that names no array of the fleet is reported as that,
+    whatever was asked of the array.
+    """
+    module.fail_json(msg=context_not_in_fleet(res, module.params["context"]) or msg)
+
+
+def _file_system_parts(module):
+    """Return the parts of file_system that each name one object.
+
+    A file system in a realm is ``realm::name``. Either side can be the name
+    of nothing although the whole reads as a name, so a removal is settled
+    by the parts. An empty file_system is an option that is not given.
+    """
+    name = module.params["file_system"]
+    if not name:
+        return {}
+    if "::" in name:
+        realm, leaf = name.split("::", 1)
+        return {"realm in file_system": realm, "file_system": leaf}
+    return {"file_system": name}
+
+
+def _clears_by_file_system(module):
+    """True for a task that clears the locks or open files of a file system."""
+    params = module.params
+    return (
+        params["state"] == "absent"
+        and not params["nlm_reclaim"]
+        and params["target"] in ("locks", "open_files")
+    )
 
 
 def _ref_name(ref):
@@ -454,29 +500,47 @@ def _realm_name(file_system):
     return _ref_name(realms[0]) if realms else None
 
 
-def fail_locks(module, blade, action, res):
-    """Fail a lock request the array refused.
+def _lock_refusal(module, blade, action, res):
+    """Say what a refused lock request means.
 
-    The array can answer a lock request narrowed to a file system it has as
-    if the file system were missing; it does so for one in a realm. When it
-    says the file system does not exist the name is looked up, and a file
+    Returns whether the refusal shows that there is no lock to clear, and
+    the message to fail the task with.
+
+    The array refuses a lock request for a file system, a realm, a path or
+    an inode it does not have, and what does not exist holds no lock. It
+    can also answer a lock request narrowed to a file system it has as if
+    the file system were missing; it does so for one in a realm. When it
+    says the file system does not exist the name is looked up. A file
     system that is there and not destroyed is reported as such, with the
-    realm it is in.
+    realm it is in. The file system is missing when the lookup is refused
+    the same way, and it holds no lock when it is destroyed. A lookup
+    answered with no item, as for a file system the identity cannot see, or
+    refused for another reason leaves the state unknown.
     """
     error = get_error_message(res)
     msg = "Failed to {0} file locks. Error: {1}".format(action, error)
     file_system = module.params["file_system"]
-    if file_system and "file system does not exist" in str(error).lower():
-        found = _find_file_system(module, blade)[0]
-        if found is not None and not getattr(found, "destroyed", False):
-            realm = _realm_name(found)
-            msg += (
-                " File system {0} does exist{1}: the array refused a lock "
-                "request narrowed to it.".format(
-                    file_system, ", in realm {0}".format(realm) if realm else ""
-                )
-            )
-    module.fail_json(msg=msg)
+    wording = str(error).lower()
+    if not file_system or "file system does not exist" not in wording:
+        return "does not exist" in wording, msg
+    found, reason = _find_file_system(module, blade)
+    if found is None:
+        return reason is not None and "does not exist" in str(reason).lower(), msg
+    if getattr(found, "destroyed", False):
+        return True, msg
+    realm = _realm_name(found)
+    msg += (
+        " File system {0} does exist{1}: the array refused a lock "
+        "request narrowed to it.".format(
+            file_system, ", in realm {0}".format(realm) if realm else ""
+        )
+    )
+    return False, msg
+
+
+def fail_locks(module, blade, action, res):
+    """Fail a lock request the array refused."""
+    _fail(module, res, _lock_refusal(module, blade, action, res)[1])
 
 
 def check_file_system(module, blade):
@@ -489,6 +553,9 @@ def check_file_system(module, blade):
     the realm of an administrator limited to that realm. A lookup the array
     refuses for any other reason does not show the name is wrong, so the task
     warns and the open files are listed without the check.
+
+    A task that closes open files has nothing to close on a file system the
+    array does not have, and ends without a change.
     """
     name = module.params["file_system"]
     file_system, error = _find_file_system(module, blade)
@@ -499,6 +566,8 @@ def check_file_system(module, blade):
             msg="Failed to list open files. File system {0} was not found.".format(name)
         )
     if "does not exist" in str(error).lower():
+        if module.params["state"] == "absent":
+            module.exit_json(changed=False, open_files={})
         module.fail_json(
             msg="Failed to list open files. File system {0} was not found. "
             "Error: {1}".format(name, error)
@@ -511,12 +580,19 @@ def check_file_system(module, blade):
 
 
 def list_locks(module, blade):
-    """Return the matching locks keyed by lock name."""
+    """Return the matching locks keyed by lock name.
+
+    For a task that clears locks, a file system, path or inode that does
+    not exist holds none.
+    """
     res = blade.get_file_systems_locks(
         **_lock_kwargs(module), **_context_kwargs(module)
     )
     if res.status_code != 200:
-        fail_locks(module, blade, "list", res)
+        nothing_there, msg = _lock_refusal(module, blade, "list", res)
+        if nothing_there and module.params["state"] == "absent":
+            return {}
+        _fail(module, res, msg)
     recursive = module.params["recursive"] and module.params["path"]
     locks = {}
     for lock in list(res.items):
@@ -547,10 +623,12 @@ def list_lock_clients(module, blade):
     """Return the IP addresses of every client holding a file lock."""
     res = blade.get_file_systems_locks_clients(**_context_kwargs(module))
     if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to list file lock clients. Error: {0}".format(
+        _fail(
+            module,
+            res,
+            "Failed to list file lock clients. Error: {0}".format(
                 get_error_message(res)
-            )
+            ),
         )
     names = [_ref_name(client) for client in list(res.items)]
     return sorted(name for name in names if name)
@@ -562,10 +640,10 @@ def list_sessions(module, blade):
         **_session_kwargs(module), **_context_kwargs(module)
     )
     if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to list file sessions. Error: {0}".format(
-                get_error_message(res)
-            )
+        _fail(
+            module,
+            res,
+            "Failed to list file sessions. Error: {0}".format(get_error_message(res)),
         )
     sessions = {}
     for session in list(res.items):
@@ -654,10 +732,12 @@ def clear_sessions(module, blade):
             kwargs["disruptive"] = True
         res = blade.delete_file_systems_sessions(**kwargs, **_context_kwargs(module))
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to close file sessions. Error: {0}".format(
+            _fail(
+                module,
+                res,
+                "Failed to close file sessions. Error: {0}".format(
                     get_error_message(res)
-                )
+                ),
             )
     module.exit_json(changed=changed, sessions=sessions)
 
@@ -683,10 +763,12 @@ def start_nlm_reclamation(module, blade):
     if not module.check_mode:
         res = blade.post_file_systems_locks_nlm_reclamations(**_context_kwargs(module))
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to start NLM reclamation. Error: {0}".format(
+            _fail(
+                module,
+                res,
+                "Failed to start NLM reclamation. Error: {0}".format(
                     get_error_message(res)
-                )
+                ),
             )
         items = list(res.items)
         if items:
@@ -819,6 +901,13 @@ def main():
         supports_check_mode=True,
         mutually_exclusive=[["path", "inode"]],
         required_by={"path": "file_system", "inode": "file_system"},
+    )
+
+    # A task that clears the locks or open files of a file system whose name
+    # no file system can have is settled by the name alone, before the array
+    # is contacted and in check mode alike.
+    absent_unless_one_object_name(
+        module, _file_system_parts(module), removing=_clears_by_file_system(module)
     )
 
     blade = get_system(module)

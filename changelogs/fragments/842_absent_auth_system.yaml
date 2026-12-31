@@ -1,7 +1,10 @@
 bugfixes:
   - purefb_alert - ``state=absent`` reports no change for an ``address`` that is not an alert watcher, with a
     warning for one that is empty or holds a comma or ``*``.
+  - purefb_alert - ``state=absent`` ignores white space around ``address``, as the array does.
   - purefb_maintenance - ``state=absent`` reports no change on an array older than maintenance windows.
+  - purefb_messages - ``unflag`` leaves out a reference that matches no alert instead of failing, and an entry
+    with a comma or ``*`` with a warning.
   - purefb_oidc - ``state=absent`` with a ``name`` that holds a comma or ``*`` deletes nothing and reports no
     change with a warning, where it could delete several providers.
   - purefb_oidc - ``state=absent`` reports no change for a realm-qualified ``name`` and on an array older than

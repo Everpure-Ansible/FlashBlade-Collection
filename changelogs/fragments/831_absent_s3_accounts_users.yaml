@@ -9,7 +9,8 @@ bugfixes:
     empty or holds a comma, ``*`` or a quote.
   - purefb_s3acc_export - ``state=absent`` reports no change, with a warning, for an account and a server that are
     not in the same realm.
-  - purefb_s3acc_export - ``state=absent`` reports no change on an array that is older than account exports.
+  - purefb_s3acc_export - ``state=absent`` without a ``context`` reports no change on an array that is older than
+    account exports.
   - purefb_s3acc_export - a ``context`` that names no array of the fleet fails with a message that says so.
   - purefb_s3user - ``state=absent`` and ``state=remove_key`` report no change, with a warning, for a ``name``, an
     ``account`` or a ``key_name`` that is empty or holds a comma or ``*``.

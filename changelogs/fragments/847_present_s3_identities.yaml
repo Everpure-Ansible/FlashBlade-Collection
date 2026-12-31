@@ -1,0 +1,16 @@
+bugfixes:
+  - purefb_s3_export_policy - a rule name in ``rules`` that holds a comma or ``*`` is refused before the array is
+    contacted.
+  - purefb_s3_export_policy - a rule of ``rules`` is matched with the rule of the policy without regard to letter
+    case and to blanks around its name, and is changed under its stored name.
+  - purefb_s3_export_policy - the rules that a task does not list are removed with one request per rule, so a task
+    that leaves out two or more rules no longer fails.
+  - purefb_s3acc - ``state=present`` refuses a ``name`` with a ``*``, which the array reads as a pattern, before
+    the array is contacted.
+  - purefb_s3acc - a ``context`` that names another array fails the task on an array whose Purity//FB version has
+    no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_s3user - a ``context`` that names another array fails the task on an array whose Purity//FB version has
+    no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_s3user - a new user keeps a policy that ``policy`` lists with blanks around its name.
+  - purefb_userpolicy - a ``context`` that names another array fails the task on an array whose Purity//FB version
+    has no fleets (REST API below 2.17), instead of being ignored.

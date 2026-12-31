@@ -2728,9 +2728,66 @@ class TestPurefbS3ExportPolicyRulesRemovedOneByOne:
 
         assert _failure(module) == (
             "Failed to remove rules ['rule3'] from S3 export policy pol1. Error: "
-            "Operation not permitted."
+            "Operation not permitted. Rules removed before it: rule2. Rules not "
+            "removed: rule3."
         )
         assert blade.delete_s3_export_policies_rules.call_count == 2
+
+    @pytest.mark.parametrize(
+        "refused_at, removed, left, error",
+        [
+            (1, "none", "rule2, Rule3, rule4", "Operation not permitted."),
+            (2, "rule2", "Rule3, rule4", "Operation not permitted"),
+            (3, "rule2, Rule3", "rule4", "Operation not permitted."),
+        ],
+    )
+    def test_refused_removal_says_which_rules_were_and_were_not_removed(
+        self, refused_at, removed, left, error
+    ):
+        held = _Rules(_rule("rule1"), _rule("rule2"), _rule("Rule3"), _rule("rule4"))
+        module = Mock()
+        module.params = {"name": "pol1", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.get_s3_export_policies_rules.side_effect = held.get
+        blade.delete_s3_export_policies_rules.side_effect = [_found()] * (
+            refused_at - 1
+        ) + [_refused(error)]
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                _reconcile_rules(module, blade, [_task_rule("rule1")])
+
+        assert _failure(module) == (
+            "Failed to remove rules ['{0}'] from S3 export policy pol1. Error: "
+            "Operation not permitted. Rules removed before it: {1}. Rules not "
+            "removed: {2}.".format(left.split(", ")[0], removed, left)
+        )
+        # nothing is sent after the refusal
+        assert blade.delete_s3_export_policies_rules.call_count == refused_at
+
+    def test_refused_removal_of_the_only_rule_fails_as_before(self):
+        held = _Rules(_rule("rule1"), _rule("rule2"))
+        module = Mock()
+        module.params = {"name": "pol1", "context": ""}
+        module.check_mode = False
+        module.fail_json = Mock(side_effect=SystemExit)
+        blade = Mock()
+        blade.get_s3_export_policies_rules.side_effect = held.get
+        blade.delete_s3_export_policies_rules.return_value = _refused(
+            "Operation not permitted."
+        )
+        with patch(MOD + ".get_error_message", _error_text):
+            with pytest.raises(SystemExit):
+                _reconcile_rules(module, blade, [_task_rule("rule1")])
+
+        assert _failure(module) == (
+            "Failed to remove rules ['rule2'] from S3 export policy pol1. Error: "
+            "Operation not permitted."
+        )
+        blade.delete_s3_export_policies_rules.assert_called_once_with(
+            names=["rule2"], policy_names=["pol1"]
+        )
 
     def test_every_removal_carries_the_context(self):
         held = _Rules(_rule("rule1"), _rule("rule2"), _rule("rule3"))

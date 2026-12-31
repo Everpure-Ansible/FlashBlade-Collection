@@ -508,6 +508,7 @@ def _reconcile_rules(module, blade, desired_rules):
                 )
             )
 
+    removed = []
     for name in to_remove:
         # the array takes the name of one rule per request
         res = blade.delete_s3_export_policies_rules(
@@ -516,11 +517,20 @@ def _reconcile_rules(module, blade, desired_rules):
             **_context_kwargs(module),
         )
         if res.status_code != 200:
-            module.fail_json(
-                msg="Failed to remove rules {0} from S3 export policy {1}. Error: {2}".format(
-                    [name], module.params["name"], get_error_message(res)
-                )
+            msg = "Failed to remove rules {0} from S3 export policy {1}. Error: {2}".format(
+                [name], module.params["name"], get_error_message(res)
             )
+            if len(to_remove) > 1:
+                # each removal is a request of its own: say how far they got
+                msg = (
+                    "{0}. Rules removed before it: {1}. Rules not removed: {2}.".format(
+                        str(msg).rstrip("."),
+                        ", ".join(removed) or "none",
+                        ", ".join(to_remove[len(removed) :]),
+                    )
+                )
+            module.fail_json(msg=msg)
+        removed.append(name)
 
     return True
 

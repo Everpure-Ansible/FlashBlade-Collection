@@ -170,12 +170,57 @@ class TestPurefbPhonehomeHelpers:
 
     @patch(MODULE + ".LooseVersion", RealLooseVersion)
     def test_check_edge_support_fails_for_agent_update_only(self):
-        module = _module(edge_agent_update=False)
+        module = _module(edge_agent_update=True)
         try:
             _check_edge_support(module, "2.17")
         except SystemExit:
             pass
         module.fail_json.assert_called_once()
+
+    @patch(MODULE + ".LooseVersion", RealLooseVersion)
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"edge_management": False},
+            {"edge_agent_update": False},
+            {"edge_management": False, "edge_agent_update": False},
+        ],
+    )
+    def test_check_edge_support_takes_an_opt_out_below_2_18_as_not_given(self, options):
+        """An array without Pure1 Edge Services has nothing to opt out of"""
+        module = _module(**options)
+        _check_edge_support(module, "2.17")
+        module.fail_json.assert_not_called()
+        assert module.params["edge_management"] is None
+        assert module.params["edge_agent_update"] is None
+
+    @patch(MODULE + ".LooseVersion", RealLooseVersion)
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"edge_management": True, "edge_agent_update": False},
+            {"edge_management": False, "edge_agent_update": True},
+            {"edge_management": True, "edge_agent_update": True},
+        ],
+    )
+    def test_check_edge_support_fails_below_2_18_for_any_opt_in(self, options):
+        module = _module(**options)
+        try:
+            _check_edge_support(module, "2.17")
+        except SystemExit:
+            pass
+        module.fail_json.assert_called_once_with(
+            msg="edge_management and edge_agent_update require Purity//FB 4.6.0 "
+            "(REST API 2.18) or later; the array reports REST API 2.17."
+        )
+
+    @patch(MODULE + ".LooseVersion", RealLooseVersion)
+    def test_check_edge_support_keeps_an_opt_out_at_2_18(self):
+        module = _module(edge_management=False, edge_agent_update=False)
+        _check_edge_support(module, "2.18")
+        module.fail_json.assert_not_called()
+        assert module.params["edge_management"] is False
+        assert module.params["edge_agent_update"] is False
 
     @patch(MODULE + ".LooseVersion", RealLooseVersion)
     def test_check_edge_support_passes_below_2_18_without_options(self):
@@ -736,3 +781,140 @@ class TestPurefbPhonehomeRefusedReads:
         blade.get_support.assert_not_called()
         blade.patch_support.assert_not_called()
         module.exit_json.assert_not_called()
+
+
+def _old_support(phonehome=True):
+    """Support settings of an array below REST 2.18: no edge fields"""
+    support = Mock(spec=["phonehome_enabled"])
+    support.phonehome_enabled = phonehome
+    return support
+
+
+def _run_on(api_version, module, blade):
+    """Run main() on an array of the REST version given; return the Support
+    stand-in, whose calls are the bodies of the PATCH requests"""
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".Support"
+    ) as support_cls:
+        _run_main()
+    return support_cls
+
+
+OPT_OUTS = [
+    {"edge_management": False},
+    {"edge_agent_update": False},
+    {"edge_management": False, "edge_agent_update": False},
+]
+
+
+class TestPurefbPhonehomeOptOutOnAnOlderArray:
+    """An array below REST 2.18 has no Pure1 Edge Services: an opt-out asks
+    for what it already is, an opt-in still fails"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("options", OPT_OUTS)
+    def test_opt_out_alone_is_unchanged(self, check_mode, state, options):
+        module = _module(check_mode=check_mode, state=state, **options)
+        blade = _blade(_old_support(phonehome=state == "present"))
+
+        support_cls = _run_on("2.17", module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_support.assert_called_once_with()
+        blade.patch_support.assert_not_called()
+        support_cls.assert_not_called()
+
+    @pytest.mark.parametrize("options", OPT_OUTS)
+    def test_absent_with_opt_out_only_disables_phone_home(self, options):
+        module = _module(state="absent", **options)
+        blade = _blade(_old_support(phonehome=True))
+
+        support_cls = _run_on("2.17", module, blade)
+
+        module.fail_json.assert_not_called()
+        support_cls.assert_called_once_with(phonehome_enabled=False)
+        blade.patch_support.assert_called_once_with(support=support_cls.return_value)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("options", OPT_OUTS)
+    def test_present_with_opt_out_only_enables_phone_home(self, options):
+        module = _module(state="present", **options)
+        blade = _blade(_old_support(phonehome=False))
+
+        support_cls = _run_on("2.17", module, blade)
+
+        support_cls.assert_called_once_with(phonehome_enabled=True)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("options", OPT_OUTS)
+    def test_check_mode_agrees_and_sends_nothing(self, options):
+        module = _module(check_mode=True, state="absent", **options)
+        blade = _blade(_old_support(phonehome=True))
+
+        _run_on("2.17", module, blade)
+
+        blade.patch_support.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"edge_management": True},
+            {"edge_agent_update": True},
+            {"edge_management": True, "edge_agent_update": False},
+            {"edge_management": False, "edge_agent_update": True},
+        ],
+    )
+    def test_opt_in_still_fails_before_any_read(self, check_mode, state, options):
+        module = _module(check_mode=check_mode, state=state, **options)
+        blade = _blade(_old_support())
+
+        _run_on("2.17", module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="edge_management and edge_agent_update require Purity//FB 4.6.0 "
+            "(REST API 2.18) or later; the array reports REST API 2.17."
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_opt_out_is_sent_from_2_18_on(self, state):
+        """The request of an array with Edge Services is what it was"""
+        module = _module(state=state, edge_management=False, edge_agent_update=False)
+        blade = _blade(
+            _support(
+                phonehome=state == "present",
+                edge_management=True,
+                edge_agent_update=True,
+            )
+        )
+
+        support_cls = _run_on("2.18", module, blade)
+
+        support_cls.assert_called_once_with(
+            edge_management_enabled=False, edge_agent_update_enabled=False
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_state_test_with_an_opt_out_is_still_refused(self):
+        module = _module(state="test", edge_management=False)
+        blade = _blade(_old_support())
+
+        _run_on("2.17", module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="edge_management and edge_agent_update cannot be combined with "
+            "state=test"
+        )
+        assert blade.mock_calls == []

@@ -49,6 +49,11 @@ options:
       deleted or tested.
     - One line break at the end of the address, as a YAML block scalar
       leaves it, is ignored.
+    - With I(state=absent) the format of the address is not checked and
+      white space around it is ignored, as the array ignores it. An
+      address that is not the address of an alert watcher removes nothing
+      and the task reports no change, with a warning for an address that no
+      alert watcher can have (empty, or with a comma or a C(*)).
     required: true
   enabled:
     type: bool
@@ -143,7 +148,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
+    one_object_name,
 )
 
 
@@ -339,10 +346,20 @@ def main():
     # is the address of the alert watcher.
     if module.params["address"].endswith("\n"):
         module.params["address"] = module.params["address"][:-1]
-    # \Z is the end of the address; $ would also match before a final line break.
-    pattern = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\Z")
-    if not pattern.match(module.params["address"]):
-        module.fail_json(msg="Valid email address not provided.")
+    if module.params["state"] == "absent":
+        # The address of an alert watcher is its name. A task that deletes
+        # ends without a change for an address that no alert watcher can
+        # have. Any other address is compared with the addresses the array
+        # lists, as the array reads a name: without the white space around
+        # it. Its format is not checked: an address that is not listed is
+        # not there, and one that is listed is deleted whatever its form.
+        absent_unless_one_object_name(module, ["address"])
+        module.params["address"] = one_object_name(module.params["address"])
+    else:
+        # \Z is the end of the address; $ would also match before a final line break.
+        pattern = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\Z")
+        if not pattern.match(module.params["address"]):
+            module.fail_json(msg="Valid email address not provided.")
 
     blade = get_system(module)
 

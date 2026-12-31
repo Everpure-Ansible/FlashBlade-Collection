@@ -77,6 +77,13 @@ options:
       numeric index, for example C(1)) or its ID.
     - Alerts that are already unflagged are left untouched. In check mode the
       alerts that would be unflagged are returned with the intended flagged value.
+    - An entry is read as the array reads it. A comma separates references,
+      so an entry that holds one names several alerts, and blanks around a
+      reference are ignored.
+    - A reference that matches no alert is left out, as there is nothing to
+      unflag. A reference that cannot be the reference of one alert (with a
+      C(*)), or an entry that holds no reference, is left out with a
+      warning.
     - When set, only the referenced alerts are returned and the listing
       options I(severity), I(state), I(flagged) and I(history) are ignored.
     - Mutually exclusive with I(flag).
@@ -159,6 +166,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    drop_unless_one_object_name,
     get_error_message,
 )
 
@@ -211,12 +219,61 @@ def _alert_to_dict(message):
     }
 
 
-def _get_alerts_by_reference(module, blade, references):
+def _unflag_references(module):
+    """Return the references of unflag, one alert each, as the array reads them.
+
+    The array reads a comma in a reference as a separator of references,
+    ignores blanks around a reference and skips an empty one. So an entry
+    is read here as the array reads it: an entry that holds a comma names
+    each alert in it. A reference that cannot be the reference of one alert,
+    such as one with *, or an entry that holds no reference at all, is then
+    left out with one warning.
+    """
+    references = []
+    for entry in module.params["unflag"]:
+        parts = [part.strip() for part in entry.split(",") if part.strip()]
+        references.extend(parts or [entry])
+    return drop_unless_one_object_name(
+        module, "unflag", values=references, removing=True
+    )
+
+
+def _no_such_alert(res):
+    """True when the array refused a read because a reference matches no alert"""
+    return "do not exist" in str(get_error_message(res)).lower()
+
+
+def _get_existing_alerts(module, blade, key, values):
+    """Return the alerts of the references that exist, each read on its own.
+
+    Called after the array refused the read of all of them because one
+    matches no alert. Any other refused read fails the task.
+    """
+    if len(values) == 1:
+        # the refused read held this reference only
+        return []
+    found = []
+    for value in values:
+        res = blade.get_alerts(**{key: [value]})
+        if res.status_code == 200:
+            found.extend(list(res.items))
+        elif not _no_such_alert(res):
+            module.fail_json(
+                msg="Failed to get alerts {0}. Error: {1}".format(
+                    value, get_error_message(res)
+                )
+            )
+    return found
+
+
+def _get_alerts_by_reference(module, blade, references, skip_missing=False):
     """Return the referenced alerts keyed by name.
 
     References are alert names (numeric index strings) or alert IDs (UUIDs).
     The API does not accept names and ids in one request, so each kind is
-    fetched separately. A reference that matches no alert is an API error.
+    fetched separately. The array refuses the whole request when one
+    reference matches no alert. That fails the task, unless skip_missing is
+    set: then the references that match no alert are left out.
     """
     names = [ref for ref in references if not UUID_RE.match(ref)]
     ids = [ref for ref in references if UUID_RE.match(ref)]
@@ -225,26 +282,36 @@ def _get_alerts_by_reference(module, blade, references):
         if not values:
             continue
         res = blade.get_alerts(**{key: values})
-        if res.status_code != 200:
+        if res.status_code == 200:
+            found = list(res.items)
+        elif skip_missing and _no_such_alert(res):
+            found = _get_existing_alerts(module, blade, key, values)
+        else:
             module.fail_json(
                 msg="Failed to get alerts {0}. Error: {1}".format(
                     ", ".join(values), get_error_message(res)
                 )
             )
-        for alert in list(res.items):
+        for alert in found:
             alerts[alert.name] = alert
     return alerts
 
 
 def set_flagged(module, blade):
-    """Flag or unflag the referenced alerts, patching only those that differ."""
+    """Flag or unflag the referenced alerts, patching only those that differ.
+
+    Unflagging removes a flag, so an alert that does not exist is left out:
+    it has no flag. Flagging an alert that does not exist fails.
+    """
     if module.params["flag"] is not None:
         target = True
         references = module.params["flag"]
     else:
         target = False
         references = module.params["unflag"]
-    alerts = _get_alerts_by_reference(module, blade, references)
+    alerts = _get_alerts_by_reference(
+        module, blade, references, skip_missing=not target
+    )
     to_change = [name for name, alert in alerts.items() if alert.flagged != target]
     changed = bool(to_change)
     messages = {}
@@ -339,6 +406,12 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+
+    if module.params["unflag"]:
+        # decided before the array is contacted: what is left names an alert
+        module.params["unflag"] = _unflag_references(module)
+        if not module.params["unflag"]:
+            module.exit_json(changed=False, purefb_messages={})
 
     blade = get_system(module)
 

@@ -103,6 +103,7 @@ options:
     - Seconds to wait for the operation to finish when I(wait) is set.
     - The module fails when the time runs out. The operation keeps running
       on the array.
+    - Not used with I(state=absent).
     type: int
     default: 600
 extends_documentation_fragment:
@@ -754,7 +755,8 @@ def main():
     if module.params["wait"] is None:
         # checks finish in minutes; package and bundle downloads can take hours
         module.params["wait"] = state == "check"
-    if module.params["timeout"] < 1:
+    # state=absent never waits, so timeout decides nothing for it
+    if state != "absent" and module.params["timeout"] < 1:
         module.fail_json(msg="timeout must be at least 1 second")
 
     blade = get_system(module)

@@ -41,7 +41,9 @@ options:
     - Left unchanged when not specified. Cannot be combined with I(state)
       C(test).
     - Requires Purity//FB 4.6.0 (REST API 2.18) or later; the module fails
-      on older arrays when this option is set.
+      on older arrays when this option is C(true). C(false) is accepted
+      there and changes nothing, as such an array has no Pure1 Edge Services
+      to opt out of.
     - The opt-in only takes effect once Edge Services are enabled for the
       organization in Pure1.
     type: bool
@@ -53,7 +55,9 @@ options:
     - Left unchanged when not specified. Cannot be combined with I(state)
       C(test).
     - Requires Purity//FB 4.6.0 (REST API 2.18) or later; the module fails
-      on older arrays when this option is set.
+      on older arrays when this option is C(true). C(false) is accepted
+      there and changes nothing, as such an array has no Pure1 Edge Services
+      to opt out of.
     - The opt-in only takes effect once Edge Services are enabled for the
       organization in Pure1.
     type: bool
@@ -163,20 +167,25 @@ def _edge_options_set(module):
 
 
 def _check_edge_support(module, api_version):
-    """Fail before any write if an edge option is set on an array below REST 2.18.
+    """Settle the edge options on an array below REST 2.18, before any write.
 
-    The pre-2.18 Support model silently drops the edge fields when it is
+    Such an array has no Pure1 Edge Services. An opt-in fails here. The
+    pre-2.18 Support model silently drops the edge fields when it is
     serialised, so without this guard the module would send an empty PATCH,
-    get a 200 back and report a change that never happened.
+    get a 200 back and report a change that never happened. An opt-out asks
+    for what the array already is, so it is taken as not given: nothing is
+    sent for it and it is no change.
     """
     if LooseVersion(EDGE_API_VERSION) > LooseVersion(api_version):
-        if _edge_options_set(module):
+        if any(module.params[param] for param, dummy in EDGE_PARAMS):
             module.fail_json(
                 msg=(
                     "edge_management and edge_agent_update require Purity//FB "
                     "4.6.0 (REST API {0}) or later; the array reports REST API {1}."
                 ).format(EDGE_API_VERSION, api_version)
             )
+        for param, dummy in EDGE_PARAMS:
+            module.params[param] = None
 
 
 def _get_support(module, blade):

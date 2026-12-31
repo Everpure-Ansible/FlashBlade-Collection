@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -70,6 +73,8 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
+from plugins.module_utils.version import LooseVersion as RealLooseVersion
+from plugins.modules import purefb_oidc
 from plugins.modules.purefb_oidc import (
     main,
     _facts,
@@ -80,6 +85,9 @@ from plugins.modules.purefb_oidc import (
 MODULE = "plugins.modules.purefb_oidc"
 URL = "https://acme.okta.com/oauth2/default"
 PRN = "prn::iam:array-id/local::oidc-provider/okta"
+# what the array answers for a name that is not configured
+NOT_FOUND = "Sso OIDC IdP configuration does not exist."
+REFUSED = "Operation not permitted."
 
 
 def _base_params(**overrides):
@@ -135,12 +143,31 @@ def _existing(**overrides):
     return idp
 
 
-def _response(status_code=200, items=None):
+def _response(status_code=200, items=None, error=None):
     res = Mock()
     res.status_code = status_code
     res.items = items if items is not None else []
     res.errors = []
+    if error:
+        entry = Mock(spec=["message"])
+        entry.message = error
+        res.errors.append(entry)
     return res
+
+
+def _error_message(res, default="Unknown error"):
+    """Stand-in for get_error_message: the first error message of a response"""
+    errors = getattr(res, "errors", None)
+    if errors:
+        return errors[0].message
+    return default
+
+
+@pytest.fixture(autouse=True)
+def error_message_of_the_response():
+    """The module reads the message of a refused request, as on an array"""
+    with patch(MODULE + ".get_error_message", side_effect=_error_message):
+        yield
 
 
 def _module(params, check_mode=False):
@@ -169,7 +196,7 @@ def _array_lookup(*providers):
 
     def lookup(names):
         idp = held.get(names[0])
-        return _response(200, [idp]) if idp else _response(400)
+        return _response(200, [idp]) if idp else _response(400, error=NOT_FOUND)
 
     return lookup
 
@@ -681,7 +708,7 @@ class TestPurefbOidcMain:
         module, blade = self._setup(
             mock_am, mock_gs, mock_lv, _base_params(state="absent")
         )
-        blade.get_sso_oidc_idps.return_value = _response(400)
+        blade.get_sso_oidc_idps.return_value = _response(400, error=NOT_FOUND)
 
         _run()
 
@@ -759,26 +786,25 @@ class TestPurefbOidcMain:
 
         self._assert_realm_refusal(module, blade, mock_gs, "name", "realm1::okta")
 
-    def test_realm_name_refused_for_absent(self, mock_am, mock_gs, mock_lv):
-        """Deleting realm1::okta must not pass as unchanged while okta stays."""
-        params = _base_params(name="realm1::okta", state="absent")
-        module, blade = self._setup(mock_am, mock_gs, mock_lv, params)
-        blade.get_sso_oidc_idps.side_effect = _array_lookup(_existing())
-
-        _run()
-
-        self._assert_realm_refusal(module, blade, mock_gs, "name", "realm1::okta")
-
-    def test_realm_name_refused_for_absent_in_check_mode(
-        self, mock_am, mock_gs, mock_lv
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["realm1::okta", "realm1::", "::okta", PRN])
+    def test_realm_name_is_no_provider_for_absent(
+        self, mock_am, mock_gs, mock_lv, check_mode, name
     ):
-        params = _base_params(name="realm1::okta", state="absent")
-        module, blade = self._setup(mock_am, mock_gs, mock_lv, params, check_mode=True)
+        """No provider has a realm-qualified name: nothing to delete, okta stays."""
+        params = _base_params(name=name, state="absent")
+        module, blade = self._setup(
+            mock_am, mock_gs, mock_lv, params, check_mode=check_mode
+        )
         blade.get_sso_oidc_idps.side_effect = _array_lookup(_existing())
 
         _run()
 
-        self._assert_realm_refusal(module, blade, mock_gs, "name", "realm1::okta")
+        mock_gs.assert_not_called()
+        assert blade.mock_calls == []
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
     def test_realm_name_refused_on_update(self, mock_am, mock_gs, mock_lv):
         """An update through realm1::okta is not reported as a create without a URL."""
@@ -819,7 +845,7 @@ class TestPurefbOidcMain:
 
     def test_prn_given_as_name_is_refused(self, mock_am, mock_gs, mock_lv):
         """A PRN embeds the separator as well; the answer is the unqualified name."""
-        params = _base_params(name=PRN, state="absent")
+        params = _base_params(name=PRN)
         module, blade = self._setup(mock_am, mock_gs, mock_lv, params)
         blade.get_sso_oidc_idps.side_effect = _array_lookup(_existing())
 
@@ -891,7 +917,7 @@ class TestPurefbOidcMain:
         module, blade = self._setup(
             mock_am, mock_gs, mock_lv, _base_params(state="absent")
         )
-        blade.get_sso_oidc_idps.return_value = _response(400)
+        blade.get_sso_oidc_idps.return_value = _response(400, error=NOT_FOUND)
 
         _run()
 
@@ -923,3 +949,306 @@ def test_main_fails_without_sdk(mock_am, mock_gs, mock_lv):
     mock_gs.assert_not_called()
     module.fail_json.assert_called_once()
     assert "py-pure-client" in module.fail_json.call_args[1]["msg"]
+
+
+NO_MATCH = "Sso OIDC IdP configuration was not found."
+LIST_OR_PATTERN = (
+    "name '{0}' is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name '{0}' is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_CHARACTER = (
+    "name {0!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
+)
+NO_NAMES = [
+    ("okta,auth0", LIST_OR_PATTERN),
+    ("okta,", LIST_OR_PATTERN),
+    (",okta", LIST_OR_PATTERN),
+    ("okta,missing", LIST_OR_PATTERN),
+    ("okt*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("realm1::*", LIST_OR_PATTERN),
+    ("", EMPTY_NAME),
+    ("  ", EMPTY_NAME),
+    ("ok\nta", CONTROL_CHARACTER),
+]
+
+
+def _array(*names, read_error=None, delete_error=None):
+    """A stand-in array that holds providers of the names given
+
+    A read takes a comma as a separator of names and * as a pattern, ignores
+    letter case and the white space around a name and returns the stored
+    name. A delete removes every provider its names list or match, which is
+    more than an array is known to do: no test may depend on a delete that
+    refuses a list or a pattern. Every request is recorded in mock_calls and
+    the names a delete removed in removed.
+    """
+    held = dict((name, _existing(name=name)) for name in names)
+    blade = Mock()
+    blade.removed = []
+
+    def matching(given):
+        found = []
+        for entry in given:
+            for part in entry.split(","):
+                part = part.strip().lower()
+                for name in held:
+                    if part and fnmatch.fnmatchcase(name.lower(), part):
+                        if name not in found:
+                            found.append(name)
+        return found
+
+    def get(names=None):
+        if read_error:
+            return _response(400, error=read_error)
+        found = matching(names)
+        if not found:
+            pattern = any("*" in entry for entry in names)
+            return _response(400, error=NO_MATCH if pattern else NOT_FOUND)
+        return _response(200, [held[name] for name in found])
+
+    def delete(names=None):
+        if delete_error:
+            return _response(400, error=delete_error)
+        found = matching(names)
+        if not found:
+            return _response(400, error=NOT_FOUND)
+        for name in found:
+            blade.removed.append(name)
+            del held[name]
+        return _response(200)
+
+    blade.get_sso_oidc_idps.side_effect = get
+    blade.delete_sso_oidc_idps.side_effect = delete
+    return blade
+
+
+def _run_main(params, blade, check_mode=False, api_version="2.30"):
+    """Run main() against a blade of the test; return the module and the
+    stand-in for get_system"""
+    module = _module(params, check_mode)
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MODULE + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ):
+        _run()
+    return module, get_system
+
+
+class TestPurefbOidcAbsentNames:
+    """state=absent for a name that no provider can have ends without a
+    change before the array is contacted, so a list of names or a pattern
+    never reaches a request"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            purefb_oidc.absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name,warning", NO_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, check_mode, name, warning
+    ):
+        blade = _array("okta", "auth0")
+        params = _base_params(state="absent", name=name)
+
+        module, get_system = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(warning.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert blade.removed == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["okt*", "okta,", "*"])
+    def test_pattern_or_list_of_one_provider_removes_nothing(self, check_mode, name):
+        blade = _array("okta")
+        params = _base_params(state="absent", name=name)
+
+        module, get_system = _run_main(params, blade, check_mode=check_mode)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["okta,okt*", "", "  "])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        blade = _array("okta")
+        params = _base_params(state="present", name=name)
+
+        module, get_system = _run_main(params, blade, check_mode=True)
+
+        module.warn.assert_not_called()
+        # left to the array as before
+        get_system.assert_called_once()
+        assert blade.mock_calls[0] == call.get_sso_oidc_idps(names=[name])
+
+
+class TestPurefbOidcAbsent:
+    """state=absent deletes the provider the task names and nothing else"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["missing", "okt", "okta2"])
+    def test_missing_provider_is_no_change(self, check_mode, name):
+        blade = _array("okta")
+        params = _base_params(state="absent", name=name)
+
+        module, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == [call.get_sso_oidc_idps(names=[name])]
+
+    @pytest.mark.parametrize("name", ["okta", "  okta  ", "OKTA", " Okta"])
+    def test_provider_is_deleted_under_the_stored_name(self, name):
+        blade = _array("okta", "okta2")
+        params = _base_params(state="absent", name=name)
+
+        module, dummy = _run_main(params, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.mock_calls == [
+            call.get_sso_oidc_idps(names=[name]),
+            call.delete_sso_oidc_idps(names=["okta"]),
+        ]
+        assert blade.removed == ["okta"]
+
+    @pytest.mark.parametrize("name", ["okta", "  okta  ", "OKTA"])
+    def test_check_mode_agrees_and_sends_no_delete(self, name):
+        blade = _array("okta")
+        params = _base_params(state="absent", name=name)
+
+        module, dummy = _run_main(params, blade, check_mode=True)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.mock_calls == [call.get_sso_oidc_idps(names=[name])]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_several_providers_for_one_name_delete_nothing(self, check_mode):
+        blade = Mock()
+        blade.get_sso_oidc_idps.return_value = _response(
+            200, [_existing(name="okta"), _existing(name="okta2")]
+        )
+        params = _base_params(state="absent")
+
+        module, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="The name okta was answered with 2 OIDC identity providers. "
+            "Nothing was deleted."
+        )
+        blade.delete_sso_oidc_idps.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("error", [REFUSED, "Missing or invalid parameter."])
+    def test_refused_read_fails_with_the_message_of_the_array(self, check_mode, error):
+        blade = _array("okta", read_error=error)
+        params = _base_params(state="absent")
+
+        module, dummy = _run_main(params, blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read OIDC identity provider okta. Error: " + error
+        )
+        blade.delete_sso_oidc_idps.assert_not_called()
+
+    def test_read_that_fails_fails_the_task(self):
+        blade = Mock()
+        blade.get_sso_oidc_idps.return_value = _response(503, error="Unavailable.")
+
+        module, dummy = _run_main(_base_params(state="absent"), blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read OIDC identity provider okta. Error: Unavailable."
+        )
+
+    def test_refused_read_is_left_to_the_create_for_present(self):
+        """state=present is not changed: every 400 of the read is a provider
+        to create, and the array answers the create"""
+        blade = _array("okta", read_error=REFUSED)
+        blade.post_sso_oidc_idps.return_value = _response(400, error=REFUSED)
+
+        with patch(MODULE + ".OidcSsoPost"), patch(MODULE + ".OidcSsoPostIdp"):
+            module, dummy = _run_main(_base_params(), blade)
+
+        blade.post_sso_oidc_idps.assert_called_once()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to create OIDC identity provider okta. Error: " + REFUSED
+        )
+
+    def test_refused_delete_still_fails(self):
+        blade = _array("okta", delete_error="Provider is in use.")
+        params = _base_params(state="absent", name=" OKTA ")
+
+        module, dummy = _run_main(params, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to delete OIDC identity provider okta. Error: Provider "
+            "is in use. If an object store trust policy still references the "
+            "provider, it cannot be deleted."
+        )
+
+
+class TestPurefbOidcAbsentOnAnOlderArray:
+    """An array older than OIDC identity providers holds none"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    def test_absent_is_no_change(self, check_mode, api_version):
+        blade = Mock()
+        params = _base_params(state="absent")
+
+        module, get_system = _run_main(
+            params, blade, check_mode=check_mode, api_version=api_version
+        )
+
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_still_fails(self, check_mode):
+        blade = Mock()
+
+        module, dummy = _run_main(
+            _base_params(), blade, check_mode=check_mode, api_version="2.16"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="FlashBlade REST version not supported. Minimum version "
+            "required: 2.17 (Purity//FB 4.5.6+)"
+        )
+        assert blade.mock_calls == []
+
+    def test_absent_at_the_minimum_version_reads_the_provider(self):
+        blade = _array("okta")
+
+        module, dummy = _run_main(
+            _base_params(state="absent"), blade, api_version="2.17"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.removed == ["okta"]

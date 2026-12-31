@@ -12,7 +12,7 @@ import multiprocessing
 import ctypes
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -988,7 +988,11 @@ class TestPurefbAlertLineBreak:
 
 
 class TestPurefbAlertBeforeTheArray:
-    """Failures the module reports before it contacts the array."""
+    """Failures the module reports before it contacts the array.
+
+    A task that creates, changes or tests needs an email address. A task
+    that deletes is in TestPurefbAlertAbsentAddress.
+    """
 
     @pytest.mark.parametrize(
         "address",
@@ -1002,7 +1006,7 @@ class TestPurefbAlertBeforeTheArray:
             "user@realm1::example.com",
         ],
     )
-    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("state", ["present", "test"])
     def test_invalid_address(self, state, address):
         module = _module(state=state, address=address)
         blade = _blade([_watcher()])
@@ -1029,7 +1033,7 @@ class TestPurefbAlertBeforeTheArray:
         ],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize("state", ["present", "test"])
     def test_address_with_other_white_space(self, state, check_mode, address):
         """Only one line break at the end of the address is ignored."""
         module = _module(check_mode=check_mode, state=state, address=address)
@@ -1044,3 +1048,205 @@ class TestPurefbAlertBeforeTheArray:
         assert _run(module, blade, sdk=False) == "fail"
         assert _failure(module) == "py-pure-client SDK is required for this module"
         assert blade.mock_calls == []
+
+
+OTHER = "other@example.com"
+LIST_OR_PATTERN = (
+    "address '{0}' is not the name of one object: the array reads a comma as "
+    "a separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_ADDRESS = (
+    "address '{0}' is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_CHARACTER = (
+    "address {0!r} is not the name of one object: it holds a control "
+    "character. Nothing was removed."
+)
+# (address of the task, address the warning shows, warning)
+NO_ADDRESSES = [
+    (ADDRESS + "," + OTHER, ADDRESS + "," + OTHER, LIST_OR_PATTERN),
+    (ADDRESS + ",", ADDRESS + ",", LIST_OR_PATTERN),
+    ("," + ADDRESS, "," + ADDRESS, LIST_OR_PATTERN),
+    (ADDRESS + "," + OTHER + "\n", ADDRESS + "," + OTHER, LIST_OR_PATTERN),
+    ("user*@example.com", "user*@example.com", LIST_OR_PATTERN),
+    ("*", "*", LIST_OR_PATTERN),
+    ("*@example.com", "*@example.com", LIST_OR_PATTERN),
+    ("", "", EMPTY_ADDRESS),
+    ("  ", "  ", EMPTY_ADDRESS),
+    ("\n", "", EMPTY_ADDRESS),
+    ("user@\nexample.com", "user@\nexample.com", CONTROL_CHARACTER),
+    (ADDRESS + "\n" + OTHER, ADDRESS + "\n" + OTHER, CONTROL_CHARACTER),
+    (ADDRESS + "\n" + OTHER + "\n", ADDRESS + "\n" + OTHER, CONTROL_CHARACTER),
+]
+# addresses that are not an email address and not the address of a watcher
+NOT_THERE = [
+    "user",
+    " user ",
+    "user@example",
+    "user example@example.com",
+    "realm1::user@example.com",
+    "user@realm1::example.com",
+    OTHER + ".org ",
+]
+# the address of the watcher with white space around it, which the array ignores
+PADDED = [
+    ADDRESS + "\r\n",
+    ADDRESS + "\n\n",
+    ADDRESS + "\r",
+    ADDRESS + " ",
+    ADDRESS + " \n",
+    ADDRESS + "\t",
+    "\n" + ADDRESS,
+    " " + ADDRESS,
+    "\t" + ADDRESS,
+    "  " + ADDRESS.upper() + " ",
+]
+
+
+def _run_main(module, blade):
+    """Run main() like _run() and also return the stand-in for get_system."""
+    with patch(MOD + ".get_system", return_value=blade) as get_system:
+        with ExitStack() as stack:
+            stack.enter_context(patch(MOD + ".AnsibleModule", return_value=module))
+            stack.enter_context(patch(MOD + ".purefb_argument_spec", return_value={}))
+            stack.enter_context(
+                patch(MOD + ".get_error_message", side_effect=_error_message)
+            )
+            stack.enter_context(patch(MOD + ".HAS_PYPURECLIENT", True))
+            outcome = None
+            try:
+                purefb_alert.main()
+            except ExitJson:
+                outcome = "exit"
+            except FailJson:
+                outcome = "fail"
+    assert outcome is not None, "main() ended without exit_json or fail_json"
+    return outcome, get_system
+
+
+class TestPurefbAlertAbsentAddress:
+    """state=absent deletes the alert watcher of the address and nothing else.
+
+    The address of an alert watcher is its name. An address that no alert
+    watcher can have ends the task without a change before the array is
+    contacted. Any other address is looked for among the addresses the
+    array lists, whatever its form, as the array reads a name: without the
+    white space around it and without regard to letter case.
+    """
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(purefb_alert, helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("address,shown,warning", NO_ADDRESSES)
+    def test_address_of_no_watcher_ends_the_removal_unchanged(
+        self, check_mode, address, shown, warning
+    ):
+        module = _module(check_mode=check_mode, state="absent", address=address)
+        blade = _blade([_watcher(), _watcher(OTHER)])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(warning.format(shown))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("address", NOT_THERE)
+    def test_address_that_is_not_listed_is_unchanged(self, check_mode, address):
+        module = _module(check_mode=check_mode, state="absent", address=address)
+        blade = _blade([_watcher(), _watcher(OTHER)])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        assert blade.mock_calls == [call.get_alert_watchers()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("address", PADDED)
+    def test_white_space_around_the_address_is_ignored(self, check_mode, address):
+        """The array reads the address without the white space around it, so
+        the task names that watcher: it is deleted under the stored address."""
+        module = _module(check_mode=check_mode, state="absent", address=address)
+        blade = _blade([_watcher(), _watcher(OTHER)])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        expected = [call.get_alert_watchers()]
+        if not check_mode:
+            expected.append(call.delete_alert_watchers(names=[ADDRESS]))
+        assert blade.mock_calls == expected
+
+    @pytest.mark.parametrize(
+        "address,stored",
+        [
+            ("ops@localhost", "ops@localhost"),
+            ("OPS@LocalHost", "ops@localhost"),
+            ("ops@localhost\n", "ops@localhost"),
+            ("o'brien@example.com", "o'brien@example.com"),
+            ("user@example", "user@example"),
+        ],
+    )
+    def test_watcher_whose_address_has_another_form_is_deleted(self, address, stored):
+        """The array lists the address, so it is the address of a watcher."""
+        module = _module(state="absent", address=address)
+        blade = _blade([_watcher(), _watcher(stored)])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": True}
+        module.warn.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_alert_watchers(),
+            call.delete_alert_watchers(names=[stored]),
+        ]
+
+    def test_watcher_whose_address_has_another_form_in_check_mode(self):
+        module = _module(check_mode=True, state="absent", address="OPS@LocalHost")
+        blade = _blade([_watcher(), _watcher("ops@localhost")])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "exit"
+        assert _result(module) == {"changed": True}
+        assert blade.mock_calls == [call.get_alert_watchers()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "test"])
+    @pytest.mark.parametrize(
+        "address", [ADDRESS + "," + OTHER, "user*@example.com", "", "ops@localhost"]
+    )
+    def test_only_a_removing_task_is_settled_by_its_address(
+        self, state, check_mode, address
+    ):
+        module = _module(check_mode=check_mode, state=state, address=address)
+        blade = _blade([_watcher(), _watcher("ops@localhost")])
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "fail"
+        assert _failure(module) == INVALID_ADDRESS
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_list_still_fails(self, check_mode):
+        module = _module(check_mode=check_mode, state="absent", address="user")
+        blade = _blade([_watcher()], listing=_error())
+
+        outcome, get_system = _run_main(module, blade)
+
+        assert outcome == "fail"
+        assert _failure(module) == LIST_FAILED.format(REFUSED)
+        _nothing_sent(blade)

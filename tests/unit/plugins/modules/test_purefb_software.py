@@ -12,6 +12,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -1279,3 +1281,106 @@ class TestMainGuards:
 
         assert module.params["wait"] is True
         assert blade.get_software_check.call_count == 2
+
+
+def _run_state(params, blade_setup=None, check_mode=False):
+    """Run main() for the options given; return the module, the blade and
+    the stand-in for get_system"""
+    with patch(MODULE + ".AnsibleModule") as ansible_module, patch(
+        MODULE + ".get_system"
+    ) as get_system, patch(MODULE + ".LooseVersion") as loose_version, patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ):
+        module, blade = _setup(
+            ansible_module, get_system, loose_version, params, check_mode=check_mode
+        )
+        if blade_setup:
+            blade_setup(blade)
+        _run()
+    return module, blade, get_system
+
+
+class TestAbsentIgnoresTimeout:
+    """state=absent never waits: timeout decides nothing for it"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("timeout", [0, -5])
+    def test_existing_package_is_deleted(self, check_mode, timeout):
+        def held(blade):
+            blade.get_software.return_value = _response([_package()])
+            blade.delete_software.return_value = _response()
+
+        module, blade, dummy = _run_state(
+            _base_params(state="absent", timeout=timeout), held, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_software.assert_not_called()
+        else:
+            blade.delete_software.assert_called_once_with(
+                names=["Purity//FB"], software_versions=["4.8.9"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("timeout", [0, -5])
+    def test_missing_package_is_unchanged(self, check_mode, timeout):
+        def held(blade):
+            blade.get_software.return_value = _response([_package(version="4.8.8")])
+
+        module, blade, dummy = _run_state(
+            _base_params(state="absent", timeout=timeout), held, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_software.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["check", "downloaded", "staged"])
+    @pytest.mark.parametrize("timeout", [0, -5])
+    def test_the_states_that_can_wait_still_refuse_it(self, state, timeout):
+        params = _base_params(
+            state=state, timeout=timeout, bundle_source="https://repo.example.com/fb"
+        )
+
+        module, blade, get_system = _run_state(params)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="timeout must be at least 1 second"
+        )
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"version": "4.8.*"},
+            {"version": "*"},
+            {"version": "4.8.9,4.8.8"},
+            {"version": "4.8.9,"},
+            {"version": " 4.8.9 "},
+            {"version": ""},
+            {"name": "purity//fb"},
+            {"name": "*"},
+            {"name": "Purity//FB,Purity//FB"},
+        ],
+    )
+    def test_only_the_package_named_exactly_is_deleted(self, check_mode, options):
+        """The packages are listed and compared in the module: a pattern, a
+        list or another spelling is not a package and deletes nothing"""
+
+        def held(blade):
+            blade.get_software.return_value = _response(
+                [_package(), _package(version="4.8.8")]
+            )
+
+        module, blade, dummy = _run_state(
+            _base_params(state="absent", **options), held, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_software.assert_called_once_with()
+        blade.delete_software.assert_not_called()

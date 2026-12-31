@@ -27,6 +27,8 @@ options:
   state:
     description:
     - Set or delete proxy configuration
+    - C(absent) reports no change when no proxy is set. I(host), I(port)
+      and I(secure) are not used and not checked.
     default: present
     type: str
     choices: [ absent, present ]
@@ -172,12 +174,12 @@ def main():
         )
     )
 
-    required_together = [["host", "port"]]
+    # host and port are a pair for state=present only, where both are
+    # required: state=absent uses neither, so one without the other is fine
     required_if = [["state", "present", ["host", "port"]]]
 
     module = AnsibleModule(
         argument_spec,
-        required_together=required_together,
         required_if=required_if,
         supports_check_mode=True,
     )

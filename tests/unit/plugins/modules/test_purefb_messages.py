@@ -10,7 +10,9 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -638,3 +640,349 @@ class TestPurefbMessages:
         spec = mock_ansible_module.call_args[0][0]
         assert spec["flag"] == {"type": "list", "elements": "str"}
         assert spec["unflag"] == {"type": "list", "elements": "str"}
+
+
+MOD = "plugins.modules.purefb_messages"
+MISSING_ID = "11111111-2222-3333-4444-555555555555"
+NOT_PERMITTED = "Operation not permitted."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+
+
+def _error_message(response, default="Unknown error"):
+    """What get_error_message of the collection returns."""
+    for error in getattr(response, "errors", None) or []:
+        if getattr(error, "message", None):
+            return error.message
+    return default
+
+
+def _refused(message):
+    response = _response(status_code=400)
+    response.errors = [Mock(message=message)]
+    return response
+
+
+def _array(alerts, refuse=None):
+    """A stand-in array holding alerts, each a (name, flagged) pair.
+
+    A read takes a comma inside a reference as a list of references, as the
+    array does, and refuses the whole request when one reference matches no
+    alert. refuse maps a reference to the message of a read the array
+    refuses for another reason.
+    """
+    blade = Mock()
+    held = dict((name, _alert(name, flagged=flagged)) for name, flagged in alerts)
+    refuse = refuse or {}
+
+    def get(names=None, ids=None):
+        found = []
+        missing = []
+        for entry in names if names is not None else ids:
+            if entry in refuse:
+                return _refused(refuse[entry])
+            for part in [part.strip() for part in entry.split(",") if part.strip()]:
+                if "*" in part:
+                    return _refused("Invalid id(s) '{0}'".format(part))
+                if names is not None and part in held:
+                    found.append(held[part])
+                elif ids is not None and part.lower() == ALERT_ID and "1" in held:
+                    found.append(held["1"])
+                else:
+                    missing.append("'{0}'".format(part))
+        if missing:
+            return _refused(
+                "Alert {0}(s) {1} do not exist.".format(
+                    "id" if names is not None else "guid", ", ".join(missing)
+                )
+            )
+        return _response(items=found)
+
+    def patch_alerts(names=None, alerts_settings=None):
+        for name in names:
+            held[name].flagged = alerts_settings["flagged"]
+        return _response(items=[held[name] for name in names])
+
+    blade.get_alerts.side_effect = get
+    blade.patch_alerts.side_effect = patch_alerts
+    return blade
+
+
+def _run(params, blade, check_mode=False):
+    """Run main() and return the module and the stand-in for get_system."""
+    module = _module(_base_params(**params), check_mode=check_mode)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(MOD + ".HAS_PYPURECLIENT", True), patch(
+        MOD + ".get_error_message", side_effect=_error_message
+    ), patch(
+        MOD + ".Alert", side_effect=lambda **kwargs: kwargs
+    ):
+        with pytest.raises(SystemExit):
+            main()
+    return module, get_system
+
+
+class TestPurefbMessagesUnflagWhatIsNotThere:
+    """unflag removes a flag: an alert that does not exist has none.
+
+    An entry is read as the array reads it: a comma separates references.
+    A reference that matches no alert is left out and the task reports no
+    change for it. A reference that cannot be the reference of one alert is
+    left out with a warning before the array is contacted. flag is no
+    removal and fails as before.
+    """
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].drop_unless_one_object_name
+            is real_common.drop_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "reference,request_sent",
+        [("999999", {"names": ["999999"]}), (MISSING_ID, {"ids": [MISSING_ID]})],
+    )
+    def test_alert_that_does_not_exist_is_no_change(
+        self, check_mode, reference, request_sent
+    ):
+        blade = _array([("1", True)])
+
+        module, dummy = _run({"unflag": [reference]}, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, purefb_messages={})
+        module.warn.assert_not_called()
+        assert blade.mock_calls == [call.get_alerts(**request_sent)]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_the_alerts_that_exist_are_still_unflagged(self, check_mode):
+        blade = _array([("1", True), ("13", True), ("166", False)])
+
+        module, dummy = _run(
+            {"unflag": ["1", "999999", "13", "166"]}, blade, check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert sorted(result["purefb_messages"]) == ["1", "13", "166"]
+        assert all(not entry["flagged"] for entry in result["purefb_messages"].values())
+        expected = [
+            call.get_alerts(names=["1", "999999", "13", "166"]),
+            call.get_alerts(names=["1"]),
+            call.get_alerts(names=["999999"]),
+            call.get_alerts(names=["13"]),
+            call.get_alerts(names=["166"]),
+        ]
+        if not check_mode:
+            expected.append(
+                call.patch_alerts(names=["1", "13"], alerts_settings={"flagged": False})
+            )
+        assert blade.mock_calls == expected
+
+    def test_names_and_ids_are_settled_separately(self):
+        blade = _array([("1", True), ("13", True)])
+
+        module, dummy = _run({"unflag": ["13", MISSING_ID]}, blade)
+
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert blade.mock_calls == [
+            call.get_alerts(names=["13"]),
+            call.get_alerts(ids=[MISSING_ID]),
+            call.patch_alerts(names=["13"], alerts_settings={"flagged": False}),
+        ]
+
+    def test_all_references_found_sends_what_it_always_sent(self):
+        blade = _array([("1", True), ("13", False)])
+
+        module, dummy = _run({"unflag": ["1", "13", ALERT_ID]}, blade)
+
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert blade.mock_calls == [
+            call.get_alerts(names=["1", "13"]),
+            call.get_alerts(ids=[ALERT_ID]),
+            call.patch_alerts(names=["1"], alerts_settings={"flagged": False}),
+        ]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("references", [["1"], ["1", "13"]])
+    def test_read_refused_for_another_reason_fails(self, check_mode, references):
+        blade = _array([("1", True), ("13", True)], refuse={"1": NOT_PERMITTED})
+
+        module, dummy = _run({"unflag": references}, blade, check_mode)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get alerts {0}. Error: {1}".format(
+                ", ".join(references), NOT_PERMITTED
+            )
+        )
+        assert blade.mock_calls == [call.get_alerts(names=references)]
+
+    def test_single_read_refused_for_another_reason_fails(self):
+        blade = Mock()
+        blade.get_alerts.side_effect = [
+            _refused("Alert id(s) '999999' do not exist."),
+            _response(items=[_alert("1")]),
+            _refused(NOT_PERMITTED),
+        ]
+
+        module, dummy = _run({"unflag": ["1", "999999"]}, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get alerts 999999. Error: " + NOT_PERMITTED
+        )
+        blade.patch_alerts.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("reference", ["999999", MISSING_ID])
+    def test_flag_of_an_alert_that_does_not_exist_still_fails(
+        self, check_mode, reference
+    ):
+        blade = _array([("1", False)])
+
+        module, dummy = _run({"flag": ["1", reference]}, blade, check_mode)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_count == 1
+        assert "do not exist" in module.fail_json.call_args[1]["msg"]
+        assert blade.get_alerts.call_count <= 2
+        blade.patch_alerts.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entry,left_out",
+        [
+            ("*", "'*' ({0})".format(LIST_OR_PATTERN)),
+            ("1*", "'1*' ({0})".format(LIST_OR_PATTERN)),
+            ("*,1*", "'*', '1*' ({0})".format(LIST_OR_PATTERN)),
+            (",", "',' ({0})".format(LIST_OR_PATTERN)),
+            (" , ", "' , ' ({0})".format(LIST_OR_PATTERN)),
+            ("", "'' (it is empty)"),
+            ("  ", "'  ' (it is empty)"),
+        ],
+    )
+    def test_entry_of_no_alert_is_left_out_before_the_array(
+        self, check_mode, entry, left_out
+    ):
+        blade = _array([("1", True), ("13", True)])
+
+        module, get_system = _run({"unflag": [entry]}, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, purefb_messages={})
+        module.warn.assert_called_once_with(
+            "unflag entries left out, none is the name of one object: "
+            "{0}. Nothing was removed for them.".format(left_out)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "entries,references",
+        [
+            (["1,13"], ["1", "13"]),
+            ([" 1 , 13 "], ["1", "13"]),
+            (["1,"], ["1"]),
+            ([",1"], ["1"]),
+            (["1,,13", " 166 "], ["1", "13", "166"]),
+        ],
+    )
+    def test_comma_entry_names_each_alert_in_it(self, check_mode, entries, references):
+        """An entry is read as the array reads it, so the alerts it names
+        are unflagged, and no other."""
+        blade = _array([("1", True), ("13", True), ("166", True), ("3", True)])
+
+        module, dummy = _run({"unflag": entries}, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert sorted(result["purefb_messages"]) == sorted(references)
+        expected = [call.get_alerts(names=references)]
+        if not check_mode:
+            expected.append(
+                call.patch_alerts(names=references, alerts_settings={"flagged": False})
+            )
+        assert blade.mock_calls == expected
+
+    def test_comma_entry_is_unchanged_on_a_second_run(self):
+        blade = _array([("1", True), ("3", True), ("13", True)])
+
+        first, dummy = _run({"unflag": ["1,3"]}, blade)
+        second, dummy = _run({"unflag": ["1,3"]}, blade)
+
+        assert first.exit_json.call_args[1]["changed"] is True
+        assert second.exit_json.call_args[1]["changed"] is False
+        assert sorted(second.exit_json.call_args[1]["purefb_messages"]) == ["1", "3"]
+        second.warn.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_alerts(names=["1", "3"]),
+            call.patch_alerts(names=["1", "3"], alerts_settings={"flagged": False}),
+            call.get_alerts(names=["1", "3"]),
+        ]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_pattern_inside_a_comma_entry_is_left_out_with_one_warning(
+        self, check_mode
+    ):
+        blade = _array([("1", True), ("13", True)])
+
+        module, dummy = _run({"unflag": ["1,*", "1*"]}, blade, check_mode)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(
+            "unflag entries left out, none is the name of one object: "
+            "'*', '1*' ({0}). Nothing was removed for them.".format(LIST_OR_PATTERN)
+        )
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert list(module.exit_json.call_args[1]["purefb_messages"]) == ["1"]
+        expected = [call.get_alerts(names=["1"])]
+        if not check_mode:
+            expected.append(
+                call.patch_alerts(names=["1"], alerts_settings={"flagged": False})
+            )
+        assert blade.mock_calls == expected
+
+    def test_missing_alert_inside_a_comma_entry_is_left_out(self):
+        blade = _array([("1", True), ("13", True)])
+
+        module, dummy = _run({"unflag": ["1,999999"]}, blade)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert blade.mock_calls == [
+            call.get_alerts(names=["1", "999999"]),
+            call.get_alerts(names=["1"]),
+            call.get_alerts(names=["999999"]),
+            call.patch_alerts(names=["1"], alerts_settings={"flagged": False}),
+        ]
+
+    def test_flag_takes_its_entries_as_given(self):
+        blade = _array([("1", False), ("13", False)])
+
+        module, dummy = _run({"flag": ["1,13"]}, blade)
+
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert blade.mock_calls == [
+            call.get_alerts(names=["1,13"]),
+            call.patch_alerts(names=["1", "13"], alerts_settings={"flagged": True}),
+        ]
+
+    def test_empty_unflag_list_is_noop_after_the_login(self):
+        blade = _array([("1", True)])
+
+        module, get_system = _run({"unflag": []}, blade)
+
+        get_system.assert_called_once()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, purefb_messages={})
+        assert blade.mock_calls == []

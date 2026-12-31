@@ -23,6 +23,8 @@ description:
 - Enable or disable FlashBlade SAML2 providers
 - Identity providers are array-level objects. A provider cannot be created in
   a realm, so the module refuses a realm-qualified I(name) (C(realm::name)).
+  With I(state=absent) such a name is the name of no provider and the task
+  reports no change.
 - To make a provider available to a realm, share it with the realm using
   M(everpure.flashblade.purefb_resource_access) with
   I(resource_type=sso/saml2/idps) and I(scope_type=realms). A shared provider
@@ -46,12 +48,19 @@ options:
       realm-qualified (C(realm::name)).
     - This is the name of one provider. A name with a C(*) or a comma, which
       the array reads as a pattern and as a separator of names, is refused.
+    - With I(state=absent) a name that no provider can have (empty, with a
+      C(*) or a comma, or realm-qualified) is not refused. Nothing is removed
+      and the task reports no change, with a warning unless the name is
+      realm-qualified.
     type: str
     required: true
   state:
     description:
     - Define whether the identity provider should exist or not, or test its
       configuration.
+    - C(absent) deletes the identity provider and reports no change when it
+      does not exist. Only I(name) is used, the other options are not
+      checked.
     - C(present) creates the identity provider when it does not exist. That
       needs at least one of the options that configure a provider. A task
       that gives only I(name), or only I(name) and I(enabled), fails when the
@@ -290,6 +299,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -335,6 +345,15 @@ CREATE_OPTIONS = (
     "sp_entity_id",
     "trust_other_saml_sps_in_fleet",
 )
+# options of which a task that configures or tests a provider gives one
+MUTUALLY_EXCLUSIVE = (
+    ("metadata_url_ca_certificate", "metadata_url_ca_certificate_group"),
+)
+# (option, option it needs when it is true)
+REQUIRED_WITH_TRUE = (
+    ("encrypt_asserts", "decryption_credential"),
+    ("sign_request", "signing_credential"),
+)
 EMPTY_CREATE_MSG = (
     "SAML2 IdP {0} does not exist and the task gives none of the options "
     "that configure an identity provider, so it is not created. Check the "
@@ -361,6 +380,30 @@ REALM_REFERENCE_MSG = (
 )
 
 
+def _check_option_combinations(module):
+    """Refuse options that cannot be given together, or without another one
+
+    These are the rules of the argument check, with its messages. They are
+    applied here because they hold for a task that configures or tests a
+    provider only: state=absent uses none of these options.
+    """
+    params = module.params
+    if params["state"] == "absent":
+        return
+    for options in MUTUALLY_EXCLUSIVE:
+        if len([option for option in options if params[option] is not None]) > 1:
+            module.fail_json(
+                msg="parameters are mutually exclusive: {0}".format("|".join(options))
+            )
+    for option, needed in REQUIRED_WITH_TRUE:
+        if params[option] is True and params[needed] is None:
+            module.fail_json(
+                msg="{0} is True but all of the following are missing: {1}".format(
+                    option, needed
+                )
+            )
+
+
 def _check_option_versions(module, api_version):
     """Refuse options the array's REST version does not support, before any write"""
     for option, required in GATED_OPTIONS:
@@ -379,7 +422,8 @@ def _refuse_name_patterns(module):
     In a request the array reads * in a name as a pattern and a comma as a
     separator of names. The lookup of such a name returns every provider that
     matches: the first one would be taken for the provider of the task, and
-    a change, a delete or a test would be sent with that name.
+    a change or a test would be sent with that name. A task that deletes
+    never gets here with such a name: it has ended without a change.
     """
     name = module.params["name"]
     if "*" in name or "," in name:
@@ -393,11 +437,14 @@ def _refuse_realm_names(module):
     separator on create with a message that does not mention realms, answers a
     lookup of such a name like any missing provider, and refuses a provider
     every certificate or certificate group that belongs to a realm. Left to
-    the array, state=absent would report an unchanged no-op and check mode a
-    change that cannot happen. The references are only read for state=present.
+    the array, check mode would report a change that cannot happen. No
+    provider has such a name, so state=absent has nothing to delete and ends
+    without a change. The references are only read for state=present.
     """
     name = module.params["name"]
     if "::" in name:
+        if module.params["state"] == "absent":
+            module.exit_json(changed=False)
         module.fail_json(msg=REALM_NAME_MSG.format(name))
     if module.params["state"] != "present":
         return
@@ -528,15 +575,15 @@ def test_saml(module, blade):
     module.exit_json(changed=False, test_response=test_response)
 
 
-def delete_saml(module, blade):
-    """Delete SSO SAML2 IdP"""
+def delete_saml(module, blade, current_idp):
+    """Delete SSO SAML2 IdP, under the name the array returned for it"""
     changed = True
     if not module.check_mode:
-        res = blade.delete_sso_saml2_idps(names=[module.params["name"]])
+        res = blade.delete_sso_saml2_idps(names=[current_idp.name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete SAML2 IdP {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    current_idp.name, get_error_message(res)
                 )
             )
     module.exit_json(changed=changed)
@@ -766,25 +813,16 @@ def main():
         )
     )
 
-    required_if = [
-        ["encrypt_asserts", True, ["decryption_credential"]],
-        ["sign_request", True, ["signing_credential"]],
-    ]
-    mutually_exclusive = [
-        ["metadata_url_ca_certificate", "metadata_url_ca_certificate_group"],
-    ]
-
-    module = AnsibleModule(
-        argument_spec,
-        supports_check_mode=True,
-        required_if=required_if,
-        mutually_exclusive=mutually_exclusive,
-    )
+    module = AnsibleModule(argument_spec, supports_check_mode=True)
+    _check_option_combinations(module)
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    # refused before the array is contacted, in check mode too
+    # decided before the array is contacted, in check mode too: a task that
+    # deletes ends without a change for a name that no provider can have,
+    # any other task is refused
+    absent_unless_one_object_name(module, ["name"])
     _refuse_name_patterns(module)
     _refuse_realm_names(module)
 
@@ -802,9 +840,13 @@ def main():
             msg="FlashBlade REST version not supported for SAML2 testing. "
             "Minimum version required: {0}".format(TEST_API_VERSION)
         )
-    _check_option_versions(module, api_version)
-    if module.params["services"] is not None and not module.params["services"]:
-        module.fail_json(msg="services must contain at least one of management, object")
+    # a delete uses the name only: what the other options need is not checked
+    if state != "absent":
+        _check_option_versions(module, api_version)
+        if module.params["services"] is not None and not module.params["services"]:
+            module.fail_json(
+                msg="services must contain at least one of management, object"
+            )
 
     current_idp = _get_idp(module, blade, module.params["name"])
     exists = current_idp is not None
@@ -825,7 +867,7 @@ def main():
     elif exists and state == "present":
         update_saml(module, blade, current_idp)
     elif exists and state == "absent":
-        delete_saml(module, blade)
+        delete_saml(module, blade, current_idp)
     elif state == "test":
         if not exists:
             module.fail_json(

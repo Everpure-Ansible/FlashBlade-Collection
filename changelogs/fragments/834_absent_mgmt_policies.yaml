@@ -1,0 +1,19 @@
+---
+bugfixes:
+  - purefb_mgmt_auth_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+    change, with a warning, and deletes no policy.
+  - purefb_mgmt_auth_policy - ``state=absent`` reports no change on an array that has no management authentication
+    policies.
+  - purefb_mgmt_auth_policy - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_mgmt_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change,
+    with a warning, instead of failing.
+  - purefb_mgmt_policy - ``state=absent`` no longer checks ``rules``.
+  - purefb_mgmt_policy - ``state=absent`` reports no change for a built-in policy name the array does not hold and
+    on an array that has no management access policies.
+  - purefb_mgmt_policy - a ``context`` that names no array of the fleet fails with a message that says so.
+  - purefb_mgmt_role - ``state=absent`` with a role, ``admin`` or ``ds_role`` name that is empty or holds a comma or
+    ``*`` reports no change, with a warning, instead of failing.
+  - purefb_mgmt_role - ``state=absent`` reports no change for a role name that is reserved or too long and on an
+    array that has no custom roles or no management access policies.
+  - purefb_mgmt_role - ``state=absent`` leaves a ``policies`` name that holds a ``*`` out of a detach, with a warning.
+  - purefb_mgmt_role - a ``context`` that names no array of the fleet fails with a message that says so.

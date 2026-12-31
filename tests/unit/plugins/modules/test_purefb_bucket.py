@@ -3981,3 +3981,76 @@ class TestContextOnAnArrayWithoutFleets:
         module = _module(state=state, name="foo*", context="array2")
         _run(module, array, api_version="2.16")
         array.login.assert_not_called()
+
+
+class TestDefaultRetentionOfANewBucket:
+    """default_retention of a new bucket is read before the bucket is created.
+
+    A real run refuses a value that is no number of days before it asks the
+    array to create anything. Check mode refuses it as well, with the same
+    message, and does not report a bucket that a real run would not create.
+    """
+
+    NOT_DAYS = (
+        'default_retention must be a number of days (1-365000) or "" to clear, '
+        "got {0}"
+    )
+    OUT_OF_RANGE = "default_retention must be between 1 and 365000 days"
+    REFUSED = [
+        ("soon", NOT_DAYS),
+        ("2w", NOT_DAYS),
+        ("1.5", NOT_DAYS),
+        ("0", OUT_OF_RANGE),
+        ("365001d", OUT_OF_RANGE),
+        ("-1", OUT_OF_RANGE),
+    ]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("value,message", REFUSED)
+    def test_value_that_is_no_number_of_days_fails_before_the_create(
+        self, value, message, check_mode
+    ):
+        array = _twins()
+        module = _module(check_mode=check_mode, name="new", default_retention=value)
+        _run(module, array)
+        assert _failure(module) == message.format(value)
+        assert array.writes == []
+        assert "new" not in array.buckets
+
+    @pytest.mark.parametrize("value,message", REFUSED)
+    def test_check_mode_and_a_real_run_say_the_same(self, value, message):
+        results = []
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, name="new", default_retention=value)
+            _run(module, _twins())
+            results.append((module.fail_json.call_args, module.exit_json.call_args))
+        assert results[0] == results[1]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("value", [None, "", "7", "7d", " 30D "])
+    def test_number_of_days_creates_the_bucket_as_before(self, value, check_mode):
+        array = _twins()
+        module = _module(check_mode=check_mode, name="new", default_retention=value)
+        _run(module, array)
+        assert _changed(module) is True
+        assert [kind for kind, name, body in array.writes] == (
+            [] if check_mode else ["POST", "PATCH"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_existing_bucket_is_refused_in_both_modes_as_before(self, check_mode):
+        array = _twins()
+        module = _module(check_mode=check_mode, default_retention="soon")
+        _run(module, array)
+        assert _failure(module) == self.NOT_DAYS.format("soon")
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["new", "foo"])
+    def test_removing_task_does_not_read_the_value(self, name, check_mode):
+        array = _twins()
+        module = _module(
+            check_mode=check_mode, state="absent", name=name, default_retention="soon"
+        )
+        _run(module, array)
+        assert _changed(module) is (name == "foo")

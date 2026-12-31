@@ -276,7 +276,8 @@ options:
       first rule.
     - With I(state=present) the rule of exactly this client, letter case
       aside, is created or updated. A C(*) in I(client) never selects the
-      rule of another client.
+      rule of another client. A netgroup (C(@name)) is taken as written,
+      the array keeps netgroups that differ in letter case apart.
     - With I(state=absent) every rule of the policy whose client is exactly
       I(client) is removed, and no other rule.
     type: str
@@ -318,6 +319,7 @@ options:
   before_rule:
     description:
     - The index of the client rule to insert or move a client rule before.
+    - A rule that is at this index, or directly before it, is in place.
     - Not supported for SMB share policies, whose rules are unordered.
     type: int
     version_added: "1.9.0"
@@ -350,8 +352,9 @@ options:
      - The user or group who is the subject of this rule, and their domain
      - Required to create an SMB share policy, which is created with its
        first rule. That rule must allow or deny at least I(read).
-     - With I(state=present) the rule of exactly this principal, letter case
-       aside, is created or updated.
+     - With I(state=present) the rule of exactly this principal is created
+       or updated. A rule for the principal in another letter case is
+       updated when it is the only one.
      - With I(state=absent) the rule of exactly this principal, letter case
        aside, is removed.
     type: str
@@ -826,6 +829,8 @@ SMB_ENCRYPT_API_VERSION = "2.11"
 NET_POLICY_API_VERSION = "2.13"
 WORM_POLICY_API_VERSION = "2.15"
 CONTEXT_API_VERSION = "2.17"
+# From REST 2.22 GET /arrays takes a fleet context.
+ARRAY_CONTEXT_API_VERSION = "2.22"
 # From REST 2.22 the NFS export rule anonuid/anongid are integers on the wire;
 # older arrays declare and accept them only as strings.
 NFS_ANON_INT_API_VERSION = "2.22"
@@ -1028,7 +1033,7 @@ def _local_array_name(module, blade):
     return arrays[0].name
 
 
-def _refuse_context_of_another_array(module, blade, context):
+def _refuse_context_of_another_array(module, blade, context, versions):
     """Fail a network access policy task whose context names another array.
 
     The network-access-policies endpoints take no fleet context, so every
@@ -1038,16 +1043,19 @@ def _refuse_context_of_another_array(module, blade, context):
 
     The array is asked about the context first, with a read that does take
     one: a context that names no array of the fleet fails with the same
-    message as for every other policy type.
+    message as for every other policy type. That read takes a context from
+    REST 2.22; below it the context is only compared with the name of the
+    array that receives the requests.
     """
-    res = blade.get_arrays(context_names=[context])
-    if res.status_code != 200:
-        _read_refused(
-            module,
-            res,
-            "array {0}, named in context".format(context),
-            get_error_message(res),
-        )
+    if LooseVersion(ARRAY_CONTEXT_API_VERSION) <= LooseVersion(versions):
+        res = blade.get_arrays(context_names=[context])
+        if res.status_code != 200:
+            _read_refused(
+                module,
+                res,
+                "array {0}, named in context".format(context),
+                get_error_message(res),
+            )
     local = _local_array_name(module, blade)
     if not same_object_name(local, context):
         module.fail_json(
@@ -1226,17 +1234,66 @@ def _rule_of_client(module, rules):
     client and takes a client in another letter case for the same client,
     so the rule with the client as the task writes it comes first and the
     rule of that client in another letter case, or with blanks around it,
-    second.
+    second. A netgroup (``@name``) is the exception: the array keeps
+    ``@Group`` and ``@group`` as the rules of two clients, so only the rule
+    with the netgroup as the task writes it is the rule of the task.
     """
     client = module.params["client"]
     rules = list(rules)
     for rule in rules:
         if rule.client == client:
             return rule
+    if client.strip().startswith("@"):
+        return None
     for rule in rules:
         if str(rule.client or "").strip().lower() == client.strip().lower():
             return rule
     return None
+
+
+def _rule_in_place(rule, before_rule):
+    """Return True when I(rule) is where I(before_rule) puts it.
+
+    A rule that is moved before rule N from further down takes index N, and
+    from further up index N - 1, directly before the rule that keeps index
+    N. In both places a move changes nothing, so none is sent and a task
+    repeated reports no change.
+    """
+    index = rule.index
+    return before_rule == index or (isinstance(index, int) and before_rule == index + 1)
+
+
+def _rule_of_principal(module, rules):
+    """Return the rule of I(rules) whose principal is the principal of the
+    task, or None when the policy has no rule for that principal.
+
+    I(rules) is what a read filtered by principal returned. In the filter
+    the array takes ``*`` for a pattern and ignores letter case, so the
+    read can return rules of other principals. The array keeps a rule by
+    its principal as written and so can hold rules for ``Everyone`` and
+    ``everyone`` side by side: the rule with the principal as the task
+    writes it comes first, and the only rule of that principal in another
+    letter case second. Several rules in other letter cases and none as
+    the task writes the principal: the task names none of them and fails.
+    """
+    principal = module.params["principal"]
+    rules = list(rules)
+    for rule in rules:
+        if rule.principal == principal:
+            return rule
+    alike = [rule for rule in rules if same_object_name(rule.principal, principal)]
+    if len(alike) > 1:
+        module.fail_json(
+            msg="SMB share policy {0} has {1} rules for principal {2} in "
+            "other letter cases ({3}): principal must be written as the rule "
+            "to change has it.".format(
+                module.params["name"],
+                len(alike),
+                principal,
+                ", ".join(sorted(str(rule.principal) for rule in alike)),
+            )
+        )
+    return alike[0] if alike else None
 
 
 def _network_rule_of_task(module, rules):
@@ -1529,6 +1586,30 @@ def _worm_autocommit_config(delay_on, delay_period):
     if not config:
         return None
     return WormAutocommitConfig(**config)
+
+
+_WORM_RETENTIONS = ("min_retention", "max_retention", "default_retention")
+
+
+def _worm_retention(module, option):
+    """Return I(option), a retention period of a WORM data policy, in
+    milliseconds, or None when the task does not set it.
+
+    A malformed period fails the task with a message instead of raising."""
+    period = module.params[option]
+    if not period:
+        return None
+    try:
+        return time_to_milliseconds(period)
+    except TimeConversionError:
+        module.fail_json(
+            msg=(
+                "{0} {1} is not a valid period. Valid values are weeks (w), "
+                "days (d), hours (h), minutes (m) and seconds (s)".format(
+                    option, period
+                )
+            )
+        )
 
 
 def _worm_autocommit_params(module):
@@ -2005,13 +2086,8 @@ def update_smb_share_policy(module, blade):
         # The rule of the principal is picked from the rules the read
         # returned, by its principal: in the filter the array takes * for a
         # pattern, so the read can return the rule of another principal.
-        # The array matches a principal without regard to case.
-        principal_rules = [
-            rule
-            for rule in list(current_policy_rule.items)
-            if same_object_name(rule.principal, module.params["principal"])
-        ]
-        if not principal_rules:
+        old_policy_rule = _rule_of_principal(module, current_policy_rule.items)
+        if old_policy_rule is None:
             perms = _share_rule_desired(module, {})
             rule = SmbSharePolicyRule(
                 principal=module.params["principal"],
@@ -2036,7 +2112,6 @@ def update_smb_share_policy(module, blade):
                         )
                     )
         else:
-            old_policy_rule = principal_rules[0]
             # The array reports a rule as its ladder of granted levels (see
             # _share_rule_perms), so both sides are normalised: the task's
             # full_control=deny next to read/change=allow equals the None the
@@ -2308,22 +2383,31 @@ def create_worm_data_policy(module, blade):
     """Create WORM Data Policy"""
     changed = True
     versions = get_rest_api_version(blade)
+    # What a new policy needs is checked before the check-mode branch, so
+    # check mode fails for a policy a real run cannot create. The array
+    # creates no WORM data policy without its three retention periods.
+    retention = dict(
+        (option, _worm_retention(module, option)) for option in _WORM_RETENTIONS
+    )
+    if None in retention.values():
+        module.fail_json(
+            msg="min_retention, max_retention and default_retention are "
+            "required to create a WORM data policy"
+        )
+    commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
     if not module.check_mode:
         ctx = _context_kwargs(module, versions)
         policy_kwargs = {
             "enabled": module.params["enabled"],
             "mode": "compliance",
-            "min_retention": time_to_milliseconds(module.params["min_retention"]),
-            "max_retention": time_to_milliseconds(module.params["max_retention"]),
-            "default_retention": time_to_milliseconds(
-                module.params["default_retention"]
-            ),
+            "min_retention": retention["min_retention"],
+            "max_retention": retention["max_retention"],
+            "default_retention": retention["default_retention"],
             # the array requires the lock state on creation
             "retention_lock": module.params["retention_lock"] or "unlocked",
         }
         # The autocommit fields are sent only when the task sets them, so an
         # array below REST 2.29 keeps receiving the body it accepts.
-        commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
         if commit_mode:
             policy_kwargs["commit_mode"] = commit_mode
         autocommit_config = _worm_autocommit_config(delay_on, delay_period)
@@ -2486,9 +2570,8 @@ def update_smb_client_policy(module, blade):
                                 get_error_message(res),
                             )
                         )
-            if (
-                module.params["before_rule"]
-                and module.params["before_rule"] != old_policy_rule.index
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
             ):
                 changed = True
                 if not module.check_mode:
@@ -2772,9 +2855,8 @@ def update_network_access_policy(module, blade):
                             msg="Failed to update network access client rule {0}. "
                             "Error: {1}".format(rule_name, get_error_message(res))
                         )
-            if (
-                module.params["before_rule"]
-                and module.params["before_rule"] != old_policy_rule.index
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
             ):
                 changed = True
                 if not module.check_mode:
@@ -2955,30 +3037,10 @@ def update_worm_data_policy(module, blade):
         and module.params["retention_lock"] != current_policy["retention_lock"]
     ):
         new_policy["retention_lock"] = module.params["retention_lock"]
-    if (
-        module.params["default_retention"]
-        and time_to_milliseconds(module.params["default_retention"])
-        != current_policy["default_retention"]
-    ):
-        new_policy["default_retention"] = time_to_milliseconds(
-            module.params["default_retention"]
-        )
-    if (
-        module.params["max_retention"]
-        and time_to_milliseconds(module.params["max_retention"])
-        != current_policy["max_retention"]
-    ):
-        new_policy["max_retention"] = time_to_milliseconds(
-            module.params["max_retention"]
-        )
-    if (
-        module.params["min_retention"]
-        and time_to_milliseconds(module.params["min_retention"])
-        != current_policy["min_retention"]
-    ):
-        new_policy["min_retention"] = time_to_milliseconds(
-            module.params["min_retention"]
-        )
+    for option in _WORM_RETENTIONS:
+        period = _worm_retention(module, option)
+        if period is not None and period != current_policy[option]:
+            new_policy[option] = period
     commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
     if commit_mode and commit_mode != current_policy["commit_mode"]:
         new_policy["commit_mode"] = commit_mode
@@ -3184,9 +3246,8 @@ def update_nfs_policy(module, blade):
                                 get_error_message(res),
                             )
                         )
-            if (
-                module.params["before_rule"]
-                and module.params["before_rule"] != old_policy_rule.index
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
             ):
                 changed = True
                 if not module.check_mode:
@@ -5067,7 +5128,7 @@ def main():
         # A read the array refuses is reported as such: the policy cannot be
         # created, so "does not exist" would send the user the wrong way.
         if task_context and LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions):
-            _refuse_context_of_another_array(module, blade, task_context)
+            _refuse_context_of_another_array(module, blade, task_context, versions)
         policy, new_policy = _find_policies(
             module,
             blade.get_network_access_policies,

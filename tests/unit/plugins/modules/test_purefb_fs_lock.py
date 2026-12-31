@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -98,6 +101,32 @@ NOT_PERMITTED = (
 REALM_ADMIN_REFUSED = "Operation not permitted."
 # What the array says for a path or an inode the file system does not have.
 NO_FILE = "File does not exist."
+# What the array says for a file system name whose realm it does not have.
+NO_REALM = "Realm does not exist."
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+NOT_IN_FLEET_MSG = (
+    "Array Array9 named in context is not in the fleet. "
+    "Error: Cannot find array in fleet"
+)
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+# The reason the module gives for a path that it does not send to the array.
+COMMA_IN_PATH = "the array reads a comma as a separator of paths"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _params(**overrides):
@@ -238,7 +267,9 @@ def _run(params, blade, api_version="2.30", check_mode=False):
     module.fail_json = Mock(side_effect=SystemExit)
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
         MOD + ".get_error_message", _error_message
@@ -247,6 +278,7 @@ def _run(params, blade, api_version="2.30", check_mode=False):
             main()
         except SystemExit:
             pass
+    module.get_system = get_system
     return module
 
 
@@ -1221,20 +1253,6 @@ class TestPurefbFsLock:
         module.warn.assert_not_called()
         blade.get_file_systems_open_files.assert_not_called()
 
-    def test_close_open_files_missing_file_system_fails(self):
-        for check_mode in (False, True):
-            blade = _blade(open_files=[_open_file("of1")], file_systems=[])
-            msg = _failure(
-                _run(
-                    _params(state="absent", target="open_files", file_system="nope"),
-                    blade,
-                    check_mode=check_mode,
-                )
-            )
-            assert "File system nope was not found" in msg
-            blade.get_file_systems_open_files.assert_not_called()
-            blade.delete_file_systems_open_files.assert_not_called()
-
     def test_list_all_missing_file_system_fails_at_the_open_files(self):
         # user skips the locks and file_system skips the sessions, so only the
         # open files are left to list, and their GET does not check the name.
@@ -1452,3 +1470,565 @@ class TestPurefbFsLock:
         blade.get_file_systems_locks.assert_called_once_with(
             client_names=["10.0.0.1"], file_system_names=["fs1"]
         )
+
+
+def _warning(label, value, reason):
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        label, value, reason
+    )
+
+
+class TestPurefbFsLockAbsent:
+    """Clearing what is not there, or cannot be there, changes nothing"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    # ---------------- a file_system that is the name of no file system ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, narrow",
+        [
+            ("locks", {"path": ["/"], "recursive": True}),
+            ("locks", {"inode": [42]}),
+            ("locks", {}),
+            ("open_files", {}),
+            ("open_files", {"client": ["10.0.0.1"]}),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "file_system, label, shown, reason",
+        [
+            ("fs1,fs2", "file_system", "fs1,fs2", LIST_OR_PATTERN),
+            ("fs1,", "file_system", "fs1,", LIST_OR_PATTERN),
+            (",fs1", "file_system", ",fs1", LIST_OR_PATTERN),
+            ("fs1*", "file_system", "fs1*", LIST_OR_PATTERN),
+            ("*", "file_system", "*", LIST_OR_PATTERN),
+            ("  ", "file_system", "  ", EMPTY),
+            ("fs1\nfs2", "file_system", "fs1\nfs2", CONTROL_CHARACTER),
+            ("realm1::fs1,", "file_system", "fs1,", LIST_OR_PATTERN),
+            ("realm1::fs*", "file_system", "fs*", LIST_OR_PATTERN),
+            ("realm1::", "file_system", "", EMPTY),
+            ("::fs1", "realm in file_system", "", EMPTY),
+            ("realm*::fs1", "realm in file_system", "realm*", LIST_OR_PATTERN),
+        ],
+    )
+    def test_file_system_of_no_name_ends_the_clearing_unchanged(
+        self, check_mode, target, narrow, file_system, label, shown, reason
+    ):
+        """Nothing is read: the locks and open files the array would answer
+        with for a list or a pattern are left alone"""
+        blade = _blade(locks=[_lock("lock1")], open_files=[_open_file("of1")])
+        module = _run(
+            _params(state="absent", target=target, file_system=file_system, **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning(label, shown, reason))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, narrow",
+        [
+            ("locks", {"client": ["10.0.0.1"]}),
+            ("open_files", {"client": ["10.0.0.1"]}),
+            ("open_files", {"path": ["/build/output.db"]}),
+            ("open_files", {"user": ["alice"]}),
+        ],
+    )
+    def test_empty_file_system_does_not_stand_for_every_file_system(
+        self, check_mode, target, narrow
+    ):
+        """The locks and open files of the other file systems are left alone"""
+        blade = _blade(
+            locks=[_lock("lock1"), _lock("lock2", file_system="fs2")],
+            open_files=[_open_file("of1"), _open_file("of2", file_system="fs2")],
+        )
+        module = _run(
+            _params(state="absent", target=target, file_system="", **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_warning("file_system", "", EMPTY))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_file_system_that_is_not_given_clears_by_client_as_before(self):
+        blade = _blade(locks=[_lock("lock1")])
+        module = _run(
+            _params(state="absent", target="locks", client=["10.0.0.1"]), blade
+        )
+
+        assert _result(module)["changed"] is True
+        module.warn.assert_not_called()
+        blade.delete_file_systems_locks.assert_called_once_with(
+            client_names=["10.0.0.1"]
+        )
+
+    def test_empty_file_system_in_a_query_is_not_given_as_before(self):
+        blade = _blade(locks=[_lock("lock1")])
+        module = _run(
+            _params(target="locks", file_system="", client=["10.0.0.1"]), blade
+        )
+
+        assert list(_result(module)["locks"]) == ["lock1"]
+        module.warn.assert_not_called()
+        blade.get_file_systems_locks.assert_called_once_with(client_names=["10.0.0.1"])
+
+    # ---------------- a path the array cannot be asked about ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, recursive", [("locks", False), ("locks", True), ("open_files", False)]
+    )
+    @pytest.mark.parametrize(
+        "path, shown, reason",
+        [
+            (["/a,"], "/a,", COMMA_IN_PATH),
+            ([",/a"], ",/a", COMMA_IN_PATH),
+            (["/a,/b"], "/a,/b", COMMA_IN_PATH),
+            (["/a", "/b,c"], "/b,c", COMMA_IN_PATH),
+            (["/a", ""], "", EMPTY),
+            ([""], "", EMPTY),
+            (["  "], "  ", EMPTY),
+        ],
+    )
+    def test_path_that_is_not_one_path_ends_the_clearing_unchanged(
+        self, check_mode, target, recursive, path, shown, reason
+    ):
+        """The array reads "/a," as "/a": the locks and open files of that
+        file are not the ones the task names"""
+        blade = _blade(
+            locks=[_lock("lock1", path="/a")], open_files=[_open_file("of1", path="/a")]
+        )
+        module = _run(
+            _params(
+                state="absent",
+                target=target,
+                file_system="fs1",
+                path=path,
+                recursive=recursive,
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "path {0!r} is not the path of one file: {1}. "
+            "Nothing was removed.".format(shown, reason)
+        )
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("path", ["/a*", "/*", "/build/output.db", " /a "])
+    def test_path_without_a_comma_reaches_the_array_as_given(self, path):
+        """A * is no pattern in a path, so the array is asked about it"""
+        blade = _blade(locks=[_lock("lock1", path=path)])
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", path=[path]),
+            blade,
+        )
+
+        assert _result(module)["changed"] is True
+        module.warn.assert_not_called()
+        blade.delete_file_systems_locks.assert_called_once_with(
+            file_system_names=["fs1"], paths=[path]
+        )
+
+    @pytest.mark.parametrize("target", ["locks", "open_files"])
+    def test_query_is_not_settled_by_the_path(self, target):
+        """A listing goes to the array with the path as given, as before"""
+        blade = _blade(locks=[_lock("lock1")], open_files=[_open_file("of1")])
+        module = _run(_params(target=target, file_system="fs1", path=["/a,"]), blade)
+
+        _result(module)
+        module.warn.assert_not_called()
+        request = getattr(blade, "get_file_systems_" + target)
+        assert request.call_args[1]["paths"] == ["/a,"]
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("context", ["array2", ""])
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"target": "locks", "client": ["10.0.0.1"]},
+            {"target": "locks", "file_system": "fs1", "path": ["/a"]},
+            {"target": "locks", "file_system": "fs1", "inode": [42]},
+            {"target": "sessions", "client": ["10.0.0.1"], "user": ["alice"]},
+            {"nlm_reclaim": True},
+        ],
+    )
+    def test_every_request_of_a_clearing_goes_to_the_array_of_the_context(
+        self, context, params
+    ):
+        """What is read on the array named in context is cleared there, and
+        a task without a context names no array in any request"""
+        blade = _blade(locks=[_lock("lock1", path="/a")], sessions=[_session("sess1")])
+        module = _run(_params(state="absent", context=context, **params), blade)
+
+        assert _result(module)["changed"] is True
+        requests = [call for call in blade.mock_calls if call[0].count(".") == 0]
+        assert [call[0] for call in requests if call[0].startswith(("delete", "post"))]
+        for call in requests:
+            if context:
+                assert call[2]["context_names"] == [context], call
+            else:
+                assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_closing_open_files_with_a_context_sends_nothing(self, check_mode):
+        """The open-files requests take no context, so nothing is read on
+        the array named there and closed on the array that is asked"""
+        blade = _blade(open_files=[_open_file("of1")])
+        module = _run(
+            _params(
+                state="absent", target="open_files", file_system="fs1", context="array2"
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == "context is not supported for open files"
+        assert blade.mock_calls == []
+
+    def test_query_is_not_settled_by_the_name(self):
+        """A listing goes to the array with the name as given, as before"""
+        blade = _blade(locks=[_lock("lock1")])
+        module = _run(_params(target="locks", file_system="fs1,fs*"), blade)
+
+        assert list(_result(module)["locks"]) == ["lock1"]
+        module.warn.assert_not_called()
+        blade.get_file_systems_locks.assert_called_once_with(
+            file_system_names=["fs1,fs*"]
+        )
+
+    @pytest.mark.parametrize(
+        "params, refusal",
+        [
+            (
+                {"target": "sessions", "client": ["10.0.0.1"]},
+                "file_system does not apply to target=sessions",
+            ),
+            (
+                {"nlm_reclaim": True},
+                "nlm_reclaim is array-wide and cannot be combined with target or "
+                "the filter options",
+            ),
+            ({}, "target is required with state=absent unless nlm_reclaim is true"),
+        ],
+    )
+    def test_task_that_does_not_clear_by_file_system_is_refused_as_before(
+        self, params, refusal
+    ):
+        """The name ends a task only where the task clears by file system"""
+        for check_mode in (True, False):
+            blade = _blade(sessions=[_session("sess1")])
+            module = _run(
+                _params(state="absent", file_system="fs1,fs*", **params),
+                blade,
+                check_mode=check_mode,
+            )
+
+            assert _failure(module) == refusal
+            module.warn.assert_not_called()
+            blade.delete_file_systems_sessions.assert_not_called()
+            blade.post_file_systems_locks_nlm_reclamations.assert_not_called()
+
+    # ---------------- locks: nothing there to clear ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("file_system", ["nope", "realm1::nope"])
+    def test_clear_locks_of_a_missing_file_system_is_unchanged(
+        self, check_mode, file_system
+    ):
+        """A file system that does not exist holds no lock"""
+        blade = _blade(file_systems=[])
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE_SYSTEM)
+        module = _run(
+            _params(
+                state="absent", target="locks", file_system=file_system, path=["/a"]
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _result(module) == {"changed": False, "locks": {}}
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_called_once_with(names=[file_system])
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_clear_locks_of_a_destroyed_file_system_is_unchanged(self, check_mode):
+        destroyed = _file_system("fs1")
+        destroyed.destroyed = True
+        blade = _blade(file_systems=[destroyed])
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE_SYSTEM)
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", inode=[42]),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _result(module) == {"changed": False, "locks": {}}
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "file_system, narrow, message",
+        [
+            ("realm9::fs1", {"path": ["/a"]}, NO_REALM),
+            ("fs1", {"path": ["/nope"]}, NO_FILE),
+            ("fs1", {"inode": [999999999]}, NO_FILE),
+        ],
+    )
+    def test_clear_locks_of_a_missing_realm_path_or_inode_is_unchanged(
+        self, check_mode, file_system, narrow, message
+    ):
+        """What the array does not have holds no lock; no lookup is needed"""
+        blade = _blade()
+        blade.get_file_systems_locks.return_value = _refused(message)
+        module = _run(
+            _params(state="absent", target="locks", file_system=file_system, **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _result(module) == {"changed": False, "locks": {}}
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_not_called()
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_clear_locks_refused_for_a_file_system_the_array_has_still_fails(
+        self, check_mode
+    ):
+        """The array answers this way for a file system in a realm: the
+        locks are not known to be absent"""
+        blade = _blade(file_systems=[_file_system(REALM_FS, realm="realm1")])
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE_SYSTEM)
+        module = _run(
+            _params(state="absent", target="locks", file_system=REALM_FS, path=["/a"]),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == (
+            "Failed to list file locks. Error: " + NO_FILE_SYSTEM + REALM_REFUSAL
+        )
+        blade.get_file_systems.assert_called_once_with(names=[REALM_FS])
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "lookup", [_response(), _refused(NOT_PERMITTED), _response(status=503)]
+    )
+    def test_clear_locks_with_a_lookup_that_proves_nothing_still_fails(
+        self, check_mode, lookup
+    ):
+        """A lookup answered with no item, or refused for another reason,
+        does not show that the file system is missing"""
+        blade = _blade()
+        blade.get_file_systems = Mock(return_value=lookup)
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE_SYSTEM)
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", path=["/a"]),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == "Failed to list file locks. Error: " + NO_FILE_SYSTEM
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "narrow", [{"path": ["/a", "/nope"]}, {"inode": [42, 999999999]}]
+    )
+    def test_clear_locks_of_several_files_with_one_missing_still_fails(
+        self, check_mode, narrow
+    ):
+        """The refusal does not say that the other file holds no lock"""
+        blade = _blade(locks=[_lock("lock1", path="/a")])
+        blade.get_file_systems_locks.return_value = _refused(NO_FILE)
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", **narrow),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == "Failed to list file locks. Error: " + NO_FILE
+        blade.delete_file_systems_locks.assert_not_called()
+
+    @pytest.mark.parametrize("message", [NO_FILE_SYSTEM, NO_REALM, NO_FILE])
+    def test_query_of_locks_on_what_does_not_exist_still_fails(self, message):
+        blade = _blade(file_systems=[])
+        blade.get_file_systems_locks.return_value = _refused(message)
+        module = _run(_params(target="locks", file_system="nope", path=["/a"]), blade)
+
+        assert _failure(module) == "Failed to list file locks. Error: " + message
+
+    def test_clear_locks_refused_by_the_array_still_fails(self):
+        """The listing found locks; the refusal of the removal is relayed"""
+        blade = _blade(locks=[_lock("lock1")], file_systems=[])
+        blade.delete_file_systems_locks.return_value = _refused(NO_FILE_SYSTEM)
+        module = _run(
+            _params(state="absent", target="locks", file_system="fs1", path=["/a"]),
+            blade,
+        )
+
+        assert (
+            _failure(module) == "Failed to clear file locks. Error: " + NO_FILE_SYSTEM
+        )
+
+    # ---------------- open files: nothing there to close ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("message", [NO_FILE_SYSTEM, NO_REALM])
+    def test_close_open_files_of_a_missing_file_system_is_unchanged(
+        self, check_mode, message
+    ):
+        """A file system that does not exist holds no open file"""
+        blade = _blade(open_files=[_open_file("of1")])
+        blade.get_file_systems = Mock(return_value=_refused(message))
+        module = _run(
+            _params(state="absent", target="open_files", file_system="nope"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _result(module) == {"changed": False, "open_files": {}}
+        module.warn.assert_not_called()
+        blade.get_file_systems.assert_called_once_with(names=["nope"])
+        blade.get_file_systems_open_files.assert_not_called()
+        blade.delete_file_systems_open_files.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_close_open_files_of_a_file_system_that_is_not_visible_still_fails(
+        self, check_mode
+    ):
+        """A lookup answered with no item does not show the name is missing"""
+        blade = _blade(open_files=[_open_file("of1")])
+        blade.get_file_systems = Mock(return_value=_response())
+        module = _run(
+            _params(state="absent", target="open_files", file_system="fs1"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == (
+            "Failed to list open files. File system fs1 was not found."
+        )
+        blade.get_file_systems_open_files.assert_not_called()
+        blade.delete_file_systems_open_files.assert_not_called()
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "params, request_name",
+        [
+            ({"target": "locks", "client": ["10.0.0.1"]}, "get_file_systems_locks"),
+            (
+                {"target": "locks", "file_system": "fs1", "path": ["/a"]},
+                "get_file_systems_locks",
+            ),
+            (
+                {"target": "sessions", "client": ["10.0.0.1"], "user": ["alice"]},
+                "get_file_systems_sessions",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("state", ["absent", "query"])
+    def test_context_that_is_not_in_the_fleet_is_named(
+        self, check_mode, params, request_name, state
+    ):
+        """The failure stays, and says what is wrong with the task"""
+        blade = _blade(locks=[_lock("lock1")], sessions=[_session("sess1")])
+        getattr(blade, request_name).return_value = _refused(NOT_IN_FLEET)
+        module = _run(
+            _params(state=state, context="Array9", **params),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _failure(module) == NOT_IN_FLEET_MSG
+        assert getattr(blade, request_name).call_args[1]["context_names"] == ["Array9"]
+        blade.get_file_systems.assert_not_called()
+        blade.delete_file_systems_locks.assert_not_called()
+        blade.delete_file_systems_sessions.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "params, request_name",
+        [
+            ({"target": "locks"}, "get_file_systems_locks_clients"),
+            (
+                {"state": "absent", "target": "locks", "client": ["10.0.0.1"]},
+                "delete_file_systems_locks",
+            ),
+            (
+                {
+                    "state": "absent",
+                    "target": "sessions",
+                    "client": ["10.0.0.1"],
+                    "user": ["alice"],
+                },
+                "delete_file_systems_sessions",
+            ),
+            (
+                {"state": "absent", "nlm_reclaim": True},
+                "post_file_systems_locks_nlm_reclamations",
+            ),
+        ],
+    )
+    def test_every_request_with_a_context_names_one_outside_the_fleet(
+        self, params, request_name
+    ):
+        blade = _blade(locks=[_lock("lock1")], sessions=[_session("sess1")])
+        getattr(blade, request_name).return_value = _refused(NOT_IN_FLEET)
+        module = _run(_params(context="Array9", **params), blade)
+
+        assert _failure(module) == NOT_IN_FLEET_MSG
+
+    @pytest.mark.parametrize("state", ["absent", "query"])
+    @pytest.mark.parametrize(
+        "context, message", [("array2", REALM_ADMIN_REFUSED), ("", NOT_IN_FLEET)]
+    )
+    def test_request_refused_for_another_reason_keeps_its_message(
+        self, state, context, message
+    ):
+        """Only a context the array does not find is reported as that"""
+        for target, request_name, what in (
+            ("locks", "get_file_systems_locks", "file locks"),
+            ("sessions", "get_file_systems_sessions", "file sessions"),
+        ):
+            blade = _blade()
+            getattr(blade, request_name).return_value = _refused(message)
+            module = _run(
+                _params(
+                    state=state,
+                    target=target,
+                    client=["10.0.0.1"],
+                    disruptive=True,
+                    context=context,
+                ),
+                blade,
+            )
+
+            assert _failure(module) == "Failed to list {0}. Error: {1}".format(
+                what, message
+            )

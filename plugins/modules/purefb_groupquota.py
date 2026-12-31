@@ -33,12 +33,17 @@ options:
       - A realm-scoped administrator must use the realm-qualified name; a
         bare name is not placed in, or resolved to, the administrator's realm.
       - A name that holds a comma or a C(*), which the array reads as a list
-        of names or as a pattern, is refused.
+        of names or as a pattern, is refused with I(state=present).
     required: true
     type: str
   state:
     description:
       - Create, delete or modifies a quota.
+      - C(absent) reports no change for a quota that is not there, and for a
+        file system that does not exist. No file system and no group has a
+        name that is empty or holds a comma, a C(*) or a control character
+        such as a line break, so for such a I(name) or I(gname) the task
+        reports no change, with a warning, and deletes nothing.
     required: false
     default: present
     type: str
@@ -47,6 +52,7 @@ options:
     description:
       - Group quota in M, G, T or P units. This cannot be 0.
       - This value will override the file system's default group quota.
+      - Not used with I(state=absent).
     type: str
   gid:
     description:
@@ -153,10 +159,26 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
+
+
+def _named_objects(module):
+    """Return what a task names, part by part, for the check of a removal.
+
+    name is realm::name for a file system in a realm, and each part is the
+    name of one object. The group of a quota is named by gname.
+    """
+    realm, separator, name = module.params["name"].rpartition("::")
+    parts = {"realm of name": realm} if separator else {}
+    parts["name"] = name
+    parts["gname"] = module.params["gname"]
+    return parts
 
 
 def _check_name(module):
@@ -165,7 +187,8 @@ def _check_name(module):
     In a look-up of file systems the array reads a comma in a name as a
     separator of names and * as a pattern, and answers with every file system
     that matches. A quota belongs to one file system, so such a name is
-    refused before anything is read, in check mode as well.
+    refused before anything is read, in check mode as well. state absent
+    never comes here with such a name: main() has ended that task.
     """
     name = module.params["name"]
     if "," in name or "*" in name:
@@ -176,11 +199,11 @@ def _check_name(module):
 
 
 def _check_quota(module):
-    """Refuse a quota of 0.
+    """Refuse a quota that is not a size, and a quota of 0.
 
-    The array takes no quota of 0, so the task is refused before anything is
-    read, in check mode as well. A quota that is not a size is left to the
-    code that reads it, and state absent reads no quota.
+    The array takes no quota of 0 and a negative number is not a size, so
+    the task is refused before anything is read, in check mode as well.
+    state absent reads no quota.
     """
     quota = module.params["quota"]
     if module.params["state"] != "present" or quota is None:
@@ -188,12 +211,35 @@ def _check_quota(module):
     try:
         size = int(human_to_bytes(quota))
     except ValueError:
+        module.fail_json(
+            msg="quota {0} is not allowed: it is not a size. A quota is a "
+            "number of bytes greater than zero, or such a number with a "
+            "unit: K, M, G, T or P.".format(quota)
+        )
         return
     if size == 0:
         module.fail_json(
             msg="quota {0} is not allowed: a quota must be greater than "
             "zero.".format(quota)
         )
+
+
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
 
 
 def _quota_of_group(quotas, gname):
@@ -467,9 +513,17 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No file system and no group has a name that is empty or holds a comma,
+    # * or a control character: for state=absent its quota is absent, which
+    # is settled before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, _named_objects(module))
     _check_name(module)
     _check_quota(module)
     state = module.params["state"]
+    if state == "absent" and module.params["gname"] is not None:
+        # The array ignores white space around a name. The group is found
+        # by comparing names here, so the name goes without it.
+        module.params["gname"] = one_object_name(module.params["gname"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -479,12 +533,21 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
     fsys = get_filesystem(module, blade)
     if not fsys:
+        if state == "absent":
+            # A file system that does not exist has no quota
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Filesystem {0} does not exist.".format(module.params["name"])
         )
+    if state == "absent" and same_object_name(
+        getattr(fsys, "name", None), module.params["name"]
+    ):
+        # The quota is read and deleted under the name the array has for the
+        # file system, which the task may give in another letter case
+        module.params["name"] = fsys.name
     quota = get_quota(module, blade)
 
     if state == "present" and not quota:

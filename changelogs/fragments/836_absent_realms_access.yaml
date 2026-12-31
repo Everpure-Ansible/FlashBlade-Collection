@@ -1,0 +1,16 @@
+bugfixes:
+  - purefb_realm - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with
+    a warning, and destroys or eradicates nothing; a pattern or a name with a trailing comma removed a realm the
+    task did not name.
+  - purefb_realm - ``state=absent`` reports no change for a ``name`` with ``::`` and on a Purity//FB version
+    without realms, and no longer checks ``rename``, ``qos_policy``, ``default_object_server`` or
+    ``default_inbound_tls_policy``, which decide nothing for a removal.
+  - purefb_realm_connection - ``state=absent`` and ``invalidate_keys`` with a ``realm`` or ``remote_realm`` that is
+    empty or holds a comma or ``*`` report no change, with a warning, and remove nothing.
+  - purefb_realm_connection - ``state=absent`` disconnects only the connection of exactly the two realms of the
+    task, under the names the array stores them by; a pattern could disconnect another pair, and a quote in
+    ``remote_realm`` failed the task.
+  - purefb_realm_connection - ``invalidate_keys`` reports no change for a realm that does not exist, and
+    ``state=absent`` and ``invalidate_keys`` report no change on a Purity//FB version without realm connections.
+  - purefb_resource_access - ``state=absent`` reports no change for a name or type written in parentheses, which
+    the array refuses in the look-up, and on a Purity//FB version without resource accesses.

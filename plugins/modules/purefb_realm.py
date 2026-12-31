@@ -36,6 +36,10 @@ options:
     - This has to be unique among the realms of the array, including
       destroyed realms that are pending eradication.
     - A realm name cannot contain C(::) or a comma.
+    - With I(state=absent) a name that no realm can have reports no change
+      and nothing is destroyed or eradicated. That is a name that is empty or
+      holds a comma or C(*), which the array reads as a list of names and as
+      a pattern and which is reported with a warning, and a name with C(::).
     type: str
     required: true
   without_default_access_list:
@@ -62,6 +66,9 @@ options:
     - A QoS policy attached to the realm is detached before the realm is
       destroyed. It is not attached again when the realm is recovered unless
       I(qos_policy) is given.
+    - With C(absent) a realm that does not exist reports no change, also on
+      a Purity//FB version without realms. Only I(name) and I(eradicate) are
+      used.
     type: str
     default: present
     choices: [ absent, present ]
@@ -254,8 +261,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 
 MINIMUM_API_VERSION = "2.19"
@@ -301,6 +310,20 @@ def _get_realm(module, blade, name):
     """Return the realm called name, destroyed or not, or None when the
     array has no such realm."""
     return _first(module, blade.get_realms(names=[name]), "realm {0}".format(name))
+
+
+def _get_realm_to_remove(module, blade, name):
+    """Return the realm a removing task names, destroyed or not, or None
+    when the array has no such realm.
+
+    A read by name answers with the one realm of that name. An answer with
+    several realms names none of them, so no realm is returned and nothing
+    is removed."""
+    res = blade.get_realms(names=[name])
+    if res.status_code != 200:
+        return _first(module, res, "realm {0}".format(name))
+    realms = list(res.items)
+    return realms[0] if len(realms) == 1 else None
 
 
 def _get_qos_policy(module, blade, name):
@@ -846,48 +869,64 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
-    for option in NAME_OPTIONS:
-        if "," in (module.params[option] or ""):
-            # the array reads a comma as the separator of a list of names
-            module.fail_json(
-                msg="{0} {1} is not a name: the array reads a comma as the "
-                "separator of a list of names. Give one name.".format(
-                    option, module.params[option]
+    removing = state == "absent"
+    # A removal names its realm with name alone. No realm has a name that
+    # is empty or holds a comma, a * or '::', so there is nothing to remove
+    # under such a name; the other options are not used by a removal.
+    absent_unless_one_object_name(module, ["name"])
+    if removing and "::" in module.params["name"]:
+        module.exit_json(changed=False)
+    if not removing:
+        for option in NAME_OPTIONS:
+            if "," in (module.params[option] or ""):
+                # the array reads a comma as the separator of a list of names
+                module.fail_json(
+                    msg="{0} {1} is not a name: the array reads a comma as the "
+                    "separator of a list of names. Give one name.".format(
+                        option, module.params[option]
+                    )
                 )
-            )
-    for option in ("name", "rename"):
-        if "::" in (module.params[option] or ""):
-            module.fail_json(
-                msg="{0} {1} is not a realm name: a realm name cannot contain "
-                "'::'.".format(option, module.params[option])
-            )
+        for option in ("name", "rename"):
+            if "::" in (module.params[option] or ""):
+                module.fail_json(
+                    msg="{0} {1} is not a realm name: a realm name cannot "
+                    "contain '::'.".format(option, module.params[option])
+                )
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):
+        if removing:
+            # an array without realms has no realm to remove
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Realms are not supported. Purity//FB 4.6.1, or higher, is required."
         )
-    if module.params.get("default_object_server") is not None and LooseVersion(
-        REALM_DEFAULTS_API_VERSION
-    ) > LooseVersion(api_version):
+    if (
+        not removing
+        and module.params.get("default_object_server") is not None
+        and LooseVersion(REALM_DEFAULTS_API_VERSION) > LooseVersion(api_version)
+    ):
         module.fail_json(
             msg="default_object_server requires Purity//FB 4.6.3 (REST API {0}), "
             "or higher.".format(REALM_DEFAULTS_API_VERSION)
         )
     qos_supported = LooseVersion(REALM_QOS_API_VERSION) <= LooseVersion(api_version)
-    if module.params["qos_policy"] is not None and not qos_supported:
+    if not removing and module.params["qos_policy"] is not None and not qos_supported:
         module.fail_json(
             msg="qos_policy requires Purity//FB 4.6.3 (REST API {0}), "
             "or higher.".format(REALM_QOS_API_VERSION)
         )
-    realm = _get_realm(module, blade, module.params["name"])
 
-    if state == "present":
-        update_realm(module, blade, realm)
-    elif realm is not None and not realm.destroyed:
-        delete_realm(module, blade, realm, qos_supported)
-    elif realm is not None and module.params["eradicate"]:
-        eradicate_realm(module, blade, realm.name)
+    if not removing:
+        update_realm(module, blade, _get_realm(module, blade, module.params["name"]))
+    else:
+        realm = _get_realm_to_remove(
+            module, blade, one_object_name(module.params["name"])
+        )
+        if realm is not None and not realm.destroyed:
+            delete_realm(module, blade, realm, qos_supported)
+        elif realm is not None and module.params["eradicate"]:
+            eradicate_realm(module, blade, realm.name)
 
     module.exit_json(changed=False)
 

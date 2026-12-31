@@ -30,6 +30,8 @@ options:
       - Bucket Name.
       - A task manages one bucket. A name with a C(*) or a comma, which the
         array reads as a pattern or as a list of names, is refused.
+      - No bucket has such a name or an empty one, so I(state=absent)
+        reports no change for it, with a warning, and removes nothing.
       - A bucket in a realm is named C(realm::bucket) and belongs to an
         account of the same realm, so I(account) carries the same realm
         prefix.
@@ -42,12 +44,19 @@ options:
   account:
     description:
       - Object Store Account for Bucket.
+      - A bucket belongs to one account. An account name with a C(*) or a
+        comma, which the array reads as a pattern or as a list of names, is
+        refused.
       - An account in a realm is named C(realm::account).
       - The task fails, and nothing is changed, when I(name) and I(account)
         are not in the same realm or when the bucket exists and belongs to
-        another account.
+        another account. With I(state=absent) the bucket of the task is not
+        there in both cases, see I(state).
       - An account that does not exist fails the task, except with
         I(state=absent), which then reports no change. See I(state).
+      - With I(state=absent) an account name that is empty or holds a C(*)
+        or a comma is the name of no account. The task reports no change,
+        with a warning, and removes nothing.
     required: true
     type: str
   versioning:
@@ -66,6 +75,12 @@ options:
       - C(absent) reports no change, with a message, when the array says
         that the object store account does not exist, which is also its
         answer when the realm of the account does not exist.
+      - C(absent) reports no change, with a message, and removes nothing
+        when I(name) and I(account) are not in the same realm and when the
+        bucket of that name belongs to another account. The bucket of the
+        account the task names is not there.
+      - C(absent) does not use the options that describe a bucket and does
+        not check them.
       - With names in a realm that the identity of the task is not shown,
         C(absent) fails the task.
       - The array gives a realm-scoped administrator the same answer for an
@@ -208,7 +223,8 @@ options:
       from the array-wide eradication config (REST C(PATCH /arrays)
       I(eradication_config.manual_eradication), CLI
       C(purearray eradication-config setattr)); the REST API rejects the
-      field on a bucket and this module fails when it is set.
+      field on a bucket and this module fails when it is set with
+      I(state=present).
     - The inherited value is reported by M(everpure.flashblade.purefb_info)
       under I(buckets.<name>.eradication_config).
     type: bool
@@ -219,7 +235,8 @@ options:
       the array-wide eradication config (REST C(PATCH /arrays)
       I(eradication_config.eradication_delay), CLI
       C(purearray eradication-config setattr)); the REST API rejects the
-      field on a bucket and this module fails when it is set.
+      field on a bucket and this module fails when it is set with
+      I(state=present).
     - The inherited value is reported by M(everpure.flashblade.purefb_info)
       under I(buckets.<name>.eradication_config).
     type: int
@@ -332,9 +349,12 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
     human_to_bytes,
+    one_object_name,
 )
 
 MS_PER_DAY = 86400000
@@ -452,8 +472,40 @@ def _realm_of(name):
     return name.rpartition("::")[0].strip()
 
 
+def _name_parts(module):
+    """Return the parts of name and account, each under a label of its own.
+
+    A name in a realm is realm::name. No bucket and no account has a name
+    with an empty part, such as realm1:: or ::foo, and such a value is not
+    empty as a whole, so the parts are what a removing task is checked by.
+    Of the realms of a value the first that cannot be the name of a realm
+    is returned.
+    """
+    parts = {}
+    for option in ("name", "account"):
+        pieces = module.params[option].split("::")
+        realms = pieces[:-1]
+        if realms:
+            no_realm = [realm for realm in realms if one_object_name(realm) is None]
+            parts["realm of " + option] = (no_realm or realms)[0]
+        parts[option] = pieces[-1]
+    return parts
+
+
+def _nothing_to_remove(module, msg):
+    """End the task for a bucket that cannot be the bucket the task names.
+
+    With state absent the bucket of the task is not there, which is no
+    change and removes nothing. Any other state fails with the reason.
+    """
+    if module.params["state"] == "absent":
+        module.exit_json(changed=False, msg=msg + " Nothing was removed.")
+    else:
+        module.fail_json(msg=msg)
+
+
 def _check_one_name(module):
-    """Fail when name is a list of bucket names or a pattern.
+    """Fail when name or account is a list of names or a pattern.
 
     The array reads a comma as the separator of a list of names. A read
     answers with every bucket of the list, but a bucket is changed,
@@ -465,6 +517,16 @@ def _check_one_name(module):
     of the given name, in the realm that name is in, which is what the
     checks of the realm and of the account rely on, so a pattern is refused
     before the array is asked as well.
+
+    The account is named the same way. A read of an account name that is a
+    pattern, or that has a comma at either end, answers with the one account
+    it stands for, and the bucket of that account would be changed or
+    recovered although the task does not name the account. Such an account
+    name is refused before the array is asked as well.
+
+    A task with state absent never gets here with such a name: main() has
+    ended it without a change, because no bucket and no account has that
+    name.
     """
     name = module.params["name"]
     if "," in name:
@@ -477,16 +539,29 @@ def _check_one_name(module):
             msg="Bucket {0} is a pattern: the array reads * as any characters, "
             "and a task manages one bucket.".format(name)
         )
+    account = module.params["account"]
+    if "," in account:
+        module.fail_json(
+            msg="Object Store Account {0} is a list of names: a comma separates "
+            "names, and a bucket belongs to one account.".format(account)
+        )
+    if "*" in account:
+        module.fail_json(
+            msg="Object Store Account {0} is a pattern: the array reads * as any "
+            "characters, and a bucket belongs to one account.".format(account)
+        )
 
 
 def _check_same_realm(module):
-    """Fail unless the bucket and its account are named in the same realm.
+    """End the task unless the bucket and its account are named in the same
+    realm.
 
     A bucket belongs to an account of its own realm, so both names carry the
     same realm prefix or neither does. The array refuses to create any other
     pair, and a bucket found under such a name is a namesake that cannot
     belong to the account, so the pair is refused before anything is read or
-    written.
+    written. With state absent no such bucket can be there, which is no
+    change.
     """
     name = module.params["name"]
     account = module.params["account"]
@@ -501,9 +576,10 @@ def _check_same_realm(module):
             "A bucket in realm {0} needs an account of that realm, named "
             "{0}::<account>".format(_realm_of(name))
         )
-    module.fail_json(
-        msg="Bucket {0} cannot belong to Object Store Account {1}: a bucket "
-        "and its account must be in the same realm. {2}.".format(name, account, hint)
+    _nothing_to_remove(
+        module,
+        "Bucket {0} cannot belong to Object Store Account {1}: a bucket "
+        "and its account must be in the same realm. {2}.".format(name, account, hint),
     )
 
 
@@ -615,11 +691,13 @@ def _same_account(stored, asked, realm):
 
 
 def _check_account(module, bucket, account):
-    """Fail when the bucket that was found belongs to another account.
+    """End the task when the bucket that was found belongs to another account.
 
     A bucket is looked up by its name alone, which finds it whichever account
     the task names. A bucket of another account is not the bucket the task
-    describes and is never modified, destroyed, recovered or eradicated.
+    describes and is never modified, destroyed, recovered or eradicated. The
+    task fails, except with state absent: the bucket of the account the task
+    names is not there, which is no change.
 
     The name of the account decides. The task names the bucket and the
     account in one realm, the bucket was read under a name that is neither a
@@ -641,17 +719,19 @@ def _check_account(module, bucket, account):
         realm = _realm_of(module.params["account"]).lower()
         asked = [module.params["account"], getattr(account, "name", None)]
         if not any(_same_account(owner_name, name, realm) for name in asked if name):
-            module.fail_json(
-                msg="Bucket {0} belongs to Object Store Account {1}, not {2}.".format(
+            _nothing_to_remove(
+                module,
+                "Bucket {0} belongs to Object Store Account {1}, not {2}.".format(
                     module.params["name"], owner_name, module.params["account"]
-                )
+                ),
             )
     elif owner_id and account_id and owner_id != account_id:
-        module.fail_json(
-            msg="Bucket {0} belongs to the Object Store Account with id {1}, "
+        _nothing_to_remove(
+            module,
+            "Bucket {0} belongs to the Object Store Account with id {1}, "
             "not to {2}, whose id is {3}.".format(
                 module.params["name"], owner_id, module.params["account"], account_id
-            )
+            ),
         )
 
 
@@ -662,7 +742,8 @@ def _get_one(module, res, what, name):
     the task with the array's message, so it is never mistaken for a missing
     object. A name the array reads as a list of names answers with several
     objects; the task describes one, so it fails rather than act on the
-    first of them.
+    first of them. A context that names no array of the fleet is reported
+    as that.
     """
     if res.status_code == 200:
         items = list(res.items)
@@ -675,7 +756,8 @@ def _get_one(module, res, what, name):
     error = get_error_message(res)
     if "does not exist" not in str(error).lower():
         module.fail_json(
-            msg="Failed to get {0} {1}. Error: {2}".format(what, name, error)
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to get {0} {1}. Error: {2}".format(what, name, error)
         )
     return None
 
@@ -1023,8 +1105,12 @@ def create_bucket(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_bucket(module, blade):
-    """Delete Bucket"""
+def delete_bucket(module, blade, bucket):
+    """Delete Bucket
+
+    The bucket is destroyed, and eradicated, under the name the array
+    returned for it, never under a name the array could read in another way.
+    """
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
@@ -1033,13 +1119,13 @@ def delete_bucket(module, blade):
             and module.params["context"]
         ):
             res = blade.patch_buckets(
-                names=[module.params["name"]],
+                names=[bucket.name],
                 bucket=BucketPatch(destroyed=True),
                 context_names=[module.params["context"]],
             )
         else:
             res = blade.patch_buckets(
-                names=[module.params["name"]], bucket=BucketPatch(destroyed=True)
+                names=[bucket.name], bucket=BucketPatch(destroyed=True)
             )
         if res.status_code != 200:
             module.fail_json(
@@ -1052,11 +1138,11 @@ def delete_bucket(module, blade):
                 and module.params["context"]
             ):
                 res = blade.delete_buckets(
-                    names=[module.params["name"]],
+                    names=[bucket.name],
                     context_names=[module.params["context"]],
                 )
             else:
-                res = blade.delete_buckets(names=[module.params["name"]])
+                res = blade.delete_buckets(names=[bucket.name])
             if res.status_code != 200:
                 module.fail_json(
                     msg="Eradication for bucket {0} failed. "
@@ -1325,8 +1411,8 @@ def update_bucket(module, blade, bucket):
     )
 
 
-def eradicate_bucket(module, blade):
-    """Eradicate Bucket"""
+def eradicate_bucket(module, blade, bucket):
+    """Eradicate Bucket, under the name the array returned for it"""
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
@@ -1335,10 +1421,10 @@ def eradicate_bucket(module, blade):
             and module.params["context"]
         ):
             res = blade.delete_buckets(
-                names=[module.params["name"]], context_names=[module.params["context"]]
+                names=[bucket.name], context_names=[module.params["context"]]
             )
         else:
-            res = blade.delete_buckets(names=[module.params["name"]])
+            res = blade.delete_buckets(names=[bucket.name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Object Store Bucket {0} eradication failed. Error: {1}".format(
@@ -1388,7 +1474,14 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required")
 
-    if (
+    # No bucket and no account has a name that is empty or holds a comma, *
+    # or a control character, as a whole or in the realm it names: with
+    # state absent such a bucket is absent, which is settled before the
+    # array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, ["name", "account"])
+    absent_unless_one_object_name(module, _name_parts(module))
+
+    if module.params["state"] == "present" and (
         module.params["eradication_delay"] is not None
         or module.params["manual_eradication"] is not None
     ):
@@ -1396,6 +1489,7 @@ def main():
         # (py-pure-client strips them from BucketEradicationConfig requests
         # and the array answers "Invalid body parameter" when they are sent).
         # A bucket inherits them from the array-wide eradication config.
+        # Removing a bucket does not use them, so they are not checked then.
         module.fail_json(
             msg="eradication_delay and manual_eradication are read-only on a "
             "bucket: Purity//FB inherits them from the array-wide eradication "
@@ -1474,13 +1568,13 @@ def main():
     elif state == "present" and bucket and bucket.destroyed:
         recover_bucket(module, blade)
     elif state == "absent" and bucket and not bucket.destroyed:
-        delete_bucket(module, blade)
+        delete_bucket(module, blade, bucket)
     elif state == "present" and bucket:
         update_bucket(module, blade, bucket)
     elif (
         state == "absent" and bucket and bucket.destroyed and module.params["eradicate"]
     ):
-        eradicate_bucket(module, blade)
+        eradicate_bucket(module, blade, bucket)
     elif state == "absent" and not bucket:
         module.exit_json(changed=False)
 

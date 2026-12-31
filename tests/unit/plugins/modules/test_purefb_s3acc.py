@@ -1886,6 +1886,171 @@ class TestPurefbS3accPublicAccess:
         assert "realm1::acme" in msg
         assert NOT_PERMITTED in msg
 
+    # ---------------- a refused setting removes the new account ----------------
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize(
+        "given",
+        [
+            {"block_public_access": False},
+            {"block_new_public_policies": False},
+            {"block_new_public_policies": True, "block_public_access": True},
+        ],
+    )
+    def test_create_refused_public_access_setting_removes_the_new_account(
+        self, given, name
+    ):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(_base_params(name=name, **given), blade)
+
+        blade.post_object_store_accounts.assert_called_once_with(names=[name])
+        blade.patch_object_store_accounts.assert_called_once()
+        blade.delete_object_store_accounts.assert_called_once_with(names=[name])
+        assert _fail_msg(module) == (
+            "Failed to Public Access config correctly for account {0}. Error: "
+            "Operation not permitted. The new account has been removed.".format(name)
+        )
+
+    def test_create_refused_public_access_setting_removes_the_account_in_a_context(
+        self,
+    ):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(
+            _base_params(block_public_access=False, context="peer1"), blade
+        )
+
+        blade.delete_object_store_accounts.assert_called_once_with(
+            names=["acme"], context_names=["peer1"]
+        )
+        assert "has been removed" in _fail_msg(module)
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_refused_public_access_setting_after_accepted_quotas(self, name):
+        """The quotas were taken; the refused setting still removes the account"""
+        blade = _blade()
+        blade.patch_object_store_accounts.side_effect = [
+            _response(200),
+            _response(400, message=NOT_PERMITTED),
+        ]
+        module, models = _main(
+            _base_params(name=name, quota="1G", block_new_public_policies=False),
+            blade,
+        )
+
+        assert blade.patch_object_store_accounts.call_count == 2
+        blade.delete_object_store_accounts.assert_called_once_with(names=[name])
+        msg = _fail_msg(module)
+        assert msg.startswith("Failed to Public Access config correctly for account")
+        assert NOT_PERMITTED in msg
+        assert "has been removed" in msg
+
+    def test_create_refused_public_access_setting_reports_an_account_that_stays(
+        self,
+    ):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        blade.delete_object_store_accounts.return_value = _response(
+            400, message="Account still has bucket(s)."
+        )
+        module, models = _main(_realm_params(block_public_access=False), blade)
+
+        blade.delete_object_store_accounts.assert_called_once_with(
+            names=["realm1::acme"]
+        )
+        assert _fail_msg(module) == (
+            "Failed to Public Access config correctly for account realm1::acme. "
+            "Error: Operation not permitted. The new account could not be removed "
+            "and is left without these public access settings. Error: Account "
+            "still has bucket(s)."
+        )
+
+    def test_create_refused_quotas_never_reach_the_public_access_setting(self):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(
+            _realm_params(quota="1G", block_public_access=False), blade
+        )
+
+        blade.patch_object_store_accounts.assert_called_once()
+        models["public"].assert_not_called()
+        blade.delete_object_store_accounts.assert_called_once_with(
+            names=["realm1::acme"]
+        )
+        assert _fail_msg(module) == (
+            "Failed to set quotas correctly for account realm1::acme. Error: "
+            "Operation not permitted. The new account has been removed."
+        )
+
+    def test_create_refused_quotas_message_of_an_account_that_stays(self):
+        blade = _blade()
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        blade.delete_object_store_accounts.return_value = _response(
+            400, message="Account still has bucket(s)."
+        )
+        module, models = _main(_base_params(quota="1G"), blade)
+
+        assert _fail_msg(module) == (
+            "Failed to set quotas correctly for account acme. Error: Operation "
+            "not permitted. The new account could not be removed and is left "
+            "without these quotas. Error: Account still has bucket(s)."
+        )
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_create_accepted_public_access_setting_removes_nothing(self, name):
+        blade = _blade()
+        module, models = _main(
+            _base_params(name=name, quota="1G", block_public_access=False), blade
+        )
+
+        assert blade.patch_object_store_accounts.call_count == 2
+        blade.delete_object_store_accounts.assert_not_called()
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_create_refused_account_removes_nothing(self):
+        blade = _blade()
+        blade.post_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(_base_params(block_public_access=False), blade)
+
+        blade.patch_object_store_accounts.assert_not_called()
+        blade.delete_object_store_accounts.assert_not_called()
+        assert _fail_msg(module) == (
+            "Object Store Account acme creation failed. Error: Operation not "
+            "permitted."
+        )
+
+    @pytest.mark.parametrize("name", NAMES)
+    def test_existing_account_refused_setting_removes_nothing(self, name):
+        """Only an account this task has created is removed again"""
+        blade = _blade(account=_stored_account(name))
+        blade.patch_object_store_accounts.return_value = _response(
+            400, message=NOT_PERMITTED
+        )
+        module, models = _main(
+            _base_params(name=name, block_public_access=False), blade
+        )
+
+        blade.patch_object_store_accounts.assert_called_once()
+        blade.delete_object_store_accounts.assert_not_called()
+        assert _fail_msg(module) == (
+            "Failed to update account {0}. Error: Operation not "
+            "permitted.".format(name)
+        )
+
     # ---------------- existing account ----------------
 
     @pytest.mark.parametrize("check_mode", [False, True])

@@ -28,10 +28,12 @@ options:
   name:
     description:
       - Filesystem Name.
-      - The name of one filesystem. A name that holds a comma or C(*) fails
-        the task before anything is read or changed, for every I(state), as
-        the array reads a comma as a separator of names and C(*) as a
-        pattern. Use one task for each filesystem.
+      - The name of one filesystem. The array reads a comma as a separator
+        of names and C(*) as a pattern, so no filesystem has a name that
+        holds one. With I(state=present) such a name fails the task before
+        anything is read or changed. With I(state=absent) the task reports
+        no change, with a warning, and removes nothing. Use one task for
+        each filesystem.
       - A filesystem in a realm is named C(realm::name). Give that name, or
         give the short name together with I(realm).
       - Without I(realm) the name is sent to the array as it is given. The
@@ -44,6 +46,8 @@ options:
   state:
     description:
       - Create, delete or modifies a filesystem.
+      - With C(absent) only I(name), I(realm), I(eradicate), I(delete_link)
+        and I(context) are used. No other option is read or checked.
     required: false
     default: present
     type: str
@@ -728,6 +732,10 @@ def _resolve_name(module):
     must name the same realm as the ``realm`` option when both are given.
     The two realm names are compared without regard to case, so that a
     spelling the array may resolve to the same realm is not refused.
+
+    With ``state=absent`` a name that holds a comma or * is not held to the
+    ``realm`` option: no filesystem has such a name in either realm, and
+    _check_name() ends the task without a change.
     """
     name = module.params["name"]
     realm = module.params.get("realm")
@@ -737,6 +745,8 @@ def _resolve_name(module):
         return "{0}::{1}".format(realm, name)
     name_realm = name.split("::")[0]
     if name_realm.lower() != realm.lower():
+        if module.params.get("state") == "absent" and ("," in name or "*" in name):
+            return name
         module.fail_json(
             msg="Filesystem name {0} is in realm {1}, but realm is set to {2}. "
             "Use the same realm in both, or give only one of them.".format(
@@ -753,16 +763,25 @@ def _check_name(module):
     separator of names and * as a pattern, which it also matches across the
     realm separator, and answers with every filesystem that matches. The
     task would go on with the first of them and write under the value as
-    given. Such a name is refused before the array is contacted, for every
-    state and in check mode too. The name is checked after the ``realm``
-    option has been resolved into it, so that option is covered as well.
+    given. No filesystem has such a name, so the name alone settles the
+    task before the array is contacted, in check mode too: with
+    ``state=present`` it is refused, and with ``state=absent`` the
+    filesystem it names is absent, so the task ends without a change and
+    without a request. The name is checked after the ``realm`` option has
+    been resolved into it, so that option is covered as well.
     """
     name = module.params["name"]
-    if "," in name or "*" in name:
-        module.fail_json(
-            msg="name {0} is not the name of one filesystem: the array reads "
-            "a comma as a separator of names and * as a pattern.".format(name)
-        )
+    if "," not in name and "*" not in name:
+        return
+    reason = (
+        "name {0} is not the name of one filesystem: the array reads a comma "
+        "as a separator of names and * as a pattern.".format(name)
+    )
+    if module.params["state"] == "absent":
+        module.warn(reason + " No filesystem has such a name, so nothing is removed.")
+        module.exit_json(changed=False)
+    else:
+        module.fail_json(msg=reason)
 
 
 def _realm_of(name):
@@ -778,6 +797,18 @@ def _context_kwargs(module, api_version):
     ):
         return {"context_names": [module.params["context"]]}
     return {}
+
+
+def _removal_context(module, blade):
+    """Return the fleet context argument of a destroy or eradicate request.
+
+    The filesystem is read on the array named in ``context``, so it is
+    destroyed and eradicated on that array and on no other. A task without
+    a context sends none.
+    """
+    if not module.params.get("context"):
+        return {}
+    return _context_kwargs(module, get_rest_api_version(blade))
 
 
 def _is_missing(res):
@@ -1959,6 +1990,7 @@ def _delete_fs(module, blade):
     fs_name = module.params["name"]
     if realm_name and "::" not in fs_name:
         fs_name = "{0}::{1}".format(realm_name, fs_name)
+    context = _removal_context(module, blade)
     res = blade.patch_file_systems(
         names=[fs_name],
         file_system=FileSystemPatch(
@@ -1968,6 +2000,7 @@ def _delete_fs(module, blade):
             multi_protocol=MultiProtocol(access_control_style="shared"),
             destroyed=True,
         ),
+        **context
     )
     if res.status_code != 200:
         module.fail_json(
@@ -1976,7 +2009,7 @@ def _delete_fs(module, blade):
             )
         )
 
-    res = blade.delete_file_systems(names=[fs_name])
+    res = blade.delete_file_systems(names=[fs_name], **context)
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to eradicate deleted filesystem {0}. Error: {1}".format(
@@ -1999,6 +2032,7 @@ def delete_fs(module, blade):
         fs_name = "{0}::{1}".format(realm_name, fs_name)
     changed = True
     if not module.check_mode:
+        context = _removal_context(module, blade)
         res = blade.patch_file_systems(
             names=[fs_name],
             file_system=FileSystemPatch(
@@ -2008,6 +2042,7 @@ def delete_fs(module, blade):
                 destroyed=True,
             ),
             delete_link_on_eradication=module.params["delete_link"],
+            **context
         )
         if res.status_code != 200:
             module.fail_json(
@@ -2016,7 +2051,7 @@ def delete_fs(module, blade):
                 )
             )
         if module.params["eradicate"]:
-            res = blade.delete_file_systems(names=[fs_name])
+            res = blade.delete_file_systems(names=[fs_name], **context)
             if res.status_code != 200:
                 module.fail_json(
                     msg="Failed to eradicate filesystem {0}. Error: {1}".format(
@@ -2040,7 +2075,9 @@ def eradicate_fs(module, blade):
         fs_name = "{0}::{1}".format(realm_name, fs_name)
     changed = True
     if not module.check_mode:
-        res = blade.delete_file_systems(names=[fs_name])
+        res = blade.delete_file_systems(
+            names=[fs_name], **_removal_context(module, blade)
+        )
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to eradicate filesystem {0}. Error: {1}".format(
@@ -2117,7 +2154,11 @@ def main():
     _check_policy_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    if module.params.get("quiesce") is not None or module.params.get("abort_quiesce"):
+    # The checks of option values below belong to state=present. A removal
+    # uses none of those options, so state=absent checks none of them.
+    if state == "present" and (
+        module.params.get("quiesce") is not None or module.params.get("abort_quiesce")
+    ):
         # Planned failover controls: gate and validate before any write.
         if LooseVersion(QUIESCE_API_VERSION) > LooseVersion(api_version):
             module.fail_json(
@@ -2132,8 +2173,10 @@ def main():
         if module.params.get("abort_quiesce") and not module.params["promote"]:
             module.fail_json(msg="abort_quiesce is only valid with promote=true")
     if (
-        module.params.get("worm_policy") or module.params.get("eradication_mode")
-    ) and LooseVersion(WORM_API_VERSION) > LooseVersion(api_version):
+        state == "present"
+        and (module.params.get("worm_policy") or module.params.get("eradication_mode"))
+        and LooseVersion(WORM_API_VERSION) > LooseVersion(api_version)
+    ):
         module.fail_json(
             msg="worm_policy and eradication_mode require Purity//FB REST API "
             "{0} or later".format(WORM_API_VERSION)
@@ -2155,7 +2198,7 @@ def main():
     if module.params["eradicate"] and state == "present":
         module.warn("Eradicate flag ignored without state=absent")
 
-    if module.params["smb_aclmode"] == "native":
+    if state == "present" and module.params["smb_aclmode"] == "native":
         module.fail_json(
             msg="Native SMB ACL mode is no longer supported. "
             "Use the access_control parameter."

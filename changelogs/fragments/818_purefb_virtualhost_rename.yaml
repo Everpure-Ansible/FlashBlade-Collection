@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_virtualhost - a task with ``rename`` where neither ``name`` nor the new name exists creates the virtual host with the new name instead of creating ``name`` and renaming it on the next run.
+  - purefb_virtualhost - a bare new name that starts with a colon for a virtual host in a realm is refused with a message that shows the name as it was given.

@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_s3acc - a new account is removed again when the array refuses its public access settings,
+    instead of being left on the array without them.

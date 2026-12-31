@@ -1,0 +1,3 @@
+bugfixes:
+  - purefb_saml - ``state=present`` for an identity provider that does not exist fails, in check mode too,
+    when the task gives none of the options that configure one, instead of predicting a create.

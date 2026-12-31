@@ -21,12 +21,17 @@ version_added: '1.4.0'
 short_description: Manage FlashBlade object lifecycles
 description:
 - Manage lifecycles for object buckets
+- A rule has at least one duration or a date. A task that would remove the
+  last of them from an existing rule fails, delete the rule with
+  I(state=absent) instead.
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   state:
     description:
     - Create or delete lifecycle rule
+    - C(absent) deletes the rule whatever the options for its durations,
+      date and prefix hold. They are not used and not checked.
     - C(absent) reports no change, with a message, when the array says that
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read
@@ -71,6 +76,8 @@ options:
     description:
     - Time after which previous versions will be marked expired.
     - Enter as days (d) or weeks (w). Range is 1 - 2147483647 days.
+    - C(0d) removes the setting from an existing rule. A new rule is created
+      without it.
     type: str
   keep_current_for:
     description:
@@ -78,6 +85,8 @@ options:
     - Enter as days (d) or weeks (w). Range is 1 - 2147483647 days.
     - On an existing rule this takes the place of a date set with
       I(keep_current_until).
+    - C(0d) removes the setting from an existing rule, and with it a date
+      set with I(keep_current_until). A new rule is created without it.
     version_added: "1.8.0"
     type: str
   keep_current_until:
@@ -86,6 +95,9 @@ options:
     - Enter as date in form YYYY-MM-DD.
     - On an existing rule this takes the place of a duration set with
       I(keep_current_for).
+    - An empty string removes the date from an existing rule and leaves a
+      duration set with I(keep_current_for) alone. A new rule is created
+      without a date.
     - B(Note:) setting a date in the past will delete ALL objects with
       the value of I(prefix) as they are created.
     version_added: "1.8.0"
@@ -94,11 +106,15 @@ options:
     description:
     - Duration of time after which incomplete multipart uploads will be aborted.
     - Enter as days (d) or weeks (w). Range is 1 - 2147483647 days.
+    - C(0d) removes the setting from an existing rule. A new rule is created
+      without it.
     version_added: "1.8.0"
     type: str
   prefix:
     description:
     - Object key prefix identifying one or more objects in the bucket
+    - An empty string removes the prefix from an existing rule. When omitted
+      the prefix of an existing rule is left unchanged.
     type: str
   context:
     description:
@@ -137,6 +153,14 @@ EXAMPLES = r"""
     keep_previous_for: 10d
     fb_url: 10.10.10.2
     api_token: T-9f276a18-50ab-446e-8a0c-666a3529a1b6
+- name: Remove the prefix and the time for previous versions from a rule
+  everpure.flashblade.purefb_lifecycle:
+    name: bar
+    bucket: foo
+    keep_previous_for: 0d
+    prefix: ""
+    fb_url: 10.10.10.2
+    api_token: T-9f276a18-50ab-446e-8a0c-666a3529a1b6
 - name: Delete lifecycle rule foo from bucket foo
   everpure.flashblade.purefb_lifecycle:
     name: foo
@@ -168,6 +192,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils import (
+    TimeConversionError,
     time_to_milliseconds,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
@@ -183,6 +208,7 @@ REALM_CONTEXT_API_VERSION = "2.24"
 # What the array answers when the object asked for is not there. Any other
 # failed read is reported with the message of the array.
 NOT_FOUND = "does not exist"
+DURATIONS = ("keep_previous_for", "keep_current_for", "abort_uploads_after")
 
 
 def _context_kwargs(module, api_version):
@@ -210,11 +236,47 @@ def _check_one_name(module, option, kind):
         )
 
 
+def _check_duration(module, option):
+    """Fail when a duration is not a number of days or weeks"""
+    value = module.params[option]
+    if not value:
+        return
+    if value[-1:].lower() not in ["w", "d"]:
+        module.fail_json(
+            msg="'{0}' format incorrect - specify as 'd' or 'w'".format(option)
+        )
+    try:
+        time_to_milliseconds(value)
+    except TimeConversionError:
+        module.fail_json(
+            msg="'{0}' format incorrect - specify a whole number of days or "
+            "weeks, for example 30d or 2w".format(option)
+        )
+
+
 def _duration(module, option):
-    """Return a duration option in milliseconds, or None when it is not set"""
+    """Return a duration option in milliseconds, or None when it is not set.
+
+    A zero means that the rule does not have the setting, which for a new
+    rule is the same as an option that is not set.
+    """
     if module.params[option]:
-        return time_to_milliseconds(module.params[option])
+        return time_to_milliseconds(module.params[option]) or None
     return None
+
+
+def _wanted_duration(module, option, current):
+    """Return what the task asks of a duration of an existing rule.
+
+    The value of the rule is kept when the option is not set. A zero removes
+    the setting and asks nothing of a rule that does not have it.
+    """
+    if not module.params[option]:
+        return current
+    wanted = time_to_milliseconds(module.params[option])
+    if not wanted and not current:
+        return current
+    return wanted
 
 
 def _get_bucket(module, blade, api_version):
@@ -343,10 +405,10 @@ def create_rule(module, blade):
     changed = True
     api_version = get_rest_api_version(blade)
     if (
-        not module.params["keep_previous_for"]
+        not _duration(module, "keep_previous_for")
         and not module.params["keep_current_until"]
-        and not module.params["keep_current_for"]
-        and not module.params["abort_uploads_after"]
+        and not _duration(module, "keep_current_for")
+        and not _duration(module, "abort_uploads_after")
     ):
         module.fail_json(
             msg="At least one parameter is required to create a new lifecycle rule"
@@ -357,7 +419,8 @@ def create_rule(module, blade):
             bucket=ReferenceWritable(name=module.params["bucket"]),
             rule_id=module.params["name"],
             keep_previous_version_for=_duration(module, "keep_previous_for"),
-            keep_current_version_until=module.params["keep_current_until"],
+            # An empty date is a date the new rule does not have
+            keep_current_version_until=module.params["keep_current_until"] or None,
             keep_current_version_for=_duration(module, "keep_current_for"),
             abort_incomplete_multipart_uploads_after=_duration(
                 module, "abort_uploads_after"
@@ -430,26 +493,36 @@ def update_rule(module, blade, rule):
         "keep_current_version_until": rule.keep_current_version_until,
         "enabled": rule.enabled,
     }
-    if not module.params["prefix"]:
-        prefix = current_rule["prefix"]
-    else:
+    # An empty prefix removes the prefix of the rule and asks nothing of a
+    # rule that has none
+    if module.params["prefix"] or (
+        module.params["prefix"] is not None and current_rule["prefix"]
+    ):
         prefix = module.params["prefix"]
-    if not module.params["keep_previous_for"]:
-        keep_previous_for = current_rule["keep_previous_version_for"]
     else:
-        keep_previous_for = time_to_milliseconds(module.params["keep_previous_for"])
-    if not module.params["keep_current_for"]:
-        keep_current_for = current_rule["keep_current_version_for"]
-    else:
-        keep_current_for = time_to_milliseconds(module.params["keep_current_for"])
-    if not module.params["abort_uploads_after"]:
-        abort_uploads_after = current_rule["abort_incomplete_multipart_uploads_after"]
-    else:
-        abort_uploads_after = time_to_milliseconds(module.params["abort_uploads_after"])
-    if not module.params["keep_current_until"]:
-        keep_current_until = current_rule["keep_current_version_until"]
-    else:
+        prefix = current_rule["prefix"]
+    keep_previous_for = _wanted_duration(
+        module, "keep_previous_for", current_rule["keep_previous_version_for"]
+    )
+    keep_current_for = _wanted_duration(
+        module, "keep_current_for", current_rule["keep_current_version_for"]
+    )
+    abort_uploads_after = _wanted_duration(
+        module,
+        "abort_uploads_after",
+        current_rule["abort_incomplete_multipart_uploads_after"],
+    )
+    if module.params["keep_current_until"]:
         keep_current_until = module.params["keep_current_until"]
+    elif (
+        module.params["keep_current_until"] == ""
+        and current_rule["keep_current_version_until"]
+    ):
+        # An empty date removes the date of the rule and asks nothing of a
+        # rule that has none
+        keep_current_until = 0
+    else:
+        keep_current_until = current_rule["keep_current_version_until"]
     # The array holds a duration or a date for current versions, never both,
     # so the one the task sets removes the one the rule has
     if module.params["keep_current_until"] and keep_current_for:
@@ -466,6 +539,20 @@ def update_rule(module, blade, rule):
     }
     if current_rule != new_rule:
         changed = True
+        if not (
+            new_rule["keep_previous_version_for"]
+            or new_rule["keep_current_version_for"]
+            or new_rule["keep_current_version_until"]
+            or new_rule["abort_incomplete_multipart_uploads_after"]
+        ):
+            # The array refuses a rule that has none of them
+            module.fail_json(
+                msg="Lifecycle rule {0} for bucket {1} would be left without a "
+                "duration and without a date. A rule needs at least one of "
+                "them, delete the rule with state=absent instead.".format(
+                    module.params["name"], module.params["bucket"]
+                )
+            )
         if not module.check_mode:
             attr = LifecycleRulePatch(
                 keep_previous_version_for=new_rule["keep_previous_version_for"],
@@ -551,8 +638,13 @@ def main():
     # A task is about one rule of one bucket
     _check_one_name(module, "bucket", "bucket")
     _check_one_name(module, "name", "lifecycle rule")
-
     state = module.params["state"]
+    if state == "present":
+        # A rule is deleted whatever the options of its settings hold, so
+        # they are checked only for a rule that is created or changed
+        for option in DURATIONS:
+            _check_duration(module, option)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (
@@ -563,25 +655,6 @@ def main():
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
             module.params["context"] = list(blade.get_arrays().items)[0].name
-
-    if module.params["keep_previous_for"] and not module.params["keep_previous_for"][
-        -1:
-    ].lower() in ["w", "d"]:
-        module.fail_json(
-            msg="'keep_previous_for' format incorrect - specify as 'd' or 'w'"
-        )
-    if module.params["keep_current_for"] and not module.params["keep_current_for"][
-        -1:
-    ].lower() in ["w", "d"]:
-        module.fail_json(
-            msg="'keep_current_for' format incorrect - specify as 'd' or 'w'"
-        )
-    if module.params["abort_uploads_after"] and not module.params[
-        "abort_uploads_after"
-    ][-1:].lower() in ["w", "d"]:
-        module.fail_json(
-            msg="'abort_uploads_after' format incorrect - specify as 'd' or 'w'"
-        )
 
     bucket = _get_bucket(module, blade, api_version)
     if not bucket:
@@ -614,7 +687,7 @@ def main():
                 module.params["bucket"]
             )
         )
-    if module.params["keep_current_until"]:
+    if state == "present" and module.params["keep_current_until"]:
         module.params["keep_current_until"] = _convert_date_to_epoch(module)
     rule = _get_rule(module, blade, api_version)
 

@@ -218,7 +218,8 @@ def _blade(watchers=(), **answers):
     Like the array it reads and tests a watcher without regard to the
     letter case of the address, refuses a second watcher on an address it
     holds, tests any address, and changes and deletes a watcher only under
-    the spelling it stored. The keywords listing, read, test, post, patch
+    the spelling it stored. A line break at the end of an address it is
+    given is ignored. The keywords listing, read, test, post, patch
     and delete replace the answer to the list of the watchers, to the read
     of one watcher by name, to the test and to the POST, the PATCH and the
     DELETE.
@@ -226,9 +227,13 @@ def _blade(watchers=(), **answers):
     watchers = list(watchers)
     blade = Mock()
 
+    def given(name):
+        """The address the array reads in a name it is given."""
+        return name[:-1] if name.endswith("\n") else name
+
     def find(name):
         for watcher in watchers:
-            if watcher.name.lower() == name.lower():
+            if watcher.name.lower() == given(name).lower():
                 return watcher
         return None
 
@@ -237,8 +242,8 @@ def _blade(watchers=(), **answers):
         watcher = find(name)
         if watcher is None:
             return _error("Alert watcher does not exist.")
-        if watcher.name != name:
-            return _error("Watcher {0} does not exist.".format(name))
+        if watcher.name != given(name):
+            return _error("Watcher {0} does not exist.".format(given(name)))
         return None
 
     def get_alert_watchers(names=None):
@@ -261,7 +266,7 @@ def _blade(watchers=(), **answers):
             return answers["post"]
         if find(names[0]) is not None:
             return _error("Alert watcher already exists.")
-        watchers.append(_watcher(names[0]))
+        watchers.append(_watcher(given(names[0])))
         return _valid([watchers[-1]])
 
     def patch_alert_watchers(names=None, alert_watcher=None):
@@ -829,6 +834,159 @@ class TestPurefbAlertAbsent:
         _nothing_sent(blade)
 
 
+class TestPurefbAlertLineBreak:
+    """One line break at the end of the address is ignored.
+
+    A YAML block scalar leaves it there and the array ignores it, so the
+    address the module compares, sends and reports is the one without it.
+    """
+
+    ADDRESS_NL = ADDRESS + "\n"
+
+    def test_create(self):
+        module = _module(address=self.ADDRESS_NL, severity="warning")
+        blade = _blade([_watcher("other@example.com")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        blade.post_alert_watchers.assert_called_once_with(
+            names=[ADDRESS],
+            alert_watcher=(
+                "AlertWatcherPost",
+                {"minimum_notification_severity": "warning"},
+            ),
+        )
+        blade.patch_alert_watchers.assert_not_called()
+
+    def test_create_disabled(self):
+        module = _module(address=self.ADDRESS_NL, enabled=False)
+        blade = _blade()
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        blade.post_alert_watchers.assert_called_once_with(
+            names=[ADDRESS],
+            alert_watcher=(
+                "AlertWatcherPost",
+                {"minimum_notification_severity": "info"},
+            ),
+        )
+        blade.patch_alert_watchers.assert_called_once_with(
+            names=[ADDRESS], alert_watcher=("AlertWatcher", {"enabled": False})
+        )
+
+    def test_create_in_check_mode(self):
+        module = _module(check_mode=True, address=self.ADDRESS_NL)
+        blade = _blade()
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        _nothing_sent(blade)
+
+    def test_create_refused_names_the_address(self):
+        module = _module(address=self.ADDRESS_NL)
+        blade = _blade(post=_error())
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == CREATE_FAILED.format(ADDRESS, REFUSED)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_watcher_with_the_same_settings_is_unchanged(self, check_mode):
+        """The watcher on the address is found, not created a second time."""
+        module = _module(
+            check_mode=check_mode,
+            address=self.ADDRESS_NL,
+            severity="warning",
+            enabled=False,
+        )
+        blade = _blade([_watcher(enabled=False, severity="warning")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        _nothing_sent(blade)
+
+    def test_update(self):
+        module = _module(address=self.ADDRESS_NL, severity="critical")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        blade.patch_alert_watchers.assert_called_once_with(
+            names=[ADDRESS],
+            alert_watcher=(
+                "AlertWatcher",
+                {"enabled": True, "minimum_notification_severity": "critical"},
+            ),
+        )
+        blade.post_alert_watchers.assert_not_called()
+
+    def test_update_in_check_mode(self):
+        module = _module(check_mode=True, address=self.ADDRESS_NL, severity="critical")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        _nothing_sent(blade)
+
+    def test_delete(self):
+        module = _module(address=self.ADDRESS_NL, state="absent")
+        blade = _blade([_watcher("other@example.com"), _watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        blade.delete_alert_watchers.assert_called_once_with(names=[ADDRESS])
+
+    def test_delete_in_check_mode(self):
+        module = _module(check_mode=True, address=self.ADDRESS_NL, state="absent")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_delete_of_an_address_that_is_not_a_watcher(self, check_mode):
+        module = _module(check_mode=check_mode, address=self.ADDRESS_NL, state="absent")
+        blade = _blade([_watcher("other@example.com")])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False}
+        _nothing_sent(blade)
+
+    def test_test(self):
+        module = _module(address=self.ADDRESS_NL, state="test")
+        watcher = _watcher()
+        blade = _blade([watcher])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": False, "test_response": [_reported()]}
+        blade.get_alert_watchers_test.assert_called_once_with(names=[ADDRESS])
+        _no_write(blade)
+
+    def test_test_in_check_mode(self):
+        module = _module(check_mode=True, address=self.ADDRESS_NL, state="test")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {
+            "changed": False,
+            "test_response": [],
+            "msg": NOT_TESTED.format(ADDRESS),
+        }
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_test_of_an_address_that_is_not_a_watcher(self, check_mode):
+        module = _module(check_mode=check_mode, address=self.ADDRESS_NL, state="test")
+        blade = _blade([_watcher("other@example.com")])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == NOT_CONFIGURED.format(ADDRESS)
+        _nothing_sent(blade)
+
+    def test_watcher_in_another_letter_case(self):
+        """The watcher is deleted under the spelling the array stored."""
+        module = _module(address=self.ADDRESS_NL, state="absent")
+        blade = _blade([_watcher(OTHER_CASE)])
+        assert _run(module, blade) == "exit"
+        assert _result(module) == {"changed": True}
+        blade.delete_alert_watchers.assert_called_once_with(names=[OTHER_CASE])
+
+    def test_address_without_a_line_break_is_sent_as_given(self):
+        module = _module(state="absent")
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "exit"
+        assert module.params["address"] == ADDRESS
+        blade.delete_alert_watchers.assert_called_once_with(names=[ADDRESS])
+
+
 class TestPurefbAlertBeforeTheArray:
     """Failures the module reports before it contacts the array."""
 
@@ -847,6 +1005,34 @@ class TestPurefbAlertBeforeTheArray:
     @pytest.mark.parametrize("state", STATES)
     def test_invalid_address(self, state, address):
         module = _module(state=state, address=address)
+        blade = _blade([_watcher()])
+        assert _run(module, blade) == "fail"
+        assert _failure(module) == INVALID_ADDRESS
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "address",
+        [
+            ADDRESS + "\r\n",
+            ADDRESS + "\n\n",
+            ADDRESS + "\r",
+            ADDRESS + " ",
+            ADDRESS + " \n",
+            ADDRESS + "\t",
+            "\n" + ADDRESS,
+            " " + ADDRESS,
+            "\t" + ADDRESS,
+            "user@\nexample.com",
+            "user@example.com\nother@example.com",
+            "user@example.com\nother@example.com\n",
+            "\n",
+        ],
+    )
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", STATES)
+    def test_address_with_other_white_space(self, state, check_mode, address):
+        """Only one line break at the end of the address is ignored."""
+        module = _module(check_mode=check_mode, state=state, address=address)
         blade = _blade([_watcher()])
         assert _run(module, blade) == "fail"
         assert _failure(module) == INVALID_ADDRESS

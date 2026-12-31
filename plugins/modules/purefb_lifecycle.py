@@ -32,9 +32,10 @@ options:
     - Create or delete lifecycle rule
     - C(absent) deletes the rule whatever the options for its durations,
       date and prefix hold. They are not used and not checked.
-    - No bucket and no rule has a name that is empty or holds a comma or a
-      C(*). For such a I(bucket) or I(name) C(absent) reports no change,
-      with a warning, and deletes nothing.
+    - No bucket has a name that is empty or holds a comma or a C(*), and no
+      rule has a name that is empty or holds a comma. For such a I(bucket)
+      or I(name) C(absent) reports no change, with a warning, and deletes
+      nothing.
     - C(absent) reports no change, with a message, when the array says that
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read
@@ -68,6 +69,7 @@ options:
       two rules.
     - A name that holds a comma is refused, the array reads it as a list of
       names. With I(state=absent) see I(state).
+    - A C(*) is a character of the name like any other, never a pattern.
     - With I(state=absent) the blanks around the name are not part of it.
     type: str
     required: true
@@ -246,6 +248,19 @@ def _bucket_parts(module):
         parts["realm of bucket"] = (no_realm or realms)[0]
     parts["bucket"] = pieces[-1]
     return parts
+
+
+def _absent_unless_rule_name(module):
+    """End a removing task without a change for a name that no rule has.
+
+    The name of a rule can hold a *. The array stores it and reads it as
+    that character in every request, never as a pattern, so such a name is
+    the name of one rule and goes to the array like any other. A name that
+    is empty or holds a comma or a control character is the name of no
+    rule, which the shared check says for the name without regard to its *.
+    """
+    if one_object_name(module.params["name"].replace("*", "x")) is None:
+        absent_unless_one_object_name(module, ["name"])
 
 
 def _check_one_name(module, option, kind):
@@ -666,15 +681,17 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
-    # No bucket and no rule has a name that is empty or holds a comma, * or
-    # a control character: with state absent such a rule is absent, which is
+    # No bucket has a name that is empty or holds a comma, * or a control
+    # character, and no rule has one that is empty or holds a comma or a
+    # control character: with state absent such a rule is absent, which is
     # settled before the array is contacted. Any other state is left alone.
-    absent_unless_one_object_name(module, ["bucket", "name"])
+    absent_unless_one_object_name(module, ["bucket"])
+    _absent_unless_rule_name(module)
     absent_unless_one_object_name(module, _bucket_parts(module))
     if state == "absent":
         # The rule is read and deleted as bucket/name, so the blanks around
         # its name, which the array ignores around a name, are left out
-        module.params["name"] = one_object_name(module.params["name"])
+        module.params["name"] = module.params["name"].strip()
     # A task is about one rule of one bucket
     _check_one_name(module, "bucket", "bucket")
     _check_one_name(module, "name", "lifecycle rule")

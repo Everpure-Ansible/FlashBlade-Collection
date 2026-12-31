@@ -1917,8 +1917,8 @@ class TestAbsentNames:
             ("rule1,bkt2/rule1", "pattern"),
             ("rule1,", "pattern"),
             (",rule1", "pattern"),
-            ("rule1*", "pattern"),
-            ("*", "pattern"),
+            ("rule1*,", "pattern"),
+            ("rule1*,rule2", "pattern"),
             ("", "empty"),
             ("  ", "empty"),
             ("rule1\nrule2", "control"),
@@ -1928,6 +1928,45 @@ class TestAbsentNames:
         array = self._array()
         module = _run(array, check_mode=check_mode, state="absent", name=name)
         self._unchanged(module, array, _no_name("name", name, why))
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["rule1*", " rule1* "])
+    def test_rule_whose_name_holds_an_asterisk_is_deleted_and_no_other(
+        self, name, check_mode
+    ):
+        # a * in the name of a rule is a character of it, not a pattern
+        array = self._array()
+        array.add_rule("bkt/rule1*", keep_previous_version_for=DAY)
+        params = {"state": "absent", "name": name}
+        module = _run(array, check_mode=check_mode, **params)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        array.blade.get_lifecycle_rules.assert_called_once_with(names=["bkt/rule1*"])
+        if check_mode:
+            assert array.writes() == 0
+            assert len(array.rules) == 5
+            return
+        array.blade.delete_lifecycle_rules.assert_called_once_with(names=["bkt/rule1*"])
+        assert sorted(array.rules) == [
+            "bkt/rule1",
+            "bkt/rule2",
+            "bkt2/rule1",
+            "realm1::bkt/rule1",
+        ]
+        again = _run(array, **params)
+        assert _unchanged_message(again) is None
+        again.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["rule1*", "rule*", "*", "RULE1*"])
+    def test_asterisk_in_a_rule_name_matches_no_other_rule(self, name, check_mode):
+        array = self._array()
+        module = _run(array, check_mode=check_mode, state="absent", name=name)
+        assert _unchanged_message(module) is None
+        module.warn.assert_not_called()
+        array.blade.get_lifecycle_rules.assert_called_once_with(names=["bkt/" + name])
+        assert array.writes() == 0
+        assert len(array.rules) == 4
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(

@@ -25,6 +25,10 @@ NAME_HELPERS = (
     "one_object_name",
     "same_object_name",
 )
+# The function of the same file that fails a task whose context names another
+# array on an array without fleets. A module under test runs with it as well.
+CONTEXT_HELPERS = ("fail_if_context_without_fleet",)
+REAL_HELPERS = NAME_HELPERS + CONTEXT_HELPERS
 
 
 @pytest.hookimpl(trylast=True)
@@ -67,19 +71,24 @@ def real_name_helpers():
     for every test file, whatever stand-in it uses, whichever file imported
     the module first and after a module was reloaded. A test that wants a
     stand-in for a name helper patches it itself.
+
+    The same is done for the check of a context on an array without fleets.
+    It asks the client of the test for the name of the array, and only for
+    a task with a context below the REST version from which the module
+    sends one: such a test gives its client that answer.
     """
     modules = [
         module
         for name, module in list(sys.modules.items())
         if name.startswith("plugins.modules.")
         and isinstance(module, types.ModuleType)
-        and [helper for helper in NAME_HELPERS if helper in vars(module)]
+        and [helper for helper in REAL_HELPERS if helper in vars(module)]
     ]
     if not modules:
         return
     common = importlib.import_module("plugins.module_utils.common")
     for module in modules:
-        for helper in NAME_HELPERS:
+        for helper in REAL_HELPERS:
             if helper in vars(module):
                 setattr(module, helper, getattr(common, helper))
 

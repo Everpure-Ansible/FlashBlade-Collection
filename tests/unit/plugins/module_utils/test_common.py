@@ -12,12 +12,14 @@ from unittest.mock import Mock, call, patch
 import pytest
 
 from plugins.module_utils.common import (
+    FLEET_API_VERSION,
     _findstr,
     poll_until,
     remove_duplicates,
     absent_unless_one_object_name,
     context_not_in_fleet,
     drop_unless_one_object_name,
+    fail_if_context_without_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -440,6 +442,184 @@ class TestContextNotInFleet:
         """Without a context there is no array to name."""
         response = refused(400, "Cannot find array in fleet")
         assert context_not_in_fleet(response, context) == ""
+
+
+class ArrayItem:
+    """One array as GET /arrays lists it."""
+
+    def __init__(self, name):
+        self.name = name
+
+
+def array_client(answer):
+    """A client that answers the read of the arrays and has nothing else."""
+    client = Mock(spec=["get_arrays"])
+    client.get_arrays.return_value = answer
+    return client
+
+
+def context_module(context, check_mode=False, state="present", **params):
+    """Mock module of a task with a context; fail_json ends the task."""
+    module = task_module(context=context, state=state, **params)
+    module.check_mode = check_mode
+    return module
+
+
+class TestFailIfContextWithoutFleet:
+    """Tests for fail_if_context_without_fleet function."""
+
+    NO_FLEET = (
+        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+        "array array1 (REST API version {1}) has no fleets, which start with "
+        "REST API version 2.17."
+    )
+    NO_NAME = (
+        "Failed to read the name of the array, which context array2 is "
+        "compared with. Error: {0}"
+    )
+
+    @staticmethod
+    def _local(name="array1"):
+        return array_client(ValidResponse([ArrayItem(name)]))
+
+    def test_fleets_start_with_rest_2_17(self):
+        assert FLEET_API_VERSION == "2.17"
+
+    @pytest.mark.parametrize("context", ["", None])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
+    def test_task_without_a_context_reads_nothing(self, context, api_version):
+        module = context_module(context)
+        client = self._local()
+        assert fail_if_context_without_fleet(module, client, api_version) is None
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == []
+
+    def test_task_without_the_option_reads_nothing(self):
+        module = task_module(state="present")
+        client = self._local()
+        assert fail_if_context_without_fleet(module, client, "2.16") is None
+        assert client.mock_calls == []
+
+    @pytest.mark.parametrize("api_version", ["2.17", "2.18", "2.24", "2.30", "2.100"])
+    def test_array_with_fleets_reads_nothing(self, api_version):
+        """From the version of fleets the context is left to the array."""
+        module = context_module("array2")
+        client = self._local()
+        assert fail_if_context_without_fleet(module, client, api_version) is None
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == []
+
+    @pytest.mark.parametrize("context", ["array1", "ARRAY1", "Array1", " array1 "])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.9"])
+    def test_context_that_names_the_array_itself_goes_on(self, context, api_version):
+        """One read of the arrays, without arguments, and the task goes on."""
+        module = context_module(context)
+        client = self._local("Array1")
+        assert fail_if_context_without_fleet(module, client, api_version) is None
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize(
+        "context", ["array2", "Array2", "array1,array2", "array1,", "array*", "fleet1"]
+    )
+    def test_context_that_names_another_array_fails_the_task(
+        self, context, api_version, state, check_mode
+    ):
+        """For every state and in check mode, with the name as given."""
+        module = context_module(context, check_mode=check_mode, state=state)
+        client = self._local()
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, client, api_version)
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format(context, api_version)
+        )
+        assert client.mock_calls == [call.get_arrays()]
+
+    def test_message_is_in_the_family_of_the_answer_of_the_array(self):
+        """It starts as the message for an array that refuses the context."""
+        module = context_module("array2")
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, self._local(), "2.16")
+        refusal = context_not_in_fleet(
+            refused(400, "Cannot find array in fleet"), "array2"
+        )
+        prefix = refusal[: refusal.index("Error:")]
+        assert prefix == "Array array2 named in context is not in the fleet. "
+        assert module.fail_json.call_args.kwargs["msg"].startswith(prefix + "Error: ")
+
+    @pytest.mark.parametrize(
+        "api_version,fails",
+        [("2.21", True), ("2.17", True), ("2.22", False), ("2.30", False)],
+    )
+    def test_minimum_is_the_version_the_module_sends_the_context_from(
+        self, api_version, fails
+    ):
+        """An array with fleets, below the version of the module: the task
+        fails with the version the context needs, as the array may be in a
+        fleet."""
+        module = context_module("array2")
+        client = self._local()
+        if not fails:
+            assert (
+                fail_if_context_without_fleet(module, client, api_version, "2.22")
+                is None
+            )
+            assert client.mock_calls == []
+            return
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, client, api_version, "2.22")
+        module.fail_json.assert_called_once_with(
+            msg="Array array2 named in context cannot be addressed. Error: "
+            "Purity//FB on array array1 (REST API version {0}) takes a context "
+            "for this request from REST API version 2.22.".format(api_version)
+        )
+
+    def test_minimum_below_fleets_keeps_the_fleet_message(self):
+        module = context_module("array2")
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, self._local(), "2.16", "2.22")
+        module.fail_json.assert_called_once_with(
+            msg=self.NO_FLEET.format("array2", "2.16")
+        )
+
+    def test_own_name_goes_on_below_a_later_minimum(self):
+        module = context_module("array1")
+        client = self._local()
+        assert fail_if_context_without_fleet(module, client, "2.20", "2.22") is None
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize(
+        "answer,detail",
+        [
+            (refused(403, "Operation not permitted."), "Operation not permitted."),
+            (no_message(403), "Unknown error"),
+            (ErrorResponse(500, []), "Unknown error"),
+            (ValidResponse([]), "The array returned no name."),
+            (ValidResponse(None), "The array returned no name."),
+            (ValidResponse([ArrayItem(None)]), "The array returned no name."),
+            (ValidResponse([ArrayItem("")]), "The array returned no name."),
+        ],
+        ids=["refused", "no_message", "no_error", "empty", "none", "unnamed", "blank"],
+    )
+    def test_name_that_cannot_be_read_fails_the_task(self, answer, detail):
+        """Whether the context names the array is not known: no traceback
+        and no task that goes on."""
+        module = context_module("array2")
+        client = array_client(answer)
+        with pytest.raises(SystemExit):
+            fail_if_context_without_fleet(module, client, "2.16")
+        module.fail_json.assert_called_once_with(msg=self.NO_NAME.format(detail))
+
+    def test_first_array_of_the_answer_is_the_array(self):
+        """The read without arguments lists the array that receives it."""
+        module = context_module("array1")
+        client = array_client(ValidResponse([ArrayItem("array1"), ArrayItem("array2")]))
+        assert fail_if_context_without_fleet(module, client, "2.16") is None
+        module.fail_json.assert_not_called()
 
 
 # Values that are the name of one object, with the name they give

@@ -8146,6 +8146,18 @@ class TestPurefbFs:
         from the REST version that knows a context. ``fleet_member`` is the
         name of the array when it is a member of a fleet. Returns the
         module and the requests as (request, keyword arguments)."""
+        client, requests = self._recording_client(held, fleet_member)
+        mock_module, client = self._run_main_at(
+            api, params, held, check_mode, client=client, read=self._recorded_read(api)
+        )
+        # nothing else was asked of the array
+        assert {call[0] for call in client.mock_calls} <= {"get_fleets", "get_arrays"}
+        return mock_module, requests
+
+    def _recording_client(self, held, fleet_member=None, array_name="array1"):
+        """A client that records every request for a filesystem, with the
+        list they are recorded in. The array is named ``array_name``, or
+        ``fleet_member`` when it is a member of a fleet."""
         requests = []
 
         def answer(request, res):
@@ -8157,15 +8169,21 @@ class TestPurefbFs:
 
         client = Mock()
         client.get_file_systems = answer("get_file_systems", self._ok(held))
+        client.post_file_systems = answer("post_file_systems", self._ok())
         client.patch_file_systems = answer("patch_file_systems", self._ok())
         client.delete_file_systems = answer("delete_file_systems", self._ok())
+        array = Mock()
+        array.name = fleet_member or array_name
+        client.get_arrays.return_value = self._ok(array)
         if fleet_member:
-            array = Mock()
-            array.name = fleet_member
             client.get_fleets.return_value = self._ok(Mock())
-            client.get_arrays.return_value = self._ok(array)
         else:
             client.get_fleets.return_value = self._ok()
+        return client, requests
+
+    @staticmethod
+    def _recorded_read(api):
+        """The read of the filesystem as the shared helper sends it."""
 
         def read(module, blade):
             kwargs = {"names": [module.params["name"]]}
@@ -8175,12 +8193,7 @@ class TestPurefbFs:
                 kwargs["context_names"] = [module.params["context"]]
             return blade.get_file_systems(**kwargs).items[0]
 
-        mock_module, client = self._run_main_at(
-            api, params, held, check_mode, client=client, read=read
-        )
-        # nothing else was asked of the array
-        assert {call[0] for call in client.mock_calls} <= {"get_fleets", "get_arrays"}
-        return mock_module, requests
+        return read
 
     READ = "get_file_systems"
     DESTROY = "patch_file_systems"
@@ -8241,15 +8254,236 @@ class TestPurefbFs:
 
     def test_removal_below_the_rest_version_of_context_names_no_array(self):
         """Unchanged: an array below REST 2.17 knows no context, so none is
-        sent, for the removal as for the read."""
+        sent, for the removal as for the read. The context names the array
+        itself, which is where the removal is carried out."""
         for options, destroyed, wanted in self.REMOVALS:
             requests = self._removal_requests(
-                options, destroyed, api="2.16", task={"context": "array2"}
+                options, destroyed, api="2.16", task={"context": "array1"}
             )
 
             assert [request for request, kwargs in requests] == wanted
             for request, kwargs in requests:
                 assert "context_names" not in kwargs
+
+    # ---- a context on an array without fleets ----
+
+    NO_FLEET = (
+        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+        "array array1 (REST API version {1}) has no fleets, which start with "
+        "REST API version 2.17."
+    )
+    CREATE = "post_file_systems"
+    # options of the task, the filesystem the array holds (None for none,
+    # else whether it is destroyed) and the requests of the task
+    BELOW_FLEETS = (
+        ({"size": "1G", "group_ownership": None}, None, [READ, CREATE]),
+        ({"size": "2G"}, False, [READ, READ, DESTROY, READ]),
+        ({}, False, [READ, READ, READ]),
+        ({}, True, [READ, READ, DESTROY, READ]),
+        ({"state": "absent"}, False, [READ, DESTROY]),
+        ({"state": "absent", "eradicate": True}, False, [READ, DESTROY, ERADICATE]),
+        ({"state": "absent", "eradicate": True}, True, [READ, ERADICATE]),
+        ({"state": "absent"}, True, [READ]),
+        ({"state": "absent"}, None, [READ]),
+    )
+
+    def _run_below_fleets(
+        self, options, destroyed, context, api="2.16", check_mode=False, prepare=None
+    ):
+        """Run main() for filesystem fs1 on an array named array1. Returns
+        the module, the client and the requests for a filesystem."""
+        params = self._fu_params(name="fs1", context=context, **options)
+        held = None
+        if destroyed is not None:
+            held = self._existing_fs(name="fs1", destroyed=destroyed)
+        client, requests = self._recording_client(held)
+        if prepare:
+            prepare(client)
+        mock_module, client = self._run_main_at(
+            api, params, held, check_mode, client=client, read=self._recorded_read(api)
+        )
+        return mock_module, client, requests
+
+    @staticmethod
+    def _shape(requests):
+        """What was sent, without the request bodies, which are stand-ins."""
+        return [
+            (
+                request,
+                sorted(kwargs),
+                kwargs.get("names"),
+                kwargs.get("filter"),
+                kwargs.get("context_names"),
+            )
+            for request, kwargs in requests
+        ]
+
+    def test_module_runs_with_the_context_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules["plugins.modules.purefb_fs"].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    def test_context_of_another_array_below_fleets_fails_before_any_request(self):
+        """An array below REST 2.17 is in no fleet and sends no context, so
+        the task would be carried out on it although it names another
+        array. It fails for every state, in check mode too, before the
+        filesystem is read and before anything is written."""
+        for options, destroyed, wanted in self.BELOW_FLEETS:
+            for context in ("array2", "array1,array2", "fleet1"):
+                for api in ("2.15", "2.16"):
+                    for check_mode in (False, True):
+                        mock_module, client, requests = self._run_below_fleets(
+                            options, destroyed, context, api, check_mode
+                        )
+
+                        mock_module.fail_json.assert_called_once_with(
+                            msg=self.NO_FLEET.format(context, api)
+                        )
+                        mock_module.exit_json.assert_not_called()
+                        assert requests == []
+                        client.get_arrays.assert_called_once_with()
+                        assert [call[0] for call in client.mock_calls] == ["get_arrays"]
+
+    def test_context_of_the_array_itself_below_fleets_is_carried_out_on_it(self):
+        """The context names the array that receives the requests: the task
+        sends what it sends without a context, after one read of the name
+        of the array."""
+        for options, destroyed, wanted in self.BELOW_FLEETS:
+            for context in ("array1", "ARRAY1", " array1 "):
+                for check_mode in (False, True):
+                    mock_module, client, requests = self._run_below_fleets(
+                        options, destroyed, context, check_mode=check_mode
+                    )
+                    plain, plain_client, plain_requests = self._run_below_fleets(
+                        options, destroyed, "", check_mode=check_mode
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    assert mock_module.exit_json.call_args == plain.exit_json.call_args
+                    assert self._shape(requests) == self._shape(plain_requests)
+                    if not check_mode:
+                        assert [request for request, kwargs in requests] == wanted
+                    for request, kwargs in requests:
+                        assert "context_names" not in kwargs
+                    client.get_arrays.assert_called_once_with()
+                    plain_client.get_arrays.assert_not_called()
+
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(self):
+        """Unchanged: nothing is read for a task without a context."""
+        for options, destroyed, wanted in self.BELOW_FLEETS:
+            for api in ("2.15", "2.16", "2.17", "2.30"):
+                mock_module, client, requests = self._run_below_fleets(
+                    options, destroyed, "", api
+                )
+
+                mock_module.fail_json.assert_not_called()
+                client.get_arrays.assert_not_called()
+                assert [request for request, kwargs in requests] == wanted
+                for request, kwargs in requests:
+                    assert "context_names" not in kwargs
+
+    def test_context_on_an_array_with_fleets_is_left_to_the_array(self):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        for options, destroyed, wanted in self.BELOW_FLEETS:
+            for api in ("2.17", "2.30"):
+                mock_module, client, requests = self._run_below_fleets(
+                    options, destroyed, "array2", api
+                )
+
+                mock_module.fail_json.assert_not_called()
+                client.get_arrays.assert_not_called()
+                client.get_fleets.assert_not_called()
+                assert [request for request, kwargs in requests] == wanted
+                for request, kwargs in requests:
+                    assert kwargs["context_names"] == ["array2"]
+
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(self):
+        """Whether the context names the array is then not known."""
+
+        def refused(client):
+            client.get_arrays.return_value = self._refused("Operation not permitted.")
+
+        def nothing(client):
+            client.get_arrays.return_value = self._ok()
+
+        for prepare, detail in (
+            (refused, "Operation not permitted."),
+            (nothing, "The array returned no name."),
+        ):
+            for options, destroyed, wanted in self.BELOW_FLEETS:
+                for check_mode in (False, True):
+                    mock_module, client, requests = self._run_below_fleets(
+                        options, destroyed, "array2", "2.16", check_mode, prepare
+                    )
+
+                    mock_module.fail_json.assert_called_once_with(
+                        msg="Failed to read the name of the array, which context "
+                        "array2 is compared with. Error: " + detail
+                    )
+                    mock_module.exit_json.assert_not_called()
+                    assert requests == []
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_name_of_no_filesystem_is_settled_before_the_context(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """Unchanged: what the name alone decides comes before the array is
+        contacted, with a context too."""
+        for state in ("present", "absent"):
+            mock_module = Mock()
+            mock_module.check_mode = False
+            mock_module.params = self._fu_params(
+                state=state, name="fs*", size="1G", context="array2"
+            )
+            mock_module.exit_json.side_effect = SystemExit(0)
+            mock_module.fail_json.side_effect = SystemExit(1)
+            mock_ansible_module.return_value = mock_module
+            mock_get_system.reset_mock()
+
+            with pytest.raises(SystemExit):
+                main()
+
+            mock_get_system.assert_not_called()
+
+    # ---- the read of the realm of a new filesystem ----
+
+    def test_realm_of_a_new_filesystem_is_read_on_the_array_of_the_context(self):
+        """The filesystem is created on the array named in context, so its
+        realm is looked for there, from the REST version whose read of the
+        realms takes a context."""
+        for api in ("2.24", "2.30"):
+            for check_mode in (False, True):
+                mock_module, mock_blade, models = self._create(
+                    check_mode, api=api, name="realm1::fs1", context="fb1"
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_blade.get_realms.assert_called_once_with(
+                    names=["realm1"], context_names=["fb1"]
+                )
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_realm_read_without_a_context_is_the_request_it_was(self):
+        """Unchanged: no context without one, and none below the REST
+        version whose read of the realms takes it."""
+        for api, context in (
+            ("2.30", ""),
+            ("2.24", ""),
+            ("2.23", "fb1"),
+            ("2.19", "fb1"),
+            ("2.19", ""),
+        ):
+            mock_module, mock_blade, models = self._create(
+                api=api, name="realm1::fs1", context=context
+            )
+
+            mock_module.fail_json.assert_not_called()
+            mock_blade.get_realms.assert_called_once_with(names=["realm1"])
+            mock_module.exit_json.assert_called_once_with(changed=True)
 
     def test_removal_with_a_context_in_check_mode_only_reads(self):
         for options, destroyed, wanted in self.REMOVALS:

@@ -23,6 +23,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 
+# Fleets, and the context that names a member of one, start with this version
+FLEET_API_VERSION = "2.17"
+
 
 def _findstr(text, match):
     """Find first line in text containing match string.
@@ -194,6 +197,89 @@ def context_not_in_fleet(response, context):
                 context, message
             )
     return ""
+
+
+def fail_if_context_without_fleet(
+    module, blade, api_version, minimum=FLEET_API_VERSION
+):
+    """Fail a task whose context names another array, on an array whose
+    REST API version sends no context.
+
+    A module sends the context of a task with its requests from the REST
+    API version given as ``minimum``. On an older array no request carries
+    it, so the task would read and change the array that receives the
+    requests. That is what the task asks for when the context names that
+    array itself, and such a task goes on. A context that names another
+    array fails the task, for every state and in check mode: fleets start
+    with REST API version 2.17, so an older array is in no fleet and
+    reaches no other array. Where ``minimum`` is a later version, an array
+    between the two may be in a fleet, and the task fails with the version
+    that the context needs.
+
+    The name of the array is read for the comparison, with one request,
+    and only for a task with a context on such an older array. Nothing is
+    read for any other task. This is called once, after the client and the
+    REST API version are known and before the first request of the module.
+
+    Args:
+        module: Ansible module object of the task, with the option context
+        blade: FlashBlade client object
+        api_version: Highest REST API version the array supports, as
+            ``get_rest_api_version()`` returns it. A LooseVersion is taken
+            as well.
+        minimum: REST API version from which the module sends the context
+            (default: the version fleets start with). No request carries a
+            context before fleets start, so an earlier version is taken as
+            the version fleets start with.
+
+    Returns:
+        None, when the task has no context, when the array is not older
+        than ``minimum`` or when the context names the array itself.
+        Otherwise the task fails with "Array <context> named in context is
+        not in the fleet. Error: <why the array is in no fleet>", with
+        "Array <context> named in context cannot be addressed. Error:
+        <the version the context needs>", or with the reason why the name
+        of the array could not be read.
+    """
+    context = module.params.get("context")
+    if not context:
+        return
+    api_version = str(api_version)
+    minimum = str(minimum)
+    if LooseVersion(minimum) < LooseVersion(FLEET_API_VERSION):
+        minimum = FLEET_API_VERSION
+    if LooseVersion(minimum) <= LooseVersion(api_version):
+        return
+    res = blade.get_arrays()
+    name = None
+    detail = "The array returned no name."
+    if res.status_code == 200:
+        items = list(res.items or [])
+        if items:
+            name = getattr(items[0], "name", None)
+    else:
+        detail = get_error_message(res)
+    if not name:
+        module.fail_json(
+            msg="Failed to read the name of the array, which context {0} is "
+            "compared with. Error: {1}".format(context, detail)
+        )
+        return
+    if same_object_name(context, name):
+        return
+    if LooseVersion(api_version) < LooseVersion(FLEET_API_VERSION):
+        msg = (
+            "Array {0} named in context is not in the fleet. Error: Purity//FB "
+            "on array {1} (REST API version {2}) has no fleets, which start "
+            "with REST API version {3}."
+        ).format(context, name, api_version, FLEET_API_VERSION)
+    else:
+        msg = (
+            "Array {0} named in context cannot be addressed. Error: Purity//FB "
+            "on array {1} (REST API version {2}) takes a context for this "
+            "request from REST API version {3}."
+        ).format(context, name, api_version, minimum)
+    module.fail_json(msg=msg)
 
 
 def _no_object_name_reason(value):

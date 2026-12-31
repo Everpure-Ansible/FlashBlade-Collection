@@ -381,6 +381,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -615,6 +618,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    fail_if_context_without_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -626,7 +630,9 @@ CA_API_VERSION = "2.12"
 GOWNER_API_VERSION = "2.13"
 WORM_API_VERSION = "2.15"
 CONTEXT_API_VERSION = "2.17"
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
 REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
 QUIESCE_API_VERSION = "2.28"
 
 
@@ -900,7 +906,12 @@ def _check_policy_scope(module, fs_name, option):
 
 
 def _check_realm(module, blade, fs_name, api_version):
-    """Fail unless a filesystem can be created in the realm of ``fs_name``."""
+    """Fail unless a filesystem can be created in the realm of ``fs_name``.
+
+    The filesystem is created on the array named in ``context``, so the
+    realm is read there, from the REST version whose read of the realms
+    takes a context.
+    """
     realm = _realm_of(fs_name)
     if not realm:
         return
@@ -908,7 +919,10 @@ def _check_realm(module, blade, fs_name, api_version):
         module.fail_json(
             msg="Realm support requires Purity//FB 4.6.1+ (REST API 2.19+)"
         )
-    res = blade.get_realms(names=[realm])
+    context = {}
+    if LooseVersion(REALM_CONTEXT_API_VERSION) <= LooseVersion(api_version):
+        context = _context_kwargs(module, api_version)
+    res = blade.get_realms(names=[realm], **context)
     if res.status_code == 200:
         realms = list(res.items)
         if not realms:
@@ -2154,6 +2168,10 @@ def main():
     _check_policy_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    # Below the REST version of the context no request carries it, so a
+    # context that names another array fails the task here, for every state
+    # and before anything is read or written.
+    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     # The checks of option values below belong to state=present. A removal
     # uses none of those options, so state=absent checks none of them.
     if state == "present" and (

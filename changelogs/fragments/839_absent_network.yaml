@@ -8,7 +8,7 @@ bugfixes:
     character reports no change, with a warning, and deletes no server.
   - purefb_server - ``state=absent`` reports no change on an array without servers (REST below 2.16).
   - purefb_server - ``state=absent`` no longer fails on ``local_directory_service`` or
-    ``create_local_directory_service`` below REST 2.24.
+    ``create_local_directory_service`` below REST 2.24, or when both are given.
   - purefb_server - ``state=absent`` deletes the server under the name the array stores.
   - purefb_subnet - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
     character reports no change, with a warning, and deletes no subnet.

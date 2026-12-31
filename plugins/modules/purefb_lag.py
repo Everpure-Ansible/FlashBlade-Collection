@@ -123,6 +123,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     get_error_message,
+    same_object_name,
 )
 
 PRECONFIGURED_LAG = "uplink"
@@ -390,9 +391,15 @@ def main():
                 )
             )
         else:
-            # The read finds a LAG whatever the white space around the name,
-            # so the delete names it as the array stores it
-            delete_lag(module, blade, current_lags[0].name)
+            # The read finds a LAG whatever the letter case of the name and
+            # the white space around it, so the delete names it as the array
+            # stores it. A LAG the array returns under any other name is
+            # addressed as the task names it, which leaves the meaning of
+            # that name to the array.
+            stored_name = current_lags[0].name
+            if not same_object_name(stored_name, module.params["name"]):
+                stored_name = module.params["name"]
+            delete_lag(module, blade, stored_name)
 
     module.exit_json(changed=False)
 

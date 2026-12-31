@@ -71,6 +71,9 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.purefb
 sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.common"] = (
     MagicMock()
 )
+sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.version"] = (
+    MagicMock()
+)
 
 from plugins.modules.purefb_subnet import main
 

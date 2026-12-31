@@ -255,8 +255,42 @@ class TestPurefbServer:
 
     # ---------------- argument spec ----------------
 
+    LDS_PAIRS = (
+        {
+            "local_directory_service": "myserver_local",
+            "create_local_directory_service": "other_local",
+        },
+        {"local_directory_service": "", "create_local_directory_service": "new_local"},
+        {"local_directory_service": "", "create_local_directory_service": ""},
+    )
+
     def test_lds_options_are_mutually_exclusive(self):
-        """The two local directory service options are declared mutually exclusive"""
+        """A task that creates or changes is refused for the two local
+        directory service options together, before anything else and in
+        check mode as well"""
+        for options in self.LDS_PAIRS:
+            for check_mode in (False, True):
+                for has_sdk in (True, False):
+                    blade = _delete_blade()
+
+                    module = _run_main(
+                        _base_params(**options),
+                        blade,
+                        check_mode=check_mode,
+                        has_sdk=has_sdk,
+                    )
+
+                    module.get_system.assert_not_called()
+                    assert blade.mock_calls == []
+                    module.exit_json.assert_not_called()
+                    module.fail_json.assert_called_once_with(
+                        msg="parameters are mutually exclusive: "
+                        "local_directory_service|create_local_directory_service"
+                    )
+
+    def test_lds_options_rule_is_not_in_the_argument_spec(self):
+        """The argument spec applies to every state, and a delete uses
+        neither option"""
         blade = Mock()
         blade.get_servers.return_value = _absent()
         blade.post_servers.return_value = _response(200)
@@ -265,9 +299,23 @@ class TestPurefbServer:
 
         kwargs = module.ansible_module.call_args[1]
         assert kwargs["supports_check_mode"] is True
-        assert kwargs["mutually_exclusive"] == [
-            ["local_directory_service", "create_local_directory_service"]
-        ]
+        assert "mutually_exclusive" not in kwargs
+
+    def test_one_lds_option_is_not_refused(self):
+        """Either option alone passes the rule"""
+        for options in (
+            {"local_directory_service": "myserver_local"},
+            {"local_directory_service": ""},
+            {"create_local_directory_service": "myserver_local"},
+            {"create_local_directory_service": ""},
+        ):
+            blade = Mock()
+            blade.get_servers.return_value = _absent()
+
+            module = _run_main(_base_params(**options), blade, check_mode=True)
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
 
     # ---------------- name: one server ----------------
 
@@ -2201,6 +2249,85 @@ class TestPurefbServerAbsent:
         )
         module.warn.assert_not_called()
         module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize(
+        "name,returned",
+        [
+            ("myserver", "aserver"),
+            ("myserver", "myserver2"),
+            ("realm1::myserver", "myserver"),
+            ("myserver", "realm1::myserver"),
+        ],
+    )
+    def test_server_returned_under_another_name_is_addressed_as_the_task_names_it(
+        self, name, returned
+    ):
+        """Only the letter case of a name and the white space around it are
+        the array's to settle: a server it returns under any other name is
+        not deleted under that name"""
+        blade = _delete_blade(name=returned)
+
+        module = _run_main(_base_params(name=name, state="absent"), blade)
+
+        blade.delete_servers.assert_called_once_with(
+            names=[name], cascade_delete="directory-services"
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {
+                "local_directory_service": "myserver_local",
+                "create_local_directory_service": "other_local",
+            },
+            {"local_directory_service": "", "create_local_directory_service": ""},
+        ],
+    )
+    def test_both_local_directory_service_options_do_not_fail_a_removal(
+        self, options, existing, check_mode
+    ):
+        """A delete uses neither option, so the two together are not
+        refused: the server is deleted, or is already gone"""
+        blade = _delete_blade()
+        if not existing:
+            blade.get_servers.return_value = _absent()
+
+        module = _run_main(
+            _base_params(state="absent", **options), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=existing)
+        if existing and not check_mode:
+            blade.delete_servers.assert_called_once_with(
+                names=["myserver"], cascade_delete="directory-services"
+            )
+        else:
+            blade.delete_servers.assert_not_called()
+
+    def test_both_local_directory_service_options_with_a_name_of_no_server(self):
+        """The name settles such a removal, as without the options"""
+        blade = _delete_blade()
+
+        module = _run_main(
+            _base_params(
+                name="myserver,aserver",
+                state="absent",
+                local_directory_service="myserver_local",
+                create_local_directory_service="other_local",
+            ),
+            blade,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_answer_with_several_servers_deletes_none(self, check_mode):

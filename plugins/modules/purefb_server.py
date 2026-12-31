@@ -194,6 +194,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -203,6 +204,8 @@ MIN_REQUIRED_API_VERSION = "2.16"
 LOCAL_DS_API_VERSION = "2.24"
 VHOST_SERVERS_API_VERSION = "2.20"
 WILDCARD_SERVER = "*"
+LDS_OPTIONS = ("local_directory_service", "create_local_directory_service")
+LDS_OPTIONS_MSG = "parameters are mutually exclusive: {0}".format("|".join(LDS_OPTIONS))
 
 
 _UNSET = object()
@@ -478,8 +481,12 @@ def delete_server(module, blade, api_version, servers):
             "with {1} servers.".format(module.params["name"], len(servers))
         )
     # The read finds a server whatever the letter case of the name and the
-    # white space around it, so the delete names it as the array stores it
-    stored_name = _field(servers[0], "name") or module.params["name"]
+    # white space around it, so the delete names it as the array stores it.
+    # A server the array returns under any other name is addressed as the
+    # task names it, which leaves the meaning of that name to the array.
+    stored_name = _field(servers[0], "name")
+    if not same_object_name(stored_name, module.params["name"]):
+        stored_name = module.params["name"]
     if not module.check_mode:
         res = blade.delete_servers(
             names=[stored_name], cascade_delete="directory-services"
@@ -641,15 +648,15 @@ def main():
         )
     )
 
+    module = AnsibleModule(argument_spec, supports_check_mode=True)
     # The API refuses these two together: one names an existing local
-    # directory service to attach, the other one to create with the server
-    mutually_exclusive = [["local_directory_service", "create_local_directory_service"]]
-
-    module = AnsibleModule(
-        argument_spec,
-        mutually_exclusive=mutually_exclusive,
-        supports_check_mode=True,
-    )
+    # directory service to attach, the other one to create with the server.
+    # A delete uses neither option, so the pair is refused for
+    # state=present only, before anything else is looked at.
+    if module.params["state"] == "present" and all(
+        module.params[option] is not None for option in LDS_OPTIONS
+    ):
+        module.fail_json(msg=LDS_OPTIONS_MSG)
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
     state = module.params["state"]

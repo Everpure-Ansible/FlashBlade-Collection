@@ -70,6 +70,9 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.purefb
 sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.common"] = (
     MagicMock()
 )
+sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.version"] = (
+    MagicMock()
+)
 
 from ansible.module_utils.common.validation import check_type_list
 
@@ -1073,6 +1076,33 @@ class TestPurefbLagAbsent:
             blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
             blade.post_link_aggregation_groups.assert_not_called()
             blade.patch_link_aggregation_groups.assert_not_called()
+
+    @pytest.mark.parametrize("name", [" LAG2 ", "Lag2", "lag2"])
+    def test_delete_names_the_lag_as_it_is_stored(self, name):
+        """A LAG the array returns for the name in another letter case, or
+        with white space around it, is the LAG of the task."""
+        module = _module(name=name, state="absent")
+        blade = _blade(
+            lags=_three_lags(), named_read=_valid([_lag("lag2", ["CH1.ETH5"])])
+        )
+        _run(module, blade)
+        blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
+        assert _result(module) == {"changed": True}
+
+    @pytest.mark.parametrize("returned", ["lag3", "lag20", "lag"])
+    def test_lag_returned_under_another_name_is_addressed_as_the_task_names_it(
+        self, returned
+    ):
+        """Only the letter case of a name and the white space around it are
+        the array's to settle: a LAG it returns under any other name is not
+        deleted under that name."""
+        module = _module(name="lag2", state="absent")
+        blade = _blade(
+            lags=_three_lags(), named_read=_valid([_lag(returned, ["CH1.ETH6"])])
+        )
+        _run(module, blade)
+        blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
+        assert _result(module) == {"changed": True}
 
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_answer_with_several_lags_deletes_none(self, check_mode):

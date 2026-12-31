@@ -1607,32 +1607,59 @@ def _requests(blade):
     return [(call[0], call[2]) for call in blade.method_calls]
 
 
+def _warnings(module):
+    """The warnings of a task, in order."""
+    return [call[0][0] for call in module.warn.call_args_list]
+
+
+MISSING_CERTIFICATE = (
+    "Certificate {0}, which would be added to certificate group {1}, does not "
+    "exist. A real run fails unless the certificate is created first."
+)
+
+
 class TestPurefbCertgrpCertificatesInCheckMode:
     """Check mode reads the certificates it would add: the array refuses to
-    add one that does not exist, so check mode fails for it as a real run
-    does."""
+    add one that does not exist. Such a certificate can be one that an
+    earlier task of the play creates, so check mode warns and reports the
+    change."""
 
     @pytest.mark.parametrize("missing", ["nope", "ca*", "*", "NOPE"])
     @pytest.mark.parametrize("groups", [None, {GROUP: ["ca1"]}])
-    def test_missing_certificate_fails_as_in_a_real_run(self, groups, missing):
-        for check_mode in (True, False):
-            blade = _blade(groups)
-            module = _run(blade, check_mode=check_mode, certificates=["ca2", missing])
-            message = _failure(module)
-            assert message.endswith("Error: " + CERT_NOT_FOUND)
-            if check_mode:
-                assert message == (
-                    "Failed to add certificate {0} to group ca-group. Error: "
-                    "Certificate does not exist.".format(missing)
-                )
-                assert _writes(blade) == []
-            # nothing is left changed, whichever way the task ran
-            assert blade.groups == (groups or {})
+    def test_missing_certificate_is_a_warning_and_the_change_is_reported(
+        self, groups, missing
+    ):
+        blade = _blade(groups)
+        module = _run(blade, check_mode=True, certificates=["ca2", missing])
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [MISSING_CERTIFICATE.format(missing, GROUP)]
+        assert _writes(blade) == []
+        assert blade.groups == (groups or {})
+
+    @pytest.mark.parametrize("groups", [None, {GROUP: ["ca1"]}])
+    def test_real_run_with_a_missing_certificate_fails_as_before(self, groups):
+        blade = _blade(groups)
+        module = _run(blade, certificates=["ca2", "nope"])
+        assert _failure(module).endswith("Error: " + CERT_NOT_FOUND)
+        module.warn.assert_not_called()
+        # nothing is left changed
+        assert blade.groups == (groups or {})
+
+    def test_every_missing_certificate_has_its_warning(self):
+        blade = _blade({GROUP: ["ca1"]})
+        module = _run(blade, check_mode=True, certificates=["nope1", "ca2", "nope2"])
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            MISSING_CERTIFICATE.format("nope1", GROUP),
+            MISSING_CERTIFICATE.format("nope2", GROUP),
+        ]
 
     def test_new_group_reads_each_certificate_and_writes_nothing(self):
         blade = _blade()
         module = _run(blade, check_mode=True, certificates=["ca1", "CA2", "ca3,"])
         assert _changed(module) is True
+        module.warn.assert_not_called()
         assert _requests(blade) == [
             ("get_certificate_groups", {"names": [GROUP]}),
             ("get_certificate_groups_certificates", {"certificate_names": ["ca1"]}),
@@ -1676,10 +1703,11 @@ class TestPurefbCertgrpCertificatesInCheckMode:
             name=REALM_GROUP,
             certificates=["realm1::ca1", "realm1::nope"],
         )
-        assert _failure(module) == (
-            "Failed to add certificate realm1::nope to group realm1::ca-group. "
-            "Error: Certificate does not exist."
-        )
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            MISSING_CERTIFICATE.format("realm1::nope", REALM_GROUP)
+        ]
         assert [method for method, kwargs in _requests(blade)] == [
             "get_certificate_groups",
             "get_realms",
@@ -1688,7 +1716,9 @@ class TestPurefbCertgrpCertificatesInCheckMode:
         ]
 
     @pytest.mark.parametrize("groups", [None, {GROUP: ["ca1"]}])
-    def test_read_of_a_certificate_the_array_refuses_fails_the_task(self, groups):
+    def test_read_of_a_certificate_the_array_refuses_is_a_warning(self, groups):
+        """The read is made in check mode only and says nothing about the
+        certificate, so it does not fail a task that a real run completes"""
         blade = _blade(groups)
         members = blade.get_certificate_groups_certificates.side_effect
 
@@ -1699,9 +1729,12 @@ class TestPurefbCertgrpCertificatesInCheckMode:
 
         blade.get_certificate_groups_certificates.side_effect = refuse_certificates
         module = _run(blade, check_mode=True, certificates=["ca2"])
-        assert _failure(module) == (
-            "Failed to read certificate ca2. Error: Operation not permitted."
-        )
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            "Certificate ca2, which would be added to certificate group "
+            "ca-group, could not be read. Error: Operation not permitted."
+        ]
         assert _writes(blade) == []
 
     @pytest.mark.parametrize("groups", [None, {GROUP: ["ca1"]}])

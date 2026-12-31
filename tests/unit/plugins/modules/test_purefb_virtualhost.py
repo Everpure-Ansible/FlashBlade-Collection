@@ -4030,26 +4030,63 @@ class TestServersGivenWithWhiteSpace:
 
 
 NO_SUCH_SERVER = (
-    "Server {0} cannot be attached to Object Store Virtual Host acme-s3: the "
-    "array has no server of that name."
+    "Server {0}, which would be attached to Object Store Virtual Host acme-s3, "
+    "does not exist. A real run fails unless the server is created first."
 )
+NOT_ONE_SERVER = (
+    "Server {0}, which would be attached to Object Store Virtual Host acme-s3, "
+    "is not the name of one server and was not looked up. A real run leaves it "
+    "to the array."
+)
+
+
+def _warnings(module):
+    """The warnings of a task, in order."""
+    return [call[0][0] for call in module.warn.call_args_list]
 
 
 class TestServersToAttachInCheckMode:
     """Check mode looks up the servers it would attach to an existing virtual
-    host: the array refuses to attach one that does not exist"""
+    host: the array refuses to attach one that does not exist. Such a server
+    can be one that an earlier task of the play creates, so check mode warns
+    and reports the change"""
 
     def _host(self):
         return _blade({"acme-s3": _vhost("acme-s3", servers=["tenant_a"])})
 
     @pytest.mark.parametrize("missing", ["nosuch", "NOSUCH", " nosuch "])
-    def test_missing_server_fails_the_check_mode_run(self, missing):
+    def test_missing_server_is_a_warning_and_the_change_is_reported(self, missing):
         module = _module(check_mode=True, servers=["tenant_a", "tenant_b", missing])
         blade = self._host()
         _run(module, blade)
-        assert _failure(module) == NO_SUCH_SERVER.format(missing)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format(missing)]
         _no_writes(blade)
-        assert blade.get_servers.call_args_list[-1][1] == {"names": [missing.strip()]}
+        assert {"names": [missing.strip()]} in [
+            call[1] for call in blade.get_servers.call_args_list
+        ]
+        assert _attached(blade, "acme-s3") == ["tenant_a"]
+
+    def test_every_missing_server_has_its_warning(self):
+        module = _module(check_mode=True, servers=["tenant_a", "nosuch1", "nosuch2"])
+        blade = self._host()
+        _run(module, blade)
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            NO_SUCH_SERVER.format("nosuch1"),
+            NO_SUCH_SERVER.format("nosuch2"),
+        ]
+        _no_writes(blade)
+
+    def test_missing_server_in_place_of_the_attached_one_is_a_warning(self):
+        module = _module(check_mode=True, servers=["nosuch"])
+        blade = self._host()
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format("nosuch")]
+        _no_writes(blade)
         assert _attached(blade, "acme-s3") == ["tenant_a"]
 
     @pytest.mark.parametrize(
@@ -4059,7 +4096,9 @@ class TestServersToAttachInCheckMode:
         module = _module(check_mode=True, servers=["tenant_a", entry])
         blade = self._host()
         _run(module, blade)
-        assert _failure(module) == NO_SUCH_SERVER.format(entry)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NOT_ONE_SERVER.format(entry)]
         _no_writes(blade)
         blade.get_servers.assert_not_called()
 
@@ -4070,6 +4109,7 @@ class TestServersToAttachInCheckMode:
         blade = self._host()
         _run(module, blade)
         module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
         assert _changed(module) is True
         _no_writes(blade)
         assert [call[1] for call in blade.get_servers.call_args_list] == [
@@ -4077,7 +4117,9 @@ class TestServersToAttachInCheckMode:
             {"names": ["tenant_b"]},
         ]
 
-    def test_read_of_a_server_the_array_refuses_fails_the_task(self):
+    def test_read_of_a_server_the_array_refuses_is_a_warning(self):
+        """The read is made in check mode only and says nothing about the
+        server, so it does not fail a task that a real run completes"""
         module = _module(check_mode=True, servers=["tenant_a", "tenant_b"])
         blade = self._host()
         blade.get_servers.side_effect = None
@@ -4085,10 +4127,12 @@ class TestServersToAttachInCheckMode:
             403, error="Operation not permitted."
         )
         _run(module, blade)
-        assert _failure(module) == (
-            "Failed to read server tenant_b, which would be attached to Object "
-            "Store Virtual Host acme-s3. Error: Operation not permitted."
-        )
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [
+            "Server tenant_b, which would be attached to Object Store Virtual "
+            "Host acme-s3, could not be looked up. Error: Operation not permitted."
+        ]
         _no_writes(blade)
 
     def test_answer_without_a_server_is_not_taken_for_one(self):
@@ -4097,7 +4141,9 @@ class TestServersToAttachInCheckMode:
         blade.get_servers.side_effect = None
         blade.get_servers.return_value = _response(200, items=[])
         _run(module, blade)
-        assert _failure(module) == NO_SUCH_SERVER.format("tenant_b")
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        assert _warnings(module) == [NO_SUCH_SERVER.format("tenant_b")]
 
     @pytest.mark.parametrize(
         "servers", [["tenant_a"], ["TENANT_A"], ["tenant_a", "*"], None]

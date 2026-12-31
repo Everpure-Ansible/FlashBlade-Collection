@@ -75,7 +75,7 @@ options:
     - Server names are not case sensitive, and white space around a name is
       not part of it.
     - Check mode looks up each server that would be attached to an existing
-      virtual host and fails for one that does not exist, as the array
+      virtual host and warns about one that does not exist, as the array
       refuses to attach it in a real run.
     - A realm-scoped virtual host can only be attached to servers of its
       own realm, named C(realm::server), and an array-scoped virtual host
@@ -556,15 +556,18 @@ def _require_servers(module, blade, servers, ctx):
 
 
 def _check_servers_to_attach(module, blade, servers, ctx):
-    """Fail a check mode run that would attach a server the array does not
-    have to an existing virtual host.
+    """Warn in check mode about a server that would be attached to an
+    existing virtual host and that the array does not have.
 
     The array refuses to attach a server that does not exist. A real run
     gets that answer from the request that attaches it; check mode sends
-    nothing, so it looks each server up instead of reporting a change the
-    real run cannot make. An entry that cannot be the name of one server,
-    such as one with a comma, is the name of no server and is not looked
-    up: the array would read it as a list of names or as a pattern. The
+    nothing, so it looks each server up. A server that is missing can be
+    one that an earlier task of the play creates, which check mode did not
+    create either, so the task goes on and reports the change with a
+    warning. An entry that cannot be the name of one server, such as one
+    with a comma, is not looked up: the array would read it as a list of
+    names or as a pattern. A look-up that the array refuses says nothing
+    about the server; the warning gives the answer of the array. The
     wildcard is not a server object and is left to the array.
     """
     name = module.params["name"]
@@ -572,22 +575,29 @@ def _check_servers_to_attach(module, blade, servers, ctx):
         if srv == WILDCARD_SERVER:
             continue
         server = one_object_name(srv)
-        if server is not None:
-            res = blade.get_servers(names=[server], **ctx)
-            if res.status_code == 200 and list(res.items):
-                continue
-            if res.status_code != 200:
-                error = get_error_message(res)
-                if "does not exist" not in str(error).lower():
-                    module.fail_json(
-                        msg="Failed to read server {0}, which would be attached "
-                        "to Object Store Virtual Host {1}. Error: {2}".format(
-                            srv, name, error
-                        )
-                    )
-        module.fail_json(
-            msg="Server {0} cannot be attached to Object Store Virtual Host "
-            "{1}: the array has no server of that name.".format(srv, name)
+        if server is None:
+            module.warn(
+                "Server {0}, which would be attached to Object Store Virtual "
+                "Host {1}, is not the name of one server and was not looked "
+                "up. A real run leaves it to the array.".format(srv, name)
+            )
+            continue
+        res = blade.get_servers(names=[server], **ctx)
+        if res.status_code == 200 and list(res.items):
+            continue
+        error = ""
+        if res.status_code != 200:
+            error = get_error_message(res)
+        if error and "does not exist" not in str(error).lower():
+            module.warn(
+                "Server {0}, which would be attached to Object Store Virtual "
+                "Host {1}, could not be looked up. Error: {2}".format(srv, name, error)
+            )
+            continue
+        module.warn(
+            "Server {0}, which would be attached to Object Store Virtual Host "
+            "{1}, does not exist. A real run fails unless the server is "
+            "created first.".format(srv, name)
         )
 
 

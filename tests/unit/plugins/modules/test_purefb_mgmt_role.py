@@ -5107,12 +5107,22 @@ ATTACH_SUBJECTS = [
 ]
 
 
+ONE_POLICY_MISSING = (
+    "Management access policy {0} does not exist. The attach to {1} {2} fails "
+    "in a real run unless the policy exists by then."
+)
+POLICIES_MISSING = (
+    "Management access policies {0} do not exist. The attach to {1} {2} fails "
+    "in a real run unless they exist by then."
+)
+
+
 class TestAttachOfAPolicyTheArrayDoesNotHave:
     """state=present attaches policies that exist. One that the array does
-    not have fails the task before the attach, in check mode as in a real
-    run."""
+    not have fails a real run before the attach. Check mode, where an
+    earlier task has not created the policy yet, reports the change with
+    one warning."""
 
-    @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
         "policies, missing",
         [
@@ -5123,22 +5133,104 @@ class TestAttachOfAPolicyTheArrayDoesNotHave:
         ],
     )
     @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
-    def test_missing_policy_fails_before_the_attach(
-        self, obj, option, subject, post, policies, missing, check_mode
+    def test_missing_policy_fails_a_real_run_before_the_attach(
+        self, obj, option, subject, post, policies, missing
+    ):
+        """No policy of the task is attached, the ones that exist included"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, **_task(obj, option, subject, state="present", policies=policies)
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=NO_SUCH_POLICY.format(missing, option, subject)
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "policies, read, warning",
+        [
+            (["no-such-policy"], ["no-such-policy"], ONE_POLICY_MISSING),
+            (
+                ["tenant-d-ops", "no-such-policy"],
+                ["no-such-policy", "tenant-d-ops"],
+                ONE_POLICY_MISSING,
+            ),
+            (
+                ["tenant-a-ops", "tenant-d-ops, no-such-policy"],
+                ["no-such-policy", "tenant-d-ops"],
+                ONE_POLICY_MISSING,
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_missing_policy_is_a_change_with_one_warning_in_check_mode(
+        self, obj, option, subject, post, policies, read, warning
+    ):
+        """The policy may be created by an earlier task of the same run,
+        which has created nothing in check mode"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=True,
+            **_task(obj, option, subject, state="present", policies=policies)
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once_with(
+            warning.format("no-such-policy", option, subject)
+        )
+        assert blade.get_management_access_policies.call_args_list == [
+            ((), {"names": [name]}) for name in read
+        ]
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_several_missing_policies_share_the_one_warning(
+        self, obj, option, subject, post
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=True,
+            **_task(
+                obj,
+                option,
+                subject,
+                state="present",
+                policies=["zz-missing", "tenant-d-ops", "aa-missing"],
+            )
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_called_once_with(
+            POLICIES_MISSING.format("aa-missing, zz-missing", option, subject)
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
+    def test_policies_that_exist_give_no_warning(
+        self, obj, option, subject, post, check_mode
     ):
         blade = _reading_array()
 
         module, get_system = _removal(
             blade,
             check_mode=check_mode,
-            **_task(obj, option, subject, state="present", policies=policies)
+            **_task(obj, option, subject, state="present", policies=["tenant-d-ops"])
         )
 
-        module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once_with(
-            msg=NO_SUCH_POLICY.format(missing, option, subject)
-        )
-        assert _writes(blade) == []
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("obj, option, subject, post", ATTACH_SUBJECTS)
@@ -5193,9 +5285,17 @@ class TestAttachOfAPolicyTheArrayDoesNotHave:
         blade.get_management_access_policies.assert_called_once_with(
             names=["no-such-policy"], context_names=["fb2"]
         )
-        module.fail_json.assert_called_once_with(
-            msg=NO_SUCH_POLICY.format("no-such-policy", "admin", "alice")
-        )
+        if check_mode:
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_called_once_with(
+                ONE_POLICY_MISSING.format("no-such-policy", "admin", "alice")
+            )
+        else:
+            module.exit_json.assert_not_called()
+            module.fail_json.assert_called_once_with(
+                msg=NO_SUCH_POLICY.format("no-such-policy", "admin", "alice")
+            )
         assert _writes(blade) == []
 
     @pytest.mark.parametrize("check_mode", [True, False])

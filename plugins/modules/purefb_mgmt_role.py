@@ -168,7 +168,9 @@ options:
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - A policy to attach must exist. One that the array does not have fails
-      the task before anything is attached, in check mode too.
+      the task before anything is attached. In check mode, where an earlier
+      task has not created the policy yet, the task reports the change with
+      a warning that names the policy.
     - Required for I(object=admin_attach) and I(object=ds_attach).
     type: list
     elements: str
@@ -779,31 +781,54 @@ def _refuse_pattern_to_attach(module):
             )
 
 
-def _fail_if_policy_missing(module, blade, ctx_kwargs, kind, names):
-    """Fail an attach of a policy that the array does not have.
+def _check_policies_exist(module, blade, ctx_kwargs, kind, names):
+    """Settle an attach of a policy that the array does not have.
 
-    The array refuses such an attach, but only once it is sent, so check
-    mode would report a change that the real run cannot make. Each policy
-    to attach is read by its name first, in check mode too, and a policy
-    that does not exist fails the task before anything is sent.
+    The array refuses such an attach, but only once it is sent. Each policy
+    to attach is read by its name first. In a real run a policy that does
+    not exist fails the task before anything is sent, so no policy of the
+    task is attached.
 
-    Only a definite answer fails the task. A read that is refused or fails
-    says nothing about the policy and leaves the decision to the array.
+    In check mode nothing fails: an earlier task of the same run may be
+    the one that creates the policy, and it has created nothing. The task
+    reports the change it would make, with one warning that names every
+    policy the array does not have.
+
+    Only a definite answer counts. A read that is refused or fails says
+    nothing about the policy and leaves the decision to the array.
     """
     subject = module.params["admin"] if kind == "admin" else module.params["ds_role"]
+    missing = []
     for name in names:
         res = blade.get_management_access_policies(names=[name], **ctx_kwargs)
         if res.status_code == 200:
-            missing = not list(res.items)
+            absent = not list(res.items)
         else:
-            missing = "does not exist" in str(get_error_message(res)).lower()
-        if missing:
+            absent = "does not exist" in str(get_error_message(res)).lower()
+        if not absent:
+            continue
+        if not module.check_mode:
             module.fail_json(
                 msg=(
                     "Cannot attach management access policy {0} to {1} {2}: "
                     "the policy does not exist."
                 ).format(name, kind, subject)
             )
+        missing.append(name)
+    if len(missing) == 1:
+        module.warn(
+            "Management access policy {0} does not exist. The attach to {1} "
+            "{2} fails in a real run unless the policy exists by then.".format(
+                missing[0], kind, subject
+            )
+        )
+    elif missing:
+        module.warn(
+            "Management access policies {0} do not exist. The attach to {1} "
+            "{2} fails in a real run unless they exist by then.".format(
+                ", ".join(missing), kind, subject
+            )
+        )
 
 
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
@@ -898,7 +923,7 @@ def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
 
     if not to_add and not to_remove:
         module.exit_json(changed=False)
-    _fail_if_policy_missing(module, blade, ctx_kwargs, kind, sorted(to_add))
+    _check_policies_exist(module, blade, ctx_kwargs, kind, sorted(to_add))
     if module.check_mode:
         module.exit_json(changed=True)
 

@@ -57,6 +57,8 @@ options:
     - No policy has a name that is empty or holds a comma or C(*), which the
       array reads as a list of names and as a pattern. With I(state=absent)
       such a name reports no change, with a warning, and nothing is removed.
+    - A task manages one policy. With I(state=present) a name that holds a
+      comma or C(*) is refused.
     type: str
     required: true
   state:
@@ -126,6 +128,9 @@ options:
         - Member names are compared without regard to letter case, as the
           array does, so a member written in another letter case than the
           array stores is the same member.
+        - This is the name of one member. A name that holds a comma or
+          C(*), which the array reads as a list of names and as a pattern,
+          is refused.
         type: str
         required: true
       type:
@@ -293,6 +298,27 @@ def _member_key(member_type, member_name):
     return (member_type, member_name.lower())
 
 
+def _check_one_name(module):
+    """Fail when ``name`` is not the name of one policy.
+
+    The array reads a comma as the separator of a list of names and * as a
+    wildcard, and answers a read with every policy that matches. The first
+    of them would be taken for the policy of the task, the members of all
+    of them for its members, and the name would go on to the requests that
+    change the policy and detach members. Neither character can be part of
+    a policy name, so the name is refused before the array is asked.
+    """
+    name = module.params["name"]
+    if "," in name or "*" in name:
+        module.fail_json(
+            msg=(
+                "Policy name {0} is not the name of one policy: the array "
+                "reads a comma as the separator of a list of names and * as "
+                "a wildcard. A task manages one policy."
+            ).format(name)
+        )
+
+
 def _validate_members(module):
     members = module.params["members"]
     if not members:
@@ -300,6 +326,16 @@ def _validate_members(module):
     seen = {}
     arrays = 0
     for member in members:
+        if "," in member["name"] or "*" in member["name"]:
+            # The array would answer the lookups of such a member with every
+            # admin of the list or pattern, and the attach would name them.
+            module.fail_json(
+                msg=(
+                    "Member name {0} is not the name of one {1}: the array "
+                    "reads a comma as the separator of a list of names and * "
+                    "as a wildcard."
+                ).format(member["name"], member["type"])
+            )
         key = _member_key(member["type"], member["name"])
         if seen.get(key) == member["name"]:
             module.fail_json(
@@ -318,7 +354,9 @@ def _validate_members(module):
         seen[key] = member["name"]
         if member["type"] == "array":
             arrays += 1
-        elif member["name"].lower() in PROTECTED_ADMINS:
+        elif member["name"].strip().lower() in PROTECTED_ADMINS:
+            # The array ignores blanks around a name, so they are no way
+            # around this check.
             module.fail_json(
                 msg=(
                     "Admin {0} is exempt from management authentication "
@@ -835,9 +873,11 @@ def main():
     state = module.params["state"]
     # No policy has a name that is empty or holds a comma or *, which the
     # array reads as a list of names and as a pattern. For state=absent such
-    # a policy is absent, which is settled before the array is contacted.
+    # a policy is absent, which is settled before the array is contacted. A
+    # task that creates or changes is refused.
     absent_unless_one_object_name(module, ["name"])
     if state == "present":
+        _check_one_name(module)
         _validate_methods(module)
         _validate_members(module)
 

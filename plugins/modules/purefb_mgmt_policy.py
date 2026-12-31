@@ -553,6 +553,12 @@ def _stored_name(module, existing):
     return module.params["name"]
 
 
+def _is_builtin(name):
+    """Whether a name is that of a built-in policy, read as the array reads
+    it: without regard to letter case and to blanks around it."""
+    return name.strip().lower() in BUILTIN_POLICIES
+
+
 def delete_policy(module, blade, ctx_kwargs, existing):
     """Guarded delete of ``existing``, the policy the array returned.
 
@@ -562,7 +568,7 @@ def delete_policy(module, blade, ctx_kwargs, existing):
     and the policy is deleted under the stored name.
     """
     stored = _stored_name(module, existing)
-    if stored.lower() in BUILTIN_POLICIES:
+    if _is_builtin(stored):
         module.fail_json(
             msg=("Built-in policy {0} cannot be modified or deleted.").format(
                 module.params["name"]
@@ -910,18 +916,18 @@ def main():
     # state=absent such a policy is absent, which is settled before the
     # array is contacted. A task that creates or changes is refused below.
     absent_unless_one_object_name(module, ["name"])
+    mutating = state == "present" and (
+        module.params["enabled"] is not None
+        or module.params["aggregation_strategy"] is not None
+        or module.params["rules"] is not None
+    )
     if state == "present":
         _check_one_name(module)
-        # Policy names are case-insensitive/case-preserving on the array, so
-        # the guard must match case variants (e.g. "Readonly") too. A removal
-        # is refused in delete_policy(), once the policy is known to exist.
-        is_builtin = name.lower() in BUILTIN_POLICIES
-        mutating = (
-            module.params["enabled"] is not None
-            or module.params["aggregation_strategy"] is not None
-            or module.params["rules"] is not None
-        )
-        if is_builtin and mutating:
+        # The array finds a policy without regard to letter case and to
+        # blanks around the name, so the guard matches such variants (e.g.
+        # " Readonly ") too. A removal is refused in delete_policy(), once
+        # the policy is known to exist.
+        if mutating and _is_builtin(name):
             module.fail_json(
                 msg=("Built-in policy {0} cannot be modified or deleted.").format(name)
             )
@@ -945,6 +951,15 @@ def main():
     ctx_kwargs = _ctx(module, api_version)
 
     existing = _get_policy(module, blade, ctx_kwargs)
+    if (
+        mutating
+        and existing is not None
+        and _is_builtin(_stored_name(module, existing))
+    ):
+        # The policy the array returned for the name is a built-in one.
+        module.fail_json(
+            msg=("Built-in policy {0} cannot be modified or deleted.").format(name)
+        )
 
     rules = module.params["rules"]
     empty_rules = rules is not None and not rules

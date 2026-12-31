@@ -157,8 +157,10 @@ options:
     - An entry is read as the array reads it. A comma separates names, so
       an entry that holds one names several policies, and blanks around a
       name are ignored.
-    - With I(state=absent) a name that holds a C(*) is the name of no policy.
-      It is left out with a warning and nothing is detached for it.
+    - A name that holds a C(*), which the array reads as a pattern, is the
+      name of no policy. With I(state=present) it is refused. With
+      I(state=absent) it is left out with a warning and nothing is detached
+      for it.
     - A policy whose rules are scoped to a realm is itself an array-level
       object and is named without a realm prefix.
     - Required for I(object=admin_attach) and I(object=ds_attach).
@@ -725,6 +727,26 @@ def _end_removal_of_no_name(module):
         module.exit_json(changed=False)
 
 
+def _refuse_pattern_to_attach(module):
+    """Fail an attach that names a policy with a *.
+
+    The array reads * in a policy name as a pattern. No policy has such a
+    name, so an attach of it can only fail or reach policies the task does
+    not name, and with them access the task does not name. It is refused
+    before the array is contacted, so check mode and the real run agree.
+    """
+    if module.params["object"] == "role" or module.params["state"] != "present":
+        return
+    for name in _policy_names(module):
+        if "*" in name:
+            module.fail_json(
+                msg=(
+                    "policies entry {0} must be the name of one management "
+                    "access policy: the array reads * as a pattern."
+                ).format(name)
+            )
+
+
 def _handle_attach(module, blade, api_version, ctx_kwargs, kind):
     if LooseVersion(MIN_ATTACH_API_VERSION) > LooseVersion(api_version):
         if module.params["state"] == "absent" and not module.params.get("context"):
@@ -898,6 +920,7 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     _end_removal_of_no_name(module)
+    _refuse_pattern_to_attach(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     ctx_kwargs = _ctx(module, api_version)

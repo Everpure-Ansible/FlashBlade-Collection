@@ -4135,3 +4135,87 @@ class TestRemovalOfWhatIsNotThere:
         assert len(blade.mock_calls) == 3
         for call in blade.mock_calls:
             assert "context_names" not in call[2]
+
+
+# ---------------- the built-in guard reads a name as the array does ----------------
+
+BUILTIN_REFUSED = "Built-in policy {0} cannot be modified or deleted."
+
+
+class TestBuiltinGuardReadsNamesAsTheArray:
+    """The array finds a policy without regard to letter case and to blanks
+    around the name, so neither is a way around the built-in guard."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["  readonly ", "ReadOnly ", "\tarray_admin", " OPS_ADMIN  "]
+    )
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"enabled": False},
+            {"rules": []},
+            {"aggregation_strategy": "all-permissions"},
+        ],
+    )
+    def test_change_of_a_padded_builtin_name_is_refused_before_contact(
+        self, change, name, check_mode
+    ):
+        blade = _reading_array(
+            policies=("readonly", "array_admin", "ops_admin", "tenant-a-ops")
+        )
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="present", name=name, **change
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=BUILTIN_REFUSED.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_is_refused_when_the_array_returns_a_builtin_policy(
+        self, check_mode
+    ):
+        """The stored name decides, whatever name the array accepted"""
+        blade = _blade(policy=_policy_named("ReadOnly"))
+
+        module = _module(
+            check_mode=check_mode, state="present", name="alias-of-readonly"
+        )
+        module.params["enabled"] = False
+        _main(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=BUILTIN_REFUSED.format("alias-of-readonly")
+        )
+        assert _writes(blade) == []
+        blade.get_management_access_policies_rules.assert_not_called()
+
+    def test_bare_existence_check_of_a_builtin_policy_stays_ok(self):
+        blade = _reading_array(policies=("readonly",))
+
+        module, get_system = _removal(blade, state="present", name=" ReadOnly ")
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("stored", ["readonly", "ReadOnly", " readonly"])
+    def test_removal_is_refused_for_the_stored_builtin_name(self, stored, check_mode):
+        blade = _blade(policy=_policy_named(stored))
+
+        module = _module(
+            check_mode=check_mode, state="absent", name="alias-of-readonly"
+        )
+        _main(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=BUILTIN_REFUSED.format("alias-of-readonly")
+        )
+        assert _writes(blade) == []
+        blade.get_management_access_policies_members.assert_not_called()

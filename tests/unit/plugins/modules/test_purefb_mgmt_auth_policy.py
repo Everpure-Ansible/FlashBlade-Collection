@@ -2298,7 +2298,8 @@ class TestRemovalOfWhatIsNotThere:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_only_a_removing_task_is_settled_by_its_name(self, check_mode):
-        """state=present with such a name is left to the module and the array"""
+        """state=present with such a name is not ended as a removal is: it is
+        refused, see TestOneNameWhenChanging"""
         blade = _reading_array()
 
         module, get_system = _removal(
@@ -2306,10 +2307,8 @@ class TestRemovalOfWhatIsNotThere:
         )
 
         module.warn.assert_not_called()
-        get_system.assert_called_once()
-        blade.get_management_authentication_policies.assert_called_once_with(
-            names=["ssh-mfa,ssh*"]
-        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
@@ -2506,3 +2505,148 @@ class TestRemovalOfWhatIsNotThere:
 
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- a task that creates or changes names one policy ----------------
+
+ONE_POLICY = (
+    "Policy name {0} is not the name of one policy: the array reads a comma "
+    "as the separator of a list of names and * as a wildcard. A task manages "
+    "one policy."
+)
+ONE_MEMBER = (
+    "Member name {0} is not the name of one {1}: the array reads a comma as "
+    "the separator of a list of names and * as a wildcard."
+)
+
+
+def _changing_array():
+    """The reading array with two policies that have a member each, which
+    accepts every write."""
+    blade = _reading_array(
+        members=[
+            _member_item("ssh-mfa", "admins", "alice"),
+            _member_item("ssh-key", "admins", "bob"),
+        ]
+    )
+    blade.get_admins.return_value = _ok_response([_admin("carol", "local-user")])
+    for write in WRITES:
+        getattr(blade, write).return_value = _ok_response()
+    return blade
+
+
+class TestOneNameWhenChanging:
+    """state=present changes the policy and the members the task names. A
+    name that the array reads as a list or a pattern is refused before the
+    array is contacted, so nothing is read, changed or detached for it."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["ssh-mfa,ssh-key", "ssh-mfa,", ",ssh-mfa", "ssh-*", "*", "zz*"]
+    )
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {},
+            {"enabled": False},
+            {"ssh_allowed_methods": ["key"]},
+            {"members": []},
+            {"members": [{"name": "carol", "type": "admin"}], "replace_existing": True},
+        ],
+    )
+    def test_list_or_pattern_as_policy_name_is_refused_before_contact(
+        self, change, name, check_mode
+    ):
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="present", name=name, **change
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=ONE_POLICY.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "member, member_type",
+        [
+            ("carol,dave", "admin"),
+            ("carol,", "admin"),
+            (",carol", "admin"),
+            ("car*", "admin"),
+            ("*", "admin"),
+            ("*", "array"),
+            ("fb1,", "array"),
+        ],
+    )
+    def test_list_or_pattern_as_member_name_is_refused_before_contact(
+        self, member, member_type, check_mode
+    ):
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name="ssh-mfa",
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": member, "type": member_type},
+            ],
+            replace_existing=True,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=ONE_MEMBER.format(member, member_type)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("member", [" ir ", "IR ", "\tpureeng", " PureEng  "])
+    def test_blanks_are_no_way_around_the_exempt_admins(self, member, check_mode):
+        """The array ignores blanks around a name"""
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name="ssh-mfa",
+            members=[{"name": member, "type": "admin"}],
+            replace_existing=True,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "is exempt from management authentication policies" in msg
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_one_name_is_changed_as_before(self, check_mode):
+        """A plain name in another letter case with blanks goes to the array"""
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name=" SSH-MFA ",
+            enabled=False,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        get_system.assert_called_once()
+        if check_mode:
+            blade.patch_management_authentication_policies.assert_not_called()
+        else:
+            blade.patch_management_authentication_policies.assert_called_once()
+            sent = blade.patch_management_authentication_policies.call_args[1]
+            assert sent["names"] == [" SSH-MFA "]

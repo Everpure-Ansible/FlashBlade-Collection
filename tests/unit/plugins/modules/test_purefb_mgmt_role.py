@@ -4674,3 +4674,101 @@ class TestRemovalOfWhatIsNotThere:
         module.fail_json.assert_called_once_with(
             msg="policies names no management access policy: every entry is empty."
         )
+
+
+# ---------------- an attach names one policy each ----------------
+
+ONE_POLICY = (
+    "policies entry {0} must be the name of one management access policy: "
+    "the array reads * as a pattern."
+)
+
+
+class TestAttachNamesOnePolicyEach:
+    """state=present attaches the policies the task names. A name with a *
+    is refused before the array is contacted."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "policies, refused",
+        [
+            (["tenant-*"], "tenant-*"),
+            (["*"], "*"),
+            (["tenant-d-ops", "tenant-*"], "tenant-*"),
+            (["tenant-d-ops, t*"], "t*"),
+            (["tenant-a-ops", " * "], "*"),
+        ],
+    )
+    @pytest.mark.parametrize("obj, option, first, second", SUBJECTS[1:])
+    def test_pattern_in_policies_is_refused_before_the_array_is_contacted(
+        self, obj, option, first, second, policies, refused, check_mode
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(obj, option, first, state="present", policies=policies)
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=ONE_POLICY.format(refused))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "obj, option, first, post",
+        [
+            (
+                "admin_attach",
+                "admin",
+                "alice",
+                "post_management_access_policies_admins",
+            ),
+            (
+                "ds_attach",
+                "ds_role",
+                "tenant-a-admins",
+                "post_management_access_policies_directory_services_roles",
+            ),
+        ],
+    )
+    def test_named_policies_are_attached_as_before(
+        self, obj, option, first, post, check_mode
+    ):
+        """A comma still separates the policies of an entry"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            **_task(
+                obj,
+                option,
+                first,
+                state="present",
+                policies=["tenant-d-ops, tenant-e-ops", "TENANT-A-OPS"],
+            )
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            getattr(blade, post).assert_called_once_with(
+                member_names=[first], policy_names=["tenant-d-ops", "tenant-e-ops"]
+            )
+
+    def test_role_task_does_not_look_at_policies(self):
+        """policies is no option of object=role"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, **_task("role", "name", "backup-operator", policies=["tenant-*"])
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)

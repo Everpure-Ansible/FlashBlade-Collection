@@ -1,0 +1,24 @@
+bugfixes:
+  - purefb_tgroup - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a warning, and removes no topology group and no member.
+  - purefb_tgroup - ``state=absent`` reports no change on an array that is in no fleet or has no topology groups, instead of failing.
+  - purefb_tgroup - ``state=absent`` no longer checks ``parent`` and ``rename``, which a removal does not use.
+  - purefb_tgroup - ``state=absent`` deletes a topology group under the name the array stores for it.
+  - purefb_tgroup - ``state=absent`` leaves out an entry of ``array`` or ``tgroup`` that is empty or holds a comma or ``*``, with a warning.
+  - purefb_tgroup - ``state=absent`` with an ``array`` or ``tgroup`` that is given as an empty list reports no change, with a warning, instead of deleting the topology group.
+  - purefb_tgroup - a ``context`` that the array reports as not in the fleet fails with a message that names that array.
+  - purefb_fleet - ``state=absent`` deletes the fleet, or removes a member, only when ``name`` is the fleet the array is in, and reports no change for a fleet of another name.
+  - purefb_fleet - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a warning, and removes no fleet and no member.
+  - purefb_fleet - ``state=absent`` with a ``member_name`` or ``member_url`` that is given empty reports no change, with a warning, instead of deleting the fleet.
+  - purefb_fleet - ``state=absent`` without ``name`` and without a member option fails with a message that asks for the name, in check mode too, when the array is in a fleet.
+  - purefb_fleet - ``state=absent`` reports no change on an array without Fusion or without fleet support, instead of failing.
+  - purefb_fleet - ``state=absent`` leaves out an entry of ``member_name`` that is empty or holds a comma or ``*``, with a warning.
+  - purefb_connect - ``state=absent`` no longer fails for a ``default_limit``, ``window_limit``, ``window_start`` or ``window_end`` that a new connection would be refused for.
+  - purefb_connect - ``state=absent`` with an empty ``target_url`` reports no change, with a warning.
+  - purefb_connect - a ``context`` that is not in the fleet fails with a message that names that array.
+  - purefb_target - ``state=absent`` with a ``name`` that holds a comma or ``*`` reports no change, with a warning, instead of failing.
+  - purefb_target - ``state=absent`` with a realm-qualified ``name`` reports no change instead of failing.
+  - purefb_target - ``state=absent`` reads ``name`` without the blanks around it.
+  - purefb_remote_cred - ``state=absent`` with a ``name`` or ``target`` that is empty or holds a comma or ``*`` reports no change, with a warning, instead of failing.
+  - purefb_remote_cred - ``state=absent`` for a target that exists but is not connected deletes the credential when the array shows it and reports no change when it does not, instead of failing.
+  - purefb_remote_cred - ``state=absent`` reads ``name`` and ``target`` without the blanks around them and deletes the credential under the name the array stores for it.
+  - purefb_remote_cred - a ``context`` that is not in the fleet fails with a message that names that array.

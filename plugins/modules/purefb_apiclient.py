@@ -38,12 +38,18 @@ options:
     description:
     - Name of the API Client
     - The name takes no realm prefix. A realm-qualified name
-      (C(realm::name)) is refused.
+      (C(realm::name)) is refused with I(state=present).
     type: str
     required: true
   state:
     description:
     - Define whether the API client should exist or not.
+    - C(absent) deletes one API client and looks at no option but I(name).
+      An API client that the array does not have is reported as absent,
+      whatever its name. No API client has a I(name) that is empty, is
+      realm-qualified or holds a comma, C(*) or a control character such as
+      a line break, so for such a name the task reports no change, with a
+      warning, and deletes nothing.
     default: present
     choices: [ absent, present ]
     type: str
@@ -174,8 +180,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -183,6 +191,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 
 MIN_ACCESS_POLICIES_API_VERSION = "2.19"
 DEFAULT_TOKEN_TTL = 86400
+REALM_NAME_ABSENT_MSG = (
+    "name {0!r} is not the name of one API client: API clients are array-level "
+    "objects and their names cannot be realm-qualified (realm::name). Nothing "
+    "was removed."
+)
 
 
 def _requested_policies(module):
@@ -243,14 +256,16 @@ def _get_client(module, blade):
     )
 
 
-def delete_client(module, blade):
+def delete_client(module, blade, client):
+    """Delete the API client under the name the array returned for it"""
     changed = True
+    name = getattr(client, "name", None) or module.params["name"]
     if not module.check_mode:
-        res = blade.delete_api_clients(names=[module.params["name"]])
+        res = blade.delete_api_clients(names=[name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete API Client {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    name, get_error_message(res)
                 )
             )
     module.exit_json(changed=changed)
@@ -391,33 +406,55 @@ def main():
         mutually_exclusive=[["role", "access_policies"]],
         supports_check_mode=True,
     )
-    pattern = re.compile("^[a-zA-Z0-9]([a-zA-Z0-9_-]{0,54}[a-zA-Z0-9])?$")
-    if module.params["issuer"]:
-        if not pattern.match(module.params["issuer"]):
+    state = module.params["state"]
+    # The naming convention and the options of a client are those of a client
+    # that is created or changed. A removal names a client and nothing else:
+    # whether the array has a client of that name is the array's answer.
+    if state == "present":
+        pattern = re.compile("^[a-zA-Z0-9]([a-zA-Z0-9_-]{0,54}[a-zA-Z0-9])?$")
+        if module.params["issuer"]:
+            if not pattern.match(module.params["issuer"]):
+                module.fail_json(
+                    msg="API Client Issuer name {0} does not conform to required naming convention".format(
+                        module.params["issuer"]
+                    )
+                )
+        if not pattern.match(module.params["name"]):
             module.fail_json(
-                msg="API Client Issuer name {0} does not conform to required naming convention".format(
-                    module.params["issuer"]
+                msg="API Client name {0} does not conform to required naming convention".format(
+                    module.params["name"]
                 )
             )
-    if not pattern.match(module.params["name"]):
-        module.fail_json(
-            msg="API Client name {0} does not conform to required naming convention".format(
-                module.params["name"]
-            )
-        )
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No API client has a name that is empty or holds a comma, * or a control
+    # character, and the array reads such a name as a list or a pattern of
+    # names. For state=absent that client is absent, which is settled before
+    # the array is contacted. API clients are array-level objects, so a
+    # realm-qualified name names no client either: the task ends unchanged
+    # with a warning that says so, because the client of the unqualified
+    # name is left as it is.
+    absent_unless_one_object_name(module, ["name"])
+    if state == "absent":
+        name = one_object_name(module.params["name"])
+        if "::" in name:
+            module.warn(REALM_NAME_ABSENT_MSG.format(module.params["name"]))
+            module.exit_json(changed=False)
+        module.params["name"] = name
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    if module.params["access_policies"] and not _access_policies_supported(api_version):
+    if (
+        state == "present"
+        and module.params["access_policies"]
+        and not _access_policies_supported(api_version)
+    ):
         module.fail_json(
             msg=(
                 "FlashBlade REST version {0} does not support access_policies "
                 "(requires {1}+). Use the role option instead."
             ).format(api_version, MIN_ACCESS_POLICIES_API_VERSION)
         )
-    state = module.params["state"]
 
     client = _get_client(module, blade)
     exists = client is not None
@@ -427,7 +464,7 @@ def main():
     elif exists and state == "present":
         update_client(module, blade, client)
     elif exists and state == "absent":
-        delete_client(module, blade)
+        delete_client(module, blade, client)
 
     module.exit_json(changed=False)
 

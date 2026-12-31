@@ -69,6 +69,9 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.purefb
 sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.common"] = (
     MagicMock()
 )
+sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.version"] = (
+    MagicMock()
+)
 
 from plugins.modules import purefb_target
 from plugins.modules.purefb_target import main
@@ -531,7 +534,8 @@ class TestRealmScopedAdministrator:
 
 
 class TestRealmQualifiedName:
-    """Targets are array-level: a realm::name is refused in every state"""
+    """Targets are array-level: a realm::name is refused for a target that is
+    created or changed, and names no target to delete"""
 
     def test_create_is_refused_before_any_request(self):
         module = _module(name="realm1::acme-s3")
@@ -554,31 +558,28 @@ class TestRealmQualifiedName:
         _no_writes(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_absent_is_refused_before_any_request(self, check_mode):
-        """Not an unchanged no-op: the target may exist under its own name."""
-        module = _module(
-            check_mode=check_mode,
-            name="realm1::acme-s3",
-            state="absent",
-            address=None,
-        )
+    @pytest.mark.parametrize("name", ["realm1::acme-s3", "realm1::", "::acme-s3"])
+    def test_absent_is_unchanged(self, name, check_mode):
+        """No target has such a name. The target of the unqualified name is
+        another object, which the task does not name: it stays."""
+        module = _module(check_mode=check_mode, name=name, state="absent", address=None)
         blade = _blade(targets=[("acme-s3", "10.10.10.20")])
-        get_system = _run(module, blade)
-        msg = _failure(module)
-        assert "realm1::acme-s3" in msg
-        assert "array-level" in msg
-        assert "purefb_resource_access" in msg
-        get_system.assert_not_called()
-        blade.get_targets.assert_not_called()
+        _run(module, blade)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_targets.assert_called_once_with()
         _no_writes(blade)
 
-    def test_the_refusal_is_the_same_in_every_state(self):
-        present = _module(name="realm1::acme-s3")
-        absent = _module(name="realm1::acme-s3", state="absent", address=None)
-        _run(present, _blade())
-        _run(absent, _blade())
-        assert _failure(present) == _failure(absent)
-        assert "cannot be created" not in _failure(absent)
+    def test_absent_still_reports_a_refused_read(self):
+        """The state is unknown, so the task does not report ok."""
+        module = _module(name="realm1::acme-s3", state="absent", address=None)
+        blade = _blade()
+        blade.get_targets.side_effect = lambda **kw: _error(NOT_PERMITTED)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to read the targets. Error: Operation not permitted."
+        )
+        _no_writes(blade)
 
     def test_unqualified_namesake_is_not_touched(self):
         module = _module(name="realm1::acme-s3", address="10.10.10.21")
@@ -588,8 +589,22 @@ class TestRealmQualifiedName:
         _no_writes(blade)
 
 
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_NAMES = [(name, LIST_OR_PATTERN) for name in PATTERN_NAMES] + [
+    ("", "it is empty"),
+    ("  ", "it is empty"),
+    ("acme-s3\nother", "it holds a control character"),
+]
+
+
 class TestNameIsOneName:
-    """A name the array reads as a list or a pattern is refused in every state"""
+    """A name the array reads as a list or a pattern is refused for a target
+    that is created or changed, and names no target to delete"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("name", PATTERN_NAMES)
@@ -607,18 +622,57 @@ class TestNameIsOneName:
         _no_writes(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", PATTERN_NAMES)
-    def test_absent_is_refused_before_any_request(self, name, check_mode):
-        """Not an unchanged no-op while the targets it seems to name exist."""
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_absent_ends_unchanged_before_any_request(self, name, reason, check_mode):
+        """No target has such a name, so nothing is deleted: the targets it
+        seems to name stay."""
         module = _module(check_mode=check_mode, name=name, state="absent", address=None)
         blade = _blade(targets=[("acme-s3", "10.10.10.20"), ("other", "10.10.10.99")])
         get_system = _run(module, blade)
-        msg = _failure(module)
-        assert "'{0}'".format(name) in msg
-        assert "one target" in msg
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
         get_system.assert_not_called()
-        blade.get_targets.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [" acme-s3 ", "ACME-S3", " Acme-S3"])
+    def test_absent_deletes_under_the_stored_name(self, name, check_mode):
+        """The array ignores the blanks around a name and its letter case."""
+        module = _module(check_mode=check_mode, name=name, state="absent", address=None)
+        blade = _blade(targets=[("acme-s3", "10.10.10.20"), ("other", "10.10.10.99")])
+        _run(module, blade)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.delete_targets.assert_called_once_with(names=["acme-s3"])
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_of_a_missing_target_has_no_warning(self, check_mode):
+        module = _module(
+            check_mode=check_mode, name="acme-s4", state="absent", address=None
+        )
+        blade = _blade(targets=[("acme-s3", "10.10.10.20")])
+        _run(module, blade)
+        assert _changed(module) is False
+        module.warn.assert_not_called()
         _no_writes(blade)
+
+    def test_padded_name_is_sent_as_written_for_a_new_target(self):
+        """Only a task that removes reads the name without its blanks."""
+        module = _module(name=" acme-s3 ")
+        blade = _blade(targets=[("other", "10.10.10.99")])
+        _run(module, blade)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        blade.post_targets.assert_called_once_with(
+            names=[" acme-s3 "], target={"address": "10.10.10.20"}
+        )
 
     @pytest.mark.parametrize("name", PATTERN_NAMES)
     def test_existing_targets_are_not_changed(self, name):
@@ -652,6 +706,18 @@ class TestNameIsOneName:
         _run(module, blade)
         assert _changed(module) is False
         _no_writes(blade)
+
+    @pytest.mark.parametrize("name", ["", "  "])
+    def test_blank_name_is_still_sent_for_a_new_target(self, name):
+        """What the array answers for it is not decided by the module."""
+        module = _module(name=name)
+        blade = _blade(targets=[("acme-s3", "10.10.10.99")])
+        get_system = _run(module, blade)
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        blade.post_targets.assert_called_once_with(
+            names=[name], target={"address": "10.10.10.20"}
+        )
 
 
 class TestModule:

@@ -32,6 +32,9 @@ options:
     - This is the name of one KMIP server object. A name that holds a comma
       or a C(*), which the array reads as a list of names or as a pattern,
       is refused.
+    - With I(state=absent) such a name, like an empty one, is the name of no
+      object, so the task reports no change with a warning and removes
+      nothing.
     type: str
     required: true
   state:
@@ -129,6 +132,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
 )
 
@@ -153,7 +157,8 @@ def _single_name(module):
     a pattern, so such a name can reach several KMIP objects while only the
     first one read is compared. This module manages the one object that has
     the name given, so the name is refused before the array is contacted,
-    in check mode as in a real run.
+    in check mode as in a real run. A task with state=absent does not get
+    here with such a name: no object has it, so there is nothing to remove.
     """
     name = module.params["name"]
     if name and ("," in name or "*" in name):
@@ -313,15 +318,20 @@ def create_kmip(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_kmip(module, blade):
-    """Delete an existing KMIP object."""
+def delete_kmip(module, blade, current_kmip):
+    """Delete an existing KMIP object, under the name the array stores.
+
+    The array finds an object under another letter case of its name and
+    with blanks around it, and returns the stored name.
+    """
     changed = True
+    name = getattr(current_kmip, "name", None) or module.params["name"]
     if not module.check_mode:
-        res = blade.delete_kmip(names=[module.params["name"]])
+        res = blade.delete_kmip(names=[name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete {0} KMIP object. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    name, get_error_message(res)
                 )
             )
     module.exit_json(changed=changed)
@@ -351,6 +361,9 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # A removing task for a name that no object can have is settled here:
+    # nothing is there to remove, and nothing is read.
+    absent_unless_one_object_name(module, ["name"])
     _single_name(module)
     blade = get_system(module)
     state = module.params["state"]
@@ -367,7 +380,7 @@ def main():
     elif state == "present" and current_kmip:
         update_kmip(module, blade, current_kmip)
     elif state == "absent" and current_kmip:
-        delete_kmip(module, blade)
+        delete_kmip(module, blade, current_kmip)
 
     module.exit_json(changed=False)
 

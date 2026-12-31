@@ -80,6 +80,9 @@ options:
   state:
     description:
       - Define whether the resource access should exist or not.
+      - With C(absent) a resource access that the array does not hold
+        reports no change, whatever the names and types of the task hold,
+        and also on a Purity//FB version without resource accesses.
     type: str
     default: present
     choices: [ absent, present ]
@@ -239,6 +242,10 @@ LOOKUP_TERMS = (
     ("scope.name", "scope_name"),
     ("scope.resource_type", "scope_type"),
 )
+
+# What keeps a value out of the filter of the look-up of a revoke: a quote,
+# a parenthesis and the control characters
+NOT_IN_A_FILTER_TO_REVOKE = "'()" + "".join(chr(code) for code in range(32)) + chr(127)
 
 ONE_NAME_MSG = (
     "{0} must be the name of one {1}: in {2} the array reads a comma as a "
@@ -454,13 +461,21 @@ def get_resource_access(module, blade):
     asked for. Only a resource access whose resource type, scope name and
     scope type are the ones of the task is returned, whatever their case,
     as the filter compares them.
+
+    The array refuses a filter with a value that is written in parentheses
+    without quoted entries. To see that a resource access is absent, a
+    value with a parenthesis or a control character is left out of the
+    filter as well, so the look-up is answered and the comparison decides.
     """
     terms = []
     compared = []
+    unfiltered = "'"
+    if module.params["state"] == "absent":
+        unfiltered = NOT_IN_A_FILTER_TO_REVOKE
     for attribute, option in LOOKUP_TERMS:
         value = module.params[option]
         compared.append((attribute, value.lower()))
-        if "'" not in value:
+        if not any(char in value for char in unfiltered):
             terms.append("{0}='{1}'".format(attribute, value))
     kwargs = {"filter": " and ".join(terms)} if terms else {}
     res = blade.get_resource_accesses(**kwargs)
@@ -553,6 +568,9 @@ def main():
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # an array without resource accesses has none to revoke
+            module.exit_json(changed=False)
         module.fail_json(
             msg="Resource Access is not supported. Purity//FB 4.6.1, or higher, is required."
         )

@@ -37,6 +37,10 @@ options:
   state:
     description:
     - Whether the public key should exist.
+    - C(absent) deletes one public key. No public key has a I(name) that is
+      empty or holds a comma, C(*) or a control character such as a line
+      break, so for such a name the task reports no change, with a warning,
+      and deletes nothing.
     type: str
     default: present
     choices: [ absent, present ]
@@ -163,8 +167,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -239,17 +246,31 @@ def get_key(module, blade):
     return None
 
 
-def get_uses(module, blade):
-    """Return the objects using the key as a list of name/resource_type dicts"""
-    res = blade.get_public_keys_uses(names=[module.params["name"]])
+def get_uses(module, blade, key_name=None):
+    """Return the objects using the key as a list of name/resource_type dicts.
+
+    A removal passes the name of the key as the array returned it: the uses
+    are read under that name and a use the array reports for a key of
+    another name is left out, so that nothing is released from a key the
+    task does not name.
+    """
+    name = module.params["name"] if key_name is None else key_name
+    res = blade.get_public_keys_uses(names=[name])
     if res.status_code != 200:
         module.fail_json(
             msg="Failed to read the uses of public key {0}. Error: {1}".format(
-                module.params["name"], get_error_message(res)
+                name, get_error_message(res)
             )
         )
     uses = []
     for item in list(res.items):
+        owner = getattr(item, "name", None)
+        if (
+            key_name is not None
+            and owner is not None
+            and not same_object_name(owner, key_name)
+        ):
+            continue
         ref = getattr(item, "use", None)
         uses.append(
             {
@@ -319,7 +340,7 @@ def _describe_uses(uses):
     )
 
 
-def release_key(module, blade, uses):
+def release_key(module, blade, uses, key_name):
     """Delete the SSH certificate authority policies that use the key.
 
     The array refuses to delete a public key that is in use and ignores a
@@ -333,7 +354,7 @@ def release_key(module, blade, uses):
             msg=(
                 "Public key {0} is used by {1}, which this module cannot "
                 "detach. Remove those uses and try again."
-            ).format(module.params["name"], _describe_uses(others))
+            ).format(key_name, _describe_uses(others))
         )
     for use in uses:
         if module.check_mode:
@@ -344,33 +365,38 @@ def release_key(module, blade, uses):
                 msg=(
                     "Failed to delete SSH certificate authority policy {0} that "
                     "uses public key {1}. Error: {2}"
-                ).format(use["name"], module.params["name"], get_error_message(res))
+                ).format(use["name"], key_name, get_error_message(res))
             )
         module.warn(
             "Deleted SSH certificate authority policy {0} because it used public "
-            "key {1} (force)".format(use["name"], module.params["name"])
+            "key {1} (force)".format(use["name"], key_name)
         )
 
 
-def delete_key(module, blade):
-    """Delete the public key, first releasing it from its policies when forced"""
-    uses = get_uses(module, blade)
+def delete_key(module, blade, key):
+    """Delete the public key, first releasing it from its policies when forced.
+
+    The key is the one the array returned for the name of the task. Its
+    uses are read, and it is deleted, under the name the array returned.
+    """
+    key_name = getattr(key, "name", None) or module.params["name"]
+    uses = get_uses(module, blade, key_name)
     if uses and not module.params["force"]:
         module.fail_json(
             msg=(
                 "Public key {0} is used by {1}. The array refuses to delete a key "
                 "that is in use. Set force: true to delete those SSH certificate "
                 "authority policies and then the key."
-            ).format(module.params["name"], _describe_uses(uses))
+            ).format(key_name, _describe_uses(uses))
         )
     if uses:
-        release_key(module, blade, uses)
+        release_key(module, blade, uses, key_name)
     if not module.check_mode:
-        res = blade.delete_public_keys(names=[module.params["name"]])
+        res = blade.delete_public_keys(names=[key_name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete public key {0}. Error: {1}".format(
-                    module.params["name"], get_error_message(res)
+                    key_name, get_error_message(res)
                 )
             )
     module.exit_json(changed=True)
@@ -392,6 +418,14 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No public key has a name that is empty or holds a comma, * or a control
+    # character, and the array reads such a name as a list or a pattern of
+    # names. For state=absent that key is absent, which is settled before the
+    # array is contacted, and any other name is read without the white space
+    # around it. state=present is left alone.
+    absent_unless_one_object_name(module, ["name"])
+    if module.params["state"] == "absent":
+        module.params["name"] = one_object_name(module.params["name"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
@@ -406,7 +440,7 @@ def main():
     state = module.params["state"]
 
     if state == "absent" and key:
-        delete_key(module, blade)
+        delete_key(module, blade, key)
     elif state == "absent":
         module.exit_json(changed=False)
     elif key:

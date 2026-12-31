@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, call, patch, MagicMock
@@ -96,10 +98,15 @@ def _error_message(response, default="Unknown error"):
 
 @pytest.fixture(autouse=True)
 def _real_helpers():
-    """The module compares versions and reads error messages for real."""
+    """The module compares versions and reads error messages for real.
+
+    It also words a context outside the fleet with the function of the
+    collection, which needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
     with patch(MOD + ".get_error_message", side_effect=_error_message), patch(
         MOD + ".LooseVersion", RealLooseVersion
-    ):
+    ), patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
         yield
 
 
@@ -1539,16 +1546,15 @@ class TestPurefbS3accOneName:
         assert "name {0} names more than one object".format(value) in msg
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize(
         "name", ["realm1::acme,realm1::acme", "realm1::acme,", "acme,other", "", " "]
     )
     def test_a_list_or_an_empty_name_fails_before_anything_is_read(
-        self, name, state, check_mode
+        self, name, check_mode
     ):
         blade = _blade(account=_realm_account())
         module, models = _main(
-            _base_params(name=name, state=state, quota="1G"),
+            _base_params(name=name, state="present", quota="1G"),
             blade,
             check_mode=check_mode,
         )
@@ -2298,3 +2304,365 @@ class TestPurefbS3accNewAccountHardLimit:
 
         module.fail_json.assert_not_called()
         assert module.exit_json.call_args[1]["changed"] is False
+
+
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+
+def _named_account(name):
+    account = _account()
+    account.name = name
+    return account
+
+
+def _array(*names):
+    """A blade that reads the name of an account as the array does.
+
+    A comma separates the names of a list and an empty entry is dropped, *
+    is a pattern, letter case and blanks around a name are ignored, and the
+    stored spelling is returned. A list with a missing name is refused as a
+    whole. A delete takes one stored name, letter case aside.
+    """
+    blade = _blade()
+    accounts = dict((name, _named_account(name)) for name in names)
+
+    def read(**kwargs):
+        wanted = [
+            part.strip().lower()
+            for name in kwargs["names"]
+            for part in name.split(",")
+            if part.strip()
+        ]
+        if not wanted:
+            return _response(400, message="Missing or invalid parameter.")
+        found = []
+        for want in wanted:
+            matches = [
+                account
+                for name, account in accounts.items()
+                if fnmatch.fnmatchcase(name.lower(), want)
+            ]
+            if not matches:
+                if "*" in want:
+                    return _response(400, message="Object store account was not found.")
+                return _response(400, message=MISSING_ACCOUNT)
+            found.extend(account for account in matches if account not in found)
+        return _response(200, found)
+
+    def delete(**kwargs):
+        wanted = kwargs["names"][0].strip().lower()
+        for name in list(accounts):
+            if name.lower() == wanted:
+                del accounts[name]
+                return _response(200)
+        return _response(400, message=MISSING_ACCOUNT)
+
+    blade.get_object_store_accounts.side_effect = read
+    blade.delete_object_store_accounts.side_effect = delete
+    blade.accounts = accounts
+    return blade
+
+
+def _removal(blade, check_mode=False, api="2.30", **overrides):
+    """Run a task with state=absent; return the module and get_system."""
+    params = _base_params(state="absent")
+    params.update(overrides)
+    module = _module(params, check_mode=check_mode)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", Mock(return_value=api)
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ):
+        _run()
+    return module, get_system
+
+
+def _only_warning(module):
+    module.warn.assert_called_once()
+    return module.warn.call_args[0][0]
+
+
+class TestPurefbS3accAbsent:
+    """state=absent reports no change for what is not there or cannot be"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_name_parts(self):
+        assert s3acc._name_parts("acme") == {"name": "acme"}
+        assert s3acc._name_parts("realm1::acme") == {
+            "realm in name": "realm1",
+            "name": "acme",
+        }
+        assert s3acc._name_parts("realm1::") == {"realm in name": "realm1", "name": ""}
+        assert s3acc._name_parts("::acme") == {"realm in name": "", "name": "acme"}
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "acme,other",
+            "acme,",
+            ",acme",
+            "acme*",
+            "acm*",
+            "*",
+            "",
+            "  ",
+            "acme\nother",
+            "realm1::acme,realm1::acme",
+            "realm1::acm*",
+            "realm*::acme",
+            "realm1::",
+            "::acme",
+            "realm1::  ",
+        ],
+    )
+    def test_name_of_no_account_ends_the_removal_unchanged(self, check_mode, name):
+        blade = _array("acme", "other", "realm1::acme")
+        module, get_system = _removal(blade, check_mode=check_mode, name=name)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _only_warning(module).endswith("Nothing was removed.")
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert sorted(blade.accounts) == ["acme", "other", "realm1::acme"]
+
+    @pytest.mark.parametrize(
+        "name,label,shown,reason",
+        [
+            ("acme*", "name", "'acme*'", LIST_OR_PATTERN),
+            ("acme,", "name", "'acme,'", LIST_OR_PATTERN),
+            ("", "name", "''", EMPTY),
+            ("  ", "name", "'  '", EMPTY),
+            ("a\nb", "name", "'a\\nb'", CONTROL_CHARACTER),
+            ("realm1::acm*", "name", "'acm*'", LIST_OR_PATTERN),
+            ("realm1::", "name", "''", EMPTY),
+            ("::acme", "realm in name", "''", EMPTY),
+            ("realm*::acme", "realm in name", "'realm*'", LIST_OR_PATTERN),
+        ],
+    )
+    def test_warning_names_the_part_that_is_no_name(self, name, label, shown, reason):
+        module, get_system = _removal(_array("acme"), name=name)
+
+        assert _only_warning(module) == (
+            "{0} {1} is not the name of one object: {2}. Nothing was "
+            "removed.".format(label, shown, reason)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["acme*", "acm*", "acme,", ",acme"])
+    def test_pattern_or_list_with_one_match_removes_nothing(self, check_mode, name):
+        """The array answers such a read with the one account that fits"""
+        blade = _array("acme")
+        module, get_system = _removal(blade, check_mode=check_mode, name=name)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_object_store_accounts.assert_not_called()
+        assert sorted(blade.accounts) == ["acme"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["acme,other*", "", "acme*"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode, name):
+        blade = _array("acme")
+        module, get_system = _removal(
+            blade, check_mode=check_mode, name=name, state="present"
+        )
+
+        module.warn.assert_not_called()
+        blade.delete_object_store_accounts.assert_not_called()
+        if "," in name or not name:
+            assert "name" in _fail_msg(module)
+            get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["none", "realm1::none", "norealm::acme"])
+    def test_missing_account_is_unchanged_without_a_warning(self, check_mode, name):
+        blade = _array("acme", "realm1::acme")
+        module, get_system = _removal(blade, check_mode=check_mode, name=name)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.get_object_store_users.assert_not_called()
+        blade.delete_object_store_accounts.assert_not_called()
+
+    @pytest.mark.parametrize("name", [" acme ", "acme\n"])
+    def test_padded_name_removes_the_account(self, name):
+        blade = _array("acme", "other")
+        module, get_system = _removal(blade, name=name)
+
+        module.warn.assert_not_called()
+        blade.delete_object_store_accounts.assert_called_once_with(names=["acme"])
+        module.exit_json.assert_called_once_with(changed=True)
+        assert sorted(blade.accounts) == ["other"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_account_is_removed_under_the_name_the_array_returned(self, check_mode):
+        """The users and buckets of an account carry its stored name, and
+        the filters that find them take their text as it is"""
+        blade = _array("Realm1::acme")
+        module, get_system = _removal(blade, check_mode=check_mode, name="realm1::acme")
+
+        blade.get_object_store_users.assert_called_once_with(
+            filter="name='Realm1::acme/*'"
+        )
+        blade.get_buckets.assert_called_once_with(filter="account.name='Realm1::acme'")
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.delete_object_store_accounts.assert_not_called()
+        else:
+            blade.delete_object_store_accounts.assert_called_once_with(
+                names=["Realm1::acme"]
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_users_under_the_stored_name_keep_the_account(self, check_mode):
+        blade = _array("Realm1::acme")
+        user = Mock()
+        user.name = "Realm1::acme/joe"
+        blade.get_object_store_users.side_effect = _members_of(
+            "Realm1::acme", "name='{0}/*'", [user]
+        )
+        module, get_system = _removal(blade, check_mode=check_mode, name="realm1::acme")
+
+        assert "Remove all Users" in _fail_msg(module)
+        blade.delete_object_store_accounts.assert_not_called()
+
+    # ---------------- options a removal does not use ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "exports",
+        [
+            [{"server": ""}],
+            [{"server": "  "}],
+            [{"server": "fb-01,fb-02"}],
+            [{"server": "fb-01"}, {"server": "FB-01"}],
+        ],
+    )
+    def test_absent_does_not_judge_account_exports(self, exports, check_mode):
+        for blade, changed in ((_array(), False), (_array("acme"), True)):
+            module, get_system = _removal(
+                blade, check_mode=check_mode, account_exports=exports
+            )
+
+            module.fail_json.assert_not_called()
+            module.warn.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=changed)
+            blade.get_servers.assert_not_called()
+            blade.get_object_store_account_exports.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_with_account_exports_before_rest_2_20(self, check_mode):
+        for blade, changed in ((_array(), False), (_array("acme"), True)):
+            module, get_system = _removal(
+                blade,
+                check_mode=check_mode,
+                api="2.19",
+                account_exports=[{"server": "fb-01"}],
+            )
+
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=changed)
+
+    def test_present_still_judges_account_exports(self):
+        module, get_system = _removal(
+            _array(), state="present", account_exports=[{"server": ""}]
+        )
+        assert "account_exports server must not be empty" in _fail_msg(module)
+
+        module, get_system = _removal(
+            _array(), state="present", api="2.19", account_exports=[{"server": "fb-01"}]
+        )
+        assert "account_exports requires FlashBlade REST version" in _fail_msg(module)
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_fails_as_that(self, state, check_mode):
+        blade = _blade()
+        blade.get_object_store_accounts.return_value = _response(
+            400, message=NOT_IN_FLEET
+        )
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state=state, context="array9"
+        )
+
+        assert _fail_msg(module) == (
+            "Array array9 named in context is not in the fleet. Error: "
+            "Cannot find array in fleet"
+        )
+        blade.get_object_store_accounts.assert_called_once_with(
+            names=["acme"], context_names=["array9"]
+        )
+        blade.delete_object_store_accounts.assert_not_called()
+        blade.post_object_store_accounts.assert_not_called()
+
+    def test_another_refusal_with_a_context_keeps_its_message(self):
+        blade = _blade()
+        blade.get_object_store_accounts.return_value = _response(
+            403, message=NOT_PERMITTED
+        )
+        module, get_system = _removal(blade, context="array2")
+
+        assert _fail_msg(module) == (
+            "Failed to get Object Store Account acme. Error: " + NOT_PERMITTED
+        )
+
+    def test_fleet_message_without_a_context_keeps_the_read_message(self):
+        """Below REST 2.17 no context is sent, so none can be outside the fleet"""
+        blade = _blade()
+        blade.get_object_store_accounts.return_value = _response(
+            400, message=NOT_IN_FLEET
+        )
+        module, get_system = _removal(blade, api="2.16", context="array9")
+
+        blade.get_object_store_accounts.assert_called_once_with(names=["acme"])
+        assert _fail_msg(module) == (
+            "Failed to get Object Store Account acme. Error: " + NOT_IN_FLEET
+        )
+
+    def test_name_of_no_account_is_settled_before_the_context(self):
+        blade = _blade()
+        blade.get_object_store_accounts.return_value = _response(
+            400, message=NOT_IN_FLEET
+        )
+        module, get_system = _removal(blade, name="acme*", context="array9")
+
+        module.exit_json.assert_called_once_with(changed=False)
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_with_a_context_sends_it_with_every_request(self, check_mode):
+        blade = _array("acme")
+        module, get_system = _removal(blade, check_mode=check_mode, context="array2")
+
+        requests = [
+            request
+            for request in blade.mock_calls
+            if request[0] not in ("get_fleets", "get_arrays")
+        ]
+        assert requests
+        for request in requests:
+            assert request[2]["context_names"] == ["array2"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_removal_without_a_context_sends_none(self):
+        blade = _array("acme")
+        module, get_system = _removal(blade)
+
+        for request in blade.mock_calls:
+            assert "context_names" not in request[2]
+        blade.delete_object_store_accounts.assert_called_once_with(names=["acme"])

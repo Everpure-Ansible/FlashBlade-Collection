@@ -257,13 +257,38 @@ class TestFilesystemRead:
         assert result(module) == {"changed": False}
 
     @QUOTA_CALLERS
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_quota_of_a_missing_filesystem_fails(self, caller, state):
+    def test_quota_of_a_missing_filesystem_fails(self, caller):
         """A quota needs its filesystem: the task says that it does not exist."""
         client = Client(refused(400, NO_FS, "fs1"))
-        module = run(caller, client, state=state)
+        module = run(caller, client, state="present")
         assert failure(module) == "Filesystem fs1 does not exist."
         assert client.file_system_reads() == [{"names": ["fs1"]}]
+
+    @QUOTA_CALLERS
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_quota_of_a_missing_filesystem_is_unchanged(
+        self, caller, check_mode
+    ):
+        """A filesystem that does not exist has no quota to delete."""
+        client = Client(refused(400, NO_FS, "fs1"))
+        module = run(caller, client, check_mode=check_mode, state="absent")
+        assert result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        assert client.file_system_reads() == [{"names": ["fs1"]}]
+        assert not [request for request in client.requests if "quotas" in request[0]]
+
+    @QUOTA_CALLERS
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_quota_fails_when_the_filesystem_read_is_refused(
+        self, caller, check_mode
+    ):
+        """A refused read is no proof that the filesystem is not there."""
+        client = Client(refused(403, "Operation not permitted.", "fs1"))
+        module = run(caller, client, check_mode=check_mode, state="absent")
+        assert failure(module) == (
+            "Failed to read filesystem fs1. Error: Operation not permitted."
+        )
+        assert not [request for request in client.requests if "quotas" in request[0]]
 
     @QUOTA_CALLERS
     def test_quota_on_a_filesystem_that_is_there(self, caller):

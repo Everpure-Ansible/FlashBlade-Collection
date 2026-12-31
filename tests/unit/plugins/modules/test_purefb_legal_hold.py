@@ -2191,10 +2191,9 @@ class TestRemovalOfWhatCannotBeThere:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
-    @pytest.mark.parametrize("path", ["case-42", "", " /case-42"])
+    @pytest.mark.parametrize("path", ["case-42", " /case-42", "['/case-42', '/b']"])
     def test_path_that_is_not_absolute_is_no_change(self, path, how, check_mode):
-        """No such path is held. With state=absent and an empty path the
-        hold itself was deleted."""
+        """No such path is held, and the hold itself is kept."""
         blade = _blade(hold=_hold())
         module, get_system = _run_main(
             _base_params(file_system="evidence", path=path, **how),
@@ -2206,6 +2205,117 @@ class TestRemovalOfWhatCannotBeThere:
         module.exit_json.assert_called_once_with(changed=False)
         get_system.assert_not_called()
         assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize("path", ["", "   "])
+    def test_empty_path_ends_the_task_unchanged_and_keeps_the_hold(
+        self, path, how, check_mode
+    ):
+        """An empty path is the path of nothing, not a task without a path:
+        with state=absent the hold itself was deleted."""
+        blade = _blade(hold=_hold())
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path, **how),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(EMPTY_NAME.format("path", path))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("path", ["", "   "])
+    def test_empty_path_is_left_to_a_task_that_does_not_remove(self, path):
+        """state=present without release manages the hold itself, as before."""
+        blade = _blade(hold=None)
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path), blade
+        )
+        module.warn.assert_not_called()
+        if path:
+            assert module.fail_json.call_args[1]["msg"] == (
+                "path must be absolute, starting with /"
+            )
+            assert blade.mock_calls == []
+        else:
+            module.fail_json.assert_not_called()
+            assert _written(blade) == ["post_legal_holds"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize("path", ["/case-4*", "/*", "/a b/*.pdf"])
+    def test_asterisk_is_a_character_of_a_path(self, path, how, check_mode):
+        """A path is not an object name, and the array reads no pattern into
+        it: it is released as the task gives it, and only when the array
+        holds exactly that path."""
+        blade = _blade(hold=_hold(), entities=[_entity(path=path)])
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path, **how),
+            blade,
+            check_mode=check_mode,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        if check_mode:
+            assert _written(blade) == []
+        else:
+            blade.patch_legal_holds_held_entities.assert_called_once_with(
+                names=["case-42"],
+                file_system_names=["evidence"],
+                paths=[path],
+                released=True,
+                recursive=False,
+            )
+            assert _written(blade) == ["patch_legal_holds_held_entities"]
+
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize(
+        "path, held",
+        [
+            ("/case-42,/case-43", ["/case-42", "/case-43"]),
+            ("/case-42,", ["/case-42"]),
+            ("/case-42,/case-42", ["/case-42"]),
+            ("/,/", ["/"]),
+        ],
+    )
+    def test_comma_in_a_path_releases_nothing(self, path, held, how):
+        """The array reads a comma in a path as a separator of paths and
+        answers with the paths it holds of them. None of them is the path
+        of the task, so nothing is released; the path is not judged as an
+        object name either."""
+        blade = _blade(hold=_hold(), entities=[_entity(path=item) for item in held])
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path, recursive=True, **how),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        blade.get_legal_holds_held_entities.assert_any_call(
+            names=["case-42"],
+            file_system_names=["evidence"],
+            paths=[path.rstrip("/")],
+        )
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("how", [{"state": "absent"}, {"release": True}])
+    @pytest.mark.parametrize("path", ["/case-4*", "/*", "/case-42,/case-99"])
+    def test_path_that_the_array_does_not_find_releases_nothing(self, path, how):
+        """The path of one part of a list, or a pattern, that is not there."""
+        blade = _blade(hold=_hold(), entities=[_entity()])
+        _held_on(blade, _refused(MISSING_PATH))
+        module, get_system = _run_main(
+            _base_params(file_system="evidence", path=path, recursive=True, **how),
+            blade,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert _written(blade) == []
 
     def test_release_without_a_path_still_fails(self):
         blade = _blade(hold=_hold())

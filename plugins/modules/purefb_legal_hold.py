@@ -42,9 +42,9 @@ description:
   for what is not there. That is a legal hold, a file system or a path that
   does not exist, a path that is not held, and names that cannot be the names
   of a legal hold and a file system that can go together. A I(name) or
-  I(file_system) that is empty or holds a comma or a C(*) ends such a task
-  with a warning. On an array without legal holds, before FlashBlade REST API
-  version 2.17, such a task reports no change.
+  I(file_system) that is empty or holds a comma or a C(*), or a I(path) that
+  is empty, ends such a task with a warning. On an array without legal holds,
+  before FlashBlade REST API version 2.17, such a task reports no change.
 - Requires FlashBlade REST API version 2.17 or later (Purity//FB 4.5.6+).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
@@ -61,7 +61,9 @@ options:
     - Without I(path), whether the legal hold object should exist or not.
     - With I(file_system) and I(path), C(absent) releases the hold from
       the path and keeps the hold object (the same as I(release=true)). The
-      hold object is kept as well when I(path) is given and empty.
+      hold object is kept as well when I(path) is given and empty. An empty
+      path is the path of nothing, and the task reports no change, with a
+      warning.
     type: str
     default: present
     choices: [ absent, present ]
@@ -626,6 +628,15 @@ def main():
         module,
         _name_parts("file_system", module.params["file_system"]),
         removing=removing,
+    )
+    # A path is not the name of an object and is not judged as one: only
+    # an empty path is settled here. It is the path of nothing and not
+    # "no path": the task names a path to release, so the legal hold
+    # itself is kept.
+    absent_unless_one_object_name(
+        module,
+        {"path": path},
+        removing=removing and path is not None and not path.strip(),
     )
     if removing:
         # the array ignores blanks around a name; the module compares the

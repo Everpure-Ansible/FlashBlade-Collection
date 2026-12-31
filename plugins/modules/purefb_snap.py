@@ -458,6 +458,24 @@ def _context_kwargs(module, blade):
     return {}
 
 
+def _local_array_name(module, blade):
+    """Return the name of the array, the context of a task that gives none."""
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(
+                get_error_message(res)
+            )
+        )
+    arrays = list(res.items)
+    if not arrays:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: the array "
+            "returned no array."
+        )
+    return arrays[0].name
+
+
 def _first_item(module, res, what):
     """Return the first item of a read, or None when the object is absent.
 
@@ -1154,7 +1172,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = _local_array_name(module, blade)
 
     if LooseVersion(SNAP_NOW_API) > LooseVersion(api_version) and module.params["now"]:
         module.fail_json(

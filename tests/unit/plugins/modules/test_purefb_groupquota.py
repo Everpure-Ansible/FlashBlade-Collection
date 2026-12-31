@@ -1033,6 +1033,40 @@ class TestContext:
             context_names=[LOCAL_ARRAY],
         )
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_refused_read_of_the_array_name_fails_the_task(self, state, check_mode):
+        """A member of a fleet, no context: the array does not say its name"""
+        quotas = {(REALM_FS, GID): GIB}
+        blade = _blade(quotas, fleet=True)
+        blade.get_arrays.return_value = _error("Operation not permitted.")
+        quota = "2G" if state == "present" else None
+        module = _module(check_mode=check_mode, gid=GID, state=state, quota=quota)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: Operation not permitted."
+        )
+        blade.get_file_systems.assert_not_called()
+        blade.get_quotas_groups.assert_not_called()
+        _no_write(blade)
+        assert blade.quotas == quotas
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_fleet_member_that_lists_no_array_fails_the_task(self, state):
+        quotas = {(REALM_FS, GID): GIB}
+        blade = _blade(quotas, fleet=True)
+        blade.get_arrays.return_value = _response(items=[])
+        quota = "2G" if state == "present" else None
+        module = _module(gid=GID, state=state, quota=quota)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: the array returned "
+            "no array."
+        )
+        blade.get_quotas_groups.assert_not_called()
+        _no_write(blade)
+        assert blade.quotas == quotas
+
     @pytest.mark.parametrize(
         "group,selector",
         [({"gid": GID}, {"gids": [GID]}), ({"gname": GROUP}, {"group_names": [GROUP]})],

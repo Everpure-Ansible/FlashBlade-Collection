@@ -2181,3 +2181,88 @@ class TestPurefbSnapCopyOfACopy:
         blade = _blade(snapshots=[_snapshot()])
         _run_main(module, blade, source)
         blade.post_file_systems.assert_called_once()
+
+
+class TestLocalArrayName:
+    """A member of a fleet and no context: the task is for the array asked"""
+
+    TASKS = [
+        ("absent", {}),
+        ("absent", {"eradicate": True}),
+        ("present", {"detach_all_policies": True}),
+        ("present", {"detach_policies": ["policy1"]}),
+        ("present", {}),
+        ("restore", {}),
+        ("copy", {}),
+    ]
+
+    @staticmethod
+    def _member(arrays):
+        blade = _blade(snapshots=[_snapshot()])
+        blade.get_fleets.return_value = _response([Mock()])
+        blade.get_arrays.return_value = arrays
+        return blade
+
+    @staticmethod
+    def _refused(message):
+        """An error answer of the SDK: it has no items"""
+        res = Mock(spec=["status_code", "errors"])
+        res.status_code = 403
+        res.errors = [Mock(message=message)]
+        return res
+
+    @staticmethod
+    def _nothing_sent(blade):
+        blade.get_file_system_snapshots.assert_not_called()
+        blade.get_file_systems.assert_not_called()
+        for write in (
+            blade.post_file_system_snapshots,
+            blade.post_file_systems,
+            blade.patch_file_system_snapshots,
+            blade.delete_file_system_snapshots,
+            blade.delete_file_system_snapshots_policies,
+        ):
+            write.assert_not_called()
+
+    def test_the_array_asked_is_the_context(self):
+        array = Mock()
+        array.name = "array1"
+        blade = self._member(_response([array]))
+        blade.patch_file_system_snapshots.return_value = _response([])
+        blade.delete_file_system_snapshots.return_value = _response([])
+        module = _module(state="absent", eradicate=True)
+        _run_main(module, blade, _filesystem())
+        module.exit_json.assert_called_once_with(changed=True)
+        for request in (
+            blade.get_file_system_snapshots,
+            blade.patch_file_system_snapshots,
+            blade.delete_file_system_snapshots,
+        ):
+            assert request.call_args.kwargs["context_names"] == ["array1"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state, options", TASKS)
+    def test_refused_read_of_the_array_name_fails_the_task(
+        self, state, options, check_mode
+    ):
+        blade = self._member(self._refused("Operation not permitted."))
+        module = _module(state=state, **options)
+        module.check_mode = check_mode
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to get the name of the array. Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        self._nothing_sent(blade)
+
+    @pytest.mark.parametrize("state, options", TASKS)
+    def test_fleet_member_that_lists_no_array_fails_the_task(self, state, options):
+        blade = self._member(_response([]))
+        module = _module(state=state, **options)
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to get the name of the array. Error: the array returned "
+            "no array."
+        )
+        module.exit_json.assert_not_called()
+        self._nothing_sent(blade)

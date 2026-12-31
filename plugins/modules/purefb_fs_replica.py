@@ -75,9 +75,9 @@ options:
         this selects the replica link the module acts on.
       - Required with I(state=absent) for a file system that has replica
         links to more than one array. Without it the task removes the only
-        replica link of the file system, or the policy from the only
-        replica link that has it, and fails, removing nothing, when there
-        are several.
+        replica link of the file system, or the policy from that link, and
+        fails, removing nothing, when the file system has several replica
+        links. A policy that is on none of them is no change.
       - An existing replica link is found by the name or the management
         address of its array whatever the status of the array connection.
     required: false
@@ -94,6 +94,9 @@ options:
       - Name of filesystem snapshot policy to apply to the replica link.
       - A snapshot policy in a realm is named C(realm::name).
       - Policies cannot be attached to C(partial-replica) links.
+      - With I(state=absent) an empty string is not the name of a policy and
+        does not stand for the replica link. The task reports no change, with
+        a warning. To delete the replica link leave I(policy) out.
     required: false
     type: str
   in_progress:
@@ -293,6 +296,29 @@ def _check_names(module):
             )
 
 
+def _settle_empty_policy(module):
+    """End a removing task whose policy is an empty string.
+
+    A policy that is left out stands for the replica link itself. An empty
+    string, or blanks only, is not the name of a policy, and is never read
+    as no policy, which would delete the replica link. No replica link
+    carries a policy without a name, so the answer is known before the array
+    is asked: the task ends with no change and a warning, because the
+    replica link is deleted by a task without policy. state=present does not
+    come here: there an empty policy is a policy that is not given.
+    """
+    policy = module.params["policy"]
+    if module.params["state"] != "absent" or policy is None or policy.strip():
+        return
+    msg = (
+        "policy is an empty string, which is not the name of a policy, so "
+        "nothing is removed. To delete the replica link of file system {0} "
+        "leave policy out.".format(module.params["name"].strip())
+    )
+    module.warn(msg)
+    module.exit_json(changed=False, msg=msg)
+
+
 def _items(module, res, what, absent_ok=False):
     """Return the items a read answered with.
 
@@ -378,15 +404,14 @@ def _links_to_remove(module, blade):
     return links
 
 
-def _several_links_message(module, links, policy=None):
+def _several_links_message(module, links):
     """Say that the task does not name one of several replica links."""
     return (
-        "File system {0} has replica links to more than one array ({1}){2}. "
+        "File system {0} has replica links to more than one array ({1}). "
         "Name the array of the replica link to manage with the target_array "
         "parameter.".format(
             module.params["name"],
             ", ".join(link.remote.name for link in links),
-            " that have policy {0}".format(policy) if policy else "",
         )
     )
 
@@ -602,28 +627,33 @@ def add_rl_policy(module, blade, link):
 def delete_rl_policy(module, blade, local_fs, links):
     """Delete Policy from Filesystem Replica Link
 
+    links are the replica links the task can mean: the link to target_array,
+    or every link of the file system when target_array is not given.
+
     Nothing is removed, and nothing changes, where the policy cannot be on
     a link: there is no link, the link is a partial-replica link, which
     carries no policy, the policy does not exist, or it is not attached.
-    The policy is removed from the one link that has it, under the names
-    the array has for the file system and the policy. A policy on several
-    links, none of them named by target_array, is left on all of them.
+    Where the file system has several links and target_array names none,
+    nothing in the task picks the link to take the policy from: the task
+    fails, in check mode as well, and the policy is left where it is. The
+    policy is removed under the names the array has for the file system and
+    the policy.
     """
-    links = [
+    holders = [
         link for link in links if getattr(link, "link_type", None) != PARTIAL_REPLICA
     ]
-    policy = _get_policy(module, blade) if links else None
+    policy = _get_policy(module, blade) if holders else None
     if policy:
-        links = [link for link in links if _rl_has_policy(module, blade, link)]
-    if not policy or not links:
+        holders = [link for link in holders if _rl_has_policy(module, blade, link)]
+    if not policy or not holders:
         module.exit_json(changed=False)
     if len(links) > 1:
-        module.fail_json(msg=_several_links_message(module, links, policy.name))
+        module.fail_json(msg=_several_links_message(module, links))
     if not module.check_mode:
         res = blade.delete_file_system_replica_links_policies(
             policy_names=[policy.name],
             local_file_system_names=[local_fs.name],
-            remote_names=[links[0].remote.name],
+            remote_names=[holders[0].remote.name],
         )
         if res.status_code != 200:
             module.fail_json(
@@ -693,8 +723,10 @@ def main():
     # No file system, array or policy has a name that is empty or holds a
     # comma, * or a control character: for state=absent what such a name
     # stands for is absent, which is settled before the array is contacted.
-    # An empty target_array or policy is an option that is not given.
+    # An empty target_array is an option that is not given. An empty policy
+    # is not: it names no policy and never stands for the replica link.
     absent_unless_one_object_name(module, ["name"])
+    _settle_empty_policy(module)
     absent_unless_one_object_name(module, ["target_array", "policy"], skip_empty=True)
     _check_names(module)
     policy = module.params["policy"]

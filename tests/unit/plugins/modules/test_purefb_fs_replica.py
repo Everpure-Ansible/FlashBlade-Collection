@@ -1303,10 +1303,9 @@ SEVERAL_LINKS = (
     "Name the array of the replica link to manage with the target_array "
     "parameter."
 )
-SEVERAL_LINKS_WITH_POLICY = (
-    "File system fs1 has replica links to more than one array (arrayB, arrayC) "
-    "that have policy daily. Name the array of the replica link to manage with "
-    "the target_array parameter."
+EMPTY_POLICY = (
+    "policy is an empty string, which is not the name of a policy, so nothing "
+    "is removed. To delete the replica link of file system fs1 leave policy out."
 )
 WRITES = (
     "post_file_system_replica_links",
@@ -1351,7 +1350,7 @@ class TestAbsentNamesOfNoObject:
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
         "option,value",
-        [("name", ""), ("name", "  "), ("target_array", "  "), ("policy", "  ")],
+        [("name", ""), ("name", "  "), ("target_array", "  ")],
     )
     def test_empty_name_ends_the_removal_unchanged(self, option, value, check_mode):
         params = _params(target_array="arrayB", state="absent")
@@ -1375,19 +1374,72 @@ class TestAbsentNamesOfNoObject:
         login.assert_not_called()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("option", ["target_array", "policy"])
-    def test_empty_target_array_or_policy_is_not_given(self, option):
+    def test_empty_target_array_is_not_given(self):
         """An empty string is an option that is not given, as before: the
         only replica link of the file system is removed"""
-        params = _params(state="absent")
-        params[option] = ""
-        module = _module(params)
+        module = _module(_params(target_array="", state="absent"))
         blade = _blade(links=[_link()])
         _run_main(module, blade)
         module.warn.assert_not_called()
         blade.delete_file_system_replica_links.assert_called_once()
         blade.delete_file_system_replica_links_policies.assert_not_called()
         module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target_array", [None, "", "arrayB"])
+    @pytest.mark.parametrize("policy", ["", "  ", "\t"])
+    def test_empty_policy_ends_the_removal_and_keeps_the_link(
+        self, policy, target_array, check_mode
+    ):
+        """An empty policy is not the name of a policy and is never read as
+        no policy: it was, and the replica link itself was deleted"""
+        module = _module(
+            _params(
+                name=" fs1 ", policy=policy, target_array=target_array, state="absent"
+            ),
+            check_mode=check_mode,
+        )
+        blade = _blade(links=[_link()], policy_attached=True)
+        login = _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, msg=EMPTY_POLICY)
+        module.warn.assert_called_once_with(EMPTY_POLICY)
+        login.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_policy_left_out_still_removes_the_link(self):
+        module = _module(_params(target_array="arrayB", state="absent"))
+        blade = _blade(links=[_link()], policy_attached=True)
+        _run_main(module, blade)
+        module.warn.assert_not_called()
+        blade.delete_file_system_replica_links.assert_called_once()
+        blade.delete_file_system_replica_links_policies.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_name_that_is_no_name_is_said_before_an_empty_policy(self):
+        module = _module(_params(name="fs*", policy="", state="absent"))
+        blade = _blade(links=[_link()])
+        _run_main(module, blade)
+        module.warn.assert_called_once_with(NO_NAME.format("name", "fs*"))
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy", ["", "  "])
+    def test_empty_policy_of_a_task_that_adds_is_not_given_as_before(
+        self, policy, check_mode
+    ):
+        """state=present: an empty policy is no policy; nothing is attached
+        to the link that is there"""
+        module = _module(
+            _params(target_array="arrayB", policy=policy), check_mode=check_mode
+        )
+        blade = _blade(links=[_link()])
+        _run_main(module, blade)
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_policies.assert_not_called()
+        assert _written(blade) == []
 
     @pytest.mark.parametrize(
         "option,value", [("name", "fs1,fs*"), ("name", ""), ("policy", "dai*")]
@@ -1563,8 +1615,8 @@ class TestAbsentOfWhatIsNotThere:
 
 class TestAbsentRemovesOnlyTheLinkOfTheTask:
     """A file system can have replica links to several arrays. state=absent
-    without target_array removes the only link, or the policy from the only
-    link that has it, and never the first of several"""
+    without target_array removes the only link, or the policy from it, and
+    nothing where the file system has several links"""
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_several_links_and_no_target_array_fail(self, check_mode):
@@ -1613,16 +1665,52 @@ class TestAbsentRemovesOnlyTheLinkOfTheTask:
         module = _module(_params(policy="daily", state="absent"), check_mode=check_mode)
         blade = _blade(links=links, attached_to=["arrayB", "arrayC"])
         _run_main(module, blade)
-        assert _fail_msg(module) == SEVERAL_LINKS_WITH_POLICY
+        assert _fail_msg(module) == SEVERAL_LINKS
         module.exit_json.assert_not_called()
         assert _written(blade) == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    def test_policy_on_one_of_several_links_is_removed_from_that_link(self, check_mode):
-        """The first link was looked at only: a policy on another link was
-        reported absent"""
+    @pytest.mark.parametrize("attached_to", [["arrayB"], ["arrayC"]])
+    def test_policy_on_one_of_several_links_and_no_target_array_fails(
+        self, attached_to, check_mode
+    ):
+        """Nothing in the task picks the link to take the policy from, so
+        it is taken from none: not from the first link the array lists, and
+        not from the only link that has it"""
         links = [_link("arrayB"), _link("arrayC")]
         module = _module(_params(policy="daily", state="absent"), check_mode=check_mode)
+        blade = _blade(links=links, attached_to=attached_to)
+        _run_main(module, blade)
+        assert _fail_msg(module) == SEVERAL_LINKS
+        module.exit_json.assert_not_called()
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_policy_on_the_only_link_is_removed_without_target_array(self, check_mode):
+        module = _module(_params(policy="daily", state="absent"), check_mode=check_mode)
+        blade = _blade(links=[_link("arrayC")], attached_to=["arrayC"])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _written(blade) == []
+        else:
+            blade.delete_file_system_replica_links_policies.assert_called_once_with(
+                policy_names=["daily"],
+                local_file_system_names=["fs1"],
+                remote_names=["arrayC"],
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target_array", ["arrayC", "ARRAYC"])
+    def test_policy_on_one_of_several_links_is_removed_with_target_array(
+        self, target_array, check_mode
+    ):
+        links = [_link("arrayB"), _link("arrayC")]
+        module = _module(
+            _params(policy="daily", target_array=target_array, state="absent"),
+            check_mode=check_mode,
+        )
         blade = _blade(links=links, attached_to=["arrayC"])
         _run_main(module, blade)
         module.fail_json.assert_not_called()
@@ -1635,6 +1723,17 @@ class TestAbsentRemovesOnlyTheLinkOfTheTask:
                 local_file_system_names=["fs1"],
                 remote_names=["arrayC"],
             )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_policy_and_several_links_is_no_change(self, check_mode):
+        links = [_link("arrayB"), _link("arrayC")]
+        module = _module(_params(policy="daily", state="absent"), check_mode=check_mode)
+        blade = _blade(links=links, attached_to=["arrayB"])
+        blade.get_policies.return_value = _response(items=[])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _written(blade) == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_policy_on_none_of_several_links_is_no_change(self, check_mode):
@@ -1659,7 +1758,8 @@ class TestAbsentRemovesOnlyTheLinkOfTheTask:
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_a_partial_replica_link_next_to_the_link_with_the_policy(self):
-        """Only a link that can carry a policy is asked for it"""
+        """Only a link that can carry a policy is asked for it; the file
+        system still has two links and the task names neither"""
         links = [_link("arrayB", link_type="partial-replica"), _link("arrayC")]
         module = _module(_params(policy="daily", state="absent"))
         blade = _blade(links=links, attached_to=["arrayC"])
@@ -1669,7 +1769,19 @@ class TestAbsentRemovesOnlyTheLinkOfTheTask:
             policy_names=["daily"],
             remote_names=["arrayC"],
         )
-        blade.delete_file_system_replica_links_policies.assert_called_once()
+        assert _fail_msg(module) == SEVERAL_LINKS
+        assert _written(blade) == []
+
+    def test_a_partial_replica_link_next_to_the_link_target_array_names(self):
+        links = [_link("arrayB", link_type="partial-replica"), _link("arrayC")]
+        module = _module(_params(policy="daily", target_array="arrayC", state="absent"))
+        blade = _blade(links=links, attached_to=["arrayC"])
+        _run_main(module, blade)
+        blade.delete_file_system_replica_links_policies.assert_called_once_with(
+            policy_names=["daily"],
+            local_file_system_names=["fs1"],
+            remote_names=["arrayC"],
+        )
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_a_task_that_adds_a_policy_takes_the_first_link_as_before(self):

@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
@@ -100,6 +101,24 @@ NO_NAME = "Missing or invalid parameter."
 MANY_NAMES = "Cannot process more than one name at a time."
 MANY_KEYS_PATCH = "Cannot update more than one access keys at a time."
 MANY_KEYS_DELETE = "Cannot delete more than one access keys at a time."
+# What the array says to a request whose context names no array of the fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _params(**overrides):
@@ -1530,31 +1549,39 @@ class TestKeyOwnership:
         assert "belongs to object store user acc1/user2" in _failure(module)
         _no_writes(array.blade)
 
-    def test_remove_key_refuses_another_users_key(self):
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_remove_key_leaves_another_users_key(self, check_mode):
+        """The user of the task has no such key: nothing to remove"""
         array = self._two_users()
-        module = _module(state="remove_key", key_name=KEY_B)
+        module = _module(check_mode=check_mode, state="remove_key", key_name=KEY_B)
         _run(module, array)
-        assert "belongs to object store user acc1/user2" in _failure(module)
+        assert _changed(module) is False
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == [
+            "The access key that key_name names belongs to object store user "
+            "acc1/user2, not to acc1/user1. Nothing was removed."
+        ]
         assert array.keys_of("acc1/user2") == [KEY_B]
         _no_writes(array.blade)
 
-    def test_remove_key_refuses_another_users_key_in_check_mode(self):
-        array = self._two_users()
-        module = _module(check_mode=True, state="remove_key", key_name=KEY_B)
-        _run(module, array)
-        assert "belongs to object store user acc1/user2" in _failure(module)
-        _no_writes(array.blade)
-
-    def test_namesake_user_of_another_account_is_another_user(self):
+    @pytest.mark.parametrize("state", ["remove_key", "keystate"])
+    def test_namesake_user_of_another_account_is_another_user(self, state):
         array = _Array(
             accounts=["acc1", "acc2"],
             users=["acc1/user1", "acc2/user1"],
             keys=[_key(KEY_A, "acc2/user1")],
         )
-        module = _module(state="remove_key", key_name=KEY_A)
+        module = _module(state=state, key_name=KEY_A, enable_key=False)
         _run(module, array)
-        assert "belongs to object store user acc2/user1" in _failure(module)
+        told = "belongs to object store user acc2/user1"
+        if state == "keystate":
+            assert told in _failure(module)
+        else:
+            assert _changed(module) is False
+            assert told in _warnings(module)[0]
         assert array.keys_of("acc2/user1") == [KEY_A]
+        assert array.enabled(KEY_A) is True
+        _no_writes(array.blade)
 
     def test_owner_is_compared_without_regard_to_case(self):
         array = _Array(users=["acc1/user1"], keys=[_key(KEY_A, "acc1/user1")])
@@ -1674,15 +1701,14 @@ class TestRealmKeyNames:
 
     def test_realm_key_name_is_refused_for_an_array_level_user(self):
         array = _twins()
-        for state in ("keystate", "remove_key"):
-            for check_mode in (False, True):
-                module = _module(
-                    check_mode=check_mode, state=state, key_name="rz::" + KEY_A
-                )
-                _run(module, array)
-                message = _failure(module)
-                assert "cannot belong to object store user acc1/user1" in message
-                assert "not in a realm" in message
+        for check_mode in (False, True):
+            module = _module(
+                check_mode=check_mode, state="keystate", key_name="rz::" + KEY_A
+            )
+            _run(module, array)
+            message = _failure(module)
+            assert "cannot belong to object store user acc1/user1" in message
+            assert "not in a realm" in message
         array.blade.get_object_store_access_keys.assert_not_called()
         assert array.keys_of("rz::acc1/user1") == ["rz::" + KEY_A]
         _no_writes(array.blade)
@@ -1692,7 +1718,7 @@ class TestRealmKeyNames:
         module = _module(
             check_mode=True,
             account="rz::acc1",
-            state="remove_key",
+            state="keystate",
             key_name="other::" + KEY_A,
         )
         _run(module, array)
@@ -1806,29 +1832,28 @@ class TestOneName:
         )
 
     def test_list_of_key_names_is_refused(self):
-        for state in ("keystate", "remove_key"):
-            for check_mode in (False, True):
-                array = self._two_keys()
-                module = _module(
-                    check_mode=check_mode,
-                    state=state,
-                    key_name=KEY_A + "," + KEY_B,
-                    enable_key=False,
-                )
-                _run(module, array)
-                assert "key_name names more than one object" in _failure(module)
-                array.blade.get_object_store_accounts.assert_not_called()
-                array.blade.get_object_store_access_keys.assert_not_called()
-                _no_writes(array.blade)
-                assert array.keys_of("acc1/user1") == [KEY_A, KEY_B]
-                assert array.enabled(KEY_A) is True
-                assert array.enabled(KEY_B) is True
+        for check_mode in (False, True):
+            array = self._two_keys()
+            module = _module(
+                check_mode=check_mode,
+                state="keystate",
+                key_name=KEY_A + "," + KEY_B,
+                enable_key=False,
+            )
+            _run(module, array)
+            assert "key_name names more than one object" in _failure(module)
+            array.blade.get_object_store_accounts.assert_not_called()
+            array.blade.get_object_store_access_keys.assert_not_called()
+            _no_writes(array.blade)
+            assert array.keys_of("acc1/user1") == [KEY_A, KEY_B]
+            assert array.enabled(KEY_A) is True
+            assert array.enabled(KEY_B) is True
 
     def test_list_of_key_names_in_a_realm_is_refused(self):
         array = _twins()
         key_name = KEY_A + "," + KEY_A
         module = _module(
-            check_mode=True, account="rz::acc1", state="remove_key", key_name=key_name
+            check_mode=True, account="rz::acc1", state="keystate", key_name=key_name
         )
         _run(module, array)
         assert "key_name names more than one object" in _failure(module)
@@ -1837,11 +1862,14 @@ class TestOneName:
         _no_writes(array.blade)
 
     def test_list_of_user_names_is_refused(self):
-        for state in ("absent", "present"):
+        for state in ("keystate", "present"):
             for check_mode in (False, True):
                 array = _Array(users=["acc1/user1", "acc1/user2"])
                 module = _module(
-                    check_mode=check_mode, state=state, name="user1,acc1/user2"
+                    check_mode=check_mode,
+                    state=state,
+                    name="user1,acc1/user2",
+                    key_name=KEY_A,
                 )
                 _run(module, array)
                 assert "name names more than one object" in _failure(module)
@@ -1860,7 +1888,7 @@ class TestOneName:
 
     def test_list_of_accounts_is_refused(self):
         array = _Array(accounts=["acc1", "acc2"], users=["acc1/user1"])
-        module = _module(check_mode=True, account="acc1,acc2", state="absent")
+        module = _module(check_mode=True, account="acc1,acc2", state="present")
         _run(module, array)
         assert "account names more than one object" in _failure(module)
         array.blade.get_object_store_accounts.assert_not_called()
@@ -1886,10 +1914,10 @@ class TestOneName:
             (dict(name="  "), "name must not be empty."),
             (dict(account=""), "account must not be empty."),
             (dict(state="keystate", key_name=""), "key_name must not be empty."),
-            (dict(state="remove_key", key_name=" "), "key_name must not be empty."),
+            (dict(state="keystate", key_name=" "), "key_name must not be empty."),
             (dict(state="remove_key", key_name=None), "key_name must not be empty."),
             (
-                dict(account="rz::acc1", state="remove_key", key_name=""),
+                dict(account="rz::acc1", state="keystate", key_name=""),
                 "key_name must not be empty.",
             ),
             (
@@ -1908,10 +1936,10 @@ class TestOneName:
 
     def test_pattern_names_are_refused(self):
         cases = (
-            (dict(state="absent", name="user*"), "name"),
-            (dict(state="absent", account="acc*"), "account"),
+            (dict(state="present", name="user*"), "name"),
+            (dict(state="present", account="acc*"), "account"),
             (dict(state="present", name="*"), "name"),
-            (dict(state="remove_key", key_name="PSFBI*"), "key_name"),
+            (dict(state="keystate", key_name="PSFBI*"), "key_name"),
             (dict(state="keystate", key_name="*", enable_key=False), "key_name"),
             (dict(imported_key="PSFBI*", imported_secret=SECRET), "imported_key"),
         )
@@ -2806,3 +2834,513 @@ class TestHelpers:
         except SystemExit:
             pass
         assert _failure(module) == "Failed to read access key k. Error: " + REFUSED
+
+
+def _run_task(module, array, api_version="2.30"):
+    """Run main() against the stand-in array.
+
+    Returns the stand-ins of AnsibleModule and of get_system: the second
+    tells whether the array was contacted at all.
+    """
+    with patch(MOD + ".AnsibleModule", return_value=module) as ansible_module, patch(
+        MOD + ".get_system", return_value=array.blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MOD + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MOD + ".ObjectStoreAccessKey", side_effect=lambda **kw: kw
+    ), patch(
+        MOD + ".ObjectStoreAccessKeyPost", side_effect=lambda **kw: kw
+    ), patch(
+        MOD + ".get_error_message", side_effect=_error_message
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return ansible_module, get_system
+
+
+def _scopes():
+    """Two users with a key each, outside any realm and in realm1."""
+    return _Array(
+        accounts=["acc1", "acc2", "realm1::acc1"],
+        users=["acc1/user1", "acc1/user2", "realm1::acc1/user1"],
+        keys=[
+            _key(KEY_A, "acc1/user1"),
+            _key(KEY_B, "acc1/user2"),
+            _key("realm1::" + KEY_A, "realm1::acc1/user1"),
+        ],
+        realms=("realm1",),
+    )
+
+
+def _untouched(array):
+    assert array.users == ["acc1/user1", "acc1/user2", "realm1::acc1/user1"]
+    assert sorted(array.keys) == [KEY_A, KEY_B, "realm1::" + KEY_A]
+
+
+def _not_there(check_mode=False, **overrides):
+    """Run a removing task that names what cannot be there.
+
+    Returns the one warning of the task, after checking that the task
+    reported no change, that the array was not contacted and that the
+    warning shows no access key.
+    """
+    array = _scopes()
+    module = _module(check_mode=check_mode, **overrides)
+    ansible_module, get_system = _run_task(module, array)
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    get_system.assert_not_called()
+    assert array.blade.mock_calls == []
+    _untouched(array)
+    warnings = _warnings(module)
+    assert len(warnings) == 1
+    assert "PSFBI" not in warnings[0]
+    assert warnings[0].endswith(" Nothing was removed.")
+    return warnings[0]
+
+
+class TestRemovingTasks:
+    """state=absent and state=remove_key report no change for what is not
+    there or cannot be there, and remove only what the task names"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_name_parts(self):
+        parts = purefb_s3user._name_parts
+        assert parts(_module()) == {"name": "user1", "account": "acc1"}
+        assert parts(_module(account="realm1::acc1")) == {
+            "name": "user1",
+            "realm in account": "realm1",
+            "account": "acc1",
+        }
+        assert parts(_module(account="realm1::", name="")) == {
+            "name": "",
+            "realm in account": "realm1",
+            "account": "",
+        }
+
+    # ---------------- name and account ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "remove_key"])
+    @pytest.mark.parametrize(
+        "option,value,label,shown,reason",
+        [
+            ("name", "user1,user2", "name", "'user1,user2'", LIST_OR_PATTERN),
+            ("name", "user1,acc1/user2", "name", "'user1,acc1/user2'", LIST_OR_PATTERN),
+            ("name", "user1,", "name", "'user1,'", LIST_OR_PATTERN),
+            ("name", ",user1", "name", "',user1'", LIST_OR_PATTERN),
+            ("name", "user*", "name", "'user*'", LIST_OR_PATTERN),
+            ("name", "user1*", "name", "'user1*'", LIST_OR_PATTERN),
+            ("name", "*", "name", "'*'", LIST_OR_PATTERN),
+            ("name", "", "name", "''", EMPTY),
+            ("name", "  ", "name", "'  '", EMPTY),
+            ("name", "user1\nuser2", "name", "'user1\\nuser2'", CONTROL_CHARACTER),
+            ("account", "acc1,acc2", "account", "'acc1,acc2'", LIST_OR_PATTERN),
+            ("account", "acc1,", "account", "'acc1,'", LIST_OR_PATTERN),
+            ("account", "acc*", "account", "'acc*'", LIST_OR_PATTERN),
+            ("account", "", "account", "''", EMPTY),
+            ("account", "  ", "account", "'  '", EMPTY),
+            ("account", "realm1::", "account", "''", EMPTY),
+            ("account", "::acc1", "realm in account", "''", EMPTY),
+            ("account", "realm1::acc*", "account", "'acc*'", LIST_OR_PATTERN),
+            (
+                "account",
+                "realm*::acc1",
+                "realm in account",
+                "'realm*'",
+                LIST_OR_PATTERN,
+            ),
+        ],
+    )
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, option, value, label, shown, reason, state, check_mode
+    ):
+        overrides = {"state": state, "key_name": KEY_A, option: value}
+        warning = _not_there(check_mode=check_mode, **overrides)
+
+        assert warning == (
+            "{0} {1} is not the name of one object: {2}. Nothing was "
+            "removed.".format(label, shown, reason)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "overrides,told",
+        [
+            (dict(state="present", name="user1,user*"), "name names more than one"),
+            (dict(state="present", account=""), "account must not be empty."),
+            (
+                dict(state="keystate", name="user*", key_name=KEY_A),
+                "name names more than one",
+            ),
+            (
+                dict(state="keystate", account="acc1,acc2", key_name=KEY_A),
+                "account names more than one",
+            ),
+            (dict(state="keystate", key_name=""), "key_name must not be empty."),
+            (
+                dict(state="keystate", key_name="PSFBI*"),
+                "key_name names more than one",
+            ),
+            (
+                dict(state="keystate", key_name="realm1::" + KEY_A),
+                "cannot belong to object store user acc1/user1",
+            ),
+        ],
+    )
+    def test_only_a_removing_task_is_settled_by_its_names(
+        self, overrides, told, check_mode
+    ):
+        array = _scopes()
+        module = _module(check_mode=check_mode, **overrides)
+        _run_task(module, array)
+
+        assert told in _failure(module)
+        module.warn.assert_not_called()
+        _no_writes(array.blade)
+        _untouched(array)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            dict(state="absent", name="user9"),
+            dict(state="absent", account="realm1::acc1", name="user9"),
+            dict(state="remove_key", name="user9", key_name=KEY_A),
+            dict(state="remove_key", key_name=KEY_NONE),
+            dict(state="remove_key", account="realm1::acc1", key_name=KEY_NONE),
+        ],
+    )
+    def test_what_is_missing_is_unchanged_without_a_warning(
+        self, overrides, check_mode
+    ):
+        array = _scopes()
+        module = _module(check_mode=check_mode, **overrides)
+        _run_task(module, array)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        _no_writes(array.blade)
+        _untouched(array)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name",
+        [
+            ("acc1", "USER1"),
+            ("acc1", " user1 "),
+            (" acc1 ", "user1"),
+            (" acc1\n", "\tUser1 "),
+        ],
+    )
+    def test_user_is_removed_under_the_name_the_array_returned(
+        self, account, name, check_mode
+    ):
+        """The array finds a user in another letter case and refuses to
+        delete it under that spelling"""
+        array = _scopes()
+        module = _module(
+            check_mode=check_mode, state="absent", account=account, name=name
+        )
+        _run_task(module, array)
+
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        array.blade.get_object_store_users.assert_called_once_with(
+            names=["acc1/" + name.strip()]
+        )
+        if check_mode:
+            _no_writes(array.blade)
+            _untouched(array)
+        else:
+            array.blade.delete_object_store_users.assert_called_once_with(
+                names=["acc1/user1"]
+            )
+            assert array.users == ["acc1/user2", "realm1::acc1/user1"]
+
+    def test_realm_user_is_removed_under_its_stored_name(self):
+        array = _scopes()
+        module = _module(state="absent", account="realm1::ACC1 ", name="User1")
+        _run_task(module, array)
+
+        assert _changed(module) is True
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["realm1::acc1/user1"]
+        )
+        assert array.users == ["acc1/user1", "acc1/user2"]
+
+    def test_rollback_of_a_new_user_still_names_the_user_of_the_task(self):
+        """A user this task has just created is removed as the task names it"""
+        array = _Array()
+        array.refuse["post_object_store_access_keys"] = REFUSED
+        module = _module(name="User9", access_key=True)
+        _run_task(module, array)
+
+        assert "creation failed" in _failure(module)
+        array.blade.delete_object_store_users.assert_called_once_with(
+            names=["acc1/User9"]
+        )
+
+    # ---------------- key_name ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("account", ["acc1", "realm1::acc1"])
+    @pytest.mark.parametrize(
+        "key_name,reason",
+        [
+            ("", EMPTY),
+            ("  ", EMPTY),
+            (KEY_A + "," + KEY_B, LIST_OR_PATTERN),
+            (KEY_A + ",", LIST_OR_PATTERN),
+            ("," + KEY_A, LIST_OR_PATTERN),
+            ("PSFBI*", LIST_OR_PATTERN),
+            ("*", LIST_OR_PATTERN),
+            ("realm1::PSFBI*", LIST_OR_PATTERN),
+            (KEY_A + "\n" + KEY_B, CONTROL_CHARACTER),
+            ("realm1::", "it holds no access key ID"),
+            ("realm1::  ", "it holds no access key ID"),
+            ("::" + KEY_A, "its realm prefix is empty"),
+        ],
+    )
+    def test_key_name_of_no_key_ends_the_removal_unchanged(
+        self, key_name, reason, account, check_mode
+    ):
+        warning = _not_there(
+            check_mode=check_mode,
+            state="remove_key",
+            account=account,
+            key_name=key_name,
+        )
+
+        assert warning == (
+            "key_name is not the name of one access key: {0}. Nothing was "
+            "removed.".format(reason)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,key_name,scope",
+        [
+            (
+                "acc1",
+                "realm1::" + KEY_A,
+                "the user is not in a realm and its access keys are named "
+                "without a realm prefix",
+            ),
+            (
+                "realm1::acc1",
+                "realm2::" + KEY_A,
+                "the user is in realm realm1 and its access keys are named "
+                "realm1::<access key ID>",
+            ),
+        ],
+    )
+    def test_key_name_of_another_scope_ends_the_removal_unchanged(
+        self, account, key_name, scope, check_mode
+    ):
+        """A user holds only access keys of its own realm"""
+        warning = _not_there(
+            check_mode=check_mode,
+            state="remove_key",
+            account=account,
+            key_name=key_name,
+        )
+
+        assert warning == (
+            "key_name is not the name of an access key of object store user "
+            "{0}/user1: {1}. Nothing was removed.".format(account, scope)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,key_name,stored",
+        [
+            ("acc1", " " + KEY_A + " ", KEY_A),
+            ("acc1", KEY_A.lower(), KEY_A),
+            ("realm1::acc1", KEY_A + "\n", "realm1::" + KEY_A),
+            ("realm1::acc1", " REALM1::" + KEY_A + " ", "realm1::" + KEY_A),
+            (" Realm1::ACC1 ", "realm1 :: " + KEY_A, "realm1::" + KEY_A),
+        ],
+    )
+    def test_key_is_removed_under_the_name_the_array_returned(
+        self, account, key_name, stored, check_mode
+    ):
+        array = _scopes()
+        module = _module(
+            check_mode=check_mode,
+            state="remove_key",
+            account=account,
+            key_name=key_name,
+        )
+        _run_task(module, array)
+
+        assert _changed(module) is True
+        assert [w for w in _warnings(module) if "lowercase" not in w] == []
+        if check_mode:
+            _no_writes(array.blade)
+            _untouched(array)
+        else:
+            array.blade.delete_object_store_access_keys.assert_called_once_with(
+                names=[stored]
+            )
+            assert stored not in array.keys
+            assert len(array.keys) == 2
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_key_of_another_user_is_left_with_a_warning_without_the_key(
+        self, check_mode
+    ):
+        array = _scopes()
+        module = _module(check_mode=check_mode, state="remove_key", key_name=KEY_B)
+        _run_task(module, array)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        warnings = _warnings(module)
+        assert len(warnings) == 1
+        assert "PSFBI" not in warnings[0]
+        assert "acc1/user2, not to acc1/user1" in warnings[0]
+        _no_writes(array.blade)
+        _untouched(array)
+
+    # ---------------- imported_key and imported_secret ----------------
+
+    def test_the_pair_is_no_longer_checked_for_every_state(self):
+        array = _scopes()
+        ansible_module, get_system = _run_task(_module(), array)
+
+        assert "required_together" not in ansible_module.call_args[1]
+        assert ansible_module.call_args[1]["required_if"] == [
+            ["state", "remove_key", ["key_name"]],
+            ["state", "keystate", ["key_name"]],
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "pair",
+        [dict(imported_key=KEY_NONE), dict(imported_secret=SECRET)],
+    )
+    @pytest.mark.parametrize("state", ["present", "keystate"])
+    def test_half_a_pair_fails_a_task_that_does_not_remove(
+        self, state, pair, check_mode
+    ):
+        array = _scopes()
+        module = _module(check_mode=check_mode, state=state, key_name=KEY_A, **pair)
+        ansible_module, get_system = _run_task(module, array)
+
+        assert _failure(module) == (
+            "parameters are required together: imported_key, imported_secret"
+        )
+        get_system.assert_not_called()
+        assert array.blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "pair",
+        [dict(imported_key=KEY_NONE), dict(imported_secret=SECRET)],
+    )
+    def test_half_a_pair_is_not_looked_at_by_a_removal(self, pair, check_mode):
+        for overrides, changed in (
+            (dict(state="absent"), True),
+            (dict(state="absent", name="user9"), False),
+            (dict(state="remove_key", key_name=KEY_A), True),
+            (dict(state="remove_key", key_name=KEY_NONE), False),
+        ):
+            array = _scopes()
+            overrides.update(pair)
+            module = _module(check_mode=check_mode, **overrides)
+            _run_task(module, array)
+
+            assert _changed(module) is changed
+            module.warn.assert_not_called()
+
+    def test_a_whole_pair_and_no_pair_pass(self):
+        for pair in (dict(), dict(imported_key=KEY_NONE, imported_secret=SECRET)):
+            module = _module(**pair)
+            purefb_s3user._check_imported_pair(module)
+            module.fail_json.assert_not_called()
+
+    # ---------------- context ----------------
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "remove_key", "present", "keystate"])
+    def test_context_that_is_not_in_the_fleet_fails_as_that(self, state, check_mode):
+        array = _scopes()
+        array.refuse["get_object_store_accounts"] = NOT_IN_FLEET
+        module = _module(
+            check_mode=check_mode, state=state, key_name=KEY_A, context="array9"
+        )
+        _run_task(module, array)
+
+        assert _failure(module) == (
+            "Array array9 named in context is not in the fleet. Error: "
+            "Cannot find array in fleet"
+        )
+        array.blade.get_object_store_accounts.assert_called_once_with(
+            names=["acc1"], context_names=["array9"]
+        )
+        _no_writes(array.blade)
+        _untouched(array)
+
+    def test_another_refusal_with_a_context_keeps_its_message(self):
+        array = _scopes()
+        array.refuse["get_object_store_accounts"] = REFUSED
+        module = _module(state="absent", context="array2")
+        _run_task(module, array)
+
+        assert _failure(module) == (
+            "Failed to read object store account acc1. Error: " + REFUSED
+        )
+
+    def test_fleet_message_without_a_context_keeps_the_read_message(self):
+        """Below REST 2.17 no context is sent, so none is outside the fleet"""
+        array = _scopes()
+        array.refuse["get_object_store_users"] = NOT_IN_FLEET
+        module = _module(state="absent")
+        _run_task(module, array, api_version="2.16")
+
+        assert _failure(module) == (
+            "Failed to read object store user acc1/user1. Error: " + NOT_IN_FLEET
+        )
+
+    def test_names_of_no_object_are_settled_before_the_context(self):
+        warning = _not_there(state="absent", name="user*", context="array9")
+
+        assert warning.startswith("name 'user*' is not the name of one object")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "remove_key"])
+    def test_removal_with_a_context_sends_it_with_every_request(
+        self, state, check_mode
+    ):
+        array = _scopes()
+        module = _module(
+            check_mode=check_mode, state=state, key_name=KEY_A, context="array2"
+        )
+        _run_task(module, array)
+
+        assert _changed(module) is True
+        assert array.blade.mock_calls
+        for request in array.blade.mock_calls:
+            assert request[2]["context_names"] == ["array2"]
+
+    @pytest.mark.parametrize("state", ["absent", "remove_key"])
+    def test_removal_without_a_context_sends_none(self, state):
+        array = _scopes()
+        module = _module(state=state, key_name=KEY_A)
+        _run_task(module, array)
+
+        assert _changed(module) is True
+        for request in array.blade.mock_calls:
+            assert "context_names" not in request[2]

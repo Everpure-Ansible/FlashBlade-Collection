@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -79,8 +82,65 @@ from plugins.modules.purefb_ntp import (
     CONTEXT_API_VERSION,
 )
 
+MOD = "plugins.modules.purefb_ntp"
 MEMBER = "fleet-member-2"
 SERVERS = ["0.pool.ntp.org", "1.pool.ntp.org"]
+DEFAULT_SERVERS = ["0.pool.ntp.org"]
+# What the array answers when the context names no array of its fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+NOT_PERMITTED = "Operation not permitted."
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet, create=True):
+        yield
+
+
+def _refused(message, status_code=400):
+    """A refused request in the shape the SDK returns it"""
+    error = Mock(spec=["message"])
+    error.message = message
+    response = Mock(spec=["status_code", "errors"])
+    response.status_code = status_code
+    response.errors = [error]
+    return response
+
+
+def _message(response, default="Unknown error"):
+    """Stand-in for get_error_message, which lives in the mocked module_utils"""
+    errors = getattr(response, "errors", None)
+    return errors[0].message if errors else default
+
+
+def _run_main(params, blade, check_mode=False, api_version="2.30"):
+    """Run main() against the client; return the module mock and the Array
+    model, whose calls show what a PATCH carries"""
+    module = _module(params, check_mode)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ), patch(MOD + ".get_rest_api_version", return_value=api_version), patch(
+        MOD + ".remove_duplicates", _dedupe
+    ), patch(
+        MOD + ".LooseVersion", _fake_version
+    ), patch(
+        MOD + ".get_error_message", side_effect=_message
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MOD + ".Array"
+    ) as array_model:
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, array_model
 
 
 def _fake_version(value):
@@ -180,7 +240,7 @@ class TestPurefbNtp:
         """An unknown context (or any read error) fails cleanly"""
         module = _module(_base_params(context=MEMBER))
         blade = Mock()
-        blade.get_arrays.return_value = _arrays_response(SERVERS, status_code=400)
+        blade.get_arrays.return_value = _refused(NOT_PERMITTED)
 
         try:
             _get_ntp_servers(module, blade)
@@ -628,3 +688,124 @@ class TestPurefbNtp:
         module.fail_json.assert_called_once()
         assert "py-pure-client" in module.fail_json.call_args[1]["msg"]
         mock_get_system.assert_not_called()
+
+
+def _blade(servers):
+    blade = Mock()
+    blade.get_arrays.return_value = _arrays_response(servers)
+    blade.patch_arrays.return_value = _ok_response()
+    return blade
+
+
+class TestEmptyServerList:
+    """An empty list stands for the default server: it replaces the
+    configured servers with that one, once"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("context", ["", MEMBER])
+    def test_array_on_the_default_server_is_not_changed_again(
+        self, context, check_mode
+    ):
+        blade = _blade(list(DEFAULT_SERVERS))
+        module, dummy = _run_main(
+            _base_params(ntp_servers=[], context=context), blade, check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert len(blade.mock_calls) == 1
+        blade.patch_arrays.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("current", [None, []])
+    def test_array_without_servers_is_left_as_it_is(self, current, check_mode):
+        blade = _blade(current)
+        module, dummy = _run_main(_base_params(ntp_servers=[]), blade, check_mode)
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.patch_arrays.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("context", ["", MEMBER])
+    @pytest.mark.parametrize(
+        "current", [["ntp1.example.com"], list(SERVERS), ["1.pool.ntp.org"]]
+    )
+    def test_other_servers_are_replaced_by_the_default_server(
+        self, current, context, check_mode
+    ):
+        blade = _blade(current)
+        module, array_model = _run_main(
+            _base_params(ntp_servers=[], context=context), blade, check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        ctx = {"context_names": [MEMBER]} if context else {}
+        requests = [call.get_arrays(**ctx)]
+        if not check_mode:
+            array_model.assert_called_once_with(ntp_servers=DEFAULT_SERVERS)
+            requests.append(call.patch_arrays(array=array_model.return_value, **ctx))
+        assert blade.mock_calls == requests
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "given, current, changed",
+        [
+            (DEFAULT_SERVERS, DEFAULT_SERVERS, False),
+            (DEFAULT_SERVERS, [], True),
+            (DEFAULT_SERVERS, SERVERS, True),
+            (SERVERS, DEFAULT_SERVERS, True),
+            (["ntp1.example.com"], DEFAULT_SERVERS, True),
+        ],
+    )
+    def test_list_with_servers_is_compared_as_before(
+        self, given, current, changed, check_mode
+    ):
+        blade = _blade(list(current))
+        module, array_model = _run_main(
+            _base_params(ntp_servers=list(given)), blade, check_mode
+        )
+        module.exit_json.assert_called_once_with(changed=changed)
+        assert blade.patch_arrays.call_count == (1 if changed and not check_mode else 0)
+        if changed and not check_mode:
+            array_model.assert_called_once_with(ntp_servers=list(given))
+
+
+class TestContextOutsideTheFleet:
+    """A context that names no array of the fleet is reported as that"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"state": "present"},
+            {"state": "present", "ntp_servers": []},
+            {"state": "absent", "ntp_servers": None},
+        ],
+    )
+    def test_array_that_is_not_in_the_fleet_is_named(self, task, check_mode):
+        blade = Mock()
+        blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
+        module, dummy = _run_main(
+            _base_params(context=MEMBER, **task), blade, check_mode
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: {1}".format(
+                MEMBER, NOT_IN_FLEET
+            )
+        )
+        assert blade.mock_calls == [call.get_arrays(context_names=[MEMBER])]
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "context, message",
+        [(MEMBER, NOT_PERMITTED), ("", NOT_PERMITTED), ("", NOT_IN_FLEET)],
+    )
+    def test_any_other_refused_read_is_reported_as_before(
+        self, context, message, state
+    ):
+        blade = Mock()
+        blade.get_arrays.return_value = _refused(message)
+        module, dummy = _run_main(_base_params(context=context, state=state), blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read array NTP settings. Error: " + message
+        )
+        blade.patch_arrays.assert_not_called()

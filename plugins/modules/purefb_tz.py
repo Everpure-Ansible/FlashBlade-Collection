@@ -35,6 +35,8 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet, and
+      when the value names more than one array.
     - Requires FlashBlade REST API version 2.30 or later (Purity//FB 4.8.8+).
     type: str
     default: ""
@@ -86,6 +88,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     _findstr,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -242,12 +245,27 @@ def main():
         **_context_kwargs(module, api_version, GET_CONTEXT_API_VERSION)
     )
     if res.status_code != 200:
+        # The first request that carries the context of the task: an array
+        # that is not in the fleet is reported as that.
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         module.fail_json(
             msg="Failed to get array settings. Error: {0}".format(
                 get_error_message(res)
             )
         )
-    current_tz = list(res.items)[0].time_zone
+    arrays = list(res.items)
+    if module.params["context"] and len(arrays) != 1:
+        # The time zone of the first array would decide for the others,
+        # and the change would be sent to all of them.
+        module.fail_json(
+            msg=(
+                "Context {0} matched {1} arrays. "
+                "The context must name a single fleet member."
+            ).format(module.params["context"], len(arrays))
+        )
+    current_tz = arrays[0].time_zone
     if current_tz != module.params["timezone"]:
         set_timezone(module, blade, api_version)
 

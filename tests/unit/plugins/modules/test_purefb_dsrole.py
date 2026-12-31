@@ -247,6 +247,50 @@ class TestPurefbDsrole:
         """Order and case differences are not a change"""
         assert _policy_diff(["a", "b"], ["B", "a"]) == ([], [])
 
+    @pytest.mark.parametrize(
+        "entry", [" readonly ", "readonly ", "  READONLY", "\treadonly"]
+    )
+    def test_policy_diff_ignores_blanks_around_a_name(self, entry):
+        """The array reads the entry without its blanks: it names the policy
+        that is attached, which is neither attached again nor detached"""
+        assert _policy_diff(["readonly"], [entry]) == ([], [])
+        assert _policy_diff(["readonly", "storage_admin"], [entry]) == (
+            [],
+            ["storage_admin"],
+        )
+        assert _policy_diff(["readonly"], [entry, "readonly"]) == ([], [])
+
+    def test_policy_diff_adds_in_the_spelling_given(self):
+        """A policy that is not attached is sent as the task wrote it"""
+        assert _policy_diff(["readonly"], [" storage_admin "]) == (
+            [" storage_admin "],
+            ["readonly"],
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("entry", [" readonly ", "READONLY ", "readonly"])
+    def test_main_update_policy_named_with_blanks_changes_nothing(
+        self, entry, check_mode
+    ):
+        """The policy the task lists is attached: no attach is sent that the
+        array refuses, and the policy is never detached"""
+        blade = _blade(mapping=_mapping(policies=("readonly",)))
+        module = _run(_base_params(policies=[entry]), blade, check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        _no_writes(blade)
+
+    def test_main_update_policy_named_with_blanks_is_kept_next_to_a_new_one(self):
+        blade = _blade(mapping=_mapping(policies=("readonly", "ops_admin")))
+        module = _run(_base_params(policies=[" readonly ", "storage_admin"]), blade)
+        blade.post_management_access_policies_directory_services_roles.assert_called_once_with(
+            member_names=["cc44-map"], policy_names=["storage_admin"]
+        )
+        blade.delete_management_access_policies_directory_services_roles.assert_called_once_with(
+            member_names=["cc44-map"], policy_names=["ops_admin"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
     def test_dn_changed(self):
         """group and group_base compare case-insensitively, omitted never"""
         assert _dn_changed("OU=groups", "ou=groups") is False

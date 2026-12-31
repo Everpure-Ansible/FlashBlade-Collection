@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import fnmatch
 import multiprocessing
@@ -92,6 +93,20 @@ from plugins.module_utils.version import LooseVersion as RealLooseVersion
 MODULE = "plugins.modules.purefb_dns"
 DOH = "https://192.0.2.53/dns-query"
 IP = "192.0.2.53"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
 
 
 def _dedupe(items):
@@ -1513,6 +1528,142 @@ class TestPurefbDnsRefusedReads:
             "Failed to read DNS configuration cc46-dns. "
             "Error: Operation not permitted."
         )
+
+
+# ---------------- a certificate of the fleet member ----------------
+
+MEMBER = "member-2"
+NOT_IN_FLEET = "Cannot find array in fleet"
+CA_READS = [
+    ("ca_certificate", "get_certificates", "certificates", "Certificate"),
+    (
+        "ca_certificate_group",
+        "get_certificate_groups",
+        "groups",
+        "Certificate group",
+    ),
+]
+
+
+@pytest.mark.parametrize("param, read, held, label", CA_READS)
+class TestPurefbDnsCertificateOfAFleetMember:
+    """With a context the configuration is on the fleet member, and so is
+    the certificate or certificate group it refers to: that is where it is
+    read, from the REST version at which the read takes a context"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_reference_is_read_on_the_fleet_member(
+        self, param, read, held, label, exists, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            nameservers=[DOH],
+            context=MEMBER,
+            **{param: "CC46-CA"}
+        )
+        configs = [_dns(nameservers=[IP])] if exists else [_dns(name="management")]
+        blade = _array(configs, **{held: ["cc46-ca"]})
+
+        _main(module, blade, api_version="2.31")
+
+        module.fail_json.assert_not_called()
+        getattr(blade, read).assert_called_once_with(
+            names=["CC46-CA"], context_names=[MEMBER]
+        )
+        assert blade.get_dns.call_args_list[0] == call(context_names=[MEMBER])
+        assert module.exit_json.call_args[1]["changed"] is True
+        if check_mode:
+            _no_write(blade)
+            return
+        write = blade.patch_dns if exists else blade.post_dns
+        assert write.call_args[1]["context_names"] == [MEMBER]
+        # the spelling the fleet member stores, the only one it takes
+        assert write.call_args[1]["dns"][param] == {"name": "cc46-ca"}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_reference_the_fleet_member_does_not_have_fails(
+        self, param, read, held, label, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            nameservers=[DOH],
+            context=MEMBER,
+            **{param: "cc46-ca"}
+        )
+        blade = _array([_dns()])
+
+        _main(module, blade, api_version="2.31")
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "{0} cc46-ca does not exist or is not visible".format(label)
+        )
+        getattr(blade, read).assert_called_once_with(
+            names=["cc46-ca"], context_names=[MEMBER]
+        )
+        blade.get_dns.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_context_outside_the_fleet_is_reported_as_that(
+        self, param, read, held, label, check_mode
+    ):
+        """The read of the reference is the first request with the context"""
+        module = _module(
+            check_mode=check_mode,
+            nameservers=[DOH],
+            context=MEMBER,
+            **{param: "cc46-ca"}
+        )
+        blade = _array([_dns()], **{held: ["cc46-ca"]})
+        setattr(blade, read, Mock(return_value=_refused(NOT_IN_FLEET)))
+
+        _main(module, blade, api_version="2.31")
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: {1}".format(
+                MEMBER, NOT_IN_FLEET
+            )
+        )
+        blade.get_dns.assert_not_called()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("api_version", ["2.25", "2.30"])
+    @pytest.mark.parametrize("on_receiving_array", [False, True])
+    def test_reference_is_not_read_where_the_read_takes_no_context(
+        self, param, read, held, label, on_receiving_array, api_version
+    ):
+        """The array that receives the request is not asked about an object
+        of the fleet member: the name goes there as given"""
+        module = _module(nameservers=[DOH], context=MEMBER, **{param: "CC46-CA"})
+        local = {held: ["cc46-ca"]} if on_receiving_array else {}
+        blade = _array([_dns(name="management")], **local)
+
+        _main(module, blade, api_version=api_version)
+
+        module.fail_json.assert_not_called()
+        blade.get_certificates.assert_not_called()
+        blade.get_certificate_groups.assert_not_called()
+        blade.get_dns.assert_called_once_with(context_names=[MEMBER])
+        assert blade.post_dns.call_args[1]["context_names"] == [MEMBER]
+        assert blade.post_dns.call_args[1]["dns"][param] == {"name": "CC46-CA"}
+
+    @pytest.mark.parametrize("api_version", ["2.25", "2.30", "2.31"])
+    def test_reference_is_read_as_before_without_a_context(
+        self, param, read, held, label, api_version
+    ):
+        module = _module(nameservers=[DOH], **{param: "CC46-CA"})
+        blade = _array([_dns(name="management")], **{held: ["cc46-ca"]})
+
+        _main(module, blade, api_version=api_version)
+
+        module.fail_json.assert_not_called()
+        getattr(blade, read).assert_called_once_with(names=["CC46-CA"])
+        blade.get_dns.assert_called_once_with()
+        assert "context_names" not in blade.post_dns.call_args[1]
+        assert blade.post_dns.call_args[1]["dns"][param] == {"name": "cc46-ca"}
 
 
 # ---------------- one name per option ----------------

@@ -45,11 +45,14 @@ options:
     - If more than 4 servers are provided, only the first 4 unique
       nameservers will be used.
     - if no servers are given a default of C(0.pool.ntp.org) will be used.
+      An empty list replaces the configured servers with that server and
+      changes nothing on an array that has no servers or just that one.
   context:
     description:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet.
     - Requires Purity//FB 4.8.8 (REST API 2.30) or later. The module fails
       before any read or write when a context is given on an older array.
     type: str
@@ -103,6 +106,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    context_not_in_fleet,
     remove_duplicates,
     get_error_message,
     get_rest_api_version,
@@ -115,6 +119,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 # accepted it from 2.22, but every path of this module may PATCH, so a context
 # requires the later version.
 CONTEXT_API_VERSION = "2.30"
+# The server that is set when the task gives an empty list of servers.
+DEFAULT_NTP_SERVERS = ["0.pool.ntp.org"]
 
 
 def _context_kwargs(module):
@@ -125,9 +131,17 @@ def _context_kwargs(module):
 
 
 def _get_ntp_servers(module, blade):
-    """Return the NTP servers configured on the (context) array"""
+    """Return the NTP servers configured on the (context) array
+
+    This is the first request that carries the context of the task: when
+    the array answers that the array named there is not in its fleet, the
+    failure names that array.
+    """
     res = blade.get_arrays(**_context_kwargs(module))
     if res.status_code != 200:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         module.fail_json(
             msg="Failed to read array NTP settings. Error: {0}".format(
                 get_error_message(res)
@@ -168,7 +182,7 @@ def create_ntp(module, blade):
     changed = True
     if not module.check_mode:
         if not module.params["ntp_servers"]:
-            module.params["ntp_servers"] = ["0.pool.ntp.org"]
+            module.params["ntp_servers"] = list(DEFAULT_NTP_SERVERS)
         res = blade.patch_arrays(
             array=Array(ntp_servers=module.params["ntp_servers"][0:4]),
             **_context_kwargs(module)
@@ -221,8 +235,12 @@ def main():
     else:
         module.params["ntp_servers"] = remove_duplicates(module.params["ntp_servers"])
         current_servers = _get_ntp_servers(module, blade)
-        if sorted(current_servers) != sorted(module.params["ntp_servers"][0:4]):
-            create_ntp(module, blade)
+        wanted_servers = module.params["ntp_servers"][0:4]
+        if sorted(current_servers) != sorted(wanted_servers):
+            # An empty list replaces the configured servers with the default
+            # one, so an array that has just the default server is in line.
+            if wanted_servers or list(current_servers) != DEFAULT_NTP_SERVERS:
+                create_ntp(module, blade)
 
     module.exit_json(changed=False)
 

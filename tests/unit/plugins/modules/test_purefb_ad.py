@@ -11,7 +11,7 @@ import importlib
 import re
 import sys
 import types
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
@@ -76,6 +76,14 @@ AD_MISSING = "Active directory does not exist."
 SERVER_MISSING = "Server does not exist."
 AD_MISSING_LISTED = (
     "Active Directory configurations with the following names do not exist: {0}"
+)
+# What a task that joins, changes, tests or rotates is told when it names
+# another server than the default one on an array that has no other.
+OTHER_SERVER_MESSAGE = (
+    "Active Directory Account {0} of server {1} cannot be addressed: servers "
+    "require FlashBlade REST version 2.16 or later and this array supports "
+    "{2}. It has the default server only, whose account {0} is not the "
+    "account the task names."
 )
 
 
@@ -1045,9 +1053,25 @@ class TestServerAndRealmAccounts:
         blade.get_active_directory.assert_not_called()
         blade.post_active_directory.assert_not_called()
 
-    def test_server_option_is_ignored_before_rest_2_16(
+    def test_default_server_is_the_only_one_before_rest_2_16(
         self, mock_ansible_module, mock_get_system, mock_version
     ):
+        """Servers are not read there, and the plain name is the full name."""
+        module, blade = self._setup(
+            mock_ansible_module,
+            mock_get_system,
+            mock_version,
+            _join_params(name="acct", server="_array_server"),
+            api_version="2.15",
+        )
+        self._run()
+        blade.get_servers.assert_not_called()
+        assert blade.post_active_directory.call_args[1]["names"] == ["acct"]
+
+    def test_join_for_another_server_fails_before_rest_2_16(
+        self, mock_ansible_module, mock_get_system, mock_version
+    ):
+        """The account of the default server is not the account of srv1."""
         module, blade = self._setup(
             mock_ansible_module,
             mock_get_system,
@@ -1056,8 +1080,12 @@ class TestServerAndRealmAccounts:
             api_version="2.15",
         )
         self._run()
+        module.fail_json.assert_called_once_with(
+            msg=OTHER_SERVER_MESSAGE.format("acct", "srv1", "2.15")
+        )
+        blade.get_active_directory.assert_not_called()
         blade.get_servers.assert_not_called()
-        assert blade.post_active_directory.call_args[1]["names"] == ["acct"]
+        blade.post_active_directory.assert_not_called()
 
     def test_namesake_on_the_default_server_is_not_adopted(
         self, mock_ansible_module, mock_get_system, mock_version
@@ -2457,9 +2485,10 @@ class TestAbsentNames:
         assert blade.stored == ["acct1"]
 
     @pytest.mark.parametrize("state", ["present", "test", "rotate"])
-    def test_server_is_still_not_used_by_other_states_before_rest_2_16(self, state):
+    def test_other_states_fail_for_another_server_before_rest_2_16(self, state):
+        """Only a removing task is settled without a failure: see
+        TestOtherServerOnAnArrayWithoutServers"""
         blade = _pattern_array("acct1")
-        blade.get_active_directory_test.return_value = _response(items=[])
         module, _login = _remove(
             blade,
             api_version="2.15",
@@ -2469,7 +2498,11 @@ class TestAbsentNames:
             state=state,
         )
         module.warn.assert_not_called()
-        blade.get_active_directory.assert_called_once_with(names=["acct1"])
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=OTHER_SERVER_MESSAGE.format("acct1", "srv1", "2.15")
+        )
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
@@ -2606,3 +2639,203 @@ class TestAbsentNames:
         module.fail_json.assert_called_once_with(
             msg="Failed to delete AD Account acct1. Error: Cannot reach the domain."
         )
+
+
+def _writing_array(*names):
+    """_pattern_array() whose join, change, test and rotation go through."""
+    blade = _pattern_array(*names)
+    for request in (
+        "post_active_directory",
+        "patch_active_directory",
+        "patch_active_directory_test",
+        "post_keytabs",
+        "get_certificates",
+        "get_certificate_groups",
+    ):
+        getattr(blade, request).return_value = _response()
+    blade.get_active_directory_test.return_value = _response(items=[_component()])
+    blade.get_servers.return_value = _response(items=[_server("srv1")])
+    return blade
+
+
+# A task of each kind that does not remove, and the request it ends in:
+# acct9 is joined, acct1 is changed, tested and rotated.
+JOIN = {
+    "state": "present",
+    "name": "acct9",
+    "domain": "acme.com",
+    "username": "Administrator",
+    "password": "secret",
+}
+CHANGE = {"state": "present", "name": "acct1", "kerberos_servers": ["kdc2.acme.com"]}
+TEST = {"state": "test", "name": "acct1"}
+ROTATE = {"state": "rotate", "name": "acct1"}
+TASKS = [
+    (JOIN, "post_active_directory"),
+    (CHANGE, "patch_active_directory"),
+    (TEST, "get_active_directory_test"),
+    (ROTATE, "post_keytabs"),
+]
+TASK_IDS = ["join", "change", "test", "rotate"]
+
+
+class TestOtherServerOnAnArrayWithoutServers:
+    """Servers start with REST 2.16. On an older array a task that joins,
+    changes, tests or rotates the account of another server fails before
+    anything is read: the account of the default server, which has the same
+    plain name, is not the account the task names."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.12", "2.15"])
+    @pytest.mark.parametrize("server", ["srv1", " SRV1 ", "realm1::srv1", "srv*"])
+    @pytest.mark.parametrize("task, request_sent", TASKS, ids=TASK_IDS)
+    def test_task_for_another_server_fails_and_sends_nothing(
+        self, task, request_sent, server, api_version, check_mode
+    ):
+        blade = _writing_array("acct1")
+        module, login = _remove(
+            blade, api_version=api_version, check_mode=check_mode, server=server, **task
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=OTHER_SERVER_MESSAGE.format(task["name"], server, api_version)
+        )
+        login.assert_called_once()
+        assert blade.mock_calls == []
+        assert blade.stored == ["acct1"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "server", [None, "", "_array_server", "_ARRAY_SERVER", " _array_server "]
+    )
+    @pytest.mark.parametrize("task, request_sent", TASKS, ids=TASK_IDS)
+    def test_task_for_the_default_server_goes_on(
+        self, task, request_sent, server, check_mode
+    ):
+        """The default server is the one such an array has: the plain name
+        is the name of its account, and the task is sent as before"""
+        blade = _writing_array("acct1")
+        module, _login = _remove(
+            blade, api_version="2.15", check_mode=check_mode, server=server, **task
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once()
+        assert blade.mock_calls[0] == call.get_active_directory(names=[task["name"]])
+        blade.get_servers.assert_not_called()
+        # A test reads, so it is sent in check mode as well.
+        sent = request_sent == "get_active_directory_test" or not check_mode
+        assert len(blade.mock_calls) == (2 if sent else 1)
+        if sent:
+            assert blade.mock_calls[1][0] == request_sent
+        if sent and request_sent != "post_keytabs":
+            assert blade.mock_calls[1][2]["names"] == [task["name"]]
+
+    @pytest.mark.parametrize("task, request_sent", TASKS, ids=TASK_IDS)
+    def test_name_that_carries_its_server_is_sent_as_given(self, task, request_sent):
+        """Only the server option is judged: a full name goes to the array,
+        which answers for it"""
+        blade = _writing_array("acct1")
+        name = "srv1::" + task["name"]
+        module, _login = _remove(
+            blade,
+            api_version="2.15",
+            check_mode=True,
+            server="srv1",
+            **dict(task, name=name)
+        )
+        assert blade.mock_calls[0] == call.get_active_directory(names=[name])
+        for failure in module.fail_json.call_args_list:
+            assert "cannot be addressed" not in failure[1]["msg"]
+
+    @pytest.mark.parametrize("task, request_sent", TASKS, ids=TASK_IDS)
+    def test_server_is_used_from_rest_2_16(self, task, request_sent):
+        blade = _writing_array("srv1::acct1")
+        module, _login = _remove(
+            blade, api_version="2.16", check_mode=True, server="srv1", **task
+        )
+        assert blade.mock_calls[0] == call.get_active_directory(
+            names=["srv1::" + task["name"]]
+        )
+        for failure in module.fail_json.call_args_list:
+            assert "cannot be addressed" not in failure[1]["msg"]
+
+
+class TestCheckModeOfATest:
+    """state=test changes nothing on the array, so check mode runs the tests
+    as well and returns their results."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_tests_of_the_stored_configuration_are_run(self, check_mode):
+        blade = _writing_array("acct1")
+        module, _login = _remove(blade, check_mode=check_mode, **TEST)
+        module.fail_json.assert_not_called()
+        assert blade.mock_calls == [
+            call.get_active_directory(names=["acct1"]),
+            call.get_active_directory_test(names=["acct1"]),
+        ]
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert [test["success"] for test in result["test_response"]] == ["true"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_tests_with_another_ca_are_run_and_nothing_is_stored(self, check_mode):
+        blade = _writing_array("acct1")
+        blade.patch_active_directory_test.return_value = _response(
+            items=[_component(success=False)]
+        )
+        module, _login = _remove(
+            blade, check_mode=check_mode, ca_certificate="ca2", **TEST
+        )
+        module.fail_json.assert_not_called()
+        assert [request[0] for request in blade.mock_calls] == [
+            "get_active_directory",
+            "get_certificates",
+            "patch_active_directory_test",
+        ]
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert [test["success"] for test in result["test_response"]] == ["false"]
+
+
+class TestSecrets:
+    """The password of the account that joins the domain stays out of the
+    log, the messages and the result."""
+
+    def test_password_is_marked_as_a_secret(self):
+        module = _module(state="absent")
+        with patch(MODULE_PATH + ".purefb_argument_spec", return_value={}), patch(
+            MODULE_PATH + ".AnsibleModule", return_value=module
+        ) as ansible_module, patch(
+            MODULE_PATH + ".get_system", return_value=_pattern_array()
+        ), patch(
+            MODULE_PATH + ".get_rest_api_version", return_value="2.30"
+        ), patch(
+            MODULE_PATH + ".HAS_PYPURECLIENT", True
+        ), patch(
+            MODULE_PATH + ".LooseVersion", LooseVersion
+        ):
+            with pytest.raises(SystemExit):
+                main()
+        spec = ansible_module.call_args[0][0]
+        assert spec["password"]["no_log"] is True
+        assert [name for name, option in spec.items() if option.get("no_log")] == [
+            "password"
+        ]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("refused", [False, True])
+    def test_password_reaches_no_message_and_no_result(self, refused, check_mode):
+        blade = _writing_array("acct1")
+        if refused:
+            blade.post_active_directory.return_value = _response(
+                status_code=400, message="Cannot reach the domain."
+            )
+        task = dict(JOIN)
+        task["password"] = "p4ss-of-the-join"
+        module, _login = _remove(blade, check_mode=check_mode, **task)
+        assert module.fail_json.call_count == (1 if refused and not check_mode else 0)
+        said = module.fail_json.call_args_list + module.exit_json.call_args_list
+        said += module.warn.call_args_list
+        assert said
+        assert "p4ss-of-the-join" not in repr(said)

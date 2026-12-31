@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock, call
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -79,6 +82,33 @@ from plugins.modules.purefb_dns import (
 MODULE = "plugins.modules.purefb_dns"
 MEMBER = "fleet-member-2"
 NAME = "cc76-dns"
+# What the array answers when the context names no array of its fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+NOT_PERMITTED = "Operation not permitted."
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
+
+
+def _refused(message, status_code=400):
+    """A refused request in the shape the SDK returns it"""
+    error = Mock(spec=["message"])
+    error.message = message
+    response = Mock(spec=["status_code", "errors"])
+    response.status_code = status_code
+    response.errors = [error]
+    return response
 
 
 class _FakeLooseVersion:
@@ -437,18 +467,42 @@ class TestPurefbDnsContext:
 
     # ---------------- unknown context ----------------
 
-    def test_unknown_context_read_error_fails_cleanly(self):
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_context_outside_the_fleet_is_reported_as_that(self, state, check_mode):
         """The array answers 400 for a name outside the fleet"""
-        module = _module(_base_params(context="cc76-nomember"))
+        module = _module(
+            _base_params(context="cc76-nomember", state=state), check_mode=check_mode
+        )
         blade = Mock()
-        blade.get_dns.return_value = _response(status_code=400)
+        blade.get_dns.return_value = _refused(NOT_IN_FLEET)
 
         _run(module, blade)
 
-        module.fail_json.assert_called_once()
-        msg = module.fail_json.call_args[1]["msg"]
-        assert "Failed to read DNS configurations" in msg
-        assert "Cannot find array in fleet" in msg
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array cc76-nomember named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert blade.mock_calls == [call.get_dns(context_names=["cc76-nomember"])]
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "context, message",
+        [(MEMBER, NOT_PERMITTED), ("", NOT_PERMITTED), ("", NOT_IN_FLEET)],
+    )
+    def test_any_other_refused_read_is_reported_as_before(
+        self, context, message, state
+    ):
+        module = _module(_base_params(context=context, state=state))
+        blade = Mock()
+        blade.get_dns.return_value = _refused(message)
+
+        _run(module, blade, error=message)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read DNS configurations. Error: " + message
+        )
         blade.post_dns.assert_not_called()
         blade.patch_dns.assert_not_called()
         blade.delete_dns.assert_not_called()

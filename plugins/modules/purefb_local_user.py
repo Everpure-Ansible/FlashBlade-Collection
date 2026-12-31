@@ -135,7 +135,8 @@ options:
     description:
     - List of non-primary local group names the user should belong to.
     - The groups must exist in the same LDS and are named without a realm
-      prefix. Group names are compared without regard to case.
+      prefix. Group names are compared without regard to case. Blanks
+      around a group name are ignored, in I(primary_group) as well.
     - When set, the module reconciles the user's group memberships against
       this list via C(/directory-services/local/users/members).
     - The primary group (either the current one or a newly requested one) is
@@ -313,6 +314,25 @@ def _check_names(module):
     for option, value in groups:
         if value is not None and not str(value).strip():
             module.fail_json(msg="{0} cannot hold an empty group name".format(option))
+
+
+def _strip_group_names(module):
+    """Take the groups of a task that creates or changes without the blanks
+    around their names.
+
+    The array ignores blanks around a group name it reads, returns the name
+    without them, and takes a group in the body of a request only under the
+    name itself. A group written with blanks around it is therefore the
+    group of that name: it is compared with the groups the user has, so it
+    is neither added again nor removed, and it is sent without the blanks.
+    _check_names() has refused a name of blanks only.
+    """
+    if module.params["state"] != "present":
+        return
+    if module.params["primary_group"] is not None:
+        module.params["primary_group"] = module.params["primary_group"].strip()
+    if module.params["groups"] is not None:
+        module.params["groups"] = [group.strip() for group in module.params["groups"]]
 
 
 def _is_absent(res):
@@ -827,6 +847,7 @@ def main():
         # a name only without blanks around it.
         local_ds_name = one_object_name(local_ds_name)
     _check_names(module)
+    _strip_group_names(module)
     local_ds = _get_local_ds(module, blade, local_ds_name)
     user = _get_user(module, blade, local_ds_name)
 

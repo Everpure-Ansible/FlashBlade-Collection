@@ -7,11 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
+import pytest
 from ansible.module_utils.compat.version import LooseVersion as RealLooseVersion
 
 # Mock multiprocessing context for Windows
@@ -83,6 +85,9 @@ from plugins.modules.purefb_tz import (
 MODULE = "plugins.modules.purefb_tz"
 MEMBER = "fb-member-01"
 CURRENT_TZ = "America/Los_Angeles"
+# What the array answers when the context names no array of its fleet.
+NOT_IN_FLEET = "Cannot find array in fleet"
+NOT_PERMITTED = "Operation not permitted."
 
 
 def _module(timezone=CURRENT_TZ, context="", check_mode=False):
@@ -94,13 +99,50 @@ def _module(timezone=CURRENT_TZ, context="", check_mode=False):
     return module
 
 
-def _blade(current_tz=CURRENT_TZ, get_status=200, patch_status=200):
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet, create=True
+    ):
+        yield
+
+
+def _refused(message, status_code=400):
+    """A refused request in the shape the SDK returns it"""
+    error = Mock(spec=["message"])
+    error.message = message
+    response = Mock(spec=["status_code", "errors"])
+    response.status_code = status_code
+    response.errors = [error]
+    return response
+
+
+def _message(response, default="Unknown error"):
+    """Stand-in for get_error_message, which lives in the mocked module_utils"""
+    errors = getattr(response, "errors", None)
+    return errors[0].message if errors else default
+
+
+def _blade(current_tz=CURRENT_TZ, get_status=200, patch_status=200, zones=None):
+    """A client whose array has the time zone given. zones gives the time
+    zone of each array that a context resolves to, one or several"""
     blade = Mock()
-    array = Mock()
-    array.time_zone = current_tz
-    get_res = Mock()
-    get_res.status_code = get_status
-    get_res.items = [array]
+    if get_status != 200:
+        get_res = _refused(NOT_PERMITTED, get_status)
+    else:
+        get_res = Mock()
+        get_res.status_code = get_status
+        get_res.items = []
+        for zone in [current_tz] if zones is None else zones:
+            array = Mock()
+            array.time_zone = zone
+            get_res.items.append(array)
     blade.get_arrays.return_value = get_res
     patch_res = Mock()
     patch_res.status_code = patch_status
@@ -386,6 +428,113 @@ class TestMain:
         module.fail_json.assert_called_once()
         assert "is not valid" in module.fail_json.call_args[1]["msg"]
         blade.get_arrays.assert_not_called()
+        blade.patch_arrays.assert_not_called()
+
+
+def _run_main(module, blade, api_version="2.30"):
+    """Run main() against the client; return the Array model, whose calls
+    show what a PATCH carries"""
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ), patch(MODULE + ".get_rest_api_version", return_value=api_version), patch(
+        MODULE + ".LooseVersion", RealLooseVersion
+    ), patch(
+        MODULE + ".get_error_message", side_effect=_message
+    ), patch(
+        MODULE + ".HAS_PYTZ", True
+    ), patch(
+        MODULE + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE + ".flashblade"
+    ) as sdk:
+        _run(main)
+    return sdk.Array
+
+
+class TestContextOfOneArray:
+    """The time zone is read from, and set on, the one array the context
+    names: with several arrays the first would decide for the others"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("context", ["fb-member-01,fb-member-02", "fleet1"])
+    @pytest.mark.parametrize(
+        "zones",
+        [
+            [CURRENT_TZ, "UTC"],
+            ["UTC", CURRENT_TZ],
+            [CURRENT_TZ, CURRENT_TZ],
+            ["UTC", "UTC", "UTC"],
+            [],
+        ],
+    )
+    def test_context_of_several_arrays_or_none_fails(self, zones, context, check_mode):
+        module = _module(context=context, check_mode=check_mode)
+        blade = _blade(zones=zones)
+
+        _run_main(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Context {0} matched {1} arrays. The context must name a single "
+            "fleet member.".format(context, len(zones))
+        )
+        assert blade.mock_calls == [call.get_arrays(context_names=[context])]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("context", ["", MEMBER])
+    @pytest.mark.parametrize("zone, changed", [(CURRENT_TZ, False), ("UTC", True)])
+    def test_one_array_is_read_and_set_as_before(
+        self, zone, changed, context, check_mode
+    ):
+        module = _module(timezone=zone, context=context, check_mode=check_mode)
+        blade = _blade()
+
+        array_model = _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=changed)
+        ctx = {"context_names": [context]} if context else {}
+        requests = [call.get_arrays(**ctx)]
+        if changed and not check_mode:
+            array_model.assert_called_once_with(time_zone=zone)
+            requests.append(call.patch_arrays(array_model.return_value, **ctx))
+        assert blade.mock_calls == requests
+
+
+class TestContextOutsideTheFleet:
+    """A context that names no array of the fleet is reported as that"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("zone", [CURRENT_TZ, "UTC"])
+    def test_array_that_is_not_in_the_fleet_is_named(self, zone, check_mode):
+        module = _module(timezone=zone, context=MEMBER, check_mode=check_mode)
+        blade = _blade()
+        blade.get_arrays.return_value = _refused(NOT_IN_FLEET)
+
+        _run_main(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array {0} named in context is not in the fleet. Error: {1}".format(
+                MEMBER, NOT_IN_FLEET
+            )
+        )
+        assert blade.mock_calls == [call.get_arrays(context_names=[MEMBER])]
+
+    @pytest.mark.parametrize(
+        "context, message",
+        [(MEMBER, NOT_PERMITTED), ("", NOT_PERMITTED), ("", NOT_IN_FLEET)],
+    )
+    def test_any_other_refused_read_is_reported_as_before(self, context, message):
+        module = _module(timezone="UTC", context=context)
+        blade = _blade()
+        blade.get_arrays.return_value = _refused(message)
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg="Failed to get array settings. Error: " + message
+        )
         blade.patch_arrays.assert_not_called()
 
 

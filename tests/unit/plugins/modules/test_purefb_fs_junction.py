@@ -12,7 +12,7 @@ import importlib
 import sys
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import Mock, call, patch, MagicMock
 
 import pytest
 
@@ -186,6 +186,13 @@ def _blade(
         )
 
     blade.get_file_system_junctions.side_effect = _get
+    # the file systems of a task exist, unless a test says otherwise
+    file_system = Mock(spec=["name", "destroyed"])
+    file_system.name = "projects"
+    file_system.destroyed = False
+    blade.get_file_systems.return_value = Mock(
+        status_code=200, items=[file_system], errors=[]
+    )
     post_response = Mock()
     post_response.status_code = 200
     post_response.items = [_junction()]
@@ -1931,7 +1938,17 @@ def _array(*names):
 
     blade.get_file_system_junctions.side_effect = _get
     blade.delete_file_system_junctions.return_value = _answer()
+    # the file systems of a task exist, unless a test says otherwise
+    blade.get_file_systems.return_value = _answer([_file_system("projects")])
     return blade
+
+
+def _file_system(name, destroyed=False):
+    """A file system as the array returns it."""
+    item = Mock(spec=["name", "destroyed"])
+    item.name = name
+    item.destroyed = destroyed
+    return item
 
 
 def _run(blade, check_mode=False, api_version="2.30", **params):
@@ -2301,3 +2318,200 @@ class TestPurefbFsJunctionRecreate:
         module.exit_json.assert_not_called()
         assert "set recreate=true" in module.fail_json.call_args[1]["msg"]
         blade.delete_file_system_junctions.assert_not_called()
+
+
+NO_FILE_SYSTEM = "File system does not exist."
+NOT_PERMITTED = "Operation not permitted."
+# what the array can answer the read of a file system of a junction with,
+# and how the task then fails ({0} Origin or Destination, {1} the option,
+# {2} the name)
+FILE_SYSTEM_ANSWERS = [
+    (
+        lambda name: _answer(status=400, message=NO_FILE_SYSTEM),
+        "{0} file system {2} does not exist.",
+    ),
+    (lambda name: _answer([]), "{0} file system {2} does not exist."),
+    (
+        lambda name: _answer([_file_system(name, destroyed=True)]),
+        "{0} file system {2} is destroyed. Recover it before using it in a junction.",
+    ),
+    (
+        lambda name: _answer(status=403, message=NOT_PERMITTED),
+        "Failed to read {3} file system {2}. Error: " + NOT_PERMITTED,
+    ),
+    (
+        lambda name: _answer([_file_system("alpha"), _file_system("beta")]),
+        "{1} {2} is not the name of one file system: the array answered it "
+        "with 2 file systems.",
+    ),
+]
+SIDES = [
+    ("origin_fs", "Origin", "projects"),
+    ("destination_fs", "Destination", "alpha"),
+]
+
+
+def _file_systems(blade, odd_name=None, odd_answer=None):
+    """Make the read of a file system answer by name.
+
+    Every name is a file system that exists, but odd_name, which is
+    answered with what odd_answer returns for it.
+    """
+
+    def _get(**kwargs):
+        name = kwargs["names"][0]
+        if name == odd_name:
+            return odd_answer(name)
+        return _answer([_file_system(name)])
+
+    blade.get_file_systems.side_effect = _get
+
+
+def _requests(blade):
+    return [request[0] for request in blade.mock_calls]
+
+
+class TestFileSystemsOfAJunction:
+    """What the array would refuse about the file systems of a junction is
+    found where check mode would report a change it cannot predict, and
+    before a junction is deleted to be created again."""
+
+    # ---- a new junction
+
+    @pytest.mark.parametrize("answer, message", FILE_SYSTEM_ANSWERS)
+    @pytest.mark.parametrize("option, kind, name", SIDES)
+    def test_check_mode_fails_for_a_file_system_that_cannot_be_used(
+        self, option, kind, name, answer, message
+    ):
+        blade = _blade()
+        _file_systems(blade, name, answer)
+        module = _run(blade, check_mode=True)
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=message.format(kind, option, name, kind.lower())
+        )
+        blade.post_file_system_junctions.assert_not_called()
+        blade.delete_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_check_mode_reads_both_file_systems_of_a_new_junction(self, context):
+        blade = _blade()
+        _file_systems(blade)
+        module = _run(blade, check_mode=True, context=context)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        sent = {"context_names": ["array2"]} if context else {}
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["projects"], **sent),
+            call(names=["alpha"], **sent),
+        ]
+        blade.post_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("answer, message", FILE_SYSTEM_ANSWERS)
+    @pytest.mark.parametrize("option, kind, name", SIDES)
+    def test_real_run_leaves_a_new_junction_to_the_array_as_before(
+        self, option, kind, name, answer, message
+    ):
+        """Unchanged: a real run reads no file system and sends the request,
+        which the array answers."""
+        blade = _blade()
+        _file_systems(blade, name, answer)
+        blade.post_file_system_junctions.return_value = _answer(
+            status=400, message=NO_FILE_SYSTEM
+        )
+        module = _run(blade)
+        module.fail_json.assert_called_once_with(
+            msg="Failed to create file system junction projects-alpha. Error: "
+            + NO_FILE_SYSTEM
+        )
+        blade.get_file_systems.assert_not_called()
+        assert _requests(blade) == [
+            "get_file_system_junctions",
+            "post_file_system_junctions",
+        ]
+
+    def test_real_run_creates_a_junction_without_reading_its_file_systems(self):
+        blade = _blade()
+        module = _run(blade)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert _requests(blade) == [
+            "get_file_system_junctions",
+            "post_file_system_junctions",
+        ]
+
+    # ---- a junction that is deleted and created again
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("answer, message", FILE_SYSTEM_ANSWERS)
+    @pytest.mark.parametrize("option, kind, name", SIDES)
+    def test_recreate_keeps_the_junction_when_a_file_system_cannot_be_used(
+        self, option, kind, name, answer, message, check_mode
+    ):
+        """The junction used to be deleted before the array refused the new
+        one, and check mode reported a change."""
+        blade = _blade(existing=_junction(origin="old-origin", dest="old-dest"))
+        _file_systems(blade, name, answer)
+        module = _run(blade, check_mode=check_mode, recreate=True)
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=message.format(kind, option, name, kind.lower())
+            + " File system junction projects-alpha was not deleted."
+        )
+        blade.delete_file_system_junctions.assert_not_called()
+        blade.post_file_system_junctions.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("context", ["", "array2"])
+    def test_recreate_reads_both_file_systems_before_it_deletes(
+        self, context, check_mode
+    ):
+        blade = _blade(existing=_junction(path="/old"))
+        _file_systems(blade)
+        module = _run(blade, check_mode=check_mode, recreate=True, context=context)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is True
+        sent = {"context_names": ["array2"]} if context else {}
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["projects"], **sent),
+            call(names=["alpha"], **sent),
+        ]
+        assert _requests(blade) == [
+            "get_file_system_junctions",
+            "get_file_systems",
+            "get_file_systems",
+        ] + (
+            []
+            if check_mode
+            else ["delete_file_system_junctions", "post_file_system_junctions"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("recreate", [True, False])
+    def test_junction_that_is_as_asked_reads_no_file_system(self, recreate, check_mode):
+        """Unchanged: nothing is deleted, so nothing is read for it."""
+        blade = _blade(existing=_junction())
+        module = _run(blade, check_mode=check_mode, recreate=recreate)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert _requests(blade) == ["get_file_system_junctions"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_drift_without_recreate_fails_as_before(self, check_mode):
+        blade = _blade(existing=_junction(path="/old"))
+        module = _run(blade, check_mode=check_mode)
+        assert "set recreate=true" in module.fail_json.call_args[1]["msg"]
+        assert _requests(blade) == ["get_file_system_junctions"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_reads_no_file_system(self, check_mode):
+        blade = _blade(existing=_junction())
+        module = _run(blade, check_mode=check_mode, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_file_systems.assert_not_called()
+
+    def test_documentation_says_when_the_file_systems_are_read(self):
+        text = " ".join(sys.modules[MOD].DOCUMENTATION.split())
+        assert "are read before the junction is deleted" in text
+        assert "Check mode fails for a new junction whose origin or destination" in text

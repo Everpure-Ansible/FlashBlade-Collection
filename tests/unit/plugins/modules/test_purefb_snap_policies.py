@@ -518,8 +518,12 @@ class TestPurefbSnapDetach:
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_detach_ignores_context_before_rest_2_17(self):
+        """The context names the array itself: its requests take none."""
         module = _module(context="member1")
         blade = _blade(snapshots=[_snapshot()])
+        array = Mock()
+        array.name = "member1"
+        blade.get_arrays.return_value = _response([array])
         _run_main(module, blade, api_version="2.16")
         blade.get_file_system_snapshots.assert_called_once_with(
             names_or_owner_names=["fs.snap"]

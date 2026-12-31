@@ -145,7 +145,7 @@ options:
     - If the array refuses a policy after the user was created, the task
       fails and removes the user it has just created.
     - Each entry names one policy. A list of names in one entry, or an entry
-      with a C(*), is refused.
+      with a C(*), is refused. Blanks around an entry are ignored.
     type: list
     elements: str
     version_added: "1.6.0"
@@ -154,6 +154,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -300,6 +303,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     one_object_name,
@@ -466,6 +470,12 @@ def _one_policy_each(module):
     The array reads a comma as a separator of names and * as a pattern, for
     access policies too: such an entry would be read as one policy and
     attached as several.
+
+    The array ignores blanks around the name of a policy, and the module
+    compares the entries with the names of policies. The blanks around an
+    entry are therefore dropped: an entry that is given with them is the
+    policy it names, also where the default policy of a new user is looked
+    for in the list.
     """
     for policy in module.params["policy"] or []:
         if not policy or not policy.strip():
@@ -476,6 +486,11 @@ def _one_policy_each(module):
                 "one access policy; the array reads a comma as a separator of "
                 "names and * as a pattern.".format(policy)
             )
+    if module.params["policy"]:
+        module.params["policy"] = [
+            policy.strip() if isinstance(policy, str) else policy
+            for policy in module.params["policy"]
+        ]
 
 
 def _qualify_key(module, option):
@@ -1355,6 +1370,9 @@ def main():
         _one_policy_each(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    # An array without fleets carries out every request itself: a context
+    # that names another array fails the task, whatever its state.
+    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]

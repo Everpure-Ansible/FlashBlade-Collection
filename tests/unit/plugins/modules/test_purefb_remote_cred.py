@@ -13,6 +13,7 @@ import ctypes
 import fnmatch
 from unittest.mock import Mock, call, patch, MagicMock
 
+import pytest
 import yaml
 
 # Mock multiprocessing context for Windows
@@ -94,6 +95,8 @@ KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
 SECRET = "fakeRemoteSecretNotReal000000000000000000000"
 BODY = {"access_key_id": KEY, "secret_access_key": SECRET}
+# The name of the array that receives the requests
+LOCAL = "fb-local"
 # What an array administrator sees: one connected array, two S3 targets.
 CONNECTIONS = (("arrayb", "10.10.10.30", "connected"),)
 TARGETS = (("target1", "connecting"), ("target2", "connected"))
@@ -251,8 +254,11 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
             return _error(NO_TARGET)
         return _valid([_target(*target) for target in found])
 
+    local = Mock()
+    local.name = LOCAL
     blade.connections = list(connections)
     blade.targets = list(targets)
+    blade.get_arrays.side_effect = lambda **kw: _valid([local])
     blade.get_array_connections.side_effect = get_connections
     blade.get_targets.side_effect = get_targets
     blade.get_fleets.side_effect = lambda **kw: _valid()
@@ -915,12 +921,13 @@ class TestAbsentWithoutTarget:
         )
 
     def test_no_fleet_context_before_rest_2_17(self):
+        # a context that names the array itself: the task is carried out on it
         blade = _blade()
         module = _apply(
             blade,
             target="target9",
             state="absent",
-            context="fb-east",
+            context=LOCAL,
             api_version="2.16",
         )
         assert _unchanged_message(module) == _no_target("target9")
@@ -1551,17 +1558,167 @@ class TestContext:
         blade.get_arrays.assert_not_called()
 
     def test_no_context_before_rest_2_17(self):
+        # a context that names the array itself: the task is carried out on it
         blade = _blade(creds=[("target1/cred2", OTHER_KEY)])
-        _apply(blade, context="fb-east", api_version="2.16")
-        _apply(blade, name="cred2", context="fb-east", api_version="2.16")
-        _apply(
-            blade, name="cred2", state="absent", context="fb-east", api_version="2.16"
-        )
+        _apply(blade, context=LOCAL, api_version="2.16")
+        _apply(blade, name="cred2", context=LOCAL, api_version="2.16")
+        _apply(blade, name="cred2", state="absent", context=LOCAL, api_version="2.16")
         requests = _requests(blade)
         assert len(requests) == 12
         for request in requests:
             assert "context_names" not in request[1]
         blade.get_fleets.assert_not_called()
+
+
+class TestContextOnAnArrayWithoutFleets:
+    """Below REST 2.17 an array has no fleets and no request carries a context.
+
+    Every request of the task is carried out on the array that receives it.
+    A context that names that array asks for just that. A context that names
+    another array fails the task, whatever its state and in check mode,
+    before a target or a credential is read and before anything is written.
+    """
+
+    CREDS = (("target1/cred2", OTHER_KEY),)
+    # (the task, the write it sends)
+    TASKS = [
+        (dict(), "post_object_store_remote_credentials"),
+        (dict(name="cred2"), "patch_object_store_remote_credentials"),
+        (dict(name="cred2", access_key=OTHER_KEY), None),
+        (
+            dict(name="cred2", access_key=OTHER_KEY, force=True),
+            "patch_object_store_remote_credentials",
+        ),
+        (dict(name="cred2", state="absent"), "delete_object_store_remote_credentials"),
+        (dict(name="cred9", state="absent"), None),
+        (dict(target="target9", state="absent"), None),
+    ]
+    NO_FLEET = (
+        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
+        "array fb-local (REST API version {1}) has no fleets, which start with "
+        "REST API version 2.17."
+    )
+    WRITES = (
+        "post_object_store_remote_credentials",
+        "patch_object_store_remote_credentials",
+        "delete_object_store_remote_credentials",
+    )
+
+    def _run(self, task, context, api_version="2.16", check_mode=False):
+        blade = _blade(creds=self.CREDS)
+        module = _apply(
+            blade,
+            check_mode=check_mode,
+            api_version=api_version,
+            context=context,
+            **task
+        )
+        return module, blade
+
+    def _written(self, blade):
+        return [
+            request[0] for request in blade.method_calls if request[0] in self.WRITES
+        ]
+
+    def test_module_runs_with_the_check_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].fail_if_context_without_fleet
+            is real_common.fail_if_context_without_fleet
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["fb-east", "fb-local,fb-east", "fleet1"])
+    @pytest.mark.parametrize("task,write", TASKS)
+    def test_context_that_names_another_array_fails_before_any_request(
+        self, task, write, context, api_version, check_mode
+    ):
+        module, blade = self._run(task, context, api_version, check_mode)
+        assert _failure(module) == self.NO_FLEET.format(context, api_version)
+        # neither a target nor a credential was read: only the name of the array
+        assert blade.mock_calls == [call.get_arrays()]
+        assert _stored(blade) == dict(self.CREDS)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("context", ["fb-local", "FB-LOCAL", " fb-local "])
+    @pytest.mark.parametrize("task,write", TASKS)
+    def test_context_that_names_the_array_itself_is_carried_out_on_it(
+        self, task, write, context, check_mode
+    ):
+        """What the same task sends without a context, after one read of
+        the name of the array."""
+        module, blade = self._run(task, context, check_mode=check_mode)
+        plain, twin = self._run(task, "", check_mode=check_mode)
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args == plain.exit_json.call_args
+        assert self._written(blade) == ([write] if write and not check_mode else [])
+        assert blade.mock_calls == [call.get_arrays()] + twin.mock_calls
+        assert twin.get_arrays.call_count == 0
+        assert _stored(blade) == _stored(twin)
+        for request in _requests(blade):
+            assert "context_names" not in request[1]
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
+    @pytest.mark.parametrize("task,write", TASKS)
+    def test_task_without_a_context_does_not_read_the_name_of_the_array(
+        self, task, write, api_version
+    ):
+        module, blade = self._run(task, "", api_version)
+        module.fail_json.assert_not_called()
+        assert blade.get_arrays.call_count == 0
+        assert self._written(blade) == ([write] if write else [])
+        for request in _requests(blade):
+            assert "context_names" not in request[1]
+
+    @pytest.mark.parametrize("api_version", ["2.17", "2.24", "2.30"])
+    @pytest.mark.parametrize("task,write", TASKS)
+    def test_array_with_fleets_is_left_to_answer_for_the_context(
+        self, task, write, api_version
+    ):
+        """Unchanged: from REST 2.17 every request carries the context and
+        the name of the array is not read for it."""
+        module, blade = self._run(task, "fb-east", api_version)
+        module.fail_json.assert_not_called()
+        assert blade.get_arrays.call_count == 0
+        assert self._written(blade) == ([write] if write else [])
+        assert len(_requests(blade)) >= 3
+        for request in _requests(blade):
+            assert request[1]["context_names"] == ["fb-east"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "answer, detail",
+        [
+            (lambda: _error(NOT_PERMITTED), NOT_PERMITTED),
+            (_valid, "The array returned no name."),
+        ],
+    )
+    @pytest.mark.parametrize("task,write", TASKS)
+    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
+        self, task, write, answer, detail, check_mode
+    ):
+        blade = _blade(creds=self.CREDS)
+        blade.get_arrays.side_effect = lambda **kw: answer()
+        module = _apply(
+            blade, check_mode=check_mode, api_version="2.16", context="fb-east", **task
+        )
+        assert _failure(module) == (
+            "Failed to read the name of the array, which context fb-east is "
+            "compared with. Error: " + detail
+        )
+        assert blade.mock_calls == [call.get_arrays()]
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    def test_name_that_is_no_credential_is_settled_before_the_context(self, state):
+        """Unchanged: what the names of the task alone decide comes before
+        the array is contacted."""
+        blade = _blade(creds=self.CREDS)
+        module = _apply(
+            blade, api_version="2.16", state=state, name="cred*", context="fb-east"
+        )
+        module.login.assert_not_called()
+        assert blade.mock_calls == []
 
 
 class TestModule:

@@ -1,0 +1,14 @@
+bugfixes:
+  - purefb_quota_policy - a ``name`` that lists several names fails the task instead of changing the first policy the array returns for the list.
+  - purefb_quota_policy - a ``rename`` that holds a comma or ``*`` is refused before the array is contacted, instead of the task changing a policy the array returns for it.
+  - purefb_quota_policy - a ``file_systems`` entry that is empty or holds a comma or ``*`` is refused before the array is contacted, and blanks around an entry are ignored.
+  - purefb_quota_policy - a new policy is not created, and check mode fails as a real run does, when a listed file system is attached to another quota policy.
+  - purefb_fs_replica - ``state=present`` that adds ``policy`` or uses ``replicate_now`` without ``target_array`` fails for a file system with replica links to several arrays, instead of acting on the first link.
+  - purefb_fs_junction - with ``recreate`` the origin and destination file systems are read before the junction is deleted, so a file system that does not exist or is destroyed fails the task and leaves the junction in place.
+  - purefb_fs_junction - check mode fails for a new junction whose origin or destination file system does not exist or is destroyed.
+  - purefb_groupquota - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_userquota - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_snap - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
+  - purefb_export - a ``context`` on an array whose Purity//FB version has no fleets (REST API below 2.17) fails the task when it names another array and is carried out when it names the array itself, instead of ending in an error of the SDK.
+  - purefb_export - ``state=present`` fails with the REST API version it needs on an array older than exports (REST API 2.16).
+  - purefb_export - ``state=absent`` reports no change on an array older than exports (REST API 2.16), instead of ending in an error of the SDK.

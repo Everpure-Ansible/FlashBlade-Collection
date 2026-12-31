@@ -36,8 +36,9 @@ notes:
   values; the GUI displays them as 0.
 - The array only allows I(max_login) and I(lockout) to transition between
   enabled (non-zero) and disabled (0) together, so supply both in the same
-  task when enabling or disabling the lockout rules. Once both are enabled,
-  each can be changed independently.
+  task when enabling or disabling the lockout rules. A task that would
+  enable or disable only one of them fails and changes nothing, in check
+  mode too. Once both are enabled, each can be changed independently.
 - Password policies require FlashBlade REST API 2.16 (Purity//FB 4.5.2) or
   higher; I(max_password_age) additionally requires REST API 2.18
   (Purity//FB 4.6.0) or higher.
@@ -234,6 +235,12 @@ NULL_WHEN_DISABLED_FIELDS = (
     "min_password_age",
     "password_history",
 )
+# The two rules the array enables and disables only together.
+PAIRED_FIELDS = ("max_login_attempts", "lockout_duration")
+PAIRED_RULES = (
+    "max_login and lockout can only be disabled (0) or enabled together: "
+    "supply both in the same task, both 0 or both greater than 0"
+)
 
 
 def _validate_params(module):
@@ -268,6 +275,17 @@ def _validate_params(module):
     min_age = module.params["min_password_age"]
     if max_age and min_age is not None and max_age <= min_age:
         module.fail_json(msg="max_password_age must be greater than min_password_age")
+    # The array only lets the limit of login attempts and the lockout change
+    # between enabled and disabled together: one of them 0 and the other not
+    # can never be applied.
+    max_login = module.params["max_login"]
+    lockout = module.params["lockout"]
+    if (
+        max_login is not None
+        and lockout is not None
+        and bool(max_login) != bool(lockout)
+    ):
+        module.fail_json(msg=PAIRED_RULES)
 
 
 def get_policy(module, blade):
@@ -309,6 +327,19 @@ def update_policy(module, blade, current):
         value = module.params[param]
         if value is not None and value * 1000 != _current_value(current, field):
             patch_kwargs[field] = value * 1000
+
+    # With one of max_login and lockout omitted the current policy decides:
+    # a rule that would be enabled or disabled while the other stays as it
+    # is, is refused here, in check mode too, as the array would refuse it.
+    was_enabled = dict(
+        (field, bool(_current_value(current, field))) for field in PAIRED_FIELDS
+    )
+    now_enabled = dict(
+        (field, bool(patch_kwargs.get(field, _current_value(current, field))))
+        for field in PAIRED_FIELDS
+    )
+    if was_enabled != now_enabled and len(set(now_enabled.values())) > 1:
+        module.fail_json(msg=PAIRED_RULES)
 
     changed = bool(patch_kwargs)
     if changed and not module.check_mode:

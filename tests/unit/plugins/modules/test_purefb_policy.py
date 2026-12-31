@@ -7,6 +7,8 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
+import re
 import sys
 from collections import defaultdict
 from unittest.mock import Mock, MagicMock, patch
@@ -86,6 +88,19 @@ from plugins.module_utils.time_utils import (
     time_to_milliseconds as _real_ttm,
 )
 from plugins.module_utils.version import LooseVersion as _RealLooseVersion
+
+
+@pytest.fixture(autouse=True)
+def real_context_message():
+    """The module says that a context is not in the fleet with the function
+    of the collection itself, not with the stand-in for module_utils."""
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(
+        "plugins.modules.purefb_policy.context_not_in_fleet",
+        common.context_not_in_fleet,
+        create=True,
+    ):
+        yield
 
 
 def _array_message(res):
@@ -419,6 +434,8 @@ def _main_network_module(**overrides):
         "context": "",
         "account": None,
         "user": None,
+        "keep_for": None,
+        "every": None,
     }
     module.params.update(overrides)
     module.fail_json = Mock(side_effect=SystemExit("fail_json called"))
@@ -436,7 +453,7 @@ def _fleet_member_blade():
     blade.get_fleets.return_value = fleet
     array = Mock()
     array.name = "fb-member"
-    blade.get_arrays.return_value.items = [array]
+    blade.get_arrays.return_value = _found(array)
 
     lookups = []
 
@@ -1725,6 +1742,9 @@ WORM_PARAMS = {
     "commit_mode": None,
     "autocommit_delay_on": None,
     "autocommit_delay_period": None,
+    "keep_for": None,
+    "every": None,
+    "interfaces": None,
 }
 
 LEGACY_BODY = {
@@ -3596,7 +3616,7 @@ class TestAccessPolicyInRealm:
         assert "zznorealm::acc/pol" in msg
         assert "Realm does not exist." in msg
 
-    @pytest.mark.parametrize("state", ["present", "absent", "copy"])
+    @pytest.mark.parametrize("state", ["present", "copy"])
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_realm_on_the_policy_name_is_refused(self, state, check_mode):
         module = _main_module(
@@ -3846,16 +3866,22 @@ class TestPolicyReadAgain:
         self, function, getter, params, what, missing
     ):
         module = _main_module(**params)
+        module.exit_json.side_effect = SystemExit("exit_json called")
         blade = Mock()
         getattr(blade, getter).return_value = _error_response(missing)
 
         with pytest.raises(SystemExit):
             _fn(function)(module, blade)
 
+        assert _writes(blade) == []
+        if params.get("state") == "absent":
+            # nothing is left to remove: a removing task ends unchanged
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            return
         assert module.fail_json.call_args[1]["msg"] == (
             "Failed to read {0}. Error: the policy no longer exists.".format(what)
         )
-        assert _writes(blade) == []
         module.exit_json.assert_not_called()
 
     def test_policy_as_the_task_wants_it_is_unchanged(
@@ -5059,3 +5085,1871 @@ class TestClientRuleFilterFailure:
 
         assert getattr(blade, getter).call_count == 2
         module.fail_json.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Removing tasks. A task that removes a policy, a rule or a member reports ok
+# for what is not there and removes nothing the task does not name exactly.
+# The stand-in below reads names as the array does: in a read a comma
+# separates names and * is a pattern, a removing request takes one name in the
+# stored spelling, and the client rules behind a removed rule are renamed.
+# ---------------------------------------------------------------------------
+
+POLICY_KINDS = {
+    "snapshot": "policies",
+    "nfs": "nfs_export_policies",
+    "smb_client": "smb_client_policies",
+    "smb_share": "smb_share_policies",
+    "network": "network_access_policies",
+    "worm": "worm_data_policies",
+    "access": "object_store_access_policies",
+}
+NOT_A_NAME = ["pol1,pol2", "pol1,", ",pol1", "pol*", "*", "", "  ", "pol1\npol2"]
+
+
+def _names_asked(names):
+    """The names a request addresses: a comma separates names, blanks around
+    a name are ignored and an empty entry is dropped."""
+    asked = []
+    for name in names or []:
+        asked.extend(part.strip() for part in str(name).split(","))
+    return [part for part in asked if part]
+
+
+def _named(asked, stored):
+    """The stored names that one name of a read selects: * stands for any
+    run of characters and letter case is ignored."""
+    if "*" in asked:
+        pattern = ".*".join(re.escape(part) for part in asked.lower().split("*"))
+        return [name for name in stored if re.fullmatch(pattern, name.lower())]
+    return [name for name in stored if name.lower() == asked.lower()]
+
+
+class _Array:
+    """A stand-in for the array that records every request."""
+
+    WHAT = {
+        "policies": "Policy",
+        "nfs_export_policies": "NFS export policy",
+        "smb_client_policies": "SMB client policy",
+        "smb_share_policies": "SMB share policy",
+        "network_access_policies": "Network access policy",
+        "worm_data_policies": "Worm data policy",
+        "object_store_access_policies": "Policy",
+    }
+    MEMBERS = {
+        "policies_file_systems": "policies",
+        "policies_file_system_replica_links": "policies",
+        "object_store_access_policies_object_store_users": (
+            "object_store_access_policies"
+        ),
+    }
+
+    def __init__(self):
+        self.calls = []
+        self.stored = defaultdict(dict)
+        self.rules = defaultdict(list)
+        self.members = defaultdict(list)
+        self.users = {}
+        self.refused = {}
+        # the array that receives the requests is array1
+        self.fleet = ["array1", "array2"]
+
+    # ---- what a test puts on the array ----
+
+    def policy(self, policy_type, name, **fields):
+        kind = POLICY_KINDS[policy_type]
+        item = _sdk_policy(name, "id-{0}-{1}".format(kind, len(self.stored[kind])))
+        item.rules = []
+        for field, value in fields.items():
+            setattr(item, field, value)
+        self.stored[kind][name] = item
+        return item
+
+    def rule(self, policy_type, policy, name=None, **fields):
+        """A rule of a policy. A client rule is named after its index."""
+        rules = self.rules[(POLICY_KINDS[policy_type], policy)]
+        rule = Mock()
+        rule.id = "rule-id-{0}-{1}".format(policy, len(rules) + 1)
+        rule.policy.name = policy
+        rule.index = None
+        rule.name = name
+        if name is None:
+            rule.index = len(rules) + 1
+            rule.name = "{0}.{1}".format(policy, rule.index)
+        for field, value in fields.items():
+            setattr(rule, field, value)
+        rules.append(rule)
+        return rule
+
+    def member(self, what, policy, name, remote=None):
+        self.members[(what, policy)].append((name, remote))
+
+    def user(self, name):
+        self.users[name] = _sdk_policy(name, "user-id-{0}".format(len(self.users)))
+
+    # ---- what a test reads back ----
+
+    @property
+    def writes(self):
+        return [
+            call for call in self.calls if call[0].split("_")[0] in ("post", "patch")
+        ] + self.removals
+
+    @property
+    def removals(self):
+        return [call for call in self.calls if call[0].startswith("delete_")]
+
+    def names(self, policy_type):
+        return sorted(self.stored[POLICY_KINDS[policy_type]])
+
+    def clients(self, policy_type, policy):
+        return [rule.client for rule in self.rules[(POLICY_KINDS[policy_type], policy)]]
+
+    # ---- the requests ----
+
+    def __getattr__(self, method):
+        verb, _sep, what = method.partition("_")
+        if verb not in ("get", "post", "patch", "delete") or not what:
+            raise AttributeError(method)
+
+        def request(**kwargs):
+            self.calls.append((method, kwargs))
+            if method in self.refused:
+                return _error_response(*self.refused[method])
+            return self._answer(verb, what, kwargs)
+
+        return request
+
+    def _answer(self, verb, what, kwargs):
+        if what == "arrays":
+            # the array itself, or the fleet member a context names
+            asked = _names_asked(kwargs.get("context_names", ["array1"]))
+            found = _named(asked[0], self.fleet)
+            if not found:
+                return _error_response("Cannot find array in fleet")
+            return _found(_sdk_policy(found[0], "array-id-" + found[0]))
+        if what == "file_systems":
+            return _found(_sdk_policy(kwargs["names"][0], "fs-id-1"))
+        if what == "file_system_replica_links":
+            link = Mock()
+            link.remote.name = "array3"
+            return _found(link)
+        if what == "object_store_access_policy_actions":
+            return _found(_sdk_policy("s3:GetObject", "action-id-1"))
+        if what == "object_store_users":
+            return self._read(self.users, kwargs["names"], "Object store user")
+        if what in self.WHAT:
+            if verb == "get":
+                return self._read(self.stored[what], kwargs["names"], self.WHAT[what])
+            if verb == "delete":
+                return self._remove(self.stored[what], kwargs["names"], self.WHAT[what])
+            if what == "policies" and verb == "patch":
+                return self._remove_snapshot_rules(kwargs)
+        if what.endswith("_rules"):
+            return self._rules(verb, what[: -len("_rules")], kwargs)
+        if what in self.MEMBERS:
+            return self._members(verb, what, kwargs)
+        return _found()
+
+    @staticmethod
+    def _read(stored, names, what):
+        asked = _names_asked(names)
+        if not asked:
+            return _error_response("Missing or invalid parameter.")
+        items = []
+        for name in asked:
+            found = _named(name, stored)
+            if not found:
+                return _error_response(
+                    "{0} {1}.".format(
+                        what, "was not found" if "*" in name else "does not exist"
+                    )
+                )
+            items.extend(stored[name] for name in found)
+        return _found(*items)
+
+    @staticmethod
+    def _remove(stored, names, what):
+        """One name, as it is stored: a pattern is not expanded, a list of
+        two names and another letter case are refused."""
+        asked = _names_asked(names)
+        if len(asked) != 1:
+            return _error_response("Missing or invalid parameter.")
+        if asked[0] not in stored:
+            return _error_response("{0} does not exist.".format(what))
+        del stored[asked[0]]
+        return _found()
+
+    def _policies(self, kind, names):
+        policies = []
+        for name in _names_asked(names):
+            policies.extend(_named(name, self.stored[kind]))
+        return policies
+
+    def _remove_snapshot_rules(self, kwargs):
+        policies = self._policies("policies", kwargs["names"])
+        if not policies:
+            return _error_response("Policy does not exist.")
+        for gone in kwargs["policy"].get("remove_rules") or []:
+            policy = self.stored["policies"][policies[0]]
+            policy.rules = [
+                rule
+                for rule in policy.rules
+                if {
+                    "at": rule.at,
+                    "every": rule.every,
+                    "keep_for": rule.keep_for,
+                    "time_zone": rule.time_zone,
+                }
+                != gone
+            ]
+        return _found()
+
+    def _rules(self, verb, kind, kwargs):
+        if verb == "get":
+            policies = self._policies(kind, kwargs["policy_names"])
+            if not policies:
+                return _error_response("{0} does not exist.".format(self.WHAT[kind]))
+            rules = [rule for name in policies for rule in self.rules[(kind, name)]]
+            if "filter" in kwargs:
+                field, value = re.fullmatch(r"(\w+)='(.*)'", kwargs["filter"]).groups()
+                if "'" in value:
+                    return _error_response("Syntax error in query.")
+                rules = [
+                    rule for rule in rules if _named(value, [getattr(rule, field)])
+                ]
+            if "names" in kwargs:
+                return self._read(
+                    dict((rule.name, rule) for rule in rules), kwargs["names"], "Rule"
+                )
+            return _found(*rules)
+        if verb != "delete":
+            return _found()
+        asked = _names_asked(kwargs.get("names"))
+        if "ids" not in kwargs and len(asked) != 1:
+            return _error_response("Missing or invalid parameter.")
+        for key, rules in self.rules.items():
+            if key[0] != kind or key[1] not in kwargs.get("policy_names", [key[1]]):
+                continue
+            for rule in rules:
+                if rule.id in kwargs.get("ids", []) or [rule.name] == asked:
+                    rules.remove(rule)
+                    # the rules behind a removed client rule move up
+                    for position, left in enumerate(rules):
+                        if left.index is not None:
+                            left.index = position + 1
+                            left.name = "{0}.{1}".format(key[1], left.index)
+                    return _found()
+        return _error_response("Rule does not exist.")
+
+    def _members(self, verb, what, kwargs):
+        kind = self.MEMBERS[what]
+        if verb == "get":
+            policies = self._policies(kind, kwargs["policy_names"])
+            if not policies:
+                return _error_response("{0} does not exist.".format(self.WHAT[kind]))
+            items = []
+            for policy in policies:
+                for name, remote in self.members[(what, policy)]:
+                    item = Mock()
+                    item.policy.name = policy
+                    item.member.name = name
+                    item.link.local_file_system.name = name
+                    item.link.remote.name = remote
+                    items.append(item)
+            if "member_names" in kwargs:
+                wanted = []
+                for name in _names_asked(kwargs["member_names"]):
+                    wanted.extend(_named(name, [item.member.name for item in items]))
+                items = [item for item in items if item.member.name in wanted]
+                if not items:
+                    return _error_response("Member does not exist.")
+            return _found(*items)
+        if verb != "delete":
+            return _found()
+        asked = kwargs.get("member_names") or kwargs.get("local_file_system_names")
+        for policy in kwargs["policy_names"]:
+            for member in self.members[(what, policy)]:
+                if [member[0]] == _names_asked(asked):
+                    self.members[(what, policy)].remove(member)
+                    return _found()
+        return _error_response("Member does not exist.")
+
+
+def _remove(array, check_mode=False, get_system=None, **params):
+    """Run main() for a task against the stand-in array until the task
+    ends, and return the module. state=absent unless the task says so."""
+    params.setdefault("state", "absent")
+    module = _main_module(check_mode=check_mode, **params)
+    module.exit_json.side_effect = SystemExit("exit_json called")
+    with pytest.raises(SystemExit):
+        _run_main(
+            module,
+            array,
+            get_system=get_system or Mock(return_value=array),
+            SnapshotPolicyPatch=_as_dict,
+            time_to_milliseconds=_real_ttm,
+            TimeConversionError=_RealTimeConversionError,
+        )
+    return module
+
+
+def _unchanged(module):
+    """The task ended ok and unchanged, without a failure."""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+
+
+def _changed(module):
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=True)
+
+
+def _refused_request(**_kwargs):
+    """A request the array refuses for a reason other than "does not exist"."""
+    return _error_response(REFUSED, 403)
+
+
+def _in_turn(*answers):
+    """A request that is answered by each of I(answers) in turn."""
+    left = list(answers)
+
+    def request(**kwargs):
+        return left.pop(0)(**kwargs)
+
+    return request
+
+
+def _array_with_policies():
+    """Two policies of every type, and what a whole-policy removal needs."""
+    array = _Array()
+    for policy_type in POLICY_KINDS:
+        for name in ("pol1", "pol2"):
+            if policy_type == "access":
+                name = "account1/" + name
+            array.policy(policy_type, name)
+    return array
+
+
+def _task(policy_type, name):
+    task = {"policy_type": policy_type, "name": name}
+    if policy_type == "access":
+        task["account"] = "account1"
+    if policy_type == "network":
+        # the removal of a rule: a network access policy cannot be deleted
+        task["client"] = "192.0.2.10"
+    return task
+
+
+class TestRemovalNames:
+    """A value that cannot be the name of one object ends a removing task
+    unchanged before the array is contacted."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert _fn(helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", NOT_A_NAME)
+    @pytest.mark.parametrize("policy_type", sorted(POLICY_KINDS))
+    def test_name_of_no_policy_ends_the_removal_unchanged(
+        self, policy_type, name, check_mode
+    ):
+        array = _array_with_policies()
+        get_system = Mock(return_value=array)
+
+        module = _remove(
+            array, check_mode, get_system=get_system, **_task(policy_type, name)
+        )
+
+        _unchanged(module)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith("name {0!r} is not the name of one".format(name))
+        assert warning.endswith("Nothing was removed.")
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "option,value",
+        [
+            ("account", "account*"),
+            ("account", "account1,account2"),
+            ("account", ""),
+            ("rule", "rule*"),
+            ("rule", "*"),
+            ("rule", "rule1,rule2"),
+            ("rule", "rule1,"),
+            ("user", "user*"),
+            ("user", "*"),
+            ("user", "user1,user2"),
+        ],
+    )
+    def test_part_of_an_access_policy_task_that_is_no_name(
+        self, option, value, check_mode
+    ):
+        array = _array_with_policies()
+        array.rule("access", "account1/pol1", name="rule1")
+        array.rule("access", "account1/pol1", name="rule2")
+        array.user("account1/user1")
+        array.member(
+            "object_store_access_policies_object_store_users",
+            "account1/pol1",
+            "account1/user1",
+        )
+        get_system = Mock(return_value=array)
+        task = dict(_task("access", "pol1"), force_delete=True)
+        task[option] = value
+
+        module = _remove(array, check_mode, get_system=get_system, **task)
+
+        _unchanged(module)
+        module.warn.assert_called_once()
+        assert module.warn.call_args[0][0].startswith(
+            "{0} {1!r} is not the name of one object".format(option, value)
+        )
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize("state", ["absent", "present", "copy"])
+    @pytest.mark.parametrize("policy_type", ["snapshot", "worm", "network"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_task_that_names_no_policy_fails(self, policy_type, check_mode, state):
+        """The task names nothing: the name None is never sent to the array,
+        which would read it as the name of a policy, and create one."""
+        array = _array_with_policies()
+        array.policy(policy_type, "None")
+        get_system = Mock(return_value=array)
+
+        module = _remove(
+            array,
+            check_mode,
+            get_system=get_system,
+            policy_type=policy_type,
+            state=state,
+            interfaces=["snmp"],
+            target="pol9",
+            **WORM_RETENTION
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "policy_type is {0} but all of the following are missing: "
+            "name".format(policy_type)
+        )
+        module.exit_json.assert_not_called()
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize("state", ["present", "copy"])
+    @pytest.mark.parametrize("policy_type", ["snapshot", "nfs", "worm"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, policy_type, state):
+        array = _array_with_policies()
+        entry_points = dict(
+            (name, Mock())
+            for name in (
+                "update_snap_policy",
+                "update_nfs_policy",
+                "update_worm_data_policy",
+                "copy_policy",
+            )
+        )
+        module = _main_module(policy_type=policy_type, state=state, name="pol1,pol*")
+
+        _run_main(module, array, **entry_points)
+
+        module.warn.assert_not_called()
+        # the read is made with the name as given, as before
+        assert array.calls[-1][1]["names"] == ["pol1,pol*"]
+        assert [entry.called for entry in entry_points.values()].count(True) == 1
+
+
+class TestRemovalWithAnEmptySelector:
+    """An option that selects what to remove from the policy and is given
+    empty selects nothing. It is never read as an option that is not given,
+    which would remove the whole policy."""
+
+    EMPTY = [
+        ("access", "rule", ""),
+        ("access", "rule", "  "),
+        ("access", "user", ""),
+        ("access", "user", " "),
+        ("nfs", "client", ""),
+        ("nfs", "client", "  "),
+        ("smb_client", "client", ""),
+        ("smb_client", "client", " "),
+        ("smb_share", "principal", ""),
+        ("smb_share", "principal", "   "),
+        ("snapshot", "at", ""),
+        ("snapshot", "at", " "),
+        ("snapshot", "timezone", ""),
+        ("snapshot", "every", 0),
+        ("snapshot", "keep_for", 0),
+        ("snapshot", "filesystem", []),
+        ("snapshot", "replica_link", []),
+    ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy_type,option,value", EMPTY)
+    def test_policy_stays_and_the_task_warns(
+        self, policy_type, option, value, check_mode
+    ):
+        array = _array_with_policies()
+        get_system = Mock(return_value=array)
+        task = dict(_task(policy_type, " Pol1 "), force_delete=True)
+        task[option] = value
+
+        module = _remove(array, check_mode, get_system=get_system, **task)
+
+        _unchanged(module)
+        module.warn.assert_called_once_with(
+            "{0} is {1} and selects nothing in policy Pol1: nothing was removed. "
+            "To remove the whole policy leave {0} out.".format(
+                option, "0" if value == 0 else "empty"
+            )
+        )
+        get_system.assert_not_called()
+        assert array.calls == []
+        assert len(array.names(policy_type)) == 2
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("client", ["", "  "])
+    def test_network_access_policy_has_nothing_else_to_remove(self, client, check_mode):
+        array = _array_with_policies()
+        get_system = Mock(return_value=array)
+
+        module = _remove(
+            array,
+            check_mode,
+            get_system=get_system,
+            policy_type="network",
+            name="pol1",
+            client=client,
+        )
+
+        _unchanged(module)
+        module.warn.assert_called_once_with(
+            "client is empty and selects nothing in policy pol1: nothing was removed."
+        )
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize(
+        "policy_type,option", sorted(set(entry[:2] for entry in EMPTY))
+    )
+    def test_option_that_is_not_given_removes_the_policy(self, policy_type, option):
+        array = _array_with_policies()
+        task = _task(policy_type, "pol1")
+        task[option] = None
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        module.warn.assert_not_called()
+        assert len(array.removals) == 1
+        assert len(array.names(policy_type)) == 1
+
+    def test_name_that_is_no_name_is_said_first(self):
+        array = _array_with_policies()
+
+        module = _remove(array, policy_type="nfs", name="pol*", client="")
+
+        _unchanged(module)
+        module.warn.assert_called_once()
+        assert module.warn.call_args[0][0].startswith("name 'pol*' is not the name")
+        assert array.calls == []
+
+    def test_empty_option_of_another_policy_type_selects_nothing_there(self):
+        """rule, user, principal and at select nothing in an NFS export
+        policy: they are not looked at."""
+        array = _array_with_policies()
+
+        module = _remove(
+            array, policy_type="nfs", name="pol1", rule="", user="", principal="", at=""
+        )
+
+        _changed(module)
+        module.warn.assert_not_called()
+        assert array.names("nfs") == ["pol2"]
+
+    @pytest.mark.parametrize(
+        "empty", [{"at": ""}, {"timezone": " "}, {"every": 0}, {"replica_link": []}]
+    )
+    def test_members_are_detached_whatever_else_is_empty(self, empty):
+        array = _array_with_policies()
+        array.member("policies_file_systems", "pol1", "fs1")
+
+        module = _remove(
+            array, policy_type="snapshot", name="pol1", filesystem=["fs1"], **empty
+        )
+
+        _changed(module)
+        module.warn.assert_not_called()
+        assert [call[0] for call in array.removals] == ["delete_policies_file_systems"]
+        assert array.names("snapshot") == ["pol1", "pol2"]
+
+    @pytest.mark.parametrize("state", ["present", "copy"])
+    def test_only_a_removing_task_is_settled_by_an_empty_option(self, state):
+        array = _array_with_policies()
+        entry_points = {"update_nfs_policy": Mock(), "copy_policy": Mock()}
+        module = _main_module(policy_type="nfs", state=state, name="pol1", client="")
+
+        _run_main(module, array, **entry_points)
+
+        module.warn.assert_not_called()
+        assert [entry.called for entry in entry_points.values()].count(True) == 1
+
+
+class TestRemovalOfAPolicy:
+    """The policy the task names is removed, under the name the array
+    stores it by, and a policy that is not there is ok."""
+
+    @pytest.mark.parametrize("name", ["Pol3", "pol3", " POL3 "])
+    @pytest.mark.parametrize(
+        "policy_type", ["snapshot", "nfs", "smb_client", "smb_share", "worm", "access"]
+    )
+    def test_policy_is_removed_under_its_stored_name(self, policy_type, name):
+        stored = "Pol3"
+        task = _task(policy_type, name)
+        if policy_type == "access":
+            stored = "Account1/Pol3"
+            task["account"] = " account1 "
+        array = _array_with_policies()
+        array.policy(policy_type, stored)
+        before = array.names(policy_type)
+
+        check = _remove(array, check_mode=True, **task)
+
+        _changed(check)
+        assert array.writes == []
+        assert array.names(policy_type) == before
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert [call[1]["names"] for call in array.removals] == [[stored]]
+        assert array.names(policy_type) == [name for name in before if name != stored]
+        module.warn.assert_not_called()
+
+        again = _remove(array, **task)
+
+        _unchanged(again)
+        again.warn.assert_not_called()
+        assert len(array.removals) == 1
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy_type", sorted(POLICY_KINDS))
+    def test_missing_policy_is_ok(self, policy_type, check_mode):
+        array = _array_with_policies()
+        task = dict(
+            _task(policy_type, "pol9"),
+            rule="rule1",
+            user="user1",
+            principal="Everyone",
+            filesystem=["fs1"],
+        )
+
+        module = _remove(array, check_mode, **task)
+
+        _unchanged(module)
+        module.warn.assert_not_called()
+        assert array.writes == []
+        # one read: the policy. Nothing is asked about what would be in it.
+        assert len(array.calls) == 2
+        assert array.calls[0][0] == "get_fleets"
+
+    def test_refused_read_is_not_taken_for_absent(self):
+        array = _array_with_policies()
+        array.refused["get_nfs_export_policies"] = (REFUSED, 403)
+
+        module = _remove(array, **_task("nfs", "pol1"))
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read NFS export policy pol1. Error: " + REFUSED
+        )
+        module.exit_json.assert_not_called()
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_access_policy_name_with_a_realm_is_absent(self, check_mode):
+        """No access policy has such a name; the refusal of the name belongs
+        to the states that create or copy."""
+        array = _array_with_policies()
+
+        module = _remove(
+            array, check_mode, **_task("access", "realm1::pol1"), user="user1"
+        )
+
+        _unchanged(module)
+        assert [call[0] for call in array.calls] == [
+            "get_fleets",
+            "get_object_store_access_policies",
+        ]
+        assert array.calls[1][1]["names"] == ["account1/realm1::pol1"]
+
+    def test_worm_policy_is_removed_whatever_its_autocommit_options(self):
+        """They decide nothing for a removal, also on an array that does
+        not know them."""
+        array = _array_with_policies()
+
+        module = _main_module(
+            policy_type="worm", name="pol1", state="absent", commit_mode="autocommit"
+        )
+        module.exit_json.side_effect = SystemExit("exit_json called")
+        with pytest.raises(SystemExit):
+            _run_main(module, array, get_rest_api_version=Mock(return_value="2.28"))
+
+        _changed(module)
+        assert array.names("worm") == ["pol2"]
+
+    @pytest.mark.parametrize("state", ["present", "copy"])
+    def test_worm_autocommit_options_still_need_their_rest_version(self, state):
+        array = _array_with_policies()
+        module = _main_module(
+            policy_type="worm", name="pol1", state=state, commit_mode="autocommit"
+        )
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array, get_rest_api_version=Mock(return_value="2.28"))
+
+        assert "2.29" in module.fail_json.call_args[1]["msg"]
+        assert array.writes == []
+
+
+class TestArgumentChecksOfARemoval:
+    """What only a rule that is created or changed needs is not asked of a
+    removing task."""
+
+    def _spec(self, **params):
+        array = _array_with_policies()
+        module = _main_module(**params)
+        module.exit_json.side_effect = SystemExit("exit_json called")
+        ansible_module = Mock(return_value=module)
+        with pytest.raises(SystemExit):
+            _run_main(module, array, AnsibleModule=ansible_module)
+        return module, ansible_module.call_args[1], array
+
+    def test_argument_spec_leaves_the_removal_alone(self):
+        _module, spec, _array = self._spec(
+            policy_type="nfs", name="pol9", state="absent"
+        )
+
+        assert "required_together" not in spec
+        assert spec["required_if"] == [
+            ["policy_type", "access", ["account", "name"]],
+            ["policy_type", "nfs", ["name"]],
+            ["policy_type", "smb_client", ["name"]],
+            ["policy_type", "smb_share", ["name"]],
+        ]
+
+    @pytest.mark.parametrize("given", ["keep_for", "every"])
+    @pytest.mark.parametrize("state", ["present", "copy"])
+    def test_keep_for_and_every_go_together_unless_removing(self, state, given):
+        params = {"policy_type": "snapshot", "name": "pol1", "state": state}
+        params[given] = 86400
+
+        module, _spec, array = self._spec(**params)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "parameters are required together: keep_for, every"
+        )
+        assert array.calls == []
+
+    @pytest.mark.parametrize("state", ["present", "copy"])
+    def test_network_rule_needs_interfaces_unless_removing(self, state):
+        module, _spec, array = self._spec(
+            policy_type="network", name="pol1", state=state, client="192.0.2.10"
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "policy_type is network but all of the following are missing: interfaces"
+        )
+        assert array.calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_network_rule_is_removed_without_interfaces(self, check_mode):
+        array = _array_with_policies()
+        array.rule("network", "pol1", client="192.0.2.10")
+        array.rule("network", "pol1", client="192.0.2.11")
+
+        module = _remove(array, check_mode, **_task("network", "pol1"))
+
+        _changed(module)
+        assert array.clients("network", "pol1") == (
+            ["192.0.2.10", "192.0.2.11"] if check_mode else ["192.0.2.11"]
+        )
+
+    @pytest.mark.parametrize("given", ["keep_for", "every"])
+    def test_snapshot_rule_is_removed_by_one_of_keep_for_and_every(self, given):
+        array = _array_with_policies()
+        array.stored["policies"]["pol1"].rules = [
+            _snap_rule(every=3600000, keep_for=86400000),
+            _snap_rule(every=86400000, keep_for=604800000),
+        ]
+        params = {"policy_type": "snapshot", "name": " POL1 "}
+        params[given] = 604800 if given == "keep_for" else 86400
+
+        module = _remove(array, **params)
+
+        _changed(module)
+        assert [call[0] for call in array.writes] == ["patch_policies"]
+        # under the stored name
+        assert array.writes[0][1]["names"] == ["pol1"]
+        assert [rule.every for rule in array.stored["policies"]["pol1"].rules] == [
+            3600000
+        ]
+
+
+class TestRemovalOfClientRules:
+    """state=absent with a client removes the rules of that client and of
+    no other, although the array reads * in the client as a pattern."""
+
+    def _array(self, policy_type, clients):
+        array = _array_with_policies()
+        for client in clients:
+            array.rule(policy_type, "pol1", client=client)
+        return array
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("client", ["**", "10.*", "*.0/8", "*8", "1*"])
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_pattern_that_is_the_client_of_no_rule_removes_nothing(
+        self, policy_type, client, check_mode
+    ):
+        clients = ["*", "10.0.0.0/8", "172.16.0.0/12"]
+        array = self._array(policy_type, clients)
+
+        module = _remove(
+            array, check_mode, **dict(_task(policy_type, "pol1"), client=client)
+        )
+
+        _unchanged(module)
+        module.warn.assert_not_called()
+        assert array.writes == []
+        assert array.clients(policy_type, "pol1") == clients
+
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_client_of_all_removes_the_rule_of_all_only(self, policy_type):
+        array = self._array(policy_type, ["10.0.0.0/8", "*", "172.16.0.0/12"])
+        task = dict(_task(policy_type, "pol1"), client="*")
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert array.clients(policy_type, "pol1") == ["10.0.0.0/8", "172.16.0.0/12"]
+        assert len(array.removals) == 1
+
+        _unchanged(_remove(array, **task))
+
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_every_rule_of_the_client_is_removed_and_no_other(self, policy_type):
+        """The array renames the rules behind a removed rule, so the rules
+        are removed from the end."""
+        array = self._array(
+            policy_type,
+            ["192.0.2.10", "10.0.0.0/8", "192.0.2.10", "172.16.0.0/12", "192.0.2.11"],
+        )
+        task = _task(policy_type, "pol1")
+        task["client"] = "192.0.2.10"
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert [call[1]["names"] for call in array.removals] == [["pol1.3"], ["pol1.1"]]
+        assert array.clients(policy_type, "pol1") == [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.0.2.11",
+        ]
+
+        _unchanged(_remove(array, **task))
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_client_with_a_quote_is_the_client_of_no_rule(
+        self, policy_type, check_mode
+    ):
+        array = self._array(policy_type, ["*", "10.0.0.0/8"])
+        get_system = Mock(return_value=array)
+        task = dict(_task(policy_type, "pol1"), client="host'1")
+
+        module = _remove(array, check_mode, get_system=get_system, **task)
+
+        _unchanged(module)
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_refused_read_of_the_rules_fails(self, policy_type):
+        array = self._array(policy_type, ["192.0.2.10"])
+        array.refused["get_{0}_rules".format(POLICY_KINDS[policy_type])] = (
+            REFUSED,
+            403,
+        )
+
+        module = _remove(array, **dict(_task(policy_type, "pol1"), client="192.0.2.10"))
+
+        assert module.fail_json.call_args[1]["msg"].endswith("Error: " + REFUSED)
+        module.exit_json.assert_not_called()
+        assert array.writes == []
+
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_refusal_half_way_says_what_was_removed(self, policy_type):
+        clients = ["192.0.2.10", "10.0.0.0/8", "192.0.2.10", "192.0.2.10"]
+        array = self._array(policy_type, clients)
+        method = "delete_{0}_rules".format(POLICY_KINDS[policy_type])
+        # the array removes the first rule it is asked for and refuses the next
+        setattr(array, method, _in_turn(getattr(array, method), _refused_request))
+
+        module = _remove(array, **dict(_task(policy_type, "pol1"), client="192.0.2.10"))
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete rule for client 192.0.2.10 in policy pol1. Error: "
+            + REFUSED
+            + " (rule pol1.3 was refused; removed before it: pol1.4; "
+            "not removed: pol1.3, pol1.1)"
+        )
+        module.exit_json.assert_not_called()
+        # the rules that are left still have the names the message gives
+        assert array.clients(policy_type, "pol1") == clients[:3]
+        assert [
+            rule.name
+            for rule in array.rules[(POLICY_KINDS[policy_type], "pol1")]
+            if rule.client == "192.0.2.10"
+        ] == ["pol1.1", "pol1.3"]
+
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "network"])
+    def test_refusal_of_the_only_rule_keeps_its_message(self, policy_type):
+        array = self._array(policy_type, ["192.0.2.10", "10.0.0.0/8"])
+        array.refused["delete_{0}_rules".format(POLICY_KINDS[policy_type])] = (
+            REFUSED,
+            403,
+        )
+
+        module = _remove(array, **dict(_task(policy_type, "pol1"), client="192.0.2.10"))
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete rule for client 192.0.2.10 in policy pol1. Error: "
+            + REFUSED
+        )
+        module.exit_json.assert_not_called()
+
+
+class TestRemovalOfAShareRule:
+    """state=absent with a principal removes the rule of that principal."""
+
+    def _array(self):
+        array = _array_with_policies()
+        for principal in ("Everyone", "domain1\\user1", "domain1\\o'brien"):
+            array.rule("smb_share", "pol1", name=principal.lower(), principal=principal)
+        return array
+
+    def _principals(self, array):
+        return [rule.principal for rule in array.rules[("smb_share_policies", "pol1")]]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "principal", ["eve*", "*", "**", "*one", "domain1*", "nobody", "it's"]
+    )
+    def test_principal_of_no_rule_removes_nothing(self, principal, check_mode):
+        array = self._array()
+
+        module = _remove(
+            array, check_mode, policy_type="smb_share", name="pol1", principal=principal
+        )
+
+        _unchanged(module)
+        module.warn.assert_not_called()
+        assert array.writes == []
+        assert len(self._principals(array)) == 3
+
+    @pytest.mark.parametrize(
+        "principal,left",
+        [
+            ("everyone", ["domain1\\user1", "domain1\\o'brien"]),
+            (" EVERYONE ", ["domain1\\user1", "domain1\\o'brien"]),
+            ("DOMAIN1\\User1", ["Everyone", "domain1\\o'brien"]),
+            ("domain1\\o'brien", ["Everyone", "domain1\\user1"]),
+        ],
+    )
+    def test_rule_of_the_principal_is_removed_by_its_id(self, principal, left):
+        array = self._array()
+        task = {"policy_type": "smb_share", "name": "pol1", "principal": principal}
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert self._principals(array) == left
+        assert list(array.removals[0][1]) == ["ids"]
+        # the rules are read without a filter built from the principal
+        assert all("filter" not in call[1] for call in array.calls)
+
+        _unchanged(_remove(array, **task))
+
+    def test_refused_read_of_the_rules_fails(self):
+        array = self._array()
+        array.refused["get_smb_share_policies_rules"] = (REFUSED, 403)
+
+        module = _remove(
+            array, policy_type="smb_share", name="pol1", principal="Everyone"
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the rules of SMB share policy pol1. Error: " + REFUSED
+        )
+        assert array.writes == []
+
+
+USERS_OF = "object_store_access_policies_object_store_users"
+
+
+class TestRemovalFromAnAccessPolicy:
+    """A rule or a user of an object store access policy."""
+
+    def _array(self):
+        array = _array_with_policies()
+        array.policy("access", "Account1/Pol3")
+        for policy in ("account1/pol1", "Account1/Pol3"):
+            array.rule("access", policy, name="Rule1")
+            array.rule("access", policy, name="rule2")
+        for user in ("Account1/User1", "Account1/user2"):
+            array.user(user)
+            array.member(USERS_OF, "Account1/Pol3", user)
+        return array
+
+    def _left(self, array):
+        return (
+            [
+                rule.name
+                for rule in array.rules[(POLICY_KINDS["access"], "Account1/Pol3")]
+            ],
+            [member[0] for member in array.members[(USERS_OF, "Account1/Pol3")]],
+        )
+
+    def test_rule_is_removed_under_the_stored_names(self):
+        array = self._array()
+        task = dict(_task("access", "pol3"), rule=" rule1 ")
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert array.removals == [
+            (
+                "delete_object_store_access_policies_rules",
+                {"policy_names": ["Account1/Pol3"], "names": ["Rule1"]},
+            )
+        ]
+        assert self._left(array)[0] == ["rule2"]
+        assert array.names("access") == [
+            "Account1/Pol3",
+            "account1/pol1",
+            "account1/pol2",
+        ]
+
+        _unchanged(_remove(array, **task))
+
+    def test_user_is_removed_under_the_stored_names(self):
+        array = self._array()
+        task = dict(_task("access", "POL3"), user="user1")
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert array.removals == [
+            (
+                "delete_" + USERS_OF,
+                {
+                    "policy_names": ["Account1/Pol3"],
+                    "member_names": ["Account1/User1"],
+                },
+            )
+        ]
+        assert self._left(array) == (["Rule1", "rule2"], ["Account1/user2"])
+
+        _unchanged(_remove(array, **task))
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_user_that_does_not_exist_is_ok_and_the_policy_stays(self, check_mode):
+        array = self._array()
+
+        module = _remove(
+            array, check_mode, **dict(_task("access", "pol3"), user="user9")
+        )
+
+        _unchanged(module)
+        module.warn.assert_not_called()
+        assert array.writes == []
+        assert "Account1/Pol3" in array.names("access")
+
+    def test_rule_is_still_removed_when_the_user_does_not_exist(self):
+        array = self._array()
+
+        module = _remove(
+            array, **dict(_task("access", "pol3"), user="user9", rule="rule2")
+        )
+
+        _changed(module)
+        assert self._left(array) == (["Rule1"], ["Account1/User1", "Account1/user2"])
+        assert "Account1/Pol3" in array.names("access")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_of_the_user_fails(self, check_mode):
+        array = self._array()
+        array.refused["get_object_store_users"] = (REFUSED, 403)
+
+        module = _remove(
+            array, check_mode, **dict(_task("access", "pol3"), user="user1")
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read object store user account1/user1. Error: " + REFUSED
+        )
+        module.exit_json.assert_not_called()
+        assert array.writes == []
+
+    def test_missing_user_still_fails_a_task_that_grants(self):
+        array = self._array()
+        module = _main_module(
+            policy_type="access", account="account1", name="pol3", user="user9"
+        )
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "User user9 does not exist in account account1. Error: "
+            "Object store user does not exist."
+        )
+        assert array.writes == []
+
+    @pytest.mark.parametrize("force_delete", [True, False])
+    def test_policy_with_users_is_removed_only_when_forced(self, force_delete):
+        array = self._array()
+        task = dict(_task("access", "pol3"), force_delete=force_delete)
+
+        module = _remove(array, **task)
+
+        if not force_delete:
+            assert module.fail_json.call_args[1]["msg"] == (
+                "Policy account1/pol3 cannot be deleted with connected users"
+            )
+            assert array.writes == []
+            return
+        _changed(module)
+        assert [call[1] for call in array.removals] == [
+            {"member_names": ["Account1/User1"], "policy_names": ["Account1/Pol3"]},
+            {"member_names": ["Account1/user2"], "policy_names": ["Account1/Pol3"]},
+            {"names": ["Account1/Pol3"]},
+        ]
+
+    @pytest.mark.parametrize("account", ["pure:policy", " Pure:Policy "])
+    def test_system_wide_policy_is_not_removed(self, account):
+        array = _Array()
+        array.policy("access", "pure:policy/full-access")
+
+        module = _remove(
+            array, policy_type="access", account=account, name="full-access"
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "System-Wide policies cannot be deleted."
+        )
+        assert array.writes == []
+
+
+class TestRemovalFromASnapshotPolicy:
+    """Rules and members of a snapshot policy."""
+
+    def _array(self):
+        array = _array_with_policies()
+        array.policy(
+            "snapshot", "Pol3", rules=[_snap_rule(at=39600000, time_zone="UTC")]
+        )
+        for name, remote in (("FS1", None), ("fs2", None)):
+            array.member("policies_file_systems", "Pol3", name)
+        array.member("policies_file_system_replica_links", "Pol3", "FS1", "array2")
+        return array
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("at", ["25XM", "noon", "11", "AM"])
+    def test_time_that_cannot_be_read_matches_no_rule(self, at, check_mode):
+        array = self._array()
+
+        module = _remove(array, check_mode, policy_type="snapshot", name="pol3", at=at)
+
+        _unchanged(module)
+        assert array.writes == []
+        assert len(array.stored["policies"]["Pol3"].rules) == 1
+
+    def test_rule_is_removed_by_its_time(self):
+        array = self._array()
+
+        module = _remove(array, policy_type="snapshot", name="pol3", at="11AM")
+
+        _changed(module)
+        assert array.writes[0][1]["names"] == ["Pol3"]
+        assert array.stored["policies"]["Pol3"].rules == []
+        assert "Pol3" in array.names("snapshot")
+
+    @pytest.mark.parametrize(
+        "options", [{"timezone": "UTC"}, {"at": "11AM"}, {"keep_for": 86400}]
+    )
+    def test_member_is_detached_whatever_the_rule_options(self, options):
+        """Options of a rule decide nothing for a detach."""
+        array = self._array()
+        task = dict(
+            policy_type="snapshot", name="pol3", filesystem=[" fs1 "], **options
+        )
+
+        check = _remove(array, check_mode=True, **task)
+        _changed(check)
+        assert array.writes == []
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert array.removals == [
+            (
+                "delete_policies_file_systems",
+                {"policy_names": ["Pol3"], "member_names": ["FS1"]},
+            )
+        ]
+        assert "Pol3" in array.names("snapshot")
+        assert len(array.stored["policies"]["Pol3"].rules) == 1
+
+        _unchanged(_remove(array, **task))
+
+    def test_replica_link_is_detached_under_the_stored_names(self):
+        array = self._array()
+        task = dict(policy_type="snapshot", name="POL3", replica_link=["fs1"])
+
+        module = _remove(array, **task)
+
+        _changed(module)
+        assert array.removals == [
+            (
+                "delete_policies_file_system_replica_links",
+                {
+                    "policy_names": ["Pol3"],
+                    "local_file_system_names": ["FS1"],
+                    "remote_names": ["array2"],
+                },
+            )
+        ]
+
+        _unchanged(_remove(array, **task))
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("member", ["fs*", "*", "FS1,fs2", "fs9", ""])
+    @pytest.mark.parametrize("option", ["filesystem", "replica_link"])
+    def test_member_that_is_not_attached_is_ok(self, option, member, check_mode):
+        array = self._array()
+        task = {"policy_type": "snapshot", "name": "pol3", option: [member]}
+
+        module = _remove(array, check_mode, **task)
+
+        _unchanged(module)
+        assert array.writes == []
+        assert "Pol3" in array.names("snapshot")
+
+    @pytest.mark.parametrize(
+        "task",
+        [{"filesystem": ["fs1"]}, {"replica_link": ["fs1"]}, {"keep_for": 86400}],
+    )
+    def test_policy_removed_in_the_meantime_is_ok(self, task):
+        array = self._array()
+        found = array.get_policies(names=["pol3"])
+        gone = _error_response("Policy does not exist.")
+        reads = Mock(side_effect=[found, gone])
+        module = _main_module(
+            policy_type="snapshot", name="pol3", state="absent", **task
+        )
+        module.exit_json.side_effect = SystemExit("exit_json called")
+
+        with patch.object(_Array, "get_policies", reads, create=True):
+            with pytest.raises(SystemExit):
+                _run_main(module, array)
+
+        assert reads.call_count == 2
+        _unchanged(module)
+        assert array.writes == []
+
+
+class TestContextThatIsNotInTheFleet:
+    """A context that names no array of the fleet fails every state with
+    one message."""
+
+    @pytest.mark.parametrize("state", ["absent", "present", "copy"])
+    @pytest.mark.parametrize(
+        "policy_type", ["snapshot", "nfs", "smb_client", "smb_share", "worm", "access"]
+    )
+    def test_message_names_the_context(self, policy_type, state):
+        array = _array_with_policies()
+        array.refused["get_" + POLICY_KINDS[policy_type]] = (
+            "Cannot find array in fleet",
+            400,
+        )
+        module = _main_module(
+            state=state, context="Array9", **_task(policy_type, "pol1")
+        )
+        module.exit_json.side_effect = SystemExit("exit_json called")
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array Array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        assert array.calls[-1][1]["context_names"] == ["Array9"]
+        assert array.writes == []
+
+    def test_any_other_refusal_keeps_the_message_of_the_array(self):
+        array = _array_with_policies()
+        array.refused["get_policies"] = (REFUSED, 403)
+        module = _main_module(
+            state="absent", context="array9", policy_type="snapshot", name="pol1"
+        )
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read snapshot policy pol1. Error: " + REFUSED
+        )
+
+
+class TestNameOfTheArrayOfAFleetMember:
+    """The context defaults to the name of the array in a fleet."""
+
+    def _blade(self, arrays):
+        blade = Mock()
+        blade.get_fleets.return_value = _found(Mock())
+        blade.get_arrays.return_value = arrays
+        blade.get_policies.return_value = _error_response("Policy does not exist.")
+        return blade
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_refused_read_fails_with_the_array_message(self, state):
+        blade = self._blade(_refused())
+        module = _main_module(policy_type="snapshot", name="pol1", state=state)
+
+        with pytest.raises(SystemExit):
+            _run_main(module, blade, create_snap_policy=Mock())
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the name of the array. Error: " + REFUSED
+        )
+        blade.get_policies.assert_not_called()
+
+    def test_name_is_the_context_of_the_requests(self):
+        array = Mock()
+        array.name = "array1"
+        blade = self._blade(_found(array))
+        module = _main_module(policy_type="snapshot", name="pol1", state="absent")
+
+        _run_main(module, blade)
+
+        blade.get_policies.assert_called_once_with(
+            names=["pol1"], context_names=["array1"]
+        )
+        module.fail_json.assert_not_called()
+
+
+class TestCopyReadsTheRulesFirst:
+    """A source whose rules cannot be read is not copied without them."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy_type", ["nfs", "smb_client", "smb_share"])
+    def test_refused_read_of_the_rules_fails_before_the_target_is_created(
+        self, policy_type, check_mode
+    ):
+        array = _array_with_policies()
+        array.rule(policy_type, "pol1", client="192.0.2.10", principal="Everyone")
+        array.refused["get_{0}_rules".format(POLICY_KINDS[policy_type])] = (
+            REFUSED,
+            403,
+        )
+        module = _main_module(
+            check_mode=check_mode,
+            policy_type=policy_type,
+            name="pol1",
+            state="copy",
+            target="pol3",
+        )
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array)
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the rules of policy pol1. Error: " + REFUSED
+        )
+        module.exit_json.assert_not_called()
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rules_are_read_before_the_target_is_created(self, check_mode):
+        array = _array_with_policies()
+        array.rule("smb_share", "pol1", name="everyone", principal="Everyone")
+        module = _main_module(
+            check_mode=check_mode,
+            policy_type="smb_share",
+            name="pol1",
+            state="copy",
+            target="pol3",
+        )
+        module.exit_json.side_effect = SystemExit("exit_json called")
+
+        with pytest.raises(SystemExit):
+            _run_main(module, array)
+
+        _changed(module)
+        requests = [call[0] for call in array.calls]
+        assert requests[:4] == [
+            "get_fleets",
+            "get_smb_share_policies",
+            "get_smb_share_policies",
+            "get_smb_share_policies_rules",
+        ]
+        assert requests[4:] == (
+            []
+            if check_mode
+            else ["post_smb_share_policies", "post_smb_share_policies_rules"]
+        )
+
+
+# ---------------------------------------------------------------------------
+# The fleet context. A task that names an array in context is carried out on
+# that array: every request carries the context, the writes as well as the
+# reads. Network access policies take no context, so a task for one that
+# names another array is refused.
+# ---------------------------------------------------------------------------
+
+
+def _array_for_context():
+    """Policies of every type with rules, members and users."""
+    array = _array_with_policies()
+    for policy_type in ("nfs", "smb_client", "network"):
+        for client in ("192.0.2.10", "*"):
+            array.rule(
+                policy_type,
+                "pol1",
+                client=client,
+                permission="ro",
+                access="root-squash",
+                anonuid=None,
+                anongid=None,
+                atime=True,
+                fileid_32bit=False,
+                secure=False,
+                security=["sys"],
+                encryption="optional",
+                effect="allow",
+                interfaces=["snmp"],
+            )
+    array.rule(
+        "smb_share",
+        "pol1",
+        name="everyone",
+        principal="Everyone",
+        read="allow",
+        change="allow",
+        full_control=None,
+    )
+    array.rule(
+        "access",
+        "account1/pol1",
+        name="rule1",
+        effect="allow",
+        actions=["s3:GetObject"],
+        resources=["*"],
+        conditions=_os_rule().conditions,
+    )
+    for user in ("account1/user1", "account1/user2"):
+        array.user(user)
+    array.member(USERS_OF, "account1/pol1", "account1/user1")
+    array.stored["policies"]["pol1"].rules = [_snap_rule()]
+    array.member("policies_file_systems", "pol1", "fs1")
+    array.member("policies_file_system_replica_links", "pol1", "fs1", "array3")
+    worm = _worm_policy()
+    worm.name = "pol1"
+    array.stored["worm_data_policies"]["pol1"] = worm
+    return array
+
+
+WORM_RETENTION = {
+    "min_retention": "1m",
+    "max_retention": "2d",
+    "default_retention": "1h",
+}
+OS_RULE = {"actions": ["s3:GetObject"], "object_resources": ["*"]}
+# the tasks of every policy type that takes a context, each of which writes
+CONTEXT_TASKS = [
+    {"policy_type": "snapshot", "state": "absent", "name": "pol1"},
+    {
+        "policy_type": "snapshot",
+        "state": "absent",
+        "name": "pol1",
+        "keep_for": 86400,
+        "every": 86400,
+    },
+    {
+        "policy_type": "snapshot",
+        "state": "absent",
+        "name": "pol1",
+        "filesystem": ["fs1"],
+    },
+    {
+        "policy_type": "snapshot",
+        "state": "absent",
+        "name": "pol1",
+        "replica_link": ["fs1"],
+    },
+    {
+        "policy_type": "snapshot",
+        "name": "pol9",
+        "keep_for": 86400,
+        "every": 86400,
+        "filesystem": ["fs1"],
+        "replica_link": ["fs1"],
+    },
+    {"policy_type": "snapshot", "name": "pol1", "enabled": False},
+    {
+        "policy_type": "snapshot",
+        "name": "pol1",
+        "filesystem": ["fs9"],
+        "replica_link": ["fs9"],
+    },
+    {"policy_type": "snapshot", "state": "copy", "name": "pol1", "target": "pol9"},
+    {"policy_type": "worm", "state": "absent", "name": "pol1"},
+    dict(WORM_RETENTION, policy_type="worm", name="pol9"),
+    dict(WORM_RETENTION, policy_type="worm", name="pol1"),
+    {"policy_type": "worm", "state": "copy", "name": "pol1", "target": "pol9"},
+    dict(_task("access", "pol1"), state="absent", force_delete=True),
+    dict(_task("access", "pol1"), state="absent", rule="rule1"),
+    dict(_task("access", "pol1"), state="absent", user="user1"),
+    dict(_task("access", "pol9"), rule="rule1", user="user1", **OS_RULE),
+    dict(_task("access", "pol1"), rule="rule9", **OS_RULE),
+    dict(_task("access", "pol1"), rule="rule1", effect="deny", **OS_RULE),
+    dict(_task("access", "pol1"), user="user2"),
+    dict(
+        _task("access", "pol1"),
+        state="copy",
+        rule="rule1",
+        target="account1/pol2",
+        target_rule="rule9",
+    ),
+    {"policy_type": "smb_share", "state": "absent", "name": "pol1"},
+    {
+        "policy_type": "smb_share",
+        "state": "absent",
+        "name": "pol1",
+        "principal": "Everyone",
+    },
+    {
+        "policy_type": "smb_share",
+        "name": "pol9",
+        "principal": "Everyone",
+        "read": "allow",
+    },
+    {"policy_type": "smb_share", "name": "pol1", "principal": "user1", "read": "allow"},
+    {
+        "policy_type": "smb_share",
+        "name": "pol1",
+        "principal": "Everyone",
+        "read": "deny",
+    },
+    {"policy_type": "smb_share", "name": "pol1", "enabled": False},
+    {"policy_type": "smb_share", "state": "copy", "name": "pol1", "target": "pol9"},
+    {"policy_type": "smb_share", "name": "pol1", "rename": "pol9"},
+]
+for _client_type in ("nfs", "smb_client"):
+    CONTEXT_TASKS += [
+        {"policy_type": _client_type, "state": "absent", "name": "pol1"},
+        {
+            "policy_type": _client_type,
+            "state": "absent",
+            "name": "pol1",
+            "client": "192.0.2.10",
+        },
+        {
+            "policy_type": _client_type,
+            "name": "pol9",
+            "client": "192.0.2.11",
+            "permission": "ro",
+        },
+        {
+            "policy_type": _client_type,
+            "name": "pol1",
+            "client": "192.0.2.11",
+            "permission": "ro",
+        },
+        {
+            "policy_type": _client_type,
+            "name": "pol1",
+            "client": "192.0.2.11",
+            "permission": "ro",
+            "before_rule": 1,
+        },
+        {
+            "policy_type": _client_type,
+            "name": "pol1",
+            "client": "192.0.2.10",
+            "permission": "rw",
+        },
+        {"policy_type": _client_type, "name": "pol1", "enabled": False},
+        {
+            "policy_type": _client_type,
+            "state": "copy",
+            "name": "pol1",
+            "target": "pol9",
+        },
+        {"policy_type": _client_type, "name": "pol1", "rename": "pol9"},
+    ]
+
+
+def _task_id(task):
+    return "-".join(
+        [task.get("policy_type", "network"), task.get("state", "present")]
+        + sorted(key for key in task if key not in ("policy_type", "state", "name"))
+    )
+
+
+def _run_task(array, version="2.30", **params):
+    """Run main() until the task ends, however it ends."""
+    module = _main_module(**params)
+    module.exit_json.side_effect = SystemExit("exit_json called")
+    with worm_models():
+        with pytest.raises(SystemExit):
+            _run_main(
+                module,
+                array,
+                get_rest_api_version=Mock(return_value=version),
+                SnapshotPolicyPatch=_as_dict,
+                time_to_milliseconds=_real_ttm,
+                TimeConversionError=_RealTimeConversionError,
+            )
+    return module
+
+
+class worm_models:
+    """The WORM models as plain dicts, so their fields can be compared."""
+
+    def __enter__(self):
+        self.patches = [
+            patch("plugins.modules.purefb_policy." + model, new=_as_dict)
+            for model in ("WormAutocommitConfig", "WormDataPolicy")
+        ]
+        for item in self.patches:
+            item.start()
+
+    def __exit__(self, *exc):
+        for item in reversed(self.patches):
+            item.stop()
+
+
+class TestContextOnEveryRequest:
+    """With a context every request of a task carries it, so the task
+    reads and writes on one array; without a context none does."""
+
+    @pytest.mark.parametrize("task", CONTEXT_TASKS, ids=_task_id)
+    def test_every_request_carries_the_context(self, task):
+        array = _array_for_context()
+
+        module = _run_task(array, context="array2", **task)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert array.writes, "the task wrote nothing"
+        without = [call for call in array.calls if "context_names" not in call[1]]
+        assert without == []
+        assert set(tuple(call[1]["context_names"]) for call in array.calls) == {
+            ("array2",)
+        }
+
+    @pytest.mark.parametrize("task", CONTEXT_TASKS, ids=_task_id)
+    def test_no_request_carries_a_context_the_task_does_not_name(self, task):
+        array = _array_for_context()
+
+        module = _run_task(array, **task)
+
+        module.fail_json.assert_not_called()
+        assert array.writes, "the task wrote nothing"
+        assert array.calls[0] == ("get_fleets", {})
+        assert [call for call in array.calls if "context_names" in call[1]] == []
+
+    @pytest.mark.parametrize("task", CONTEXT_TASKS[:4], ids=_task_id)
+    def test_array_that_knows_no_context_is_sent_none(self, task):
+        array = _array_for_context()
+
+        module = _run_task(array, version="2.16", context="array2", **task)
+
+        module.fail_json.assert_not_called()
+        assert array.writes, "the task wrote nothing"
+        assert [call for call in array.calls if "context_names" in call[1]] == []
+
+
+NETWORK_TASKS = [
+    {"state": "absent", "client": "192.0.2.10"},
+    {"state": "absent"},
+    {"client": "192.0.2.11", "interfaces": ["snmp"]},
+    {"client": "192.0.2.10", "interfaces": ["snmp"], "effect": "deny"},
+    {"rename": "pol9", "interfaces": ["snmp"]},
+    {"state": "copy", "target": "pol9", "interfaces": ["snmp"]},
+]
+
+
+class TestNetworkPolicyTakesNoContext:
+    """The requests for a network access policy go to the array that
+    receives them, whatever the context."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", NETWORK_TASKS, ids=_task_id)
+    def test_context_that_names_another_array_is_refused(self, task, check_mode):
+        array = _array_for_context()
+
+        module = _run_task(
+            array,
+            check_mode=check_mode,
+            policy_type="network",
+            name="pol1",
+            context="array2",
+            **task
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Network access policies take no context. The requests of this "
+            "task go to array array1, not to array2, the array named in context."
+        )
+        module.exit_json.assert_not_called()
+        # nothing is read or written for the policy
+        assert array.calls == [
+            ("get_arrays", {"context_names": ["array2"]}),
+            ("get_arrays", {}),
+        ]
+        assert array.clients("network", "pol1") == ["192.0.2.10", "*"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", NETWORK_TASKS, ids=_task_id)
+    def test_context_that_is_not_in_the_fleet_fails_as_for_other_policies(
+        self, task, check_mode
+    ):
+        """The array is asked about the context with a read that takes one."""
+        array = _array_for_context()
+
+        module = _run_task(
+            array,
+            check_mode=check_mode,
+            policy_type="network",
+            name="pol1",
+            context="Array9",
+            **task
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array Array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        assert array.calls == [("get_arrays", {"context_names": ["Array9"]})]
+        assert array.clients("network", "pol1") == ["192.0.2.10", "*"]
+
+    @pytest.mark.parametrize("context", ["array1", " Array1 "])
+    def test_context_that_names_the_array_itself_is_carried_out(self, context):
+        array = _array_for_context()
+
+        module = _run_task(
+            array,
+            policy_type="network",
+            name="pol1",
+            context=context,
+            **NETWORK_TASKS[0]
+        )
+
+        _changed(module)
+        assert array.clients("network", "pol1") == ["*"]
+        # only the question about the context carries it
+        assert [call for call in array.calls if "context_names" in call[1]] == [
+            ("get_arrays", {"context_names": [context]})
+        ]
+
+    @pytest.mark.parametrize("version,context", [("2.30", ""), ("2.16", "array2")])
+    def test_array_name_is_not_read_without_a_context(self, version, context):
+        """A task without a context, and an array that knows no context,
+        send what they always sent."""
+        array = _array_for_context()
+
+        module = _run_task(
+            array,
+            version=version,
+            policy_type="network",
+            name="pol1",
+            context=context,
+            **NETWORK_TASKS[0]
+        )
+
+        _changed(module)
+        assert "get_arrays" not in [call[0] for call in array.calls]
+        assert array.clients("network", "pol1") == ["*"]
+
+    def test_refused_read_of_the_array_name_fails(self):
+        array = _array_for_context()
+        array.refused["get_arrays"] = (REFUSED, 403)
+
+        module = _run_task(
+            array,
+            policy_type="network",
+            name="pol1",
+            context="array2",
+            **NETWORK_TASKS[0]
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read array array2, named in context. Error: " + REFUSED
+        )
+        assert array.calls == [("get_arrays", {"context_names": ["array2"]})]
+
+    def test_refused_read_of_the_name_of_the_receiving_array_fails(self):
+        array = _array_for_context()
+        array.get_arrays = _in_turn(array.get_arrays, _refused_request)
+
+        module = _run_task(
+            array,
+            policy_type="network",
+            name="pol1",
+            context="array2",
+            **NETWORK_TASKS[0]
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read the name of the array. Error: " + REFUSED
+        )
+        assert array.writes == []

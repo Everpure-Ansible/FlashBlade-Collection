@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import importlib
+import re
 import sys
 import types
 from unittest.mock import MagicMock, Mock, patch
@@ -1462,7 +1463,7 @@ class TestServerAndRealmAccounts:
         )
         blade.post_active_directory.assert_not_called()
 
-    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
         "name, server",
@@ -1485,7 +1486,10 @@ class TestServerAndRealmAccounts:
         check_mode,
         state,
     ):
-        """An empty name behind a server is not an account that is missing."""
+        """An empty name behind a server is not an account that is missing.
+
+        A removing task for such a name is in TestAbsentNames.
+        """
         module, blade = self._setup(
             mock_ansible_module,
             mock_get_system,
@@ -1536,7 +1540,11 @@ COMMA_MESSAGE = (
 @patch(MODULE_PATH + ".AnsibleModule")
 @patch(MODULE_PATH + ".HAS_PYPURECLIENT", True)
 class TestSingleName:
-    """A task addresses one account: a comma in name or server is refused."""
+    """A task addresses one account: a comma in name or server is refused.
+
+    That is for a task that creates, changes, tests or rotates. A removing
+    task for such a name is in TestAbsentNames.
+    """
 
     def _setup(
         self,
@@ -1579,7 +1587,7 @@ class TestSingleName:
         ):
             getattr(blade, call).assert_not_called()
 
-    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
         "name, server",
@@ -1622,7 +1630,7 @@ class TestSingleName:
         module.exit_json.assert_not_called()
         self._assert_nothing_sent(mock_get_system, blade)
 
-    @pytest.mark.parametrize("state", ["present", "absent", "test", "rotate"])
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
         "name, server",
@@ -2161,3 +2169,370 @@ class TestOptionalImport:
             importlib.reload(ad_module)
         assert ad_module.HAS_PYPURECLIENT is True
         assert ad_module.HAS_AD_TEST_PATCH is True
+
+
+NO_NAME = "Missing or invalid parameter."
+TOO_MANY = "Cannot process more than one name at a time."
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+
+# Values of name and server that no account can be named by: the two
+# options, the part that is no name, what the warning calls it, and why.
+NO_ACCOUNT_NAMES = [
+    ("acct1,acct2", None, "acct1,acct2", "name", LIST_OR_PATTERN),
+    ("acct1,", None, "acct1,", "name", LIST_OR_PATTERN),
+    (",acct1", None, ",acct1", "name", LIST_OR_PATTERN),
+    ("acct*", None, "acct*", "name", LIST_OR_PATTERN),
+    ("*", None, "*", "name", LIST_OR_PATTERN),
+    ("acct1\nacct2", None, "acct1\nacct2", "name", CONTROL_CHARACTER),
+    ("", None, "", "name", EMPTY),
+    ("", "srv1", "", "name", EMPTY),
+    ("  ", "srv1", "  ", "name", EMPTY),
+    ("srv1::", None, "", "name", EMPTY),
+    ("realm1::srv1::", "realm1::srv1", "", "name", EMPTY),
+    ("srv1::acct1,acct2", None, "acct1,acct2", "name", LIST_OR_PATTERN),
+    ("srv1::acct*", "srv1", "acct*", "name", LIST_OR_PATTERN),
+    ("::acct1", None, "", "server in name", EMPTY),
+    ("srv*::acct1", None, "srv*", "server in name", LIST_OR_PATTERN),
+    ("realm1::srv*::acct1", None, "srv*", "server in name", LIST_OR_PATTERN),
+    ("srv1::acct1,srv2::acct2", None, "acct1,srv2", "server in name", LIST_OR_PATTERN),
+    ("acct1,acct2", "srv1,srv2", "acct1,acct2", "name", LIST_OR_PATTERN),
+    ("acct1", "srv1,srv2", "srv1,srv2", "server", LIST_OR_PATTERN),
+    ("acct1", "srv1,", "srv1,", "server", LIST_OR_PATTERN),
+    ("acct1", "srv*", "srv*", "server", LIST_OR_PATTERN),
+    ("acct1", "  ", "  ", "server", EMPTY),
+    ("acct1", "realm1::", "", "server", EMPTY),
+    ("acct1", "::srv1", "", "realm in server", EMPTY),
+    ("acct1", "realm*::srv1", "realm*", "realm in server", LIST_OR_PATTERN),
+]
+
+# Tasks that name one account the array holds: name, server, the stored name.
+HELD_ACCOUNTS = [
+    ("acct1", None, "acct1"),
+    ("ACCT1", None, "acct1"),
+    (" acct1 ", None, "acct1"),
+    ("acct1", "", "acct1"),
+    ("acct1", "_array_server", "acct1"),
+    ("acct1", "srv1", "srv1::acct1"),
+    (" Acct1 ", " SRV1 ", "srv1::acct1"),
+    ("SRV1::ACCT1", None, "srv1::acct1"),
+    ("srv1::acct1", "SRV1", "srv1::acct1"),
+    ("acct1", "realm1::srv1", "realm1::srv1::acct1"),
+    (" Realm1::Srv1::Acct1 ", None, "realm1::srv1::acct1"),
+]
+STORED = ["acct1", "acct2", "srv1::acct1", "srv2::acct1", "realm1::srv1::acct1"]
+
+
+def _pattern_array(*names):
+    """A stand-in array that holds accounts under the stored names given.
+
+    A read takes a comma as a list of names and * as a pattern, matches
+    without regard to letter case and to blanks around a name and answers
+    with the stored names, as the array does. A delete removes the one
+    account it is given the name of and expands nothing.
+    """
+    stored = list(names)
+    blade = Mock()
+
+    def _asked(names):
+        parts = [part.strip() for name in names for part in name.split(",")]
+        return [part for part in parts if part]
+
+    def _matches(part):
+        pattern = re.escape(part.lower()).replace("\\*", ".*")
+        return [name for name in stored if re.fullmatch(pattern, name.lower())]
+
+    def _get(names=None, **kwargs):
+        asked = _asked(names)
+        if not asked:
+            return _response(status_code=400, message=NO_NAME)
+        items = []
+        for part in asked:
+            found = _matches(part)
+            if not found:
+                return _response(status_code=400, message=AD_MISSING)
+            items.extend(_current(name=name) for name in found)
+        return _response(items=items)
+
+    def _delete(names=None, **kwargs):
+        asked = _asked(names)
+        if len(asked) > 1:
+            return _response(status_code=400, message=TOO_MANY)
+        found = [name for name in stored if asked and name.lower() == asked[0].lower()]
+        if not found:
+            return _response(status_code=400, message=AD_MISSING)
+        stored.remove(found[0])
+        return _response()
+
+    blade.get_active_directory.side_effect = _get
+    blade.delete_active_directory.side_effect = _delete
+    blade.stored = stored
+    return blade
+
+
+def _remove(blade, api_version="2.30", check_mode=False, **params):
+    """Run a removing task; return its module and the login it had.
+
+    The version gates get the real LooseVersion here as well: a reload of
+    the module in an earlier test can leave it with a stand-in.
+    """
+    params.setdefault("state", "absent")
+    module = _module(**params)
+    module.check_mode = check_mode
+    with patch(MODULE_PATH + ".AnsibleModule", return_value=module), patch(
+        MODULE_PATH + ".get_system", return_value=blade
+    ) as login, patch(
+        MODULE_PATH + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MODULE_PATH + ".HAS_PYPURECLIENT", True
+    ), patch(
+        MODULE_PATH + ".LooseVersion", LooseVersion
+    ):
+        with pytest.raises(SystemExit):
+            main()
+    return module, login
+
+
+class TestAbsentNames:
+    """A removing task reports ok for what is not there and removes only
+    the account that has the name given."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ):
+            assert getattr(sys.modules[MODULE_PATH], helper) is getattr(
+                real_common, helper
+            )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name, server, part, label, reason", NO_ACCOUNT_NAMES)
+    def test_name_of_no_account_ends_the_removal_unchanged(
+        self, name, server, part, label, reason, check_mode
+    ):
+        blade = _pattern_array(*STORED)
+        module, login = _remove(blade, check_mode=check_mode, name=name, server=server)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, part, reason)
+        )
+        login.assert_not_called()
+        assert blade.mock_calls == []
+        assert blade.stored == STORED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct*", None),
+            ("*1", None),
+            ("acct1,", None),
+            ("acct*", "srv1"),
+            ("acct1", "srv*"),
+            ("srv*::acct1", None),
+        ],
+    )
+    def test_name_that_reads_one_account_removes_nothing(
+        self, name, server, check_mode
+    ):
+        blade = _pattern_array("acct1", "srv1::acct1")
+        module, _login = _remove(blade, check_mode=check_mode, name=name, server=server)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_active_directory.assert_not_called()
+        assert blade.stored == ["acct1", "srv1::acct1"]
+
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, state):
+        blade = _pattern_array(*STORED)
+        module, login = _remove(blade, check_mode=True, name="acct1,acct*", state=state)
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=COMMA_MESSAGE.format("name", "acct1,acct*", "Active Directory account")
+        )
+        login.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("acct9", None),
+            (" acct9 ", None),
+            ("acct9", "srv1"),
+            ("acct2", "srv1"),
+            ("acct1", "gone"),
+            ("norealm::srv1::acct1", None),
+        ],
+    )
+    def test_missing_account_is_unchanged_without_a_warning(
+        self, name, server, check_mode
+    ):
+        blade = _pattern_array(*STORED)
+        module, _login = _remove(blade, check_mode=check_mode, name=name, server=server)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_active_directory.assert_not_called()
+        assert blade.stored == STORED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("local_only", [False, True])
+    @pytest.mark.parametrize("name, server, stored", HELD_ACCOUNTS)
+    def test_account_is_removed_under_the_stored_name(
+        self, name, server, stored, local_only, check_mode
+    ):
+        blade = _pattern_array(*STORED)
+        module, _login = _remove(
+            blade,
+            check_mode=check_mode,
+            name=name,
+            server=server,
+            local_only=local_only,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.get_active_directory.call_count == 1
+        if check_mode:
+            blade.delete_active_directory.assert_not_called()
+            assert blade.stored == STORED
+        else:
+            blade.delete_active_directory.assert_called_once_with(
+                names=[stored], local_only=local_only
+            )
+            assert blade.stored == [held for held in STORED if held != stored]
+
+    def test_name_the_array_returns_in_another_form_is_not_taken_over(self):
+        blade = _pattern_array()
+        blade.get_active_directory.side_effect = None
+        blade.get_active_directory.return_value = _response(
+            items=[_current(name="acct1")]
+        )
+        blade.delete_active_directory.side_effect = None
+        blade.delete_active_directory.return_value = _response()
+        module, _login = _remove(blade, name="acct1", server="realm1::srv1")
+        blade.delete_active_directory.assert_called_once_with(
+            names=["realm1::srv1::acct1"], local_only=False
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_server_is_not_used_before_rest_2_16(self):
+        blade = _pattern_array("acct1")
+        module, _login = _remove(
+            blade, api_version="2.15", name=" Acct1 ", server="_array_server"
+        )
+        module.fail_json.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=["Acct1"])
+        blade.delete_active_directory.assert_called_once_with(
+            names=["acct1"], local_only=False
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("held", [True, False])
+    @pytest.mark.parametrize(
+        "option, has_model, api_version",
+        [
+            ("ca_certificate", False, "2.30"),
+            ("ca_certificate_group", False, "2.30"),
+            ("ca_certificate", True, "2.26"),
+            ("ca_certificate_group", True, "2.26"),
+        ],
+    )
+    def test_ca_options_are_not_judged_for_a_removal(
+        self, option, has_model, api_version, held, check_mode
+    ):
+        """A removal sends no CA reference, so what the SDK or the array
+        needs for one does not stop it"""
+        blade = _pattern_array(*(["acct1"] if held else []))
+        with patch(MODULE_PATH + ".HAS_AD_TEST_PATCH", has_model):
+            module, _login = _remove(
+                blade,
+                api_version=api_version,
+                check_mode=check_mode,
+                name="acct1",
+                **{option: "ca1"}
+            )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=held)
+        assert blade.delete_active_directory.call_count == (
+            1 if held and not check_mode else 0
+        )
+        blade.get_certificates.assert_not_called()
+        blade.get_certificate_groups.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["present", "test"])
+    @pytest.mark.parametrize(
+        "has_model, api_version, said",
+        [(False, "2.30", "py-pure-client"), (True, "2.26", "2.27")],
+    )
+    def test_ca_options_are_still_judged_for_other_states(
+        self, has_model, api_version, said, state
+    ):
+        blade = _pattern_array("acct1")
+        with patch(MODULE_PATH + ".HAS_AD_TEST_PATCH", has_model):
+            module, _login = _remove(
+                blade,
+                api_version=api_version,
+                name="acct1",
+                state=state,
+                ca_certificate="ca1",
+            )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "ca_certificate requires" in msg
+        assert said in msg
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_two_servers_in_one_task_still_fail(self, check_mode):
+        """Which account is to go is not settled by the task"""
+        blade = _pattern_array(*STORED)
+        module, _login = _remove(
+            blade, check_mode=check_mode, name="srv1::acct1", server="srv2"
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "is named for server srv1, but server is srv2" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        blade.delete_active_directory.assert_not_called()
+        assert blade.stored == STORED
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_read_the_array_refuses_fails_with_its_message(self, check_mode):
+        blade = _pattern_array(*STORED)
+        blade.get_active_directory.side_effect = None
+        blade.get_active_directory.return_value = _response(
+            status_code=403, message="Operation not permitted."
+        )
+        module, _login = _remove(blade, check_mode=check_mode, name="acct1")
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=(
+                "Failed to read Active Directory Account acct1. "
+                "Error: Operation not permitted."
+            )
+        )
+        blade.delete_active_directory.assert_not_called()
+
+    def test_removal_the_array_refuses_fails_with_its_message(self):
+        blade = _pattern_array(*STORED)
+        blade.delete_active_directory.side_effect = None
+        blade.delete_active_directory.return_value = _response(
+            status_code=400, message="Cannot reach the domain."
+        )
+        module, _login = _remove(blade, name="ACCT1")
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to delete AD Account acct1. Error: Cannot reach the domain."
+        )

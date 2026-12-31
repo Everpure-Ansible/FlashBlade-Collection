@@ -40,7 +40,11 @@ options:
       full name or in I(server); a plain name on its own is not placed in,
       or resolved to, the administrator's realm.
     - A task manages one account. A name that holds a comma, which the array
-      reads as a list of names, is refused in every I(state).
+      reads as a list of names, is refused.
+    - With I(state=absent) a name that no account can have (a comma or a
+      C(*) in it, or an empty account, server or realm part) is the name of
+      no account, so the task reports no change with a warning and removes
+      nothing.
     type: str
     required: true
   existing:
@@ -150,6 +154,8 @@ options:
     - The module addresses the account as C(server::name). When I(name)
       already is a full name, its server must be the one given here.
     - This is the name of one server. A value that holds a comma is refused.
+      With I(state=absent) a value that no server can have as its name is
+      handled like such a I(name).
     version_added: "1.23.0"
     type: str
   local_only:
@@ -400,8 +406,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
 
 GC_SERVERS_API_VERSION = "2.12"
@@ -432,13 +441,40 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _name_parts(module):
+    """Return the parts of name and server that each name one object.
+
+    An account name is account, server::account or realm::server::account
+    and a server is server or realm::server. A value with an empty part,
+    such as server:: or ::account, is not empty as a whole although no
+    account, server or realm has an empty name, so a removing task is
+    settled by the parts. Of the parts in front of the last one, the first
+    that cannot be a name is returned. A server that is not given has no
+    part to check.
+    """
+    parts = {}
+    for option, owner in (("name", "server in name"), ("server", "realm in server")):
+        value = module.params[option]
+        if value is None or (option == "server" and not value):
+            continue
+        pieces = value.split("::")
+        owners = pieces[:-1]
+        if owners:
+            no_name = [piece for piece in owners if one_object_name(piece) is None]
+            parts[owner] = (no_name or owners)[0]
+        parts[option] = pieces[-1]
+    return parts
+
+
 def _check_single_name(module):
     """Fail when name or server holds a comma, before the array is contacted.
 
     In a request the array reads a comma as a separator of names, so such a
     name addresses several accounts in one request while the module reads
     and compares only one. The server option becomes part of the account
-    name, so it is held to the same rule.
+    name, so it is held to the same rule. A task with state=absent does not
+    get here with such a name: no account has it, so there is nothing to
+    remove.
     """
     for option, kind in (
         ("name", "Active Directory account"),
@@ -614,6 +650,18 @@ def _ca_reference_kwargs(module):
         if module.params[param]:
             kwargs[field] = Reference(name=module.params[param])
     return kwargs
+
+
+def _use_stored_spelling(module, account):
+    """Address the account by the spelling of its name that the array stores.
+
+    The array finds an account under another letter case of its name and
+    returns the stored name. A name the array returns in another form than
+    the one asked for is not taken over.
+    """
+    stored_name = getattr(account, "name", None)
+    if same_object_name(stored_name, module.params["name"]):
+        module.params["name"] = stored_name
 
 
 def delete_account(module, blade):
@@ -914,12 +962,29 @@ def main():
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+    state = module.params["state"]
+    # A removing task for a name that no account can have is settled here:
+    # nothing is there to remove, and nothing is read.
+    absent_unless_one_object_name(module, _name_parts(module))
+    if state == "absent":
+        # The module builds and compares the name itself, so the blanks
+        # that the array ignores around a name are dropped.
+        for option in ("name", "server"):
+            if module.params[option]:
+                module.params[option] = (
+                    one_object_name(module.params[option]) or module.params[option]
+                )
     # A task addresses one account: settled from the names alone, in every
     # state and in check mode, before the array is contacted.
     _check_single_name(module)
     # The CA options need the REST 2.27 models; an older SDK would drop the
     # references silently, so refuse them before the array is contacted.
-    ca_params = [param for param in REFERENCE_PARAMS if module.params[param]]
+    # A removal does not use them, so there they are not looked at.
+    ca_params = [
+        param
+        for param in REFERENCE_PARAMS
+        if module.params[param] and state != "absent"
+    ]
     if ca_params and not HAS_AD_TEST_PATCH:
         module.fail_json(
             msg=(
@@ -936,7 +1001,6 @@ def main():
         )
         for crypt in module.params["encryption"]
     ]
-    state = module.params["state"]
     api_version = get_rest_api_version(blade)
     # The full name is settled before the first read, so that the lookup and
     # every later request address the same account.
@@ -982,6 +1046,7 @@ def main():
     elif state == "rotate":
         rotate_account(module, blade)
     elif current_ad is not None:
+        _use_stored_spelling(module, current_ad)
         delete_account(module, blade)
 
     module.exit_json(changed=False)

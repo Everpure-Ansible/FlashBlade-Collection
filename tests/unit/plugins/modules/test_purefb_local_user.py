@@ -7,11 +7,14 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -230,8 +233,29 @@ def _array(visible_lds=(), users=(), groups=None, memberships=None):
     return blade
 
 
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MODULE + "context_not_in_fleet", common.context_not_in_fleet):
+        yield
+
+
+def _version(value):
+    return tuple(int(part) for part in str(value).split("."))
+
+
 def _run(params, blade, check_mode=False):
-    """Run main() against ``blade`` and return the module mock.
+    """Run main() against ``blade`` and return the module mock."""
+    return _run_with_login(params, blade, check_mode=check_mode)[0]
+
+
+def _run_with_login(params, blade, check_mode=False, api_version="2.30"):
+    """Run main() against ``blade``; return the module mock and the login.
 
     The SDK models are replaced by plain data, so a request body can be
     compared as a dict (LocalUserPost, LocalUserPatch), a name
@@ -244,10 +268,14 @@ def _run(params, blade, check_mode=False):
     module.check_mode = check_mode
     with ExitStack() as stack:
         stack.enter_context(patch(MODULE + "AnsibleModule", return_value=module))
-        stack.enter_context(patch(MODULE + "get_system", return_value=blade))
+        get_system = stack.enter_context(
+            patch(MODULE + "get_system", return_value=blade)
+        )
         stack.enter_context(patch(MODULE + "HAS_PYPURECLIENT", True))
-        loose = stack.enter_context(patch(MODULE + "LooseVersion"))
-        loose.return_value.__gt__ = Mock(return_value=False)
+        stack.enter_context(
+            patch(MODULE + "get_rest_api_version", return_value=api_version)
+        )
+        stack.enter_context(patch(MODULE + "LooseVersion", side_effect=_version))
         stack.enter_context(patch(MODULE + "get_error_message", side_effect=_message))
         stack.enter_context(
             patch(MODULE + "ReferenceWritable", side_effect=lambda name: name)
@@ -271,7 +299,7 @@ def _run(params, blade, check_mode=False):
             main()
         except SystemExit:
             pass
-    return module
+    return module, get_system
 
 
 def _writes(blade):
@@ -2061,14 +2089,14 @@ class TestRenameIdempotency:
         assert patched["local_directory_service_names"] == [REALM_LDS]
         assert patched["local_user"] == {"name": "alice2"}
 
-    def test_neither_name_exists_creates_name(self):
-        """A user that does not exist yet is created as name"""
+    def test_neither_name_exists_creates_new_name(self):
+        """A user that does not exist yet is created as new_name, in one request"""
         blade = _array(visible_lds=[REALM_LDS], groups={REALM_LDS: ["staff"]})
         module = _run(self._params(enabled=False), blade)
 
         assert _writes(blade) == [USERS_POST]
         created = blade.post_directory_services_local_users.call_args[1]
-        assert created["names"] == ["alice"]
+        assert created["names"] == ["alice2"]
         assert module.exit_json.call_args[1]["changed"] is True
 
     def test_absent_does_not_follow_new_name(self):
@@ -2098,29 +2126,27 @@ class TestOneNamePerTask:
         )
 
     def test_name_with_a_comma_is_refused_before_any_request(self):
-        """Two users are never updated or deleted through one name"""
-        for state in ("present", "absent"):
-            for check_mode in (True, False):
-                blade = self._two_users()
-                module = _run(
-                    _base_params(
-                        name="alice,bob",
-                        state=state,
-                        local_directory_service=REALM_LDS,
-                        primary_group="staff",
-                        email="both@example.com",
-                    ),
-                    blade,
-                    check_mode=check_mode,
-                )
+        """Two users are never updated through one name"""
+        for check_mode in (True, False):
+            blade = self._two_users()
+            module = _run(
+                _base_params(
+                    name="alice,bob",
+                    local_directory_service=REALM_LDS,
+                    primary_group="staff",
+                    email="both@example.com",
+                ),
+                blade,
+                check_mode=check_mode,
+            )
 
-                module.exit_json.assert_not_called()
-                msg = module.fail_json.call_args[1]["msg"]
-                assert "name alice,bob is not valid" in msg
-                assert "comma" in msg
-                assert _writes(blade) == []
-                blade.get_directory_services_local_directory_services.assert_not_called()
-                blade.get_directory_services_local_users.assert_not_called()
+            module.exit_json.assert_not_called()
+            msg = module.fail_json.call_args[1]["msg"]
+            assert "name alice,bob is not valid" in msg
+            assert "comma" in msg
+            assert _writes(blade) == []
+            blade.get_directory_services_local_directory_services.assert_not_called()
+            blade.get_directory_services_local_users.assert_not_called()
 
     def test_new_name_with_a_comma_is_refused(self):
         """The users of a list of names are not taken for the renamed user"""
@@ -2165,25 +2191,23 @@ class TestOneNamePerTask:
 
     def test_lds_with_a_comma_is_refused(self):
         """Two LDSes are never addressed through one name"""
-        for state in ("present", "absent"):
-            blade = self._two_users()
-            module = _run(
-                _base_params(
-                    name="carol",
-                    state=state,
-                    local_directory_service=REALM_LDS + ",myserver_local",
-                    primary_group="staff",
-                    enabled=False,
-                    password=None,
-                ),
-                blade,
-            )
+        blade = self._two_users()
+        module = _run(
+            _base_params(
+                name="carol",
+                local_directory_service=REALM_LDS + ",myserver_local",
+                primary_group="staff",
+                enabled=False,
+                password=None,
+            ),
+            blade,
+        )
 
-            module.exit_json.assert_not_called()
-            msg = module.fail_json.call_args[1]["msg"]
-            assert "local_directory_service" in msg and "is not valid" in msg
-            assert _writes(blade) == []
-            blade.get_directory_services_local_directory_services.assert_not_called()
+        module.exit_json.assert_not_called()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "local_directory_service" in msg and "is not valid" in msg
+        assert _writes(blade) == []
+        blade.get_directory_services_local_directory_services.assert_not_called()
 
     def test_group_names_with_a_comma_or_empty_are_refused(self):
         """A group reference that the array cannot resolve stops both modes"""
@@ -2218,26 +2242,24 @@ class TestOneNamePerTask:
                 assert _writes(blade) == []
 
     def test_blank_name_fails_with_the_arrays_message(self):
-        """The array refuses the lookup of a blank name; that is not "absent" """
-        for state in ("present", "absent"):
-            blade = self._two_users()
-            module = _run(
-                _base_params(
-                    name="",
-                    state=state,
-                    local_directory_service=REALM_LDS,
-                    primary_group="staff",
-                    enabled=False,
-                    password=None,
-                ),
-                blade,
-            )
+        """The array refuses the lookup of a blank name; nothing is created"""
+        blade = self._two_users()
+        module = _run(
+            _base_params(
+                name="",
+                local_directory_service=REALM_LDS,
+                primary_group="staff",
+                enabled=False,
+                password=None,
+            ),
+            blade,
+        )
 
-            module.exit_json.assert_not_called()
-            msg = module.fail_json.call_args[1]["msg"]
-            assert "Failed to read local user" in msg
-            assert "Missing or invalid parameter." in msg
-            assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "Failed to read local user" in msg
+        assert "Missing or invalid parameter." in msg
+        assert _writes(blade) == []
 
     def test_built_in_user_is_not_taken_for_the_renamed_user(self):
         """No rename ends in a built-in user, so the task does not continue with it"""
@@ -2636,8 +2658,8 @@ class TestRenameRerunWarning:
             assert module.exit_json.call_args[1]["changed"] is False
             assert _writes(blade) == []
 
-    def test_create_under_name_gives_no_warning(self):
-        """With neither name in the LDS the user is created as name"""
+    def test_create_under_new_name_gives_no_warning(self):
+        """With neither name in the LDS the user is created as new_name"""
         blade = _array(
             visible_lds=[REALM_LDS, "myserver_local"],
             users=[_user("alice2", "myserver_local", "staff")],
@@ -2648,4 +2670,652 @@ class TestRenameRerunWarning:
         assert _warnings(module) == []
         assert _writes(blade) == [USERS_POST]
         created = blade.post_directory_services_local_users.call_args[1]
-        assert created["names"] == ["alice"]
+        assert created["names"] == ["alice2"]
+
+
+# ---------------------------------------------------------------------------
+# A removing task for what is not, or cannot be, there reports no change. The
+# client below keeps the users it is given and answers as the array does: a
+# comma separates names and an empty entry is dropped, a * is no pattern, a
+# delete of a list of users that all exist removes every one of them, names
+# match without regard to case and to blanks around them, and the filter on
+# the LDS matches its name only without blanks around it.
+# ---------------------------------------------------------------------------
+
+MOD = MODULE.rstrip(".")
+USER_GONE = "Local user does not exist."
+USER_NAME_RULE = (
+    "User name is not valid. User must be between 1 and 20 characters and "
+    'cannot contain /\\[]:;|=,+*?<>"@'
+)
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+# Values that no user and no LDS can have as its name, with the reason.
+NO_NAMES = [
+    ("alice,bob", LIST_OR_PATTERN),
+    ("alice,", LIST_OR_PATTERN),
+    (",alice", LIST_OR_PATTERN),
+    ("ali*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("alice\nbob", CONTROL_CHARACTER),
+]
+NO_LDS_NAMES = [
+    ("myserver_local," + REALM_LDS, LIST_OR_PATTERN),
+    ("myserver_local,", LIST_OR_PATTERN),
+    (",myserver_local", LIST_OR_PATTERN),
+    ("myserver*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("myserver_local\n" + REALM_LDS, CONTROL_CHARACTER),
+]
+TWO_USERS = [("myserver_local", "alice"), ("myserver_local", "bob")]
+
+
+def _names(values):
+    """The names a request addresses: lower case, no blanks around them"""
+    return [name.strip().lower() for name in ",".join(values).split(",") if name]
+
+
+def _keeping_array(lds=("myserver_local",), users=None, groups=None, hidden=()):
+    """A client that keeps its users and answers a request as the array does.
+
+    ``users`` are (LDS, user) pairs or users made with _user(), TWO_USERS
+    when not given, ``groups`` is {LDS: [group names]} and ``hidden`` names
+    the LDSes the array does not show to the caller although it lists their
+    users. ``blade.users`` holds the users that are left.
+    """
+    users = TWO_USERS if users is None else users
+    blade = Mock()
+    blade.get_fleets.return_value = _ok([])
+    known = dict((name.lower(), name) for name in lds)
+    groups = dict((name.lower(), names) for name, names in (groups or {}).items())
+    kept = {}
+    for user in users:
+        if isinstance(user, tuple):
+            user = _user(user[1], user[0], "staff")
+        kept[(user.local_directory_service.name.lower(), user.name.lower())] = user
+    memberships = {}
+
+    def filtered(kwargs):
+        # a filter compares the name as it is written: no blanks are dropped
+        return kwargs["filter"].partition("='")[2][:-1].lower()
+
+    def get_lds(names, **kwargs):
+        wanted = _names(names)
+        if not wanted:
+            return _error("Missing or invalid parameter.")
+        if [name for name in wanted if name not in known or name in hidden]:
+            return _error("Local directory service does not exist.")
+        return _ok([_ref(known[name]) for name in wanted])
+
+    def get_users(names, **kwargs):
+        wanted = _names(names)
+        if not wanted:
+            return _error("Missing or invalid parameter.")
+        found = [
+            kept[(filtered(kwargs), name)]
+            for name in wanted
+            if (filtered(kwargs), name) in kept
+        ]
+        return _ok(found) if found else _error("Local user was not found.")
+
+    def get_groups(names, **kwargs):
+        found = [
+            _ref(group)
+            for group in groups.get(filtered(kwargs), [])
+            if group.lower() in _names(names)
+        ]
+        return _ok(found) if found else _error("Local group was not found.")
+
+    def get_members(member_names, **kwargs):
+        key = (filtered(kwargs), _names(member_names)[0])
+        return _ok([_edge(group) for group in memberships.get(key, [])])
+
+    def post_users(names, local_directory_service_names, local_user, **kwargs):
+        owner = _names(local_directory_service_names)[0]
+        if "*" in names[0] or "," in names[0]:
+            return _error(USER_NAME_RULE)
+        if (owner, _names(names)[0]) in kept:
+            return _error("Local user already exists.")
+        user = _user(names[0], known[owner], local_user["primary_group"])
+        kept[(owner, _names(names)[0])] = user
+        return _ok([user])
+
+    def post_members(member_names, local_directory_service_names, **kwargs):
+        key = (_names(local_directory_service_names)[0], _names(member_names)[0])
+        if key not in kept:
+            return _error(USER_GONE)
+        memberships.setdefault(key, []).extend(kwargs["local_membership"])
+        return _ok([])
+
+    def delete_users(names, local_directory_service_names, **kwargs):
+        owners = _names(local_directory_service_names)
+        if len(owners) != 1 or owners[0] not in known:
+            return _error("Local directory service does not exist.")
+        wanted = _names(names)
+        if [name for name in wanted if "*" in name]:
+            return _error(USER_NAME_RULE)
+        if not wanted or [name for name in wanted if (owners[0], name) not in kept]:
+            return _error(USER_GONE)
+        for name in wanted:
+            del kept[(owners[0], name)]
+        return _ok([])
+
+    blade.get_directory_services_local_directory_services.side_effect = get_lds
+    blade.get_directory_services_local_users.side_effect = get_users
+    blade.get_directory_services_local_groups.side_effect = get_groups
+    blade.get_directory_services_local_users_members.side_effect = get_members
+    blade.post_directory_services_local_users.side_effect = post_users
+    blade.post_directory_services_local_users_members.side_effect = post_members
+    blade.delete_directory_services_local_users.side_effect = delete_users
+    for write in (USERS_PATCH, MEMBERS_DELETE):
+        getattr(blade, write).return_value = _ok([])
+    blade.users = kept
+    blade.memberships = memberships
+    return blade
+
+
+def _left(blade):
+    """The users the array still has, as (LDS, user) in the stored spelling"""
+    return sorted(
+        (user.local_directory_service.name, user.name) for user in blade.users.values()
+    )
+
+
+def _absent(**overrides):
+    """A task that removes: nothing but the names is given"""
+    params = _base_params(state="absent", enabled=None, password=None)
+    params.update(overrides)
+    return params
+
+
+class TestAbsentNamesNoUserCanHave:
+    """state=absent with a name that no user, or no LDS, can have"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_name_of_no_user_ends_the_removal_unchanged(self, name, reason, check_mode):
+        blade = _keeping_array()
+        module, get_system = _run_with_login(
+            _absent(name=name), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == [
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        ]
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert _left(blade) == TWO_USERS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds, reason", NO_LDS_NAMES)
+    def test_name_of_no_lds_ends_the_removal_unchanged(self, lds, reason, check_mode):
+        blade = _keeping_array(lds=["myserver_local", REALM_LDS])
+        module, get_system = _run_with_login(
+            _absent(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == [
+            "local_directory_service {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(lds, reason)
+        ]
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert _left(blade) == TWO_USERS
+
+    def test_one_warning_when_neither_value_is_a_name(self):
+        blade = _keeping_array()
+        module = _run(_absent(name="alice,bob", local_directory_service="*"), blade)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        assert len(_warnings(module)) == 1
+        assert _warnings(module)[0].startswith("local_directory_service '*'")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["alice,bob", "ali*", "*", ""])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name, check_mode):
+        blade = _keeping_array(groups={"myserver_local": ["staff"]})
+        module, get_system = _run_with_login(
+            _base_params(name=name, primary_group="staff"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        assert _warnings(module) == []
+        get_system.assert_called_once()
+        assert _left(blade) == TWO_USERS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_options_that_name_nothing_to_remove_are_not_looked_at(self, check_mode):
+        blade = _keeping_array()
+        module = _run(
+            _absent(
+                new_name="carol,dave*",
+                primary_group="staff,developers",
+                groups=["developers,staff", "*", ""],
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _warnings(module) == []
+        assert _left(blade) == (TWO_USERS if check_mode else TWO_USERS[1:])
+
+
+class TestAbsentUser:
+    """state=absent deletes the one user the task names, or nothing"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["carol", "CAROL", " carol ", "ali"])
+    def test_missing_user_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = _keeping_array()
+        module = _run(_absent(name=name), blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == []
+        assert _writes(blade) == []
+        assert _left(blade) == TWO_USERS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", ["nolds", " nolds ", "realm1::nolds"])
+    def test_missing_lds_is_unchanged_without_a_warning(self, lds, check_mode):
+        blade = _keeping_array()
+        module = _run(
+            _absent(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert _warnings(module) == []
+        assert _writes(blade) == []
+        assert _left(blade) == TWO_USERS
+
+    @pytest.mark.parametrize("name", ["alice", "ALICE", " alice "])
+    @pytest.mark.parametrize(
+        "lds", ["myserver_local", "MYSERVER_LOCAL", " myserver_local "]
+    )
+    def test_user_is_deleted_under_the_stored_name(self, lds, name):
+        blade = _keeping_array()
+        module = _run(_absent(name=name, local_directory_service=lds), blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=[name],
+            filter="local_directory_service.name='{0}'".format(lds.strip()),
+        )
+        blade.delete_directory_services_local_users.assert_called_once_with(
+            names=["alice"], local_directory_service_names=[lds.strip()]
+        )
+        assert _left(blade) == TWO_USERS[1:]
+
+    @pytest.mark.parametrize("name", ["alice", "ALICE", " alice "])
+    @pytest.mark.parametrize("lds", ["myserver_local", " myserver_local "])
+    def test_check_mode_reports_the_delete_and_sends_nothing(self, lds, name):
+        blade = _keeping_array()
+        module = _run(
+            _absent(name=name, local_directory_service=lds), blade, check_mode=True
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == []
+        assert _left(blade) == TWO_USERS
+
+    def test_user_of_the_same_name_in_another_lds_is_left_alone(self):
+        blade = _keeping_array(
+            lds=["myserver_local", REALM_LDS],
+            users=[("myserver_local", "alice"), (REALM_LDS, "alice")],
+        )
+        module = _run(_absent(local_directory_service=REALM_LDS), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _left(blade) == [("myserver_local", "alice")]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_built_in_user_is_still_refused(self, check_mode):
+        blade = _keeping_array(
+            users=[_user("Administrator", "myserver_local", "staff", built_in=True)]
+        )
+        module = _run(_absent(name="administrator"), blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Refusing to delete built-in local user administrator"
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_user_of_an_lds_the_array_hides_is_still_refused(self, check_mode):
+        blade = _keeping_array(hidden=["myserver_local"])
+        module = _run(_absent(), blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        assert "does not exist or cannot be managed by this user" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert _writes(blade) == []
+        assert _left(blade) == TWO_USERS
+
+    def test_refused_delete_is_reported_with_the_array_message(self):
+        blade = _keeping_array()
+        delete = blade.delete_directory_services_local_users
+        delete.side_effect = None
+        delete.return_value = _error("Local user is in use.")
+        module = _run(_absent(), blade)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete local user alice. Error: Local user is in use."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_still_fails(self, check_mode):
+        blade = _keeping_array()
+        lookup = blade.get_directory_services_local_users
+        lookup.side_effect = None
+        lookup.return_value = _error("Operation not permitted.", 403)
+        module = _run(_absent(), blade, check_mode=check_mode)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read local user alice. Error: Operation not permitted."
+        )
+        assert _writes(blade) == []
+
+
+class TestOlderArray:
+    """An array that is older than local users holds none"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.23"])
+    def test_absent_is_unchanged(self, api_version, check_mode):
+        blade = _keeping_array()
+        module, get_system = _run_with_login(
+            _absent(), blade, check_mode=check_mode, api_version=api_version
+        )
+
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _warnings(module) == []
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_on_another_array_of_the_fleet_fails(self, check_mode):
+        """The array of the task cannot be asked about a user of another one"""
+        blade = _keeping_array()
+        module, _get_system = _run_with_login(
+            _absent(context="array2"), blade, check_mode=check_mode, api_version="2.23"
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "FlashBlade REST version not supported. "
+            "Minimum version required: 2.24 (Purity//FB 4.6.8+)"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_fails(self, check_mode):
+        blade = _keeping_array()
+        module, _get_system = _run_with_login(
+            _base_params(primary_group="staff"),
+            blade,
+            check_mode=check_mode,
+            api_version="2.23",
+        )
+
+        module.exit_json.assert_not_called()
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+    def test_array_with_local_users_is_asked(self):
+        blade = _keeping_array()
+        module, _get_system = _run_with_login(_absent(), blade, api_version="2.24")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _left(blade) == TWO_USERS[1:]
+
+
+class TestFleetContext:
+    """Every request of a task goes to the array its context names"""
+
+    CASES = [
+        dict(state="absent"),
+        dict(state="absent", name="carol"),
+        dict(state="absent", local_directory_service="nolds"),
+        dict(primary_group="staff", email="a@example.com", groups=["developers"]),
+        dict(primary_group="developers", groups=[]),
+        dict(name="carol", primary_group="staff", groups=["developers"]),
+        dict(name="carol", new_name="dave", primary_group="staff", groups=["staff"]),
+        dict(new_name="alice2", primary_group="staff"),
+    ]
+
+    @staticmethod
+    def _requests(blade):
+        return [
+            call
+            for call in blade.method_calls
+            if call[0] not in ("get_fleets", "get_arrays")
+        ]
+
+    def _blade(self):
+        return _keeping_array(groups={"myserver_local": ["staff", "developers"]})
+
+    @pytest.mark.parametrize("params", CASES)
+    def test_with_a_context_every_request_carries_it(self, params):
+        blade = self._blade()
+        module = _run(_base_params(context="array2", **params), blade)
+
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert call[2]["context_names"] == ["array2"], call
+
+    @pytest.mark.parametrize("params", CASES)
+    def test_without_a_context_no_request_carries_one(self, params):
+        blade = self._blade()
+        module = _run(_base_params(**params), blade)
+
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_fails_and_names_the_array(
+        self, state, check_mode
+    ):
+        blade = self._blade()
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _error(NOT_IN_FLEET)
+        module = _run(
+            _base_params(state=state, primary_group="staff", context="Array2"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array Array2 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        lookup.assert_called_once_with(
+            names=["myserver_local"], context_names=["Array2"]
+        )
+        blade.get_directory_services_local_users.assert_not_called()
+        assert _writes(blade) == []
+        assert _left(blade) == TWO_USERS
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_read_refused_for_another_reason_keeps_its_message(self, state):
+        blade = self._blade()
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _error("Operation not permitted.", 403)
+        module = _run(
+            _base_params(state=state, primary_group="staff", context="array2"),
+            blade,
+            check_mode=True,
+        )
+
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read local directory service myserver_local. "
+            "Error: Operation not permitted."
+        )
+
+
+class TestNewNameOfAUserThatDoesNotExist:
+    """A user that neither name finds is created under its new name"""
+
+    def _params(self, **overrides):
+        params = _base_params(
+            name="carol",
+            new_name="dave",
+            primary_group="staff",
+            enabled=False,
+            password=None,
+        )
+        params.update(overrides)
+        return params
+
+    def _blade(self, lds="myserver_local"):
+        return _keeping_array(
+            lds=[lds],
+            users=[(lds, "alice")],
+            groups={lds: ["staff", "developers"]},
+        )
+
+    def test_user_is_created_as_new_name(self):
+        blade = self._blade()
+        module = _run(self._params(uid=5001), blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == [USERS_POST]
+        assert blade.post_directory_services_local_users.call_args[1] == {
+            "names": ["dave"],
+            "local_directory_service_names": ["myserver_local"],
+            "local_user": {"enabled": False, "primary_group": "staff", "uid": 5001},
+        }
+        assert _warnings(module) == []
+        assert _left(blade) == [("myserver_local", "alice"), ("myserver_local", "dave")]
+
+    def test_check_mode_sends_nothing(self):
+        blade = self._blade()
+        module = _run(self._params(), blade, check_mode=True)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == []
+
+    def test_memberships_are_added_to_the_user_under_its_new_name(self):
+        blade = self._blade()
+        module = _run(self._params(groups=["developers"]), blade)
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == [USERS_POST, MEMBERS_POST]
+        members = blade.get_directory_services_local_users_members
+        assert members.call_args[1]["member_names"] == ["dave"]
+        post = blade.post_directory_services_local_users_members.call_args[1]
+        assert post["member_names"] == ["dave"]
+        assert post["local_membership"] == ["developers"]
+
+    def test_user_of_a_realm_lds_is_created_under_its_new_name(self):
+        blade = self._blade(lds=REALM_LDS)
+        module = _run(self._params(local_directory_service=REALM_LDS), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        created = blade.post_directory_services_local_users.call_args[1]
+        assert created["names"] == ["dave"]
+        assert created["local_directory_service_names"] == [REALM_LDS]
+
+    def test_new_name_in_another_case_is_the_name_created(self):
+        blade = self._blade()
+        module = _run(self._params(new_name="CAROL"), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        created = blade.post_directory_services_local_users.call_args[1]
+        assert created["names"] == ["CAROL"]
+
+    def test_refused_create_names_the_user_it_tried_to_create(self):
+        blade = self._blade()
+        post = blade.post_directory_services_local_users
+        post.side_effect = None
+        post.return_value = _error("User name is not valid.")
+        module = _run(self._params(), blade)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to create local user dave. Error: User name is not valid."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_the_next_run_changes_nothing(self, check_mode):
+        blade = self._blade()
+        _run(self._params(), blade)
+        blade.reset_mock()
+        module = _run(self._params(), blade, check_mode=check_mode)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+        assert _warnings(module) == []
+
+    @pytest.mark.parametrize("new_name", [None, ""])
+    def test_task_without_a_new_name_creates_name(self, new_name):
+        blade = self._blade()
+        module = _run(self._params(new_name=new_name), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        created = blade.post_directory_services_local_users.call_args[1]
+        assert created["names"] == ["carol"]
+
+    def test_password_is_still_required_for_an_enabled_user(self):
+        blade = self._blade()
+        module = _run(self._params(enabled=True), blade)
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "'password' is required when creating an enabled local user"
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_creates_nothing(self, check_mode):
+        blade = self._blade()
+        module = _run(self._params(state="absent"), blade, check_mode=check_mode)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    def test_new_name_is_still_checked_before_any_request(self):
+        blade = self._blade()
+        module = _run(self._params(new_name="dave,erin"), blade, check_mode=True)
+
+        module.exit_json.assert_not_called()
+        assert "new_name dave,erin is not valid" in module.fail_json.call_args[1]["msg"]
+        blade.get_directory_services_local_directory_services.assert_not_called()
+        assert _writes(blade) == []

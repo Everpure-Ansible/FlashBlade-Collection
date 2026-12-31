@@ -32,6 +32,9 @@ options:
     - Create or delete lifecycle rule
     - C(absent) deletes the rule whatever the options for its durations,
       date and prefix hold. They are not used and not checked.
+    - No bucket and no rule has a name that is empty or holds a comma or a
+      C(*). For such a I(bucket) or I(name) C(absent) reports no change,
+      with a warning, and deletes nothing.
     - C(absent) reports no change, with a message, when the array says that
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read
@@ -53,7 +56,8 @@ options:
       administrator must use the realm-qualified name; a bare name is not
       placed in, or resolved to, the administrator's realm.
     - The name of one bucket is needed. A pattern or a list of names is
-      refused. The letter case of the name does not matter.
+      refused, except with I(state=absent), see I(state). The letter case
+      of the name does not matter.
     type: str
     required: true
   name:
@@ -63,7 +67,8 @@ options:
     - The letter case of a rule name matters, C(Rule1) and C(rule1) are
       two rules.
     - A name that holds a comma is refused, the array reads it as a list of
-      names.
+      names. With I(state=absent) see I(state).
+    - With I(state=absent) the blanks around the name are not part of it.
     type: str
     required: true
   enabled:
@@ -196,8 +201,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils imp
     time_to_milliseconds,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from datetime import datetime
 
@@ -221,12 +229,34 @@ def _context_kwargs(module, api_version):
     return {}
 
 
+def _bucket_parts(module):
+    """Return the parts of the bucket name, each under a label of its own.
+
+    A bucket in a realm is realm::bucket. No bucket has a name with an
+    empty part, such as realm1:: or ::bkt, and such a value is not empty as
+    a whole, so the parts are what a removing task is checked by. Of the
+    realms of the value the first that cannot be the name of a realm is
+    returned.
+    """
+    pieces = module.params["bucket"].split("::")
+    parts = {}
+    realms = pieces[:-1]
+    if realms:
+        no_realm = [realm for realm in realms if one_object_name(realm) is None]
+        parts["realm of bucket"] = (no_realm or realms)[0]
+    parts["bucket"] = pieces[-1]
+    return parts
+
+
 def _check_one_name(module, option, kind):
     """Fail when the value of option holds a comma.
 
     The array reads a comma as a separator of names and answers a look-up
     of such a value with every object it names, so the task would no longer
     be about the one rule it names.
+
+    A task with state absent never gets here with such a value: main() has
+    ended it without a change, because no bucket and no rule has that name.
     """
     value = module.params[option]
     if value and "," in value:
@@ -286,7 +316,8 @@ def _get_bucket(module, blade, api_version):
     The array reads a name as a pattern and answers with every bucket that
     matches, whatever the letter case of the name. Only the bucket that has
     the name asked for is taken, never one that matches it some other way:
-    an answer without that bucket fails the task.
+    an answer without that bucket fails the task. A context that names no
+    array of the fleet is reported as that.
     """
     name = module.params["bucket"]
     res = blade.get_buckets(names=[name], **_context_kwargs(module, api_version))
@@ -295,7 +326,8 @@ def _get_bucket(module, blade, api_version):
         if NOT_FOUND in str(error).lower():
             return None
         module.fail_json(
-            msg="Failed to read bucket {0}. Error: {1}".format(name, error)
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to read bucket {0}. Error: {1}".format(name, error)
         )
     for bucket in list(res.items):
         if str(bucket.name).strip().lower() == name.strip().lower():
@@ -372,8 +404,8 @@ def _convert_date_to_epoch(module):
     return epoch_milliseconds
 
 
-def delete_rule(module, blade):
-    """Delete lifecycle rule"""
+def delete_rule(module, blade, rule):
+    """Delete lifecycle rule, under the name the array returned for it"""
     changed = True
     api_version = get_rest_api_version(blade)
     if not module.check_mode:
@@ -382,13 +414,11 @@ def delete_rule(module, blade):
             and module.params["context"]
         ):
             res = blade.delete_lifecycle_rules(
-                names=[module.params["bucket"] + "/" + module.params["name"]],
+                names=[rule.name],
                 context_names=[module.params["context"]],
             )
         else:
-            res = blade.delete_lifecycle_rules(
-                names=[module.params["bucket"] + "/" + module.params["name"]]
-            )
+            res = blade.delete_lifecycle_rules(names=[rule.name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete lifecycle rule {0} for bucket {1}. Error: {2}".format(
@@ -635,10 +665,19 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # No bucket and no rule has a name that is empty or holds a comma, * or
+    # a control character: with state absent such a rule is absent, which is
+    # settled before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, ["bucket", "name"])
+    absent_unless_one_object_name(module, _bucket_parts(module))
+    if state == "absent":
+        # The rule is read and deleted as bucket/name, so the blanks around
+        # its name, which the array ignores around a name, are left out
+        module.params["name"] = one_object_name(module.params["name"])
     # A task is about one rule of one bucket
     _check_one_name(module, "bucket", "bucket")
     _check_one_name(module, "name", "lifecycle rule")
-    state = module.params["state"]
     if state == "present":
         # A rule is deleted whatever the options of its settings hold, so
         # they are checked only for a rule that is created or changed
@@ -696,7 +735,7 @@ def main():
     elif state == "present" and not rule:
         create_rule(module, blade)
     elif state == "absent" and rule:
-        delete_rule(module, blade)
+        delete_rule(module, blade, rule)
 
     module.exit_json(changed=False)
 

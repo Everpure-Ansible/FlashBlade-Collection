@@ -129,6 +129,8 @@ options:
   context:
     description:
     - Name of fleet member on which to perform the operation.
+    - The export and its file system, server and policies are read on that
+      fleet member, and the export is created, changed and removed there.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet. The task fails
       for an array that is not in the fleet.
@@ -441,14 +443,18 @@ def _check_server(module, blade):
     """Fail unless the server of the export exists.
 
     The array answers a name it does not find with an error or with an empty
-    list, depending on its version.
+    list, depending on its version. The server is looked up where the export
+    is read and written: on the fleet member that context names.
     """
     server = module.params["server"]
-    res = blade.get_servers(names=[server])
+    res = blade.get_servers(names=[server], **_context_kwargs(module))
     if res.status_code == 200:
         if list(res.items):
             return
     else:
+        not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         error = get_error_message(res)
         if not _does_not_exist(error):
             module.fail_json(
@@ -914,7 +920,11 @@ def create_export(module, blade):
 
 
 def modify_export(module, blade, export):
-    """Modify Filesystem"""
+    """Modify Filesystem Export
+
+    The export is changed on the array it was read from: the fleet member
+    that context names.
+    """
     _warn_fs_policy_collision(module, blade)
     changed_export = False
     changed_policy = False
@@ -947,7 +957,9 @@ def modify_export(module, blade, export):
                         export_name=export_name,
                     )
                 res = blade.patch_file_system_exports(
-                    names=[export.name], file_system_export=exp_obj
+                    names=[export.name],
+                    file_system_export=exp_obj,
+                    **_context_kwargs(module),
                 )
                 if res.status_code != 200:
                     error = get_error_message(res)
@@ -992,7 +1004,9 @@ def modify_export(module, blade, export):
                         export_name=export_name,
                     )
                 res = blade.patch_file_system_exports(
-                    names=[export.name], file_system_export=exp_obj
+                    names=[export.name],
+                    file_system_export=exp_obj,
+                    **_context_kwargs(module),
                 )
                 if res.status_code != 200:
                     error = get_error_message(res)

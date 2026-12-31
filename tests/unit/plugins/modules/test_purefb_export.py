@@ -2809,3 +2809,177 @@ class TestContextNotInTheFleet:
             "Failed to read export exp1 of file system fs1. Error: "
             "Cannot find array in fleet"
         )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", [{"export_policy": "nfs2"}, {"rename": "exp2"}])
+    def test_server_lookup_in_a_context_that_is_not_in_the_fleet_fails(
+        self, task, check_mode
+    ):
+        """The server is the first thing a task that creates or changes
+        reads on the array named in context."""
+        blade = _blade([_export()])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _error("Cannot find array in fleet")
+        module, body, login = _run(
+            blade, check_mode=check_mode, context="array9", **task
+        )
+        assert _failed(module) == NOT_IN_FLEET
+        blade.get_file_system_exports.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_server_lookup_refused_without_a_context_keeps_its_message(self):
+        blade = _blade([_export()])
+        blade.get_servers.side_effect = None
+        blade.get_servers.return_value = _error("Cannot find array in fleet")
+        module, body, login = _run(blade, export_policy="nfs2")
+        assert _failed(module) == (
+            "Failed to read server _array_server. Error: Cannot find array in fleet"
+        )
+
+
+# the reads that tell whether the array is in a fleet take no context
+FLEET_READS = ("get_fleets", "get_arrays")
+EXPORTS_OF = {
+    "none": lambda: [],
+    "nfs": lambda: [_export()],
+    "smb": lambda: [
+        _export(
+            protocol="SMB",
+            policy="_smb_client_allow_everyone",
+            share_policy="_smb_share_allow_everyone",
+        )
+    ],
+}
+# a task, the exports the array holds, the request the task ends with
+EVERY_WRITE = [
+    ({"export_policy": "nfs1"}, "none", "post_file_system_exports"),
+    ({"type": "SMB"}, "none", "post_file_system_exports"),
+    ({"export_policy": "nfs2"}, "nfs", "patch_file_system_exports"),
+    ({"rename": "exp2"}, "nfs", "patch_file_system_exports"),
+    ({"rename": "exp2", "export_policy": "nfs2"}, "nfs", "patch_file_system_exports"),
+    ({"type": "SMB", "share_policy": "share1"}, "smb", "patch_file_system_exports"),
+    ({"type": "SMB", "rename": "exp2"}, "smb", "patch_file_system_exports"),
+    (
+        {"type": "SMB", "rename": "exp2", "share_policy": "share1"},
+        "smb",
+        "patch_file_system_exports",
+    ),
+    ({"state": "absent"}, "nfs", "delete_file_system_exports"),
+]
+
+
+def _requests(blade):
+    """(method, arguments) of each request of a run, in the order sent,
+    without the reads that tell whether the array is in a fleet."""
+    return [
+        (call[0], call[2]) for call in blade.method_calls if call[0] not in FLEET_READS
+    ]
+
+
+class TestEveryRequestGoesToTheArrayOfTheTask:
+    """With a context the export is read, created, changed and removed on
+    the fleet member it names: every request carries the context. A change
+    of an export, and the lookup of its server, went to the array that
+    received the request. A task without a context sends none."""
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_with_a_context_every_request_carries_it(self, task, exports, write):
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, context="array2", **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert _writes(blade) == [write]
+        assert [
+            method
+            for method, sent in requests
+            if sent.get("context_names") != ["array2"]
+        ] == []
+        blade.get_fleets.assert_not_called()
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_without_a_context_no_request_carries_one(self, task, exports, write):
+        """An array that is in no fleet refuses a context."""
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert [method for method, sent in requests if "context_names" in sent] == []
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_on_a_fleet_member_every_request_names_the_array_itself(
+        self, task, exports, write
+    ):
+        """Without a context an array of a fleet is asked under its own name."""
+        blade = _blade(EXPORTS_OF[exports]())
+        blade.get_fleets.return_value = _response([_named("fleet1")])
+        blade.get_arrays.return_value = _response([_named("array1")])
+        module, body, login = _run(blade, **task)
+        assert _changed(module) is True
+        requests = _requests(blade)
+        assert requests[-1][0] == write
+        assert [
+            method
+            for method, sent in requests
+            if sent.get("context_names") != ["array1"]
+        ] == []
+        blade.get_fleets.assert_called_once_with()
+        blade.get_arrays.assert_called_once_with()
+
+    @pytest.mark.parametrize("task, exports, write", EVERY_WRITE)
+    def test_check_mode_reads_in_the_context_and_writes_nothing(
+        self, task, exports, write
+    ):
+        blade = _blade(EXPORTS_OF[exports]())
+        module, body, login = _run(blade, check_mode=True, context="array2", **task)
+        assert _changed(module) is True
+        assert _writes(blade) == []
+        assert [
+            method
+            for method, sent in _requests(blade)
+            if sent.get("context_names") != ["array2"]
+        ] == []
+
+    def test_change_in_a_context_is_sent_to_that_fleet_member(self):
+        """The export was read from the fleet member and changed, by its
+        name, on the array that received the request."""
+        blade = _blade([_export()])
+        module, body, login = _run(blade, export_policy="nfs2", context="array2")
+        assert _changed(module) is True
+        blade.patch_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"],
+            file_system_export={"policy": {"name": "nfs2"}},
+            context_names=["array2"],
+        )
+
+    def test_change_on_an_array_that_is_in_no_fleet_carries_no_context(self):
+        blade = _blade([_export()])
+        module, body, login = _run(blade, export_policy="nfs2")
+        assert _changed(module) is True
+        blade.patch_file_system_exports.assert_called_once_with(
+            names=["_array_server::NFS::exp1"],
+            file_system_export={"policy": {"name": "nfs2"}},
+        )
+
+    def test_server_is_looked_up_on_the_fleet_member(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade,
+            check_mode=True,
+            export_policy="nfs1",
+            server="srv1",
+            context="array2",
+        )
+        assert _changed(module) is True
+        blade.get_servers.assert_called_once_with(
+            names=["srv1"], context_names=["array2"]
+        )
+
+    def test_server_lookup_without_a_context_sends_none(self):
+        blade = _blade()
+        module, body, login = _run(
+            blade, check_mode=True, export_policy="nfs1", server="srv1"
+        )
+        assert _changed(module) is True
+        blade.get_servers.assert_called_once_with(names=["srv1"])

@@ -38,11 +38,13 @@ options:
       realm is a different LDS at the array level.
     - A realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
-    - A task manages one LDS. A name that contains a comma is refused,
-      because the array reads a comma as the separator of a list of names.
-    - No LDS can have a name that is empty or made of blanks only.
-      I(state=absent) reports no change for such a name; I(state=present)
-      fails with the answer of the array.
+    - A task manages one LDS. With I(state=present) a name that contains a
+      comma is refused, because the array reads a comma as the separator of
+      a list of names, and a name that is empty or made of blanks only fails
+      with the answer of the array.
+    - No LDS has a name that is empty or holds a comma, a C(*) or a control
+      character such as a line break. With I(state=absent) the task reports
+      no change for such a name, with a warning, and deletes nothing.
     type: str
     required: true
   state:
@@ -51,6 +53,9 @@ options:
     - I(state=absent) issues a direct DELETE. The module preflight-checks
       C(/servers) and refuses to delete an LDS still attached to any server;
       detach it via M(everpure.flashblade.purefb_server) first.
+    - I(state=absent) reports no change for an LDS that does not exist, and
+      on an array that is older than Purity//FB 4.6.8, which has no LDS,
+      unless I(context) is given.
     type: str
     default: present
     choices: [ absent, present ]
@@ -168,6 +173,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -176,8 +183,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 
 MIN_REQUIRED_API_VERSION = "2.24"
-# What the array answers when the array named in context is not in its fleet
-NOT_IN_FLEET = "cannot find array in fleet"
 
 
 def _context_kwargs(module):
@@ -196,9 +201,8 @@ def _check_name(module):
 
     The array reads a comma as the separator of a list of names, so a name
     with a comma addresses several LDSes in one request: the lookup returns
-    the first of them, a change or a delete goes to all of them, and the
-    delete preflight, which filters the servers on the name as given, finds
-    no attached server.
+    the first of them and a change goes to all of them. A task that removes
+    never gets here with such a name: it has ended without a change.
     """
     name = module.params["name"]
     if "," in name:
@@ -209,15 +213,6 @@ def _check_name(module):
                 "than one local directory service. Give one name."
             ).format(name)
         )
-
-
-def _is_blank(name):
-    """True for a name that is empty or made of blanks only.
-
-    The array refuses such a name ("Missing or invalid parameter."), so no
-    LDS can have it.
-    """
-    return not name.strip()
 
 
 def _get_lds(module, blade):
@@ -241,11 +236,8 @@ def _get_lds(module, blade):
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
         return None
-    if module.params["context"] and NOT_IN_FLEET in str(error).lower():
-        msg = "Array {0} named in context is not in the fleet. Error: {1}".format(
-            module.params["context"], error
-        )
-    else:
+    msg = context_not_in_fleet(res, module.params["context"])
+    if not msg:
         msg = "Failed to read local directory service {0}. Error: {1}".format(
             module.params["name"], error
         )
@@ -253,14 +245,20 @@ def _get_lds(module, blade):
     return None
 
 
-def _find_attached_server(module, blade):
+def _find_attached_server(module, blade, name=None):
     """Return the name of a server attached to this LDS, or None.
+
+    name is the name the array stores for the LDS; it defaults to the name
+    of the task. The servers are filtered on it, and a filter matches a name
+    only without blanks around it.
 
     Fails the module if the attachment check itself errors, so the delete
     preflight can never silently pass on an API failure.
     """
     ctx = _context_kwargs(module)
-    filter_expr = "local_directory_service.name='{0}'".format(module.params["name"])
+    filter_expr = "local_directory_service.name='{0}'".format(
+        name or module.params["name"]
+    )
     res = blade.get_servers(filter=filter_expr, **ctx)
     if res.status_code != 200:
         module.fail_json(
@@ -275,8 +273,10 @@ def _find_attached_server(module, blade):
     return getattr(items[0], "name", None)
 
 
-def delete_lds(module, blade):
-    attached = _find_attached_server(module, blade)
+def delete_lds(module, blade, lds):
+    """Delete the LDS the lookup returned, under the name the array stores."""
+    stored = getattr(lds, "name", None) or module.params["name"]
+    attached = _find_attached_server(module, blade, stored)
     if attached:
         module.fail_json(
             msg=(
@@ -288,7 +288,7 @@ def delete_lds(module, blade):
     if not module.check_mode:
         ctx = _context_kwargs(module)
         res = blade.delete_directory_services_local_directory_services(
-            names=[module.params["name"]], **ctx
+            names=[stored], **ctx
         )
         if res.status_code != 200:
             module.fail_json(
@@ -382,21 +382,26 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # No LDS has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such an LDS is absent, which is settled
+    # before the array is contacted. state=present is left alone.
+    absent_unless_one_object_name(module, ["name"])
     _check_name(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if module.params["state"] == "absent" and not module.params["context"]:
+            # An array that is older than local directory services holds
+            # none. With a context the LDS is on another array, which this
+            # array cannot be asked about, so that removal fails below.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
                 "Minimum version required: {0} (Purity//FB 4.6.8+)"
             ).format(MIN_REQUIRED_API_VERSION)
         )
-
-    if module.params["state"] == "absent" and _is_blank(module.params["name"]):
-        # nothing to look up and nothing to delete
-        module.exit_json(changed=False)
 
     if not module.params["context"]:
         # If no context is provided set the context to the local array name
@@ -408,7 +413,7 @@ def main():
     state = module.params["state"]
 
     if state == "absent" and lds:
-        delete_lds(module, blade)
+        delete_lds(module, blade, lds)
     elif state == "absent":
         module.exit_json(changed=False)
     elif state == "present" and not lds:

@@ -40,15 +40,22 @@ options:
     description:
     - Name of the local group inside the LDS.
     - The name never takes a realm prefix, also when the LDS is in a realm.
-      A name that contains C(::) is refused.
-    - A name that contains a comma is refused as well. The array reads a
-      comma as the separator of a list of names.
+      With I(state=present) a name that contains C(::) is refused.
+    - With I(state=present) a name that contains a comma is refused as well.
+      The array reads a comma as the separator of a list of names.
     - Both rules apply to I(new_name) too.
+    - No group has a name that is empty or holds C(::), a comma, a C(*) or a
+      control character such as a line break. With I(state=absent) the task
+      reports no change for such a name, with a warning, and deletes
+      nothing.
     type: str
     required: true
   state:
     description:
     - Whether the local group should exist or not.
+    - I(state=absent) reports no change for a group that does not exist, and
+      on an array that is older than Purity//FB 4.6.8, which has no local
+      groups, unless I(context) is given.
     type: str
     default: present
     choices: [ absent, present ]
@@ -59,7 +66,9 @@ options:
     - The LDS has to exist. The module fails when the array does not find
       it, in check mode as well. With I(state=absent) a group of an LDS that
       does not exist is reported as absent.
-    - The option names one LDS. A name that contains a comma is refused.
+    - The option names one LDS. With I(state=present) a name that contains a
+      comma is refused. With I(state=absent) the task reports no change,
+      with a warning, for a name that no LDS can have, as for I(name).
     - Attach LDSes to servers via M(everpure.flashblade.purefb_server).
     type: str
     required: true
@@ -115,6 +124,7 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -199,8 +209,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -234,14 +247,36 @@ def _lds_filter(local_ds_name, extra=None):
     return expr
 
 
+def _absent_unless_group_name(module):
+    """End a removing task without a change when no group can have its name.
+
+    No LDS and no group has a name that is empty or holds a comma, * or a
+    control character, and no group has a name with a realm prefix: a group
+    is placed by its LDS and the array refuses a colon in its name. Such a
+    group is absent. That is settled from the task alone, before the array
+    is contacted, so check mode and a real run agree, and it is said in one
+    warning. A task that does not remove is left to _check_names().
+    """
+    absent_unless_one_object_name(module, ["local_directory_service", "name"])
+    name = module.params["name"]
+    if module.params["state"] == "absent" and "::" in name:
+        module.warn(
+            "name {0!r} is not the name of a local group: a local group is "
+            "named without a realm prefix, the realm is part of "
+            "local_directory_service. Nothing was removed.".format(name)
+        )
+        module.exit_json(changed=False)
+
+
 def _check_names(module):
     """Fail on a name that is not the name of one object, before any request.
 
     A group is placed by its LDS. Its own name carries no realm, and the array
     refuses a colon in it. The array reads a comma as the separator of a list
     of names, so a name with a comma addresses several groups, or several
-    LDSes, in one request. The refusals here say what works, for every state
-    and in check mode as well.
+    LDSes, in one request. The refusals here say what works, in check mode as
+    well. A task that removes never gets here with such a name: it has ended
+    without a change, see _absent_unless_group_name().
     """
     options = ["name"]
     if module.params["state"] == "present":
@@ -286,7 +321,10 @@ def _get_lds(module, blade, local_ds_name):
     The array answers "does not exist" for a name it does not find and for an
     LDS the caller may not manage, such as one outside the realm of a
     realm-scoped administrator. It lists the groups of the latter all the
-    same, so the LDS is read before any group is looked up in it.
+    same, so the LDS is read before any group is looked up in it. This is
+    the first request that carries the context of the task: when the array
+    answers that the array named there is not in its fleet, the failure
+    names that array.
     """
     res = blade.get_directory_services_local_directory_services(
         names=[local_ds_name], **_context_kwargs(module)
@@ -296,6 +334,9 @@ def _get_lds(module, blade, local_ds_name):
         return items[0] if items else None
     if _missing(res):
         return None
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     module.fail_json(
         msg="Failed to read local directory service {0}. Error: {1}".format(
             local_ds_name, get_error_message(res)
@@ -424,11 +465,15 @@ def _get_current_user_members(module, blade, local_ds_name, group_name=None):
     return result
 
 
-def _get_all_current_members(module, blade, local_ds_name):
-    """Return the full list of member edges for this group (any type)."""
+def _get_all_current_members(module, blade, local_ds_name, group_name=None):
+    """Return the full list of member edges for this group (any type).
+
+    group_name is the name the array stores for the group; it defaults to
+    the name of the task.
+    """
     ctx = _context_kwargs(module)
     res = blade.get_directory_services_local_groups_members(
-        group_names=[module.params["name"]],
+        group_names=[group_name or module.params["name"]],
         filter=_lds_filter(local_ds_name),
         **ctx,
     )
@@ -541,14 +586,16 @@ def _reconcile_user_members(module, blade, local_ds_name, group_name, written=No
 
 
 def delete_group(module, blade, local_ds_name, group):
+    """Delete the group the lookup returned, under the name the array stores."""
     if getattr(group, "built_in", False):
         module.fail_json(
             msg="Refusing to delete built-in local group {0}".format(
                 module.params["name"]
             )
         )
+    stored = getattr(group, "name", None) or module.params["name"]
 
-    current_edges = _get_all_current_members(module, blade, local_ds_name)
+    current_edges = _get_all_current_members(module, blade, local_ds_name, stored)
     if current_edges:
         if not module.params["force"]:
             module.fail_json(
@@ -566,7 +613,7 @@ def delete_group(module, blade, local_ds_name, group):
                     continue
                 mtype = getattr(member, "resource_type", None)
                 delete_kwargs = {
-                    "group_names": [module.params["name"]],
+                    "group_names": [stored],
                     "member_names": [mname],
                     "local_directory_service_names": [local_ds_name],
                 }
@@ -592,7 +639,7 @@ def delete_group(module, blade, local_ds_name, group):
     if not module.check_mode:
         ctx = _context_kwargs(module)
         res = blade.delete_directory_services_local_groups(
-            names=[module.params["name"]],
+            names=[stored],
             local_directory_service_names=[local_ds_name],
             **ctx,
         )
@@ -726,9 +773,17 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    _absent_unless_group_name(module)
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # An array that is older than local groups holds none. With a
+            # context the group is on another array, which this array cannot
+            # be asked about, so that removal fails below.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -743,7 +798,10 @@ def main():
             module.params["context"] = list(blade.get_arrays().items)[0].name
 
     local_ds_name = module.params["local_directory_service"]
-    state = module.params["state"]
+    if state == "absent":
+        # The groups are read with a filter on the LDS, and a filter matches
+        # a name only without blanks around it.
+        local_ds_name = one_object_name(local_ds_name)
     _check_names(module)
 
     if _get_lds(module, blade, local_ds_name) is None:

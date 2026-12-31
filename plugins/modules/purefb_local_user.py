@@ -38,15 +38,22 @@ options:
     - Name of the local user inside the LDS.
     - The name never takes a realm prefix; the realm is part of
       I(local_directory_service).
-    - A task manages one user. A name that contains a comma is refused,
-      because the array reads a comma as the separator of a list of names.
-      The same holds for I(local_directory_service), I(new_name),
-      I(primary_group) and I(groups).
+    - A task manages one user. With I(state=present) a name that contains a
+      comma is refused, because the array reads a comma as the separator of
+      a list of names. The same holds for I(local_directory_service),
+      I(new_name), I(primary_group) and I(groups).
+    - No user and no LDS has a name that is empty or holds a comma, a C(*)
+      or a control character such as a line break. With I(state=absent) the
+      task reports no change for such a I(name) or
+      I(local_directory_service), with a warning, and deletes nothing.
     type: str
     required: true
   state:
     description:
     - Whether the local user should exist or not.
+    - I(state=absent) reports no change for a user that does not exist, and
+      on an array that is older than Purity//FB 4.6.8, which has no local
+      users, unless I(context) is given.
     type: str
     default: present
     choices: [ absent, present ]
@@ -65,6 +72,8 @@ options:
   new_name:
     description:
     - New name for the user. Uses the C(LocalUserPatch.name) field.
+    - When neither I(name) nor I(new_name) exists in the LDS the user is
+      created as I(new_name).
     - Rejected for built-in users.
     - Idempotent when I(name) no longer exists and a user named I(new_name)
       exists in the same LDS; the module then continues with that user. It
@@ -142,6 +151,7 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - The task fails when the array named here is not in the fleet.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -232,8 +242,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -276,7 +289,8 @@ def _check_names(module):
     The array reads a comma as the separator of a list of names: a lookup of
     such a name answers with several objects, and a PATCH or a DELETE of it
     addresses each of them. A group name that is empty cannot be looked up.
-    The refusals apply to every state and in check mode as well.
+    The refusals apply in check mode as well. A task that removes never gets
+    here with such a name: it has ended without a change in main().
     """
     names = [
         ("local_directory_service", module.params["local_directory_service"]),
@@ -316,7 +330,10 @@ def _get_local_ds(module, blade, local_ds_name):
 
     The array hides an LDS the caller cannot manage (for a realm-scoped
     administrator: every LDS outside its realm) but still lists the users of
-    that LDS, so the LDS is read before any user is looked up.
+    that LDS, so the LDS is read before any user is looked up. This is the
+    first request that carries the context of the task: when the array
+    answers that the array named there is not in its fleet, the failure
+    names that array.
     """
     res = blade.get_directory_services_local_directory_services(
         names=[local_ds_name], **_context_kwargs(module)
@@ -326,6 +343,9 @@ def _get_local_ds(module, blade, local_ds_name):
         return items[0] if items else None
     if _is_absent(res):
         return None
+    not_in_fleet = context_not_in_fleet(res, module.params["context"])
+    if not_in_fleet:
+        module.fail_json(msg=not_in_fleet)
     module.fail_json(
         msg="Failed to read local directory service {0}. Error: {1}".format(
             local_ds_name, get_error_message(res)
@@ -491,6 +511,7 @@ def _reconcile_memberships(
 
 
 def delete_user(module, blade, local_ds_name, user):
+    """Delete the user the lookup returned, under the name the array stores."""
     if getattr(user, "built_in", False):
         module.fail_json(
             msg="Refusing to delete built-in local user {0}".format(
@@ -501,7 +522,7 @@ def delete_user(module, blade, local_ds_name, user):
     if not module.check_mode:
         ctx = _context_kwargs(module)
         res = blade.delete_directory_services_local_users(
-            names=[module.params["name"]],
+            names=[getattr(user, "name", None) or module.params["name"]],
             local_directory_service_names=[local_ds_name],
             **ctx,
         )
@@ -773,9 +794,20 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    state = module.params["state"]
+    # No LDS and no user has a name that is empty or holds a comma, * or a
+    # control character: for state=absent such a user is absent, which is
+    # settled before the array is contacted. state=present is left alone.
+    absent_unless_one_object_name(module, ["local_directory_service", "name"])
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # An array that is older than local users holds none. With a
+            # context the user is on another array, which this array cannot
+            # be asked about, so that removal fails below.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -790,7 +822,10 @@ def main():
             module.params["context"] = list(blade.get_arrays().items)[0].name
 
     local_ds_name = module.params["local_directory_service"]
-    state = module.params["state"]
+    if state == "absent":
+        # The users are read with a filter on the LDS, and a filter matches
+        # a name only without blanks around it.
+        local_ds_name = one_object_name(local_ds_name)
     _check_names(module)
     local_ds = _get_local_ds(module, blade, local_ds_name)
     user = _get_user(module, blade, local_ds_name)
@@ -834,6 +869,10 @@ def main():
             # Already renamed: continue with the user that carries new_name.
             user = renamed
             renamed_from = module.params["name"]
+            module.params["name"] = new_name
+        else:
+            # Neither name exists: the user is created with its new name,
+            # and every later request of the task addresses it by that name.
             module.params["name"] = new_name
 
     if state == "absent" and user:

@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import sys
 import multiprocessing
 import ctypes
@@ -1123,8 +1124,20 @@ def _array(
     return blade
 
 
-def _run(blade, check_mode=False, **overrides):
-    """Run main() against the client and return the module mock."""
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
+
+
+def _run_with_login(blade, check_mode=False, api_version="2.30", **overrides):
+    """Run main() against the client; return the module mock and the login."""
     module = Mock()
     module.params = _base_params(**overrides)
     module.check_mode = check_mode
@@ -1132,7 +1145,9 @@ def _run(blade, check_mode=False, **overrides):
     module.fail_json = Mock(side_effect=SystemExit)
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=blade
-    ), patch(MOD + ".get_rest_api_version", return_value="2.30"), patch(
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
         MOD + ".LooseVersion", side_effect=_version
     ), patch(
         MOD + ".get_error_message", side_effect=_message
@@ -1147,7 +1162,12 @@ def _run(blade, check_mode=False, **overrides):
             main()
         except SystemExit:
             pass
-    return module
+    return module, get_system
+
+
+def _run(blade, check_mode=False, **overrides):
+    """Run main() against the client and return the module mock."""
+    return _run_with_login(blade, check_mode=check_mode, **overrides)[0]
 
 
 def _failed(module):
@@ -1340,13 +1360,11 @@ class TestGroupNames:
     """A group name takes no realm prefix"""
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_realm_prefix_in_name_is_refused(self, state, check_mode):
+    def test_realm_prefix_in_name_is_refused(self, check_mode):
         blade = _array(lds="realm1::tenant_local")
         module = _run(
             blade,
             check_mode=check_mode,
-            state=state,
             name="realm1::developers",
             local_directory_service="realm1::tenant_local",
         )
@@ -1356,6 +1374,32 @@ class TestGroupNames:
         _no_write(blade)
         blade.get_directory_services_local_directory_services.assert_not_called()
         blade.get_directory_services_local_groups.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["realm1::developers", "::developers", "a::b::c"])
+    def test_realm_prefix_in_name_ends_the_removal_unchanged(self, name, check_mode):
+        """No group has such a name, so there is none to delete"""
+        blade = _array(
+            lds="realm1::tenant_local",
+            groups=[_group("developers", lds="realm1::tenant_local")],
+        )
+        module, get_system = _run_with_login(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            force=True,
+            name=name,
+            local_directory_service="realm1::tenant_local",
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of a local group: a local group is "
+            "named without a realm prefix, the realm is part of "
+            "local_directory_service. Nothing was removed.".format(name)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     def test_realm_prefix_in_new_name_is_refused(self):
         blade = _array(
@@ -1704,8 +1748,7 @@ class TestNamesWithAComma:
     """The array reads a comma as the separator of a list of names"""
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_two_group_names_in_one_are_refused(self, state, check_mode):
+    def test_two_group_names_in_one_are_refused(self, check_mode):
         """The array returns both groups for the one name"""
         blade = _array(
             groups=[_group("developers", gid=6001), _group("devs", gid=6002)]
@@ -1713,7 +1756,6 @@ class TestNamesWithAComma:
         module = _run(
             blade,
             check_mode=check_mode,
-            state=state,
             name="developers,devs",
             gid=7001,
             force=True,
@@ -1734,14 +1776,12 @@ class TestNamesWithAComma:
         _no_write(blade)
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_two_lds_names_in_one_are_refused(self, state, check_mode):
+    def test_two_lds_names_in_one_are_refused(self, check_mode):
         """The array returns both LDSes for the one name"""
         blade = _array(lds=["tenant_local", "realm1::tenant_local"])
         module = _run(
             blade,
             check_mode=check_mode,
-            state=state,
             local_directory_service="tenant_local,realm1::tenant_local",
         )
         msg = _failed(module)
@@ -2266,3 +2306,511 @@ class TestMemberFailureNamesTheGroupAsItIsNow:
         module = _run(blade, local_users=["alice"])
         assert "Failed to fetch memberships for group developers." in _failed(module)
         _no_write(blade)
+
+
+# ---------------------------------------------------------------------------
+# A removing task for what is not, or cannot be, there reports no change. The
+# client below keeps the groups it is given and answers as the array does: a
+# comma separates names and an empty entry is dropped, a * is no pattern, a
+# delete of a list of groups that all exist removes every one of them, names
+# match without regard to case and to blanks around them, and the filter on
+# the LDS matches its name only without blanks around it.
+# ---------------------------------------------------------------------------
+
+GROUP_GONE = "Local group does not exist."
+GROUP_NAME_RULE = (
+    "Group name is not valid. Group must be between 1 and 20 characters and "
+    'cannot contain /\\[]:;|=,+*?<>"@'
+)
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+# Values that no group and no LDS can have as its name, with the reason.
+NO_NAMES = [
+    ("developers,devs", LIST_OR_PATTERN),
+    ("developers,", LIST_OR_PATTERN),
+    (",developers", LIST_OR_PATTERN),
+    ("dev*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("developers\ndevs", CONTROL_CHARACTER),
+]
+NO_LDS_NAMES = [
+    ("myserver_local,realm1::tenant_local", LIST_OR_PATTERN),
+    ("myserver_local,", LIST_OR_PATTERN),
+    (",myserver_local", LIST_OR_PATTERN),
+    ("myserver*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("myserver_local\nrealm1::tenant_local", CONTROL_CHARACTER),
+]
+
+
+def _names(values):
+    """The names a request addresses: lower case, no blanks around them"""
+    return [name.strip().lower() for name in ",".join(values).split(",") if name]
+
+
+def _keeping_array(lds=("myserver_local",), groups=(), members=None):
+    """A client that keeps its groups and answers a request as the array does.
+
+    ``groups`` are (LDS, group) pairs or groups made with _group(), ``members``
+    maps (LDS, group) to the names of its user members. ``blade.groups`` holds
+    the groups that are left, ``blade.members`` the memberships that are left.
+    """
+    blade = Mock()
+    blade.get_fleets.return_value = _response([])
+    known = dict((name.lower(), name) for name in lds)
+    kept = {}
+    for group in groups:
+        if isinstance(group, tuple):
+            group = _group(group[1], lds=group[0])
+        owner = group.local_directory_service.name.lower()
+        kept[(owner, group.name.lower())] = group
+    edges = dict(
+        ((owner.lower(), group.lower()), list(users))
+        for (owner, group), users in (members or {}).items()
+    )
+
+    def filtered(kwargs):
+        # a filter compares the name as it is written: no blanks are dropped
+        return kwargs["filter"].partition("='")[2][:-1].lower()
+
+    def read_lds(names, **kwargs):
+        wanted = _names(names)
+        if not wanted:
+            return _error("Missing or invalid parameter.")
+        if [name for name in wanted if name not in known]:
+            return _error(LDS_MISSING)
+        return _response([_lds(known[name]) for name in wanted])
+
+    def read_groups(names, **kwargs):
+        wanted = _names(names)
+        if not wanted:
+            return _error("Missing or invalid parameter.")
+        found = [
+            kept[(filtered(kwargs), name)]
+            for name in wanted
+            if (filtered(kwargs), name) in kept
+        ]
+        return _response(found) if found else _error(GROUP_MISSING)
+
+    def read_members(group_names, **kwargs):
+        found = []
+        for name in _names(group_names):
+            for user in edges.get((filtered(kwargs), name), []):
+                found.append(_member(user, kept[(filtered(kwargs), name)].name))
+        return _response(found)
+
+    def delete_members(
+        group_names, member_names, local_directory_service_names, **kwargs
+    ):
+        owner = _names(local_directory_service_names)[0]
+        for group in _names(group_names):
+            users = edges.get((owner, group), [])
+            for member in _names(member_names):
+                if member not in [user.lower() for user in users]:
+                    return _error("Local user is not a member of the group.")
+            edges[(owner, group)] = [
+                user for user in users if user.lower() not in _names(member_names)
+            ]
+        return _response()
+
+    def delete_groups(names, local_directory_service_names, **kwargs):
+        owners = _names(local_directory_service_names)
+        if len(owners) != 1 or owners[0] not in known:
+            return _error(LDS_MISSING)
+        wanted = _names(names)
+        if [name for name in wanted if "*" in name]:
+            return _error(GROUP_NAME_RULE)
+        if not wanted or [name for name in wanted if (owners[0], name) not in kept]:
+            return _error(GROUP_GONE)
+        for name in wanted:
+            if edges.get((owners[0], name)):
+                return _error("Local group has members.")
+            del kept[(owners[0], name)]
+        return _response()
+
+    blade.get_directory_services_local_directory_services.side_effect = read_lds
+    blade.get_directory_services_local_groups.side_effect = read_groups
+    blade.get_directory_services_local_groups_members.side_effect = read_members
+    blade.delete_directory_services_local_groups_members.side_effect = delete_members
+    blade.delete_directory_services_local_groups.side_effect = delete_groups
+    for method in WRITES:
+        if not method.startswith("delete_"):
+            getattr(blade, method).return_value = _response()
+    blade.groups = kept
+    blade.members = edges
+    return blade
+
+
+def _left(blade):
+    """The groups the array still has, as (LDS, group) in the stored spelling"""
+    return sorted(
+        (group.local_directory_service.name, group.name)
+        for group in blade.groups.values()
+    )
+
+
+TWO_GROUPS = [("myserver_local", "developers"), ("myserver_local", "devs")]
+
+
+class TestAbsentNamesNoGroupCanHave:
+    """state=absent with a name that no group, or no LDS, can have"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_name_of_no_group_ends_the_removal_unchanged(
+        self, name, reason, check_mode
+    ):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module, get_system = _run_with_login(
+            blade, check_mode=check_mode, state="absent", force=True, name=name
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds, reason", NO_LDS_NAMES)
+    def test_name_of_no_lds_ends_the_removal_unchanged(self, lds, reason, check_mode):
+        blade = _keeping_array(
+            lds=["myserver_local", "realm1::tenant_local"], groups=TWO_GROUPS
+        )
+        module, get_system = _run_with_login(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            force=True,
+            local_directory_service=lds,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "local_directory_service {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(lds, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert _left(blade) == TWO_GROUPS
+
+    def test_one_warning_when_neither_value_is_a_name(self):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module, _get_system = _run_with_login(
+            blade, state="absent", name="developers,devs", local_directory_service="*"
+        )
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert module.warn.call_args[0][0].startswith("local_directory_service '*'")
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["developers,devs", "dev*", "*", ""])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name, check_mode):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module, get_system = _run_with_login(blade, check_mode=check_mode, name=name)
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_name_and_local_users_are_not_looked_at(self, check_mode):
+        """They name nothing that state=absent removes"""
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            new_name="devs,ops*",
+            local_users=["alice,bob", "*", ""],
+        )
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        expected = TWO_GROUPS if check_mode else TWO_GROUPS[1:]
+        assert _left(blade) == expected
+
+
+class TestAbsentGroup:
+    """state=absent deletes the one group the task names, or nothing"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["nogroup", "NOGROUP", " nogroup ", "develop"])
+    def test_missing_group_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+        assert _changed(module) is False
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        _no_write(blade)
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", ["nolds", " nolds ", "realm1::nolds"])
+    def test_missing_lds_is_unchanged_without_a_warning(self, lds, check_mode):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module = _run(
+            blade, check_mode=check_mode, state="absent", local_directory_service=lds
+        )
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_directory_services_local_groups.assert_not_called()
+        _no_write(blade)
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("name", ["developers", "DEVELOPERS", " developers "])
+    @pytest.mark.parametrize(
+        "lds", ["myserver_local", "MYSERVER_LOCAL", " myserver_local "]
+    )
+    def test_group_is_deleted_under_the_stored_name(self, lds, name):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module = _run(blade, state="absent", name=name, local_directory_service=lds)
+        assert _changed(module) is True
+        blade.get_directory_services_local_groups.assert_called_once_with(
+            names=[name],
+            filter="local_directory_service.name='{0}'".format(lds.strip()),
+        )
+        blade.get_directory_services_local_groups_members.assert_called_once_with(
+            group_names=["developers"],
+            filter="local_directory_service.name='{0}'".format(lds.strip()),
+        )
+        blade.delete_directory_services_local_groups.assert_called_once_with(
+            names=["developers"], local_directory_service_names=[lds.strip()]
+        )
+        assert _left(blade) == TWO_GROUPS[1:]
+
+    @pytest.mark.parametrize("name", ["developers", "DEVELOPERS", " developers "])
+    @pytest.mark.parametrize("lds", ["myserver_local", " myserver_local "])
+    def test_check_mode_reports_the_delete_and_sends_nothing(self, lds, name):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module = _run(
+            blade,
+            check_mode=True,
+            state="absent",
+            name=name,
+            local_directory_service=lds,
+        )
+        assert _changed(module) is True
+        _no_write(blade)
+        assert _left(blade) == TWO_GROUPS
+
+    def test_group_of_the_same_name_in_another_lds_is_left_alone(self):
+        blade = _keeping_array(
+            lds=["myserver_local", "realm1::tenant_local"],
+            groups=[
+                ("myserver_local", "developers"),
+                ("realm1::tenant_local", "developers"),
+            ],
+        )
+        module = _run(
+            blade, state="absent", local_directory_service="realm1::tenant_local"
+        )
+        assert _changed(module) is True
+        assert _left(blade) == [("myserver_local", "developers")]
+
+    @pytest.mark.parametrize("name", ["developers", "Developers", " developers "])
+    def test_force_clears_the_members_of_the_stored_name(self, name):
+        blade = _keeping_array(
+            groups=TWO_GROUPS,
+            members={
+                ("myserver_local", "developers"): ["alice", "bob"],
+                ("myserver_local", "devs"): ["alice"],
+            },
+        )
+        module = _run(blade, state="absent", force=True, name=name)
+        assert _changed(module) is True
+        cleared = blade.delete_directory_services_local_groups_members
+        assert [call[1] for call in cleared.call_args_list] == [
+            {
+                "group_names": ["developers"],
+                "member_names": [user],
+                "local_directory_service_names": ["myserver_local"],
+                "member_types": ["User"],
+            }
+            for user in ("alice", "bob")
+        ]
+        assert _left(blade) == TWO_GROUPS[1:]
+        assert blade.members[("myserver_local", "devs")] == ["alice"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["developers", " Developers "])
+    def test_group_with_members_is_still_refused_without_force(self, name, check_mode):
+        blade = _keeping_array(
+            groups=TWO_GROUPS, members={("myserver_local", "developers"): ["alice"]}
+        )
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+        assert _failed(module) == (
+            "Local group {0} has 1 member(s); remove them or set force: true to "
+            "auto-clear before delete.".format(name)
+        )
+        _no_write(blade)
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_built_in_group_is_still_refused(self, check_mode):
+        blade = _keeping_array(
+            groups=[_group("Administrators", built_in=True), _group("devs")]
+        )
+        module = _run(
+            blade, check_mode=check_mode, state="absent", name="administrators"
+        )
+        assert _failed(module) == (
+            "Refusing to delete built-in local group administrators"
+        )
+        _no_write(blade)
+
+    def test_refused_delete_is_reported_with_the_array_message(self):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        delete = blade.delete_directory_services_local_groups
+        delete.side_effect = None
+        delete.return_value = _error("Local group is in use.")
+        module = _run(blade, state="absent")
+        assert _failed(module) == (
+            "Failed to delete local group developers. Error: Local group is in use."
+        )
+
+
+class TestOlderArray:
+    """An array that is older than local groups holds none"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.23"])
+    def test_absent_is_unchanged(self, api_version, check_mode):
+        blade = _keeping_array()
+        module, get_system = _run_with_login(
+            blade, check_mode=check_mode, api_version=api_version, state="absent"
+        )
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_on_another_array_of_the_fleet_fails(self, check_mode):
+        """The array of the task cannot be asked about a group of another one"""
+        blade = _keeping_array()
+        module, _get_system = _run_with_login(
+            blade,
+            check_mode=check_mode,
+            api_version="2.23",
+            state="absent",
+            context="array2",
+        )
+        assert _failed(module) == (
+            "FlashBlade REST version not supported. "
+            "Minimum version required: 2.24 (Purity//FB 4.6.8+)"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_fails(self, check_mode):
+        blade = _keeping_array()
+        module, _get_system = _run_with_login(
+            blade, check_mode=check_mode, api_version="2.23"
+        )
+        assert "REST version not supported" in _failed(module)
+        assert blade.mock_calls == []
+
+    def test_array_with_local_groups_is_asked(self):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        module, _get_system = _run_with_login(blade, api_version="2.24", state="absent")
+        assert _changed(module) is True
+        assert _left(blade) == TWO_GROUPS[1:]
+
+
+class TestFleetContext:
+    """Every request of a task goes to the array its context names"""
+
+    CASES = [
+        dict(state="absent"),
+        dict(state="absent", force=True),
+        dict(state="absent", name="nogroup"),
+        dict(state="absent", local_directory_service="nolds"),
+        dict(state="present", gid=7001, local_users=["bob"]),
+        dict(state="present", name="ops", local_users=["bob"]),
+        dict(state="present", new_name="ops", local_users=["bob"]),
+    ]
+
+    @staticmethod
+    def _requests(blade):
+        return [
+            call
+            for call in blade.method_calls
+            if call[0] not in ("get_fleets", "get_arrays")
+        ]
+
+    def _blade(self):
+        return _keeping_array(
+            groups=TWO_GROUPS, members={("myserver_local", "developers"): ["alice"]}
+        )
+
+    @pytest.mark.parametrize("params", CASES)
+    def test_with_a_context_every_request_carries_it(self, params):
+        blade = self._blade()
+        if not params.get("force") and params.get("name") is None:
+            blade.members.clear()
+        module = _run(blade, context="array2", **params)
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert call[2]["context_names"] == ["array2"], call
+
+    @pytest.mark.parametrize("params", CASES)
+    def test_without_a_context_no_request_carries_one(self, params):
+        blade = self._blade()
+        if not params.get("force") and params.get("name") is None:
+            blade.members.clear()
+        module = _run(blade, **params)
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_fails_and_names_the_array(
+        self, state, check_mode
+    ):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _error(NOT_IN_FLEET)
+        module = _run(blade, check_mode=check_mode, state=state, context="Array2")
+        assert _failed(module) == (
+            "Array Array2 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        lookup.assert_called_once_with(
+            names=["myserver_local"], context_names=["Array2"]
+        )
+        blade.get_directory_services_local_groups.assert_not_called()
+        _no_write(blade)
+        assert _left(blade) == TWO_GROUPS
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_read_refused_for_another_reason_keeps_its_message(self, state):
+        blade = _keeping_array(groups=TWO_GROUPS)
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _error("Operation not permitted.", 403)
+        module = _run(blade, check_mode=True, state=state, context="array2")
+        assert _failed(module) == (
+            "Failed to read local directory service myserver_local. "
+            "Error: Operation not permitted."
+        )

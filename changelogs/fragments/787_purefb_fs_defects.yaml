@@ -1,0 +1,7 @@
+bugfixes:
+  - purefb_fs - a filesystem created with ``policy_state`` set to ``absent`` is created without
+    ``policy`` instead of being attached to it.
+  - purefb_fs - a ``name`` with a comma or ``*``, which the array reads as a list of names or a
+    pattern, is refused with ``state=present`` before the array is contacted.
+  - purefb_fs - a refused read of the filesystem after an update fails the task with the message
+    of the array instead of a traceback.

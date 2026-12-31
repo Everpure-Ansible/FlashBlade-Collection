@@ -91,6 +91,7 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
 )
 
 from plugins.modules.purefb_fs import (
+    DOCUMENTATION,
     main,
     create_fs,
     delete_fs,
@@ -897,6 +898,7 @@ class TestPurefbFs:
         mock_blade.patch_file_systems.return_value = mock_response
 
         # Mock get_file_systems for the final retrieval
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -962,6 +964,7 @@ class TestPurefbFs:
         mock_get_filesystem.return_value = mock_fs
 
         # Mock get_file_systems for the final retrieval
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1354,6 +1357,7 @@ class TestPurefbFs:
         mock_patch_response.status_code = 200
         mock_blade.post_policies_file_systems.return_value = mock_patch_response
         mock_blade.patch_file_systems.return_value = mock_patch_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1429,6 +1433,7 @@ class TestPurefbFs:
         mock_delete_response.status_code = 200
         mock_blade.delete_policies_file_systems.return_value = mock_delete_response
         mock_blade.patch_file_systems.return_value = mock_delete_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1496,6 +1501,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1563,6 +1569,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1627,6 +1634,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1691,6 +1699,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1755,6 +1764,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1819,6 +1829,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -1963,6 +1974,7 @@ class TestPurefbFs:
         mock_blade = Mock()
         mock_fs = self._existing_fs()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         modify_fs(mock_module, mock_blade)
@@ -1990,6 +2002,7 @@ class TestPurefbFs:
         mock_blade = Mock()
         mock_fs = self._existing_fs()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         error_res = Mock()
         error_res.status_code = 400
@@ -2088,6 +2101,7 @@ class TestPurefbFs:
         mock_blade = Mock()
         mock_fs = self._existing_fs()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         mock_blade.get_file_system_replica_links.return_value = self._link_response(
             "idle"
@@ -2160,6 +2174,7 @@ class TestPurefbFs:
             promotion_status="demoted", requested_promotion_state="demoted"
         )
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         mock_blade.get_file_system_replica_links.return_value = self._link_response(
             "quiescing"
@@ -2204,6 +2219,7 @@ class TestPurefbFs:
             promotion_status="demoted", requested_promotion_state="demoted"
         )
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         mock_blade.get_file_system_replica_links.return_value = self._link_response(
             "idle"
@@ -2406,6 +2422,7 @@ class TestPurefbFs:
         mock_get_system.return_value = mock_blade
         mock_fs = self._existing_fs()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         no_fleet = Mock()
         no_fleet.status_code = 400
@@ -2480,6 +2497,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2544,6 +2562,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2608,6 +2627,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2672,6 +2692,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2736,6 +2757,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2800,6 +2822,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2864,6 +2887,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -2928,6 +2952,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -3166,6 +3191,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -3233,6 +3259,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -3303,6 +3330,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -3375,6 +3403,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function
@@ -3444,6 +3473,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 400
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function - should fail
@@ -3519,6 +3549,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 400
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function - should fail
@@ -3596,6 +3627,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 400
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         # Call function - should fail
@@ -5924,6 +5956,7 @@ class TestPurefbFs:
         mock_response = Mock()
         mock_response.status_code = 200
         mock_blade.patch_file_systems.return_value = mock_response
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         modify_fs(mock_module, mock_blade)
         return mock_module, mock_blade
@@ -6051,6 +6084,7 @@ class TestPurefbFs:
         mock_blade = Mock()
         mock_fs = self._existing_fs()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         policy_res = Mock()
@@ -6231,6 +6265,7 @@ class TestPurefbFs:
         mock_module.params = params
         mock_blade = Mock()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
 
         modify_fs(mock_module, mock_blade)
@@ -6265,6 +6300,7 @@ class TestPurefbFs:
         mock_module.fail_json.side_effect = Exception("fail_json")
         mock_blade = Mock()
         mock_get_filesystem.return_value = mock_fs
+        mock_blade.get_file_systems.return_value.status_code = 200
         mock_blade.get_file_systems.return_value.items = [mock_fs]
         mock_response = Mock()
         mock_response.status_code = 400
@@ -7779,6 +7815,742 @@ class TestPurefbFs:
             assert self._writes(mock_blade) == []
             mock_module.exit_json.assert_not_called()
 
+    # ---- a comma or a * in name ----
+
+    NOT_ONE_FS = (
+        "name {0} is not the name of one filesystem: the array reads a comma "
+        "as a separator of names and * as a pattern."
+    )
+    NOTHING_REMOVED = " No filesystem has such a name, so nothing is removed."
+    PRESENT = {"state": "present", "size": "1G"}
+    ABSENT_STATES = (
+        {"state": "absent"},
+        {"state": "absent", "eradicate": True},
+        {"state": "absent", "eradicate": True, "delete_link": True},
+    )
+    COMMA_NAMES = (
+        "fs1,fs2",
+        "fs1, fs2",
+        "fs1 ,fs2",
+        "fs1,",
+        ",fs1",
+        "realm1::fs1,realm1::fs2",
+        "realm1::fs1,fs2",
+        "fs1,realm1::fs2",
+    )
+    STAR_NAMES = (
+        "fs*",
+        "*",
+        "*fs1",
+        "f*1",
+        "realm1::*",
+        "realm1::fs*",
+        "*::fs1",
+        "realm*::fs1",
+    )
+    REALM_NAMES = (
+        ("fs*", "realm1", "realm1::fs*"),
+        ("fs1,fs2", "realm1", "realm1::fs1,fs2"),
+        ("realm1::fs*", "realm1", "realm1::fs*"),
+        ("fs1", "realm*", "realm*::fs1"),
+        ("fs1", "realm1,realm2", "realm1,realm2::fs1"),
+    )
+
+    def _arrays_for(self, name):
+        """The arrays such a name can meet: one where nothing matches it,
+        and one whose read answers with the filesystems that match, of which
+        the module takes the first, live or destroyed."""
+        return (
+            {},
+            {name: self._existing_fs(name="fs1")},
+            {name: self._existing_fs(name="fs1", destroyed=True)},
+        )
+
+    def _assert_not_one_filesystem(self, options, resolved):
+        """With state=present the task fails from the name alone, in check
+        mode too: no filesystem is looked up and the array receives no
+        request."""
+        for found in self._arrays_for(resolved):
+            for check_mode in (False, True):
+                params = self._fu_params(**dict(self.PRESENT, **options))
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, found, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_called_once_with(
+                    msg=self.NOT_ONE_FS.format(resolved)
+                )
+                assert lookups == []
+                assert mock_blade.mock_calls == []
+                mock_module.exit_json.assert_not_called()
+                mock_module.warn.assert_not_called()
+
+    def _assert_absent_is_no_change(self, options, resolved):
+        """With state=absent the filesystem such a name stands for is
+        absent: the task ends without a change, in check mode too, with or
+        without eradicate, whatever the array holds. No filesystem is
+        looked up and the array receives no request, so nothing is
+        destroyed or eradicated."""
+        for state in self.ABSENT_STATES:
+            for found in self._arrays_for(resolved):
+                for check_mode in (False, True):
+                    params = self._fu_params(**dict(state, **options))
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params, found, check_mode=check_mode
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.exit_json.assert_called_once_with(changed=False)
+                    mock_module.warn.assert_called_once_with(
+                        self.NOT_ONE_FS.format(resolved) + self.NOTHING_REMOVED
+                    )
+                    assert lookups == []
+                    assert mock_blade.mock_calls == []
+
+    def test_main_name_with_a_comma_is_refused(self):
+        """A comma makes the name a list of names: the array answers the
+        read with every filesystem of the list. Blanks next to the comma
+        and an empty entry do not change that."""
+        for name in self.COMMA_NAMES:
+            self._assert_not_one_filesystem({"name": name}, name)
+
+    def test_main_name_with_a_star_is_refused(self):
+        """A * makes the name a pattern, which the array also matches
+        across the realm separator."""
+        for name in self.STAR_NAMES:
+            self._assert_not_one_filesystem({"name": name}, name)
+
+    def test_main_name_is_checked_with_the_realm_option_resolved(self):
+        """The name every request would use is the one that is checked, so
+        a list or a pattern is refused in a short name and in the realm
+        option alike."""
+        for name, realm, resolved in self.REALM_NAMES:
+            self._assert_not_one_filesystem({"name": name, "realm": realm}, resolved)
+
+    def test_main_absent_name_with_a_comma_is_no_change(self):
+        """No filesystem has a name with a comma, so there is none to
+        remove, and the filesystems of the list are left alone."""
+        for name in self.COMMA_NAMES:
+            self._assert_absent_is_no_change({"name": name}, name)
+
+    def test_main_absent_name_with_a_star_is_no_change(self):
+        """No filesystem has a name with a *, so there is none to remove,
+        and the filesystems the pattern matches are left alone."""
+        for name in self.STAR_NAMES:
+            self._assert_absent_is_no_change({"name": name}, name)
+
+    def test_main_absent_name_is_judged_with_the_realm_option_resolved(self):
+        for name, realm, resolved in self.REALM_NAMES:
+            self._assert_absent_is_no_change({"name": name, "realm": realm}, resolved)
+
+    TWO_REALMS = "Filesystem name {0} is in realm {1}, but realm is set to {2}."
+
+    def _assert_two_realms_fail(self, state, name, realm):
+        for check_mode in (False, True):
+            params = self._fu_params(**dict(state, name=name, realm=realm))
+            mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                params, {name: self._existing_fs(name="fs1")}, check_mode=check_mode
+            )
+
+            mock_module.fail_json.assert_called_once()
+            msg = mock_module.fail_json.call_args.kwargs["msg"]
+            assert msg.startswith(
+                self.TWO_REALMS.format(name, name.split("::")[0], realm)
+            )
+            mock_module.exit_json.assert_not_called()
+            mock_module.warn.assert_not_called()
+            assert lookups == []
+            assert mock_blade.mock_calls == []
+
+    def test_main_absent_name_and_realm_option_of_two_realms_still_fail(self):
+        """Unchanged: a task that names one filesystem and two realms does
+        not say which filesystem it means."""
+        for name, realm in (
+            ("realm1::fs1", "realm2"),
+            ("REALM1::fs1", "realm2"),
+            ("realm1::fs1", "realm1,realm2"),
+            ("realm1::fs1", "realm*"),
+        ):
+            for state in self.ABSENT_STATES:
+                self._assert_two_realms_fail(state, name, realm)
+
+    def test_main_absent_list_or_pattern_of_another_realm_is_no_change(self):
+        """A name with a comma or * is the name of no filesystem, in the
+        realm it names and in the realm of the realm option alike, so there
+        is none to remove and nothing to choose between."""
+        for name in (
+            "realm1::fs*",
+            "realm1::fs1,fs2",
+            "*::fs1",
+            "realm1::fs1,realm2::fs1",
+        ):
+            self._assert_absent_is_no_change({"name": name, "realm": "realm2"}, name)
+
+    def test_main_present_name_and_realm_option_of_two_realms_fail(self):
+        """Unchanged: state=present fails on the two realms, whatever the
+        name holds."""
+        for name in ("realm1::fs1", "realm1::fs*", "realm1::fs1,fs2"):
+            self._assert_two_realms_fail(self.PRESENT, name, "realm2")
+
+    def _run_main_at(self, api, params, fs, check_mode=False, client=None, read=None):
+        """Run main() on an array of REST version ``api`` that holds ``fs``
+        under the name of the task, or nothing when ``fs`` is None. Every
+        write answers 200. ``client`` and ``read`` replace the client and
+        the read of the filesystem. Returns the module and the blade."""
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = params
+        mock_module.exit_json.side_effect = SystemExit(0)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_blade = client or Mock()
+        for write in ("post_file_systems", "patch_file_systems", "delete_file_systems"):
+            if client is None:
+                getattr(mock_blade, write).return_value = self._ok()
+        target = "plugins.modules.purefb_fs."
+        with ExitStack() as stack:
+            enter = stack.enter_context
+            enter(patch(target + "AnsibleModule", Mock(return_value=mock_module)))
+            enter(patch(target + "get_system", Mock(return_value=mock_blade)))
+            enter(patch(target + "HAS_PYPURECLIENT", True))
+            enter(patch(target + "LooseVersion", RealLooseVersion))
+            enter(patch(target + "get_rest_api_version", Mock(return_value=api)))
+            enter(patch(target + "get_error_message", _array_message))
+            enter(patch(target + "get_filesystem", read or Mock(return_value=fs)))
+            for model in ("FileSystemPatch", "NfsPatch", "Smb", "Http"):
+                enter(patch(target + model))
+            try:
+                main()
+            except SystemExit:
+                pass
+        return mock_module, mock_blade
+
+    # Values that state=present refuses, of options a removal does not use:
+    # the options, the REST version of the array, the refusal of present.
+    NOT_USED_BY_ABSENT = (
+        ({"quiesce": True}, "2.30", "quiesce is only valid with promote=false"),
+        (
+            {"quiesce": False, "promote": True},
+            "2.30",
+            "quiesce is only valid with promote=false",
+        ),
+        (
+            {"abort_quiesce": True},
+            "2.30",
+            "abort_quiesce is only valid with promote=true",
+        ),
+        (
+            {"quiesce": True, "promote": False},
+            "2.27",
+            "Planned failover (quiesce, abort_quiesce) requires",
+        ),
+        (
+            {"abort_quiesce": True, "promote": True},
+            "2.27",
+            "Planned failover (quiesce, abort_quiesce) requires",
+        ),
+        (
+            {"worm_policy": "worm1"},
+            "2.14",
+            "worm_policy and eradication_mode require",
+        ),
+        (
+            {"eradication_mode": "retention-based"},
+            "2.14",
+            "worm_policy and eradication_mode require",
+        ),
+        (
+            {"smb_aclmode": "native"},
+            "2.30",
+            "Native SMB ACL mode is no longer supported",
+        ),
+    )
+
+    def test_main_absent_checks_no_option_that_a_removal_does_not_use(self):
+        """state=absent uses the name alone: a value that state=present
+        refuses for another option does not fail the removal. The
+        filesystem is destroyed, eradicated, or found to be absent."""
+        for options, api, refusal in self.NOT_USED_BY_ABSENT:
+            for check_mode in (False, True):
+                params = self._fu_params(state="absent", name="fs1", **options)
+                mock_module, mock_blade = self._run_main_at(
+                    api, params, self._existing_fs(name="fs1"), check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                assert self._written_names(mock_blade) == (
+                    [] if check_mode else ["fs1"]
+                )
+                mock_blade.delete_file_systems.assert_not_called()
+
+                params = self._fu_params(
+                    state="absent", eradicate=True, name="fs1", **options
+                )
+                mock_module, mock_blade = self._run_main_at(
+                    api,
+                    params,
+                    self._existing_fs(name="fs1", destroyed=True),
+                    check_mode,
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                mock_blade.patch_file_systems.assert_not_called()
+                assert self._written_names(mock_blade) == (
+                    [] if check_mode else ["fs1"]
+                )
+
+                mock_module, mock_blade = self._run_main_at(
+                    api, params, None, check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=False)
+                assert self._written_names(mock_blade) == []
+
+    def test_main_present_keeps_the_checks_of_those_options(self):
+        """Unchanged: state=present refuses the same values before any
+        write, for a new filesystem and for an existing one."""
+        for options, api, refusal in self.NOT_USED_BY_ABSENT:
+            for fs in (None, self._existing_fs(name="fs1")):
+                for check_mode in (False, True):
+                    params = self._fu_params(name="fs1", size="1G", **options)
+                    mock_module, mock_blade = self._run_main_at(
+                        api, params, fs, check_mode
+                    )
+
+                    mock_module.fail_json.assert_called_once()
+                    msg = mock_module.fail_json.call_args.kwargs["msg"]
+                    assert msg.startswith(refusal)
+                    mock_module.exit_json.assert_not_called()
+                    assert self._written_names(mock_blade) == []
+
+    def test_state_option_text_says_what_absent_uses(self):
+        start = DOCUMENTATION.index("\n  state:\n")
+        end = DOCUMENTATION.index("\n    required: false", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert (
+            "With C(absent) only I(name), I(realm), I(eradicate), I(delete_link) "
+            "and I(context) are used. No other option is read or checked."
+        ) in text
+
+    # ---- a removal goes to the array that the filesystem was read on ----
+
+    def _run_recorded(
+        self, params, held, api="2.30", check_mode=False, fleet_member=None
+    ):
+        """Run main() against a client that records every request for a
+        filesystem. ``held`` is the filesystem the array holds under the
+        name of the task. The read of the filesystem goes through the
+        client with the context of the task, as the shared helper sends it
+        from the REST version that knows a context. ``fleet_member`` is the
+        name of the array when it is a member of a fleet. Returns the
+        module and the requests as (request, keyword arguments)."""
+        requests = []
+
+        def answer(request, res):
+            def call(**kwargs):
+                requests.append((request, kwargs))
+                return res
+
+            return call
+
+        client = Mock()
+        client.get_file_systems = answer("get_file_systems", self._ok(held))
+        client.patch_file_systems = answer("patch_file_systems", self._ok())
+        client.delete_file_systems = answer("delete_file_systems", self._ok())
+        if fleet_member:
+            array = Mock()
+            array.name = fleet_member
+            client.get_fleets.return_value = self._ok(Mock())
+            client.get_arrays.return_value = self._ok(array)
+        else:
+            client.get_fleets.return_value = self._ok()
+
+        def read(module, blade):
+            kwargs = {"names": [module.params["name"]]}
+            if module.params["context"] and RealLooseVersion(
+                "2.17"
+            ) <= RealLooseVersion(api):
+                kwargs["context_names"] = [module.params["context"]]
+            return blade.get_file_systems(**kwargs).items[0]
+
+        mock_module, client = self._run_main_at(
+            api, params, held, check_mode, client=client, read=read
+        )
+        # nothing else was asked of the array
+        assert {call[0] for call in client.mock_calls} <= {"get_fleets", "get_arrays"}
+        return mock_module, requests
+
+    READ = "get_file_systems"
+    DESTROY = "patch_file_systems"
+    ERADICATE = "delete_file_systems"
+    # options of the task, whether the filesystem is destroyed already, and
+    # the requests of the removal
+    REMOVALS = (
+        ({}, False, [READ, DESTROY]),
+        ({"delete_link": True}, False, [READ, DESTROY]),
+        ({"eradicate": True}, False, [READ, DESTROY, ERADICATE]),
+        ({"eradicate": True, "delete_link": True}, False, [READ, DESTROY, ERADICATE]),
+        ({"eradicate": True}, True, [READ, ERADICATE]),
+    )
+
+    def _removal_requests(self, options, destroyed, **run):
+        task = run.pop("task", {})
+        params = self._fu_params(state="absent", name="fs1", **dict(options, **task))
+        held = self._existing_fs(name="fs1", destroyed=destroyed)
+        mock_module, requests = self._run_recorded(params, held, **run)
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        return requests
+
+    def test_removal_with_a_context_goes_to_the_array_of_the_context(self):
+        """The filesystem is read on the array named in context, so every
+        request that destroys or eradicates it names that array as well."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, task={"context": "array2"}
+            )
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["names"] == ["fs1"]
+                assert kwargs["context_names"] == ["array2"]
+
+    def test_removal_without_a_context_names_no_array(self):
+        """Unchanged: without a context no request carries one, and each
+        request is the one that was sent before."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(options, destroyed)
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["names"] == ["fs1"]
+                assert "context_names" not in kwargs
+                if request == self.DESTROY:
+                    assert sorted(kwargs) == [
+                        "delete_link_on_eradication",
+                        "file_system",
+                        "names",
+                    ]
+                    assert kwargs["delete_link_on_eradication"] is bool(
+                        options.get("delete_link")
+                    )
+                else:
+                    assert kwargs == {"names": ["fs1"]}
+
+    def test_removal_below_the_rest_version_of_context_names_no_array(self):
+        """Unchanged: an array below REST 2.17 knows no context, so none is
+        sent, for the removal as for the read."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, api="2.16", task={"context": "array2"}
+            )
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert "context_names" not in kwargs
+
+    def test_removal_with_a_context_in_check_mode_only_reads(self):
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(
+                options, destroyed, check_mode=True, task={"context": "array2"}
+            )
+
+            assert requests == [
+                (self.READ, {"names": ["fs1"], "context_names": ["array2"]})
+            ]
+
+    def test_removal_on_a_fleet_member_names_the_member_itself(self):
+        """Without a context a member of a fleet stands for itself: the
+        removal names it, as the read and every other write of the module
+        do."""
+        for options, destroyed, wanted in self.REMOVALS:
+            requests = self._removal_requests(options, destroyed, fleet_member="array1")
+
+            assert [request for request, kwargs in requests] == wanted
+            for request, kwargs in requests:
+                assert kwargs["context_names"] == ["array1"]
+
+    def test_create_that_is_taken_back_is_removed_on_the_array_of_the_context(self):
+        """A filesystem whose policy cannot be attached is removed again,
+        on the array it was created on."""
+
+        def refuse_policy(mock_blade):
+            mock_blade.post_policies_file_systems.return_value = self._refused(
+                "Policy cannot be attached."
+            )
+
+        for context, wanted in (
+            ("array2", {"context_names": ["array2"]}),
+            ("", {}),
+        ):
+            mock_module, mock_blade, models = self._create(
+                prepare=refuse_policy, name="fs1", policy="policy1", context=context
+            )
+
+            mock_module.fail_json.assert_called_once()
+            assert mock_module.fail_json.call_args.kwargs["msg"].startswith(
+                "Failed to apply policy policy1 when creating filesystem fs1."
+            )
+            created = mock_blade.post_file_systems.call_args.kwargs
+            assert created.get("context_names") == wanted.get("context_names")
+            mock_blade.patch_file_systems.assert_called_once()
+            destroyed = mock_blade.patch_file_systems.call_args.kwargs
+            assert destroyed["names"] == ["fs1"]
+            assert destroyed.get("context_names") == wanted.get("context_names")
+            mock_blade.delete_file_systems.assert_called_once_with(
+                names=["fs1"], **wanted
+            )
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_main_name_is_refused_before_the_array_is_contacted(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """The refusal comes before the login to the array."""
+        for name in ("fs1,fs2", "fs*", "realm1::fs*"):
+            for check_mode in (False, True):
+                mock_module = Mock()
+                mock_module.check_mode = check_mode
+                mock_module.params = self._fu_params(**dict(self.PRESENT, name=name))
+                mock_module.fail_json.side_effect = SystemExit(1)
+                mock_ansible_module.return_value = mock_module
+                mock_get_system.reset_mock()
+
+                with pytest.raises(SystemExit):
+                    main()
+
+                mock_module.fail_json.assert_called_once_with(
+                    msg=self.NOT_ONE_FS.format(name)
+                )
+                mock_get_system.assert_not_called()
+
+    @patch("plugins.modules.purefb_fs.get_system")
+    @patch("plugins.modules.purefb_fs.AnsibleModule")
+    def test_main_absent_name_of_no_filesystem_never_contacts_the_array(
+        self, mock_ansible_module, mock_get_system
+    ):
+        """The task ends before the login to the array."""
+        for name in ("fs1,fs2", "fs*", "realm1::fs*"):
+            for state in self.ABSENT_STATES:
+                for check_mode in (False, True):
+                    mock_module = Mock()
+                    mock_module.check_mode = check_mode
+                    mock_module.params = self._fu_params(**dict(state, name=name))
+                    mock_module.exit_json.side_effect = SystemExit(0)
+                    mock_module.fail_json.side_effect = SystemExit(1)
+                    mock_ansible_module.return_value = mock_module
+                    mock_get_system.reset_mock()
+
+                    with pytest.raises(SystemExit):
+                        main()
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.exit_json.assert_called_once_with(changed=False)
+                    mock_get_system.assert_not_called()
+
+    def test_main_absent_of_one_filesystem_removes_that_filesystem(self):
+        """Unchanged: a name of one filesystem is removed under that name,
+        and only when the array holds it."""
+        for options, sent in (
+            ({"name": "fs1"}, "fs1"),
+            ({"name": "realm1::fs1"}, "realm1::fs1"),
+            ({"name": "fs1", "realm": "realm1"}, "realm1::fs1"),
+        ):
+            for eradicate in (False, True):
+                for check_mode in (False, True):
+                    params = self._fu_params(
+                        state="absent", eradicate=eradicate, **options
+                    )
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params,
+                        {sent: self._existing_fs(name=sent)},
+                        check_mode=check_mode,
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.warn.assert_not_called()
+                    assert lookups == [sent]
+                    wanted = [sent, sent] if eradicate else [sent]
+                    assert self._written_names(mock_blade) == (
+                        [] if check_mode else wanted
+                    )
+                    mock_module.exit_json.assert_called_once_with(changed=True)
+
+                    mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                        params, {}, check_mode=check_mode
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    mock_module.warn.assert_not_called()
+                    assert lookups == [sent]
+                    assert self._written_names(mock_blade) == []
+                    mock_module.exit_json.assert_called_once_with(changed=False)
+
+    def test_name_option_text_states_what_each_state_does(self):
+        start = DOCUMENTATION.index("\n  name:\n")
+        end = DOCUMENTATION.index("\n    required: true", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert "for every I(state)" not in text
+        assert "With I(state=present) such a name fails the task" in text
+        assert "With I(state=absent) the task reports no change" in text
+        assert "removes nothing" in text
+
+    def test_main_name_of_one_filesystem_is_not_refused(self):
+        """Unchanged: a single name is looked up and written as it is given,
+        in any letter case, in a realm or outside, and with blanks around
+        it, which the array ignores. ? and brackets are not patterns to the
+        array."""
+        for name in (
+            "fs1",
+            "FS1",
+            "fs-1_a",
+            "realm1::fs1",
+            " fs1",
+            "fs1 ",
+            "fs?",
+            "fs[12]",
+        ):
+            for check_mode in (False, True):
+                params = self._fu_params(name=name, size="1G", group_ownership=None)
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, {}, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert lookups == [name]
+                assert self._written_names(mock_blade) == ([] if check_mode else [name])
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+                params = self._fu_params(name=name, state="absent")
+                mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+                    params, {name: self._existing_fs(name=name)}, check_mode=check_mode
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert lookups == [name]
+                assert self._written_names(mock_blade) == ([] if check_mode else [name])
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_main_short_name_with_realm_is_not_refused(self):
+        """Unchanged: a short name with the realm option is looked up under
+        its realm-qualified name."""
+        params = self._fu_params(name="fs1", realm="realm1", state="absent")
+        mock_module, mock_blade, lookups, mock_fs_patch = self._run_main_on(
+            params, {"realm1::fs1": self._existing_fs(name="realm1::fs1")}
+        )
+
+        mock_module.fail_json.assert_not_called()
+        assert lookups == ["realm1::fs1"]
+        assert self._written_names(mock_blade) == ["realm1::fs1"]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    # ---- create with policy_state=absent ----
+
+    NEW_SCOPES = (("realm1::fs1", "realm1::snap"), ("fs1", "snap"))
+
+    def test_create_with_policy_state_absent_attaches_nothing(self):
+        """The task asks for a filesystem that is not a member of the
+        policy: the new filesystem is created and the policy is neither
+        read nor attached, in a realm and outside, with a fleet context
+        too."""
+        for name, policy in self.NEW_SCOPES:
+            for context in ("", "fb1"):
+                mock_module, mock_blade, models = self._create(
+                    name=name, policy=policy, policy_state="absent", context=context
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert self._writes(mock_blade) == ["post_file_systems"]
+                assert mock_blade.post_file_systems.call_args.kwargs["names"] == [name]
+                mock_blade.post_policies_file_systems.assert_not_called()
+                mock_blade.get_policies.assert_not_called()
+                mock_blade.get_policies_file_systems.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_policy_state_absent_check_mode_sends_nothing(self):
+        for name, policy in self.NEW_SCOPES:
+            mock_module, mock_blade, models = self._create(
+                True, name=name, policy=policy, policy_state="absent"
+            )
+
+            mock_module.fail_json.assert_not_called()
+            assert self._writes(mock_blade) == []
+            mock_blade.get_policies.assert_not_called()
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_policy_state_absent_does_not_need_the_policy(self):
+        """A policy that does not exist, or that is in another realm than
+        the filesystem, has no member to remove: the create goes ahead as
+        the same task does on the filesystem once it exists."""
+
+        def missing(mock_blade):
+            mock_blade.get_policies.return_value = self._refused(
+                "Policy does not exist."
+            )
+
+        for name, policy in (
+            ("fs1", "snap"),
+            ("realm1::fs1", "snap"),
+            ("fs1", "realm1::snap"),
+            ("realm1::fs1", "realm2::snap"),
+        ):
+            for check_mode in (True, False):
+                mock_module, mock_blade, models = self._create(
+                    check_mode,
+                    missing,
+                    name=name,
+                    policy=policy,
+                    policy_state="absent",
+                )
+
+                mock_module.fail_json.assert_not_called()
+                expected = [] if check_mode else ["post_file_systems"]
+                assert self._writes(mock_blade) == expected
+                mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_policy_state_absent_keeps_the_worm_policy(self):
+        """policy_state only speaks of ``policy``: the WORM data policy of
+        the same task is still checked and sent with the create."""
+        mock_module, mock_blade, models = self._create(
+            name="fs1", policy="snap", policy_state="absent", worm_policy="worm"
+        )
+
+        mock_blade.get_worm_data_policies.assert_called_once_with(names=["worm"])
+        assert self._writes(mock_blade) == ["post_file_systems"]
+        kwargs = mock_blade.post_file_systems.call_args.kwargs
+        assert kwargs["policy_names"] == ["worm"]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_with_policy_state_present_attaches_the_policy(self):
+        """Unchanged: the default policy_state reads the policy before the
+        create and attaches it afterwards."""
+        for name, policy in self.NEW_SCOPES:
+            mock_module, mock_blade, models = self._create(
+                name=name, policy=policy, policy_state="present"
+            )
+
+            mock_blade.get_policies.assert_called_once_with(names=[policy])
+            assert self._writes(mock_blade) == [
+                "post_file_systems",
+                "post_policies_file_systems",
+            ]
+            mock_blade.post_policies_file_systems.assert_called_once_with(
+                policy_names=[policy], member_names=[name]
+            )
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_create_without_policy_ignores_policy_state(self):
+        for policy_state in ("present", "absent"):
+            mock_module, mock_blade, models = self._create(
+                name="fs1", policy_state=policy_state
+            )
+
+            mock_blade.get_policies.assert_not_called()
+            assert self._writes(mock_blade) == ["post_file_systems"]
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
     def test_create_with_policy_of_another_scope_creates_nothing(self):
         for name, option, policy in (
             ("rz::fs1", "policy", "snap"),
@@ -8070,6 +8842,116 @@ class TestPurefbFs:
         msg = mock_module.fail_json.call_args.kwargs["msg"]
         assert "deleted status" in msg
         assert "File system cannot be recovered." in msg
+
+    # ---- the read of the filesystem after the changes ----
+
+    def _error_response(self, message):
+        """A refused read as the client returns it: an error response
+        carries the errors and no items."""
+        res = Mock(spec=["status_code", "headers", "errors"])
+        res.status_code = 400
+        res.errors = [Mock(message=message)]
+        return res
+
+    def test_read_after_the_patch_refused_fails_with_the_array_message(self):
+        """The filesystem is read again after the PATCH. A refused read
+        fails the task with the message of the array."""
+
+        def refused(mock_blade):
+            mock_blade.get_file_systems.return_value = self._error_response(
+                "Operation not permitted."
+            )
+
+        for name in ("realm1::fs1", "fs1"):
+            mock_module, mock_blade, models = self._modify(
+                self._existing_fs(name=name), prepare=refused, size="2G"
+            )
+
+            assert self._writes(mock_blade) == ["patch_file_systems"]
+            mock_blade.get_file_systems.assert_called_once()
+            mock_module.fail_json.assert_called_once_with(
+                msg="Failed to read filesystem {0}. Error: "
+                "Operation not permitted.".format(name)
+            )
+            mock_module.exit_json.assert_not_called()
+
+    def test_read_refused_fails_without_a_change_and_in_check_mode(self):
+        """The same read is made when nothing was sent before it."""
+
+        def refused(mock_blade):
+            mock_blade.get_file_systems.return_value = self._error_response(
+                "Operation not permitted."
+            )
+
+        for check_mode, overrides in (
+            (False, {}),
+            (True, {}),
+            (True, {"size": "2G"}),
+            (True, {"policy": "snap"}),
+        ):
+            mock_module, mock_blade, models = self._modify(
+                self._existing_fs(name="fs1"),
+                check_mode=check_mode,
+                prepare=refused,
+                **overrides
+            )
+
+            assert self._writes(mock_blade) == []
+            mock_module.fail_json.assert_called_once_with(
+                msg="Failed to read filesystem fs1. Error: Operation not permitted."
+            )
+            mock_module.exit_json.assert_not_called()
+
+    def test_read_after_the_patch_listing_nothing_fails(self):
+        """A 200 that does not list the filesystem leaves nothing to
+        compare the remaining attributes with."""
+
+        def nothing(mock_blade):
+            mock_blade.get_file_systems.return_value = self._ok()
+
+        for check_mode in (False, True):
+            mock_module, mock_blade, models = self._modify(
+                self._existing_fs(name="fs1"),
+                check_mode=check_mode,
+                prepare=nothing,
+                size="2G",
+            )
+
+            expected = [] if check_mode else ["patch_file_systems"]
+            assert self._writes(mock_blade) == expected
+            mock_module.fail_json.assert_called_once_with(
+                msg="Filesystem fs1 was not found when it was read again."
+            )
+            mock_module.exit_json.assert_not_called()
+
+    def test_read_after_the_patch_is_the_request_it_was(self):
+        """Unchanged: one read by a filter on the name, with the fleet
+        context from REST 2.17, and its answer is what the remaining
+        attributes are compared with."""
+        for api, context, expected in (
+            ("2.30", "", {"filter": "name='fs1'"}),
+            ("2.30", "fb1", {"filter": "name='fs1'", "context_names": ["fb1"]}),
+            ("2.16", "fb1", {"filter": "name='fs1'"}),
+        ):
+            before = self._existing_fs(name="fs1")
+            after = self._existing_fs(name="fs1", group_ownership="parent-directory")
+
+            def reread(mock_blade, after=after):
+                mock_blade.get_file_systems.return_value = self._ok(after)
+
+            params = self._fu_params(name="fs1", size="2G", context=context)
+            mock_module, mock_blade, models = self._run_fu(
+                modify_fs, params, before, api=api, prepare=reread
+            )
+
+            mock_blade.get_file_systems.assert_called_once_with(**expected)
+            mock_module.fail_json.assert_not_called()
+            # the resize, then group_ownership back to the default of the task
+            assert self._writes(mock_blade) == ["patch_file_systems"] * 2
+            assert models["FileSystemPatch"].call_args_list[-1].kwargs == {
+                "group_ownership": "creator"
+            }
+            mock_module.exit_json.assert_called_once_with(changed=True)
 
     def test_patch_body_and_realm_helpers(self):
         from plugins.modules.purefb_fs import _patch_body, _realm_of

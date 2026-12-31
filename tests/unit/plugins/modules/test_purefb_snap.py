@@ -11,7 +11,7 @@ import sys
 import multiprocessing
 import ctypes
 from contextlib import ExitStack
-from unittest.mock import Mock, patch, MagicMock
+from unittest.mock import DEFAULT, Mock, call, patch, MagicMock
 
 import pytest
 
@@ -81,6 +81,7 @@ from plugins.modules.purefb_snap import (
     _check_names,
     _first_item,
     _get_filesystem,
+    get_copy_of,
     _is_copy_of,
     _realm_of,
     _sdk_sends_keep_for,
@@ -99,6 +100,8 @@ COPY_ID = "10000000-0000-4000-8000-000000000003"
 FS_MISSING = "File system does not exist."
 SNAP_MISSING = "Snapshot does not exist."
 REFUSED = "Operation not permitted."
+# The read of the copies of the source filesystem
+COPIES_OF_FS = "source.id='{0}'".format(FS_ID)
 
 
 class ExitJson(Exception):
@@ -205,11 +208,13 @@ def _connection(name="remote1", status="connected"):
     return connection
 
 
-def _blade(snapshots=None, target=None, post_status=200):
+def _blade(snapshots=None, target=None, post_status=200, copies=None):
     """A client whose reads answer as the array does.
 
     A filesystem or snapshot that does not exist is a 400 with the array's
-    message, not an empty listing.
+    message, not an empty listing. A read of filesystems with a filter
+    lists the filesystems that match, here the copies of the source, and
+    is an empty listing when there are none.
     """
     blade = Mock()
     blade.get_fleets.return_value = _response([])
@@ -221,6 +226,14 @@ def _blade(snapshots=None, target=None, post_status=200):
         blade.get_file_systems.return_value = _response([target])
     else:
         blade.get_file_systems.return_value = _response([], 400, FS_MISSING)
+
+    def file_systems(**kwargs):
+        # A read by name answers with return_value, which a test may replace
+        if "filter" in kwargs:
+            return _response(list(copies or []))
+        return DEFAULT
+
+    blade.get_file_systems.side_effect = file_systems
     blade.post_file_systems.return_value = _response(
         [_copy(promotion_status="promoting")], post_status
     )
@@ -454,6 +467,51 @@ class TestGetTargetFilesystem:
         blade.get_file_systems.assert_called_once_with(
             names=["fs-copy"], context_names=["member1"]
         )
+
+
+@_patched
+class TestGetCopyOf:
+    """get_copy_of reads the filesystems whose source is the filesystem"""
+
+    def test_returns_none_when_the_filesystem_has_no_copy(self):
+        module = _module()
+        blade = _blade()
+        assert get_copy_of(module, blade, _filesystem()) is None
+        blade.get_file_systems.assert_called_once_with(filter=COPIES_OF_FS)
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("destroyed", [False, True])
+    def test_returns_the_copy(self, destroyed):
+        """A destroyed copy is listed until it is eradicated"""
+        module = _module()
+        other = _copy(name="fs-old", destroyed=destroyed)
+        blade = _blade(copies=[other])
+        assert get_copy_of(module, blade, _filesystem()) is other
+
+    def test_passes_context(self):
+        module = _module(context="member1")
+        blade = _blade()
+        get_copy_of(module, blade, _filesystem())
+        blade.get_file_systems.assert_called_once_with(
+            filter=COPIES_OF_FS, context_names=["member1"]
+        )
+
+    def test_fails_when_the_read_is_refused(self):
+        module = _module(name="realm1::fs")
+        blade = _blade()
+        blade.get_file_systems.side_effect = None
+        blade.get_file_systems.return_value = _response([], 403, REFUSED)
+        with pytest.raises(FailJson):
+            get_copy_of(module, blade, _filesystem(name="realm1::fs"))
+        assert _fail_msg(module) == (
+            "Failed to get the copies of filesystem realm1::fs. Error: " + REFUSED
+        )
+
+    def test_reads_nothing_for_a_filesystem_without_an_id(self):
+        module = _module()
+        blade = _blade(copies=[_copy(name="fs-old")])
+        assert get_copy_of(module, blade, _filesystem(fs_id=None)) is None
+        blade.get_file_systems.assert_not_called()
 
 
 class TestIsCopyOf:
@@ -766,7 +824,10 @@ class TestPurefbSnapCopy:
         blade.get_file_system_snapshots.assert_called_once_with(
             names_or_owner_names=["realm1::fs.snap"]
         )
-        blade.get_file_systems.assert_called_once_with(names=["realm1::fs-copy"])
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["realm1::fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
         if check_mode:
             blade.post_file_systems.assert_not_called()
             module.exit_json.assert_called_once_with(
@@ -875,9 +936,10 @@ class TestPurefbSnapCopy:
         )
         blade = _blade(snapshots=[_snapshot(name="realm1::fs.snap")])
         run = _run_main(module, blade, _filesystem(name="realm1::fs"))
-        blade.get_file_systems.assert_called_once_with(
-            names=["realm1::fs-copy"], context_names=["member1"]
-        )
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["realm1::fs-copy"], context_names=["member1"]),
+            call(filter=COPIES_OF_FS, context_names=["member1"]),
+        ]
         blade.post_file_systems.assert_called_once_with(
             names=["realm1::fs-copy"],
             include_snapshot=True,
@@ -888,6 +950,164 @@ class TestPurefbSnapCopy:
         module.exit_json.assert_called_once_with(
             changed=True, promotion_status="promoting"
         )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_reads_the_copies_of_the_source_before_it_creates_one(
+        self, check_mode
+    ):
+        """The source has no copy, so the new one is created"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        _run_main(module, blade, _filesystem())
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
+        assert blade.post_file_systems.call_count == (0 if check_mode else 1)
+        module.exit_json.assert_called_once_with(
+            changed=True, promotion_status=None if check_mode else "promoting"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, target_fs, other",
+        [
+            ("fs", "fs-copy", "fs-old"),
+            ("realm1::fs", "realm1::fs-copy", "realm1::fs-old"),
+        ],
+    )
+    def test_copy_fails_when_the_source_already_has_a_copy(
+        self, name, target_fs, other, check_mode
+    ):
+        """The array creates one copy of a filesystem. Check mode does not
+        report a change that the array then refuses"""
+        module = _module(name=name, target_fs=target_fs)
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot(name=name + ".snap")],
+            copies=[_copy(name=other, of=name)],
+        )
+        _run_main(module, blade, _filesystem(name=name), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem {0} already has the copy {1} and the array allows one "
+            "copy of a filesystem. Destroy and eradicate {1} before copying to "
+            "{2}.".format(name, other, target_fs)
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_fails_when_the_source_has_a_destroyed_copy(self, check_mode):
+        """A destroyed copy counts until it is eradicated"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot()], copies=[_copy(name="fs-old", destroyed=True)]
+        )
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem fs already has the copy fs-old, which is destroyed but "
+            "not eradicated, and the array allows one copy of a filesystem. "
+            "Eradicate fs-old before copying to fs-copy."
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_names_the_source_as_the_array_has_it(self, check_mode):
+        """The array finds FS for the name fs; its ID finds the copies"""
+        module = _module(name="FS")
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        blade.get_file_systems.side_effect = [
+            _response([_filesystem()]),
+            _response([], 400, FS_MISSING),
+            _response([_copy(name="fs-old")]),
+        ]
+        _run_main(module, blade, None, expect=FailJson, real_read=True)
+        assert blade.get_file_systems.call_args_list == [
+            call(names=["FS"]),
+            call(names=["fs-copy"]),
+            call(filter=COPIES_OF_FS),
+        ]
+        assert _fail_msg(module).startswith(
+            "Filesystem fs already has the copy fs-old and the array allows"
+        )
+        blade.post_file_systems.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_fails_when_the_read_of_the_copies_is_refused(self, check_mode):
+        """A refused read is not taken to mean the source has no copy"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()])
+        blade.get_file_systems.side_effect = [
+            _response([], 400, FS_MISSING),
+            _response([], 403, REFUSED),
+        ]
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Failed to get the copies of filesystem fs. Error: " + REFUSED
+        )
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_to_the_existing_copy_does_not_read_the_copies(self, check_mode):
+        """The copy the source has is the target: nothing to create"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(snapshots=[_snapshot()], target=_copy(), copies=[_copy()])
+        _run_main(module, blade, _filesystem())
+        blade.get_file_systems.assert_called_once_with(names=["fs-copy"])
+        blade.post_file_systems.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, promotion_status="promoted"
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_copy_to_an_existing_filesystem_is_still_refused_for_the_target(
+        self, check_mode
+    ):
+        """An existing target that is not a copy is reported as before,
+        whether or not the source has a copy elsewhere"""
+        module = _module()
+        module.check_mode = check_mode
+        blade = _blade(
+            snapshots=[_snapshot()],
+            target=_filesystem(name="fs-copy", fs_id=COPY_ID),
+            copies=[_copy(name="fs-old")],
+        )
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module) == (
+            "Filesystem fs-copy already exists and is not a copy of fs. "
+            "Existing filesystems are not overwritten."
+        )
+        blade.get_file_systems.assert_called_once_with(names=["fs-copy"])
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            (
+                {"suffix": "none"},
+                "Snapshot fs.none does not exist, cannot copy from it.",
+            ),
+            (
+                {"target_fs": "realm1::fs-copy"},
+                "target_fs realm1::fs-copy must be in the same realm as the "
+                "source filesystem fs.",
+            ),
+        ],
+    )
+    def test_copy_refusals_of_the_task_come_before_the_copies_are_read(
+        self, kwargs, message
+    ):
+        module = _module(**kwargs)
+        blade = _blade(copies=[_copy(name="fs-old")])
+        _run_main(module, blade, _filesystem(), expect=FailJson)
+        assert _fail_msg(module).startswith(message)
+        blade.get_file_systems.assert_not_called()
 
 
 class TestPurefbSnapMissingFilesystem:

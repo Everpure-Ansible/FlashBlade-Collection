@@ -88,6 +88,8 @@ options:
     - If omitted, the setting is not sent. A new account then takes the default
       of the array (Purity//FB 4.8 sets C(true)) and an existing account keeps
       its setting. Set C(false) for an account that must allow such policies.
+    - If the array refuses the setting for a new account, the task fails and
+      removes the account it has just created.
     type: bool
     version_added: 1.15.0
   block_public_access:
@@ -98,6 +100,8 @@ options:
       of the array (Purity//FB 4.8 sets C(true)) and an existing account keeps
       its setting. Set C(false) for an account whose public buckets must be
       open to everyone.
+    - If the array refuses the setting for a new account, the task fails and
+      removes the account it has just created.
     type: bool
     version_added: 1.15.0
   account_exports:
@@ -642,24 +646,26 @@ def update_s3acc(module, blade, acc_settings):
     module.exit_json(changed=changed)
 
 
-def _remove_new_account(module, blade, ctx, error):
+def _remove_new_account(module, blade, ctx, failure, settings, error):
     """Fail after removing the account this task has just created.
 
-    The quotas of a new account are set with a second request. When the
-    array refuses them the account is deleted again, so a failed task does
-    not leave an account without the quotas it was asked for.
+    The quotas and the public access settings of a new account are set with
+    requests of their own, after the create. When the array refuses one of
+    them the account is deleted again, so a failed task does not leave an
+    account without the settings it was asked for.
     """
     name = module.params["name"]
     res = blade.delete_object_store_accounts(names=[name], **ctx)
     if res.status_code != 200:
         module.fail_json(
-            msg="Failed to set quotas correctly for account {0}. Error: {1} The "
-            "new account could not be removed and is left without these quotas. "
-            "Error: {2}".format(name, error, get_error_message(res))
+            msg="{0} for account {1}. Error: {2} The new account could not be "
+            "removed and is left without these {3}. Error: {4}".format(
+                failure, name, error, settings, get_error_message(res)
+            )
         )
     module.fail_json(
-        msg="Failed to set quotas correctly for account {0}. Error: {1} The new "
-        "account has been removed.".format(name, error)
+        msg="{0} for account {1}. Error: {2} The new account has been "
+        "removed.".format(failure, name, error)
     )
 
 
@@ -720,7 +726,14 @@ def create_s3acc(module, blade):
                 object_store_account=osa, names=[module.params["name"]], **ctx
             )
             if res.status_code != 200:
-                _remove_new_account(module, blade, ctx, get_error_message(res))
+                _remove_new_account(
+                    module,
+                    blade,
+                    ctx,
+                    "Failed to set quotas correctly",
+                    "quotas",
+                    get_error_message(res),
+                )
         if public_access and LooseVersion(PUBLIC_API_VERSION) <= LooseVersion(
             api_version
         ):
@@ -731,9 +744,13 @@ def create_s3acc(module, blade):
                 object_store_account=osa, names=[module.params["name"]], **ctx
             )
             if res.status_code != 200:
-                module.fail_json(
-                    msg="Failed to Public Access config correctly for account {0}. "
-                    "Error: {1}".format(module.params["name"], get_error_message(res))
+                _remove_new_account(
+                    module,
+                    blade,
+                    ctx,
+                    "Failed to Public Access config correctly",
+                    "public access settings",
+                    get_error_message(res),
                 )
 
     module.exit_json(changed=changed)

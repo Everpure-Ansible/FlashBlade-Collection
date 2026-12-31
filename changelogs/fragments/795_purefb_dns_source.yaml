@@ -1,0 +1,9 @@
+bugfixes:
+  - purefb_dns - white space around ``source``, ``ca_certificate`` and ``ca_certificate_group`` is ignored,
+    so the stored value written with blanks around it is no longer reported as a change and sent with them.
+  - purefb_dns - white space around ``name`` is ignored, so an existing configuration written that way is
+    found, and no longer created again or reported as absent.
+  - purefb_dns - a ``name``, ``source``, ``ca_certificate`` or ``ca_certificate_group`` of white space only
+    is refused with ``state=present`` before the array is contacted.
+  - purefb_dns - the documentation of ``source`` now says that an array-level configuration also takes
+    an ``egress-only`` network interface.

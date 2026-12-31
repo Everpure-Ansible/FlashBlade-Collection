@@ -88,9 +88,10 @@ options:
       exists neither that snapshot nor the source snapshot can be
       destroyed, and once the copy is eradicated the source snapshot
       stays a baseline snapshot that only I(latest_replica=true) destroys.
-    - The array may allow only one copy per source filesystem, and a
-      destroyed but not yet eradicated copy counts towards that limit;
-      the task fails with the array's message when the limit is reached.
+    - The array allows one copy of a filesystem, and a copy that is
+      destroyed but not yet eradicated counts. If I(name) already has a
+      copy under another name the task fails, in check mode as well, and
+      names that copy.
       Filesystems created before Purity//FB 3.0 cannot be copied.
       Purity//FB 4.8.5 or higher is recommended.
     - If I(target_fs) already exists and is a copy of I(name) the task
@@ -144,6 +145,7 @@ options:
       policy with the array's message, and the policies detached before
       it stay detached.
     - Policies in a realm are matched on their full C(realm::policy) name.
+      The letter case of a name does not matter.
     type: list
     elements: str
     version_added: '1.30.0'
@@ -513,6 +515,29 @@ def get_target_filesystem(module, blade):
     return _first_item(module, res, "filesystem {0}".format(module.params["target_fs"]))
 
 
+def get_copy_of(module, blade, filesystem):
+    """Return a copy that filesystem already has, or None.
+
+    The array reports the source of a copy by its ID, so the copies of a
+    filesystem are the filesystems whose source has that ID. A copy that
+    is destroyed and not yet eradicated is among them.
+    """
+    filesystem_id = getattr(filesystem, "id", None)
+    if not filesystem_id:
+        return None
+    res = blade.get_file_systems(
+        filter="source.id='{0}'".format(filesystem_id), **_context_kwargs(module, blade)
+    )
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Failed to get the copies of filesystem {0}. Error: {1}".format(
+                module.params["name"], get_error_message(res)
+            )
+        )
+    copies = list(res.items)
+    return copies[0] if copies else None
+
+
 def create_snapshot(module, blade):
     """Create Snapshot"""
     api_version = get_rest_api_version(blade)
@@ -656,7 +681,8 @@ def copy_snapshot(module, blade, filesystem, snap=None):
     of the filesystem. The target is created with ``include_snapshot`` so
     the array copies the snapshot's data into it. A target that already
     exists as a copy of the source is left alone; any other existing
-    filesystem is never overwritten.
+    filesystem is never overwritten. A new target is refused when the
+    source already has a copy under another name.
     """
     api_version = get_rest_api_version(blade)
     if filesystem is None:
@@ -691,6 +717,22 @@ def copy_snapshot(module, blade, filesystem, snap=None):
     changed = False
     promotion_status = None
     if target is None:
+        # The array creates one copy of a filesystem and counts a destroyed
+        # copy until it is eradicated. It is read here, so that check mode
+        # does not report a copy that the array then refuses
+        existing = get_copy_of(module, blade, filesystem)
+        if existing is not None:
+            detail, action = "", "Destroy and eradicate"
+            if existing.destroyed:
+                detail = ", which is destroyed but not eradicated,"
+                action = "Eradicate"
+            module.fail_json(
+                msg="Filesystem {0} already has the copy {1}{2} and the array "
+                "allows one copy of a filesystem. {3} {1} before copying to "
+                "{4}.".format(
+                    module.params["name"], existing.name, detail, action, target_name
+                )
+            )
         changed = True
         if not module.check_mode:
             post_kwargs = {
@@ -832,9 +874,13 @@ def detach_snapshot_policies(module, blade, snap):
     if module.params["detach_all_policies"]:
         to_detach = attached
     else:
+        # The array finds a policy whatever the letter case of its name, so
+        # a name is compared that way and sent as the snapshot reports it
+        stored = dict((policy_name.lower(), policy_name) for policy_name in attached)
         to_detach = []
         for policy_name in module.params["detach_policies"]:
-            if policy_name in attached and policy_name not in to_detach:
+            policy_name = stored.get(policy_name.lower())
+            if policy_name and policy_name not in to_detach:
                 to_detach.append(policy_name)
     changed = bool(to_detach)
     if changed and not module.check_mode:

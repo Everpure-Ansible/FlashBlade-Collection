@@ -1,0 +1,4 @@
+bugfixes:
+  - purefb_network - a task for a ``data`` interface in a realm that the array reports without a server
+    fails when it states the ``data`` service or an empty ``attached_server``, or changes the address or
+    RDMA without naming a server, and gives a warning when it has nothing to change.

@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import fnmatch
+import importlib
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
@@ -117,6 +119,25 @@ WRITES = (
     "post_management_authentication_policies_members",
     "delete_management_authentication_policies_members",
 )
+
+
+# What the array says to a request whose context names no array of the fleet
+NOT_IN_FLEET = "Cannot find array in fleet"
+# The reasons the name check of the collection gives in its warning
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _base_params(**overrides):
@@ -1106,7 +1127,7 @@ class TestPurefbMgmtAuthPolicy:
             _ok_response([_member_item("ssh-mfa", "arrays", "fb1")])
         )
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _mock_policy())
         except SystemExit:
             pass
         mock_module.fail_json.assert_called_once()
@@ -1126,7 +1147,7 @@ class TestPurefbMgmtAuthPolicy:
             _ok_response()
         )
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _mock_policy())
         except SystemExit:
             pass
         mock_blade.delete_management_authentication_policies.assert_called_once()
@@ -1141,7 +1162,7 @@ class TestPurefbMgmtAuthPolicy:
             _ok_response([])
         )
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _mock_policy())
         except SystemExit:
             pass
         mock_blade.delete_management_authentication_policies.assert_not_called()
@@ -1159,7 +1180,7 @@ class TestPurefbMgmtAuthPolicy:
         error.errors = []
         mock_blade.delete_management_authentication_policies.return_value = error
         try:
-            delete_policy(mock_module, mock_blade, {})
+            delete_policy(mock_module, mock_blade, {}, _mock_policy())
         except SystemExit:
             pass
         mock_module.fail_json.assert_called_once()
@@ -2143,3 +2164,489 @@ class TestPurefbMgmtAuthPolicy:
         blade.post_management_authentication_policies_members.assert_not_called()
         blade.delete_management_authentication_policies_members.assert_not_called()
         module.exit_json.assert_called_once_with(changed=True)
+
+
+# ---------------- a removing task for what is not there ----------------
+
+NO_NAME = "Missing or invalid parameter."
+NO_MATCH = "Management authentication policy was not found."
+
+
+def _version(text):
+    """Stand-in for LooseVersion: a version as a tuple of numbers."""
+    return tuple(int(part) for part in text.split("."))
+
+
+def _policy_named(name):
+    policy = _mock_policy(allowed=["password"])
+    policy.name = name
+    return policy
+
+
+def _reading_array(policies=("ssh-mfa", "ssh-key"), members=(), fleet=("fb1", "fb2")):
+    """A client that reads names as the array does and accepts a delete.
+
+    A name matches without regard to letter case and blanks around it are
+    ignored. A comma separates the names of a list and * is a pattern, so
+    the answer holds every policy that matches. A name the array does not
+    know, a pattern without a match and an empty name are each refused with
+    their own message, and so is a context that names no array of ``fleet``.
+    """
+    blade = Mock()
+    stored = dict((name.lower(), _policy_named(name)) for name in policies)
+
+    def outside_the_fleet(context_names):
+        return context_names is not None and context_names[0] not in fleet
+
+    def get_policies(names=None, context_names=None):
+        if outside_the_fleet(context_names):
+            return _refused(NOT_IN_FLEET)
+        parts = [part.strip().lower() for name in names for part in name.split(",")]
+        parts = [part for part in parts if part]
+        if not parts:
+            return _refused(NO_NAME)
+        found = []
+        for part in parts:
+            if "*" in part:
+                matches = [key for key in stored if fnmatch.fnmatchcase(key, part)]
+                if not matches:
+                    return _refused(NO_MATCH)
+            elif part in stored:
+                matches = [part]
+            else:
+                return _refused(NO_POLICY)
+            found.extend(stored[key] for key in matches if stored[key] not in found)
+        return _ok_response(found)
+
+    def get_members(policy_names=None, context_names=None, **kwargs):
+        if outside_the_fleet(context_names):
+            return _refused(NOT_IN_FLEET)
+        return _ok_response(
+            [item for item in members if item.policy.name in policy_names]
+        )
+
+    blade.get_management_authentication_policies = Mock(side_effect=get_policies)
+    blade.get_management_authentication_policies_members = Mock(side_effect=get_members)
+    blade.delete_management_authentication_policies.return_value = _ok_response()
+    return blade
+
+
+def _removal(blade, api_version="2.30", check_mode=False, **params):
+    """Run main() for a task; returns the module and the login stand-in."""
+    module = _mock_module(**params)
+    module.check_mode = check_mode
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MOD + ".LooseVersion", side_effect=_version
+    ), patch(
+        MOD + ".get_error_message", side_effect=_first_message
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+class TestRemovalOfWhatIsNotThere:
+    """state=absent reports ok for a policy that is not there or cannot be
+    there, and removes nothing the task does not name exactly."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name, reason",
+        [
+            ("ssh-mfa,ssh-key", LIST_OR_PATTERN),
+            ("ssh-mfa,", LIST_OR_PATTERN),
+            (",ssh-mfa", LIST_OR_PATTERN),
+            ("ssh-mfa*", LIST_OR_PATTERN),
+            ("*", LIST_OR_PATTERN),
+            ("zz*", LIST_OR_PATTERN),
+            ("", EMPTY),
+            ("   ", EMPTY),
+            ("ssh-mfa\nssh-key", "it holds a control character"),
+        ],
+    )
+    def test_name_of_no_policy_ends_the_removal_unchanged(
+        self, check_mode, name, reason
+    ):
+        """Decided from the task alone: no login, no read, one warning"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_a_removing_task_is_settled_by_its_name(self, check_mode):
+        """state=present with such a name is not ended as a removal is: it is
+        refused, see TestOneNameWhenChanging"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="present", name="ssh-mfa,ssh*"
+        )
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["nosuch", "_ssh", "a" * 80, "ssh mfa", REALM_POLICY]
+    )
+    def test_missing_policy_is_absent_without_a_warning(self, check_mode, name):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.get_management_authentication_policies_members.assert_not_called()
+        blade.delete_management_authentication_policies.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["ssh-*", "ssh-mfa,", "*"])
+    def test_pattern_or_list_with_one_match_removes_nothing(self, name):
+        """The read would answer with the one policy that matches"""
+        blade = _reading_array(policies=("ssh-mfa",))
+
+        module, get_system = _removal(blade, state="absent", name=name)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_management_authentication_policies.assert_not_called()
+        blade.delete_management_authentication_policies.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["SSH-MFA", "  ssh-mfa ", "Ssh-Mfa"])
+    def test_policy_is_removed_under_the_stored_name(self, name):
+        """The members are read and the policy is deleted as the array holds it"""
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, state="absent", name=name)
+
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_management_authentication_policies_members.assert_called_once_with(
+            policy_names=["ssh-mfa"]
+        )
+        blade.delete_management_authentication_policies.assert_called_once_with(
+            names=["ssh-mfa"]
+        )
+
+    def test_removal_in_check_mode_sends_no_delete(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, check_mode=True, state="absent", name="SSH-MFA"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.delete_management_authentication_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_attached_policy_in_another_case_is_still_refused(self, check_mode):
+        """The guard reads the members of the stored policy"""
+        blade = _reading_array(members=[_member_item("ssh-mfa", "admins", "alice")])
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="absent", name="SSH-MFA"
+        )
+
+        module.fail_json.assert_called_once()
+        assert "has attached members" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
+        blade.delete_management_authentication_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["ssh-mfa", "nosuch"])
+    def test_array_without_such_policies_has_none_to_remove(self, check_mode, name):
+        """Below REST 2.22 the removal is ok and no policy request is sent"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, api_version="2.21", check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_old_array_with_a_context_cannot_say_what_another_array_holds(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, api_version="2.21", state="absent", name="ssh-mfa", context="fb2"
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "requires 2.22+" in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+    def test_old_array_still_refuses_state_present(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, api_version="2.21", name="ssh-mfa", ssh_allowed_methods=["key"]
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "requires 2.22+" in module.fail_json.call_args[1]["msg"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("name", ["ssh-mfa", "nosuch"])
+    def test_context_outside_the_fleet_fails_with_its_own_message(
+        self, check_mode, state, name
+    ):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state=state,
+            name=name,
+            context="fb9",
+            ssh_allowed_methods=["key"],
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Array fb9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        for write in WRITES:
+            getattr(blade, write).assert_not_called()
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_another_refused_read_keeps_its_message(self, state):
+        blade = _reading_array()
+        blade.get_management_authentication_policies = Mock(
+            return_value=_refused(NOT_PERMITTED)
+        )
+
+        module, get_system = _removal(blade, state=state, name="ssh-mfa", context="fb2")
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read policy ssh-mfa. Error: Operation not permitted."
+        )
+
+    def test_removal_with_a_context_sends_every_request_to_that_array(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade, state="absent", name="Ssh-Mfa", context="fb2"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert [call[0] for call in blade.mock_calls] == [
+            "get_management_authentication_policies",
+            "get_management_authentication_policies_members",
+            "delete_management_authentication_policies",
+        ]
+        for call in blade.mock_calls:
+            assert call[2]["context_names"] == ["fb2"]
+        blade.delete_management_authentication_policies.assert_called_once_with(
+            names=["ssh-mfa"], context_names=["fb2"]
+        )
+
+    def test_removal_without_a_context_names_no_array(self):
+        blade = _reading_array()
+
+        module, get_system = _removal(blade, state="absent", name="ssh-mfa")
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert len(blade.mock_calls) == 3
+        for call in blade.mock_calls:
+            assert "context_names" not in call[2]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_checks_no_option_it_does_not_use(self, check_mode):
+        """Methods and members decide nothing for a removal"""
+        blade = _reading_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            name="nosuch",
+            ssh_allowed_methods=[],
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": "alice", "type": "admin"},
+                {"name": "pureeng", "type": "admin"},
+            ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+# ---------------- a task that creates or changes names one policy ----------------
+
+ONE_POLICY = (
+    "Policy name {0} is not the name of one policy: the array reads a comma "
+    "as the separator of a list of names and * as a wildcard. A task manages "
+    "one policy."
+)
+ONE_MEMBER = (
+    "Member name {0} is not the name of one {1}: the array reads a comma as "
+    "the separator of a list of names and * as a wildcard."
+)
+
+
+def _changing_array():
+    """The reading array with two policies that have a member each, which
+    accepts every write."""
+    blade = _reading_array(
+        members=[
+            _member_item("ssh-mfa", "admins", "alice"),
+            _member_item("ssh-key", "admins", "bob"),
+        ]
+    )
+    blade.get_admins.return_value = _ok_response([_admin("carol", "local-user")])
+    for write in WRITES:
+        getattr(blade, write).return_value = _ok_response()
+    return blade
+
+
+class TestOneNameWhenChanging:
+    """state=present changes the policy and the members the task names. A
+    name that the array reads as a list or a pattern is refused before the
+    array is contacted, so nothing is read, changed or detached for it."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["ssh-mfa,ssh-key", "ssh-mfa,", ",ssh-mfa", "ssh-*", "*", "zz*"]
+    )
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {},
+            {"enabled": False},
+            {"ssh_allowed_methods": ["key"]},
+            {"members": []},
+            {"members": [{"name": "carol", "type": "admin"}], "replace_existing": True},
+        ],
+    )
+    def test_list_or_pattern_as_policy_name_is_refused_before_contact(
+        self, change, name, check_mode
+    ):
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade, check_mode=check_mode, state="present", name=name, **change
+        )
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=ONE_POLICY.format(name))
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "member, member_type",
+        [
+            ("carol,dave", "admin"),
+            ("carol,", "admin"),
+            (",carol", "admin"),
+            ("car*", "admin"),
+            ("*", "admin"),
+            ("*", "array"),
+            ("fb1,", "array"),
+        ],
+    )
+    def test_list_or_pattern_as_member_name_is_refused_before_contact(
+        self, member, member_type, check_mode
+    ):
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name="ssh-mfa",
+            members=[
+                {"name": "alice", "type": "admin"},
+                {"name": member, "type": member_type},
+            ],
+            replace_existing=True,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=ONE_MEMBER.format(member, member_type)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("member", [" ir ", "IR ", "\tpureeng", " PureEng  "])
+    def test_blanks_are_no_way_around_the_exempt_admins(self, member, check_mode):
+        """The array ignores blanks around a name"""
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name="ssh-mfa",
+            members=[{"name": member, "type": "admin"}],
+            replace_existing=True,
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "is exempt from management authentication policies" in msg
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_one_name_is_changed_as_before(self, check_mode):
+        """A plain name in another letter case with blanks goes to the array"""
+        blade = _changing_array()
+
+        module, get_system = _removal(
+            blade,
+            check_mode=check_mode,
+            state="present",
+            name=" SSH-MFA ",
+            enabled=False,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        get_system.assert_called_once()
+        if check_mode:
+            blade.patch_management_authentication_policies.assert_not_called()
+        else:
+            blade.patch_management_authentication_policies.assert_called_once()
+            sent = blade.patch_management_authentication_policies.call_args[1]
+            assert sent["names"] == [" SSH-MFA "]

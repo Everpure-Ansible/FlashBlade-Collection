@@ -188,6 +188,9 @@ options:
     - The name of an object store access policy never carries a realm, see
       I(account).
     - Required for every policy type.
+    - With I(state=present) and I(state=copy) the task is about one policy.
+      A I(name) or I(account) with a C(*), which the array reads as a
+      pattern, fails the task.
     type: str
   enabled:
     description:
@@ -271,6 +274,10 @@ options:
       anonymous (*).
     - Required to create an SMB client policy, which is created with its
       first rule.
+    - With I(state=present) the rule of exactly this client, letter case
+      aside, is created or updated. A C(*) in I(client) never selects the
+      rule of another client. A netgroup (C(@name)) is taken as written,
+      the array keeps netgroups that differ in letter case apart.
     - With I(state=absent) every rule of the policy whose client is exactly
       I(client) is removed, and no other rule.
     type: str
@@ -312,6 +319,7 @@ options:
   before_rule:
     description:
     - The index of the client rule to insert or move a client rule before.
+    - A rule that is at this index, or directly before it, is in place.
     - Not supported for SMB share policies, whose rules are unordered.
     type: int
     version_added: "1.9.0"
@@ -344,6 +352,9 @@ options:
      - The user or group who is the subject of this rule, and their domain
      - Required to create an SMB share policy, which is created with its
        first rule. That rule must allow or deny at least I(read).
+     - With I(state=present) the rule of exactly this principal is created
+       or updated. A rule for the principal in another letter case is
+       updated when it is the only one.
      - With I(state=absent) the rule of exactly this principal, letter case
        aside, is removed.
     type: str
@@ -396,6 +407,10 @@ options:
       applies to, whether it is permitting or denying access.
     - Required for I(policy_type=network) unless I(state=absent); only used
       when a rule is created or updated.
+    - A policy can hold several rules for one I(client), each for other
+      interfaces. The rule with exactly these interfaces is then the one
+      that is updated, and a rule is added when the client has none with
+      them. The only rule of a client is updated to these interfaces.
     type: list
     elements: str
     choices: [ "management-ssh", "management-rest-api", "management-web-ui", "snmp", "local-network-superuser-password-access" ]
@@ -473,6 +488,9 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array on a Purity//FB version without fleets (REST API below 2.17)
+      is in no fleet. There the task fails, unless the context is the name
+      of that array itself.
     - Network access policies take no context. A task for one is refused
       when I(context) names another array than the one that receives the
       request.
@@ -793,6 +811,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     _findstr,
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     one_object_name,
@@ -810,6 +829,8 @@ SMB_ENCRYPT_API_VERSION = "2.11"
 NET_POLICY_API_VERSION = "2.13"
 WORM_POLICY_API_VERSION = "2.15"
 CONTEXT_API_VERSION = "2.17"
+# From REST 2.22 GET /arrays takes a fleet context.
+ARRAY_CONTEXT_API_VERSION = "2.22"
 # From REST 2.22 the NFS export rule anonuid/anongid are integers on the wire;
 # older arrays declare and accept them only as strings.
 NFS_ANON_INT_API_VERSION = "2.22"
@@ -1012,7 +1033,7 @@ def _local_array_name(module, blade):
     return arrays[0].name
 
 
-def _refuse_context_of_another_array(module, blade, context):
+def _refuse_context_of_another_array(module, blade, context, versions):
     """Fail a network access policy task whose context names another array.
 
     The network-access-policies endpoints take no fleet context, so every
@@ -1022,16 +1043,19 @@ def _refuse_context_of_another_array(module, blade, context):
 
     The array is asked about the context first, with a read that does take
     one: a context that names no array of the fleet fails with the same
-    message as for every other policy type.
+    message as for every other policy type. That read takes a context from
+    REST 2.22; below it the context is only compared with the name of the
+    array that receives the requests.
     """
-    res = blade.get_arrays(context_names=[context])
-    if res.status_code != 200:
-        _read_refused(
-            module,
-            res,
-            "array {0}, named in context".format(context),
-            get_error_message(res),
-        )
+    if LooseVersion(ARRAY_CONTEXT_API_VERSION) <= LooseVersion(versions):
+        res = blade.get_arrays(context_names=[context])
+        if res.status_code != 200:
+            _read_refused(
+                module,
+                res,
+                "array {0}, named in context".format(context),
+                get_error_message(res),
+            )
     local = _local_array_name(module, blade)
     if not same_object_name(local, context):
         module.fail_json(
@@ -1196,6 +1220,164 @@ def _client_rules_answered(module, res, getter, ctx, what):
         ):
             return False
     _read_refused(module, res, what, error)
+
+
+def _rule_of_client(module, rules):
+    """Return the rule of I(rules) whose client is the client of the task,
+    or None when the policy has no rule for that client.
+
+    I(rules) is what a read filtered by client returned. In the filter the
+    array takes ``*`` for any run of characters, so the read also returns
+    rules of other clients: a client of ``*`` selects every rule of the
+    policy. Only the rule of the client the task names is the rule of the
+    task, never the first rule of the read. The array keeps one rule for a
+    client and takes a client in another letter case for the same client,
+    so the rule with the client as the task writes it comes first and the
+    rule of that client in another letter case, or with blanks around it,
+    second. A netgroup (``@name``) is the exception: the array keeps
+    ``@Group`` and ``@group`` as the rules of two clients, so only the rule
+    with the netgroup as the task writes it is the rule of the task.
+    """
+    client = module.params["client"]
+    rules = list(rules)
+    for rule in rules:
+        if rule.client == client:
+            return rule
+    if client.strip().startswith("@"):
+        return None
+    for rule in rules:
+        if str(rule.client or "").strip().lower() == client.strip().lower():
+            return rule
+    return None
+
+
+def _rule_in_place(rule, before_rule):
+    """Return True when I(rule) is where I(before_rule) puts it.
+
+    A rule that is moved before rule N from further down takes index N, and
+    from further up index N - 1, directly before the rule that keeps index
+    N. In both places a move changes nothing, so none is sent and a task
+    repeated reports no change.
+    """
+    index = rule.index
+    return before_rule == index or (isinstance(index, int) and before_rule == index + 1)
+
+
+def _rule_of_principal(module, rules):
+    """Return the rule of I(rules) whose principal is the principal of the
+    task, or None when the policy has no rule for that principal.
+
+    I(rules) is what a read filtered by principal returned. In the filter
+    the array takes ``*`` for a pattern and ignores letter case, so the
+    read can return rules of other principals. The array keeps a rule by
+    its principal as written and so can hold rules for ``Everyone`` and
+    ``everyone`` side by side: the rule with the principal as the task
+    writes it comes first, and the only rule of that principal in another
+    letter case second. Several rules in other letter cases and none as
+    the task writes the principal: the task names none of them and fails.
+    """
+    principal = module.params["principal"]
+    rules = list(rules)
+    for rule in rules:
+        if rule.principal == principal:
+            return rule
+    alike = [rule for rule in rules if same_object_name(rule.principal, principal)]
+    if len(alike) > 1:
+        module.fail_json(
+            msg="SMB share policy {0} has {1} rules for principal {2} in "
+            "other letter cases ({3}): principal must be written as the rule "
+            "to change has it.".format(
+                module.params["name"],
+                len(alike),
+                principal,
+                ", ".join(sorted(str(rule.principal) for rule in alike)),
+            )
+        )
+    return alike[0] if alike else None
+
+
+def _network_rule_of_task(module, rules):
+    """Return the rule the task is about among I(rules), the rules of a
+    network access policy for the client of the task, or None when the
+    task adds a rule.
+
+    One rule for the client is the rule of the task whatever its
+    interfaces, which the task then sets. A policy can hold several rules
+    for one client, each for other interfaces, as the policy the array
+    comes with does for ``*``. The client alone names none of them: the
+    rule of the task is then the one with exactly the I(interfaces) of the
+    task, and without such a rule the task adds one. No other rule of the
+    client is changed or moved. Should several rules have the client and
+    the interfaces of the task, it is the one with the effect of the task,
+    or else the first of them in the policy. A task without interfaces
+    names none of several rules: it fails, unless every rule of the client
+    is as the task wants it.
+    """
+    if len(rules) < 2:
+        return rules[0] if rules else None
+    # the array returns the rules in no fixed order
+    rules = sorted(
+        rules, key=lambda rule: rule.index if isinstance(rule.index, int) else 0
+    )
+    params = module.params
+    if not params["interfaces"]:
+        if not params["before_rule"] and all(
+            params["effect"] in (None, rule.effect) for rule in rules
+        ):
+            # whichever rule the task is about, it is as the task wants it
+            return rules[0]
+        module.fail_json(
+            msg="Network access policy {0} has {1} rules for client {2}: "
+            "interfaces must say which of them to change.".format(
+                params["name"], len(rules), params["client"]
+            )
+        )
+    wanted = sorted(params["interfaces"])
+    same = [rule for rule in rules if sorted(rule.interfaces or []) == wanted]
+    if not same:
+        return None
+    if params["effect"] is not None:
+        # a rule that already has the effect of the task needs no change
+        for rule in same:
+            if rule.effect == params["effect"]:
+                return rule
+    return same[0]
+
+
+def _refuse_name_pattern(module):
+    """Fail a task that creates, changes or copies a policy whose name
+    holds a ``*``.
+
+    Such a task is about one policy. The array reads ``*`` in a name as a
+    pattern, so the policy found would be the first one the pattern
+    matches and not a policy the task names. Settled from the task alone,
+    before the array is contacted, so check mode and a real run agree. A
+    removing task is settled by _settle_removal().
+    """
+    options = [("name", "policy")]
+    if module.params["policy_type"] == "access":
+        options.insert(0, ("account", "object store account"))
+    for option, what in options:
+        value = module.params[option]
+        if value and "*" in value:
+            module.fail_json(
+                msg="{0} {1!r} is not the name of one {2}: the array reads "
+                "* as a pattern.".format(option, value, what)
+            )
+
+
+def _check_new_os_rule(module):
+    """Fail unless the task holds what a new rule of an access policy needs.
+
+    The array creates no rule without an action and a resource. Checked
+    before anything is written and in check mode too, so a task for a new
+    policy does not leave the policy behind without its rule.
+    """
+    if not module.params["actions"] or not module.params["object_resources"]:
+        module.fail_json(
+            msg="Parameters `actions` and `object_resources` "
+            "are required to create a new rule"
+        )
 
 
 def _current_policy(module, res, what):
@@ -1404,6 +1586,30 @@ def _worm_autocommit_config(delay_on, delay_period):
     if not config:
         return None
     return WormAutocommitConfig(**config)
+
+
+_WORM_RETENTIONS = ("min_retention", "max_retention", "default_retention")
+
+
+def _worm_retention(module, option):
+    """Return I(option), a retention period of a WORM data policy, in
+    milliseconds, or None when the task does not set it.
+
+    A malformed period fails the task with a message instead of raising."""
+    period = module.params[option]
+    if not period:
+        return None
+    try:
+        return time_to_milliseconds(period)
+    except TimeConversionError:
+        module.fail_json(
+            msg=(
+                "{0} {1} is not a valid period. Valid values are weeks (w), "
+                "days (d), hours (h), minutes (m) and seconds (s)".format(
+                    option, period
+                )
+            )
+        )
 
 
 def _worm_autocommit_params(module):
@@ -1877,10 +2083,11 @@ def update_smb_share_policy(module, blade):
                     current_policy_rule.errors[0].message,
                 )
             )
-        elif (
-            current_policy_rule.status_code == 200
-            and current_policy_rule.total_item_count == 0
-        ):
+        # The rule of the principal is picked from the rules the read
+        # returned, by its principal: in the filter the array takes * for a
+        # pattern, so the read can return the rule of another principal.
+        old_policy_rule = _rule_of_principal(module, current_policy_rule.items)
+        if old_policy_rule is None:
             perms = _share_rule_desired(module, {})
             rule = SmbSharePolicyRule(
                 principal=module.params["principal"],
@@ -1905,13 +2112,11 @@ def update_smb_share_policy(module, blade):
                         )
                     )
         else:
-            old_policy_rule = list(current_policy_rule.items)[0]
             # The array reports a rule as its ladder of granted levels (see
             # _share_rule_perms), so both sides are normalised: the task's
             # full_control=deny next to read/change=allow equals the None the
-            # array stores for "not granted". The principal is not compared;
-            # the filter above matched it (case-insensitively) and PATCH
-            # cannot change it.
+            # array stores for "not granted". The principal is not part of
+            # the comparison; PATCH cannot change it.
             live_perms = {
                 level: getattr(old_policy_rule, level) for level in _SHARE_LEVELS
             }
@@ -2178,22 +2383,31 @@ def create_worm_data_policy(module, blade):
     """Create WORM Data Policy"""
     changed = True
     versions = get_rest_api_version(blade)
+    # What a new policy needs is checked before the check-mode branch, so
+    # check mode fails for a policy a real run cannot create. The array
+    # creates no WORM data policy without its three retention periods.
+    retention = dict(
+        (option, _worm_retention(module, option)) for option in _WORM_RETENTIONS
+    )
+    if None in retention.values():
+        module.fail_json(
+            msg="min_retention, max_retention and default_retention are "
+            "required to create a WORM data policy"
+        )
+    commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
     if not module.check_mode:
         ctx = _context_kwargs(module, versions)
         policy_kwargs = {
             "enabled": module.params["enabled"],
             "mode": "compliance",
-            "min_retention": time_to_milliseconds(module.params["min_retention"]),
-            "max_retention": time_to_milliseconds(module.params["max_retention"]),
-            "default_retention": time_to_milliseconds(
-                module.params["default_retention"]
-            ),
+            "min_retention": retention["min_retention"],
+            "max_retention": retention["max_retention"],
+            "default_retention": retention["default_retention"],
             # the array requires the lock state on creation
             "retention_lock": module.params["retention_lock"] or "unlocked",
         }
         # The autocommit fields are sent only when the task sets them, so an
         # array below REST 2.29 keeps receiving the body it accepts.
-        commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
         if commit_mode:
             policy_kwargs["commit_mode"] = commit_mode
         autocommit_config = _worm_autocommit_config(delay_on, delay_period)
@@ -2235,20 +2449,22 @@ def update_smb_client_policy(module, blade):
                 policy_names=[module.params["name"]],
                 filter="client='" + module.params["client"] + "'",
             )
-        # If the rule lookup returns nothing then no rule exists for this
-        # client yet, so create it. Otherwise reconcile the existing rule.
-        # A lookup the array refuses fails the task (see
+        # The rule of the client is picked from the rules the read returned,
+        # by its client: in the filter the array takes * for a pattern, so
+        # the read also returns rules of other clients. Without a rule for
+        # the client one is created; otherwise that rule is reconciled. A
+        # lookup the array refuses fails the task (see
         # _client_rules_answered).
-        if (
-            not _client_rules_answered(
-                module,
-                current_policy_rule,
-                blade.get_smb_client_policies_rules,
-                _context_kwargs(module, versions),
-                "the rules of SMB client policy {0}".format(module.params["name"]),
-            )
-            or current_policy_rule.total_item_count == 0
+        old_policy_rule = None
+        if _client_rules_answered(
+            module,
+            current_policy_rule,
+            blade.get_smb_client_policies_rules,
+            _context_kwargs(module, versions),
+            "the rules of SMB client policy {0}".format(module.params["name"]),
         ):
+            old_policy_rule = _rule_of_client(module, current_policy_rule.items)
+        if old_policy_rule is None:
             rule = _smb_client_rule_from_params(module, versions)
             changed = True
             if not module.check_mode:
@@ -2297,178 +2513,100 @@ def update_smb_client_policy(module, blade):
                         )
                     )
         else:
-            rules = list(current_policy_rule.items)
-            cli_count = None
-            done = False
-            if module.params["client"] == "*":
-                for cli in rules:
-                    if cli.client == "*":
-                        cli_count = cli
-                if not cli_count:
-                    rule = _smb_client_rule_from_params(module, versions)
-                    done = True
-                    changed = True
-                    if not module.check_mode:
-                        if module.params["before_rule"]:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.post_smb_client_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    before_rule_name=(
-                                        module.params["name"]
-                                        + "."
-                                        + str(module.params["before_rule"]),
-                                    ),
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.post_smb_client_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    before_rule_name=(
-                                        module.params["name"]
-                                        + "."
-                                        + str(module.params["before_rule"]),
-                                    ),
-                                )
-                        else:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.post_smb_client_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.post_smb_client_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to create rule for "
-                                "client {0} in policy {1}. Error: {2}".format(
-                                    module.params["client"],
-                                    module.params["name"],
-                                    get_error_message(res),
-                                )
-                            )
-            if not done:
-                old_policy_rule = rules[0]
-                # Fields the task did not set keep their current value.
-                current_rule = {
-                    "client": old_policy_rule.client,
-                    "permission": old_policy_rule.permission,
-                }
-                new_rule = {
-                    "client": module.params["client"],
-                    "permission": _default(
-                        module.params["permission"], current_rule["permission"]
-                    ),
-                }
-                if LooseVersion(SMB_ENCRYPT_API_VERSION) <= LooseVersion(versions):
-                    current_rule["encryption"] = old_policy_rule.encryption
-                    new_rule["encryption"] = _default(
-                        module.params["smb_encryption"], current_rule["encryption"]
-                    )
-                if current_rule != new_rule:
-                    changed = True
-                    if not module.check_mode:
-                        if LooseVersion(SMB_ENCRYPT_API_VERSION) <= LooseVersion(
-                            versions
-                        ):
-                            rule = SmbClientPolicyRule(
-                                client=new_rule["client"],
-                                permission=new_rule["permission"],
-                                encryption=new_rule["encryption"],
-                            )
-                        else:
-                            rule = SmbClientPolicyRule(
-                                client=new_rule["client"],
-                                permission=new_rule["permission"],
-                            )
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.patch_smb_client_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=rule,
-                                context_names=[module.params["context"]],
-                            )
-                        else:
-                            res = blade.patch_smb_client_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=rule,
-                            )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to update SMB client rule {0}. Error: {1}".format(
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index),
-                                    get_error_message(res),
-                                )
-                            )
-                if (
-                    module.params["before_rule"]
-                    and module.params["before_rule"] != old_policy_rule.index
-                ):
-                    changed = True
-                    if not module.check_mode:
-                        before_name = (
-                            module.params["name"]
-                            + "."
-                            + str(module.params["before_rule"])
+            # Fields the task did not set keep their current value.
+            current_rule = {
+                "client": old_policy_rule.client,
+                "permission": old_policy_rule.permission,
+            }
+            new_rule = {
+                "client": module.params["client"],
+                "permission": _default(
+                    module.params["permission"], current_rule["permission"]
+                ),
+            }
+            if LooseVersion(SMB_ENCRYPT_API_VERSION) <= LooseVersion(versions):
+                current_rule["encryption"] = old_policy_rule.encryption
+                new_rule["encryption"] = _default(
+                    module.params["smb_encryption"], current_rule["encryption"]
+                )
+            if current_rule != new_rule:
+                changed = True
+                if not module.check_mode:
+                    if LooseVersion(SMB_ENCRYPT_API_VERSION) <= LooseVersion(versions):
+                        rule = SmbClientPolicyRule(
+                            client=new_rule["client"],
+                            permission=new_rule["permission"],
+                            encryption=new_rule["encryption"],
                         )
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.patch_smb_client_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=SmbClientPolicyRule(),
-                                before_rule_name=before_name,
-                                context_names=[module.params["context"]],
+                    else:
+                        rule = SmbClientPolicyRule(
+                            client=new_rule["client"],
+                            permission=new_rule["permission"],
+                        )
+                    if (
+                        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+                        and module.params["context"]
+                    ):
+                        res = blade.patch_smb_client_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=rule,
+                            context_names=[module.params["context"]],
+                        )
+                    else:
+                        res = blade.patch_smb_client_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=rule,
+                        )
+                    if res.status_code != 200:
+                        module.fail_json(
+                            msg="Failed to update SMB client rule {0}. Error: {1}".format(
+                                module.params["name"]
+                                + "."
+                                + str(old_policy_rule.index),
+                                get_error_message(res),
                             )
-                        else:
-                            res = blade.patch_smb_client_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=SmbClientPolicyRule(),
-                                before_rule_name=before_name,
+                        )
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
+            ):
+                changed = True
+                if not module.check_mode:
+                    before_name = (
+                        module.params["name"] + "." + str(module.params["before_rule"])
+                    )
+                    if (
+                        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+                        and module.params["context"]
+                    ):
+                        res = blade.patch_smb_client_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=SmbClientPolicyRule(),
+                            before_rule_name=before_name,
+                            context_names=[module.params["context"]],
+                        )
+                    else:
+                        res = blade.patch_smb_client_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=SmbClientPolicyRule(),
+                            before_rule_name=before_name,
+                        )
+                    if res.status_code != 200:
+                        module.fail_json(
+                            msg="Failed to move SMB client rule {0}. Error: {1}".format(
+                                module.params["name"]
+                                + "."
+                                + str(old_policy_rule.index),
+                                get_error_message(res),
                             )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to move SMB client rule {0}. Error: {1}".format(
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index),
-                                    get_error_message(res),
-                                )
-                            )
+                        )
     current_policy = _current_policy(
         module,
         blade.get_smb_client_policies(
@@ -2657,8 +2795,10 @@ def update_network_access_policy(module, blade):
 
     changed = False
     if module.params["client"]:
-        existing_rules = _network_rules_for_client(blade, module)
-        if not existing_rules:
+        old_policy_rule = _network_rule_of_task(
+            module, _network_rules_for_client(blade, module)
+        )
+        if old_policy_rule is None:
             rule = NetworkAccessPolicyRule(
                 client=module.params["client"],
                 effect=_default(module.params["effect"], "allow"),
@@ -2684,7 +2824,6 @@ def update_network_access_policy(module, blade):
                         )
                     )
         else:
-            old_policy_rule = existing_rules[0]
             rule_name = module.params["name"] + "." + str(old_policy_rule.index)
             # Fields the task did not set keep their current value. Interface
             # lists are compared order-insensitively.
@@ -2716,9 +2855,8 @@ def update_network_access_policy(module, blade):
                             msg="Failed to update network access client rule {0}. "
                             "Error: {1}".format(rule_name, get_error_message(res))
                         )
-            if (
-                module.params["before_rule"]
-                and module.params["before_rule"] != old_policy_rule.index
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
             ):
                 changed = True
                 if not module.check_mode:
@@ -2899,30 +3037,10 @@ def update_worm_data_policy(module, blade):
         and module.params["retention_lock"] != current_policy["retention_lock"]
     ):
         new_policy["retention_lock"] = module.params["retention_lock"]
-    if (
-        module.params["default_retention"]
-        and time_to_milliseconds(module.params["default_retention"])
-        != current_policy["default_retention"]
-    ):
-        new_policy["default_retention"] = time_to_milliseconds(
-            module.params["default_retention"]
-        )
-    if (
-        module.params["max_retention"]
-        and time_to_milliseconds(module.params["max_retention"])
-        != current_policy["max_retention"]
-    ):
-        new_policy["max_retention"] = time_to_milliseconds(
-            module.params["max_retention"]
-        )
-    if (
-        module.params["min_retention"]
-        and time_to_milliseconds(module.params["min_retention"])
-        != current_policy["min_retention"]
-    ):
-        new_policy["min_retention"] = time_to_milliseconds(
-            module.params["min_retention"]
-        )
+    for option in _WORM_RETENTIONS:
+        period = _worm_retention(module, option)
+        if period is not None and period != current_policy[option]:
+            new_policy[option] = period
     commit_mode, delay_on, delay_period = _worm_autocommit_params(module)
     if commit_mode and commit_mode != current_policy["commit_mode"]:
         new_policy["commit_mode"] = commit_mode
@@ -2990,20 +3108,22 @@ def update_nfs_policy(module, blade):
                 policy_names=[module.params["name"]],
                 filter="client='" + module.params["client"] + "'",
             )
-        # If the rule lookup returns nothing then no rule exists for this
-        # client yet, so create it. Otherwise reconcile the existing rule.
-        # A lookup the array refuses fails the task (see
+        # The rule of the client is picked from the rules the read returned,
+        # by its client: in the filter the array takes * for a pattern, so
+        # the read also returns rules of other clients. Without a rule for
+        # the client one is created; otherwise that rule is reconciled. A
+        # lookup the array refuses fails the task (see
         # _client_rules_answered).
-        if (
-            not _client_rules_answered(
-                module,
-                current_policy_rule,
-                blade.get_nfs_export_policies_rules,
-                _context_kwargs(module, versions),
-                "the rules of NFS export policy {0}".format(module.params["name"]),
-            )
-            or current_policy_rule.total_item_count == 0
+        old_policy_rule = None
+        if _client_rules_answered(
+            module,
+            current_policy_rule,
+            blade.get_nfs_export_policies_rules,
+            _context_kwargs(module, versions),
+            "the rules of NFS export policy {0}".format(module.params["name"]),
         ):
+            old_policy_rule = _rule_of_client(module, current_policy_rule.items)
+        if old_policy_rule is None:
             rule = _nfs_rule_from_params(module, versions)
             changed = True
             if not module.check_mode:
@@ -3052,193 +3172,117 @@ def update_nfs_policy(module, blade):
                         )
                     )
         else:
-            rules = list(current_policy_rule.items)
-            cli_count = None
-            done = False
-            if module.params["client"] == "*":
-                for cli in rules:
-                    if cli.client == "*":
-                        cli_count = cli
-                if not cli_count:
-                    rule = _nfs_rule_from_params(module, versions)
-                    done = True
-                    changed = True
-                    if not module.check_mode:
-                        if module.params["before_rule"]:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.post_nfs_export_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    before_rule_name=(
-                                        module.params["name"]
-                                        + "."
-                                        + str(module.params["before_rule"]),
-                                    ),
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.post_nfs_export_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    before_rule_name=(
-                                        module.params["name"]
-                                        + "."
-                                        + str(module.params["before_rule"]),
-                                    ),
-                                )
-                        else:
-                            if (
-                                LooseVersion(CONTEXT_API_VERSION)
-                                <= LooseVersion(versions)
-                                and module.params["context"]
-                            ):
-                                res = blade.post_nfs_export_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                    context_names=[module.params["context"]],
-                                )
-                            else:
-                                res = blade.post_nfs_export_policies_rules(
-                                    policy_names=[module.params["name"]],
-                                    rule=rule,
-                                )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to create rule for "
-                                "client {0} in export policy {1}. Error: {2}".format(
-                                    module.params["client"],
-                                    module.params["name"],
-                                    get_error_message(res),
-                                )
-                            )
-            if not done:
-                old_policy_rule = rules[0]
-                # Fields the task did not set keep their current value. The
-                # anon ids are compared as int (the PATCH body renders them
-                # as strings, see _nfs_rule) and security is compared
-                # order-insensitively but sent in the order it is stored,
-                # since NFS clients can treat sec= order as a preference.
-                current_rule = {
-                    "access": getattr(old_policy_rule, "access", None),
-                    "anongid": _anon_id(getattr(old_policy_rule, "anongid", None)),
-                    "anonuid": _anon_id(getattr(old_policy_rule, "anonuid", None)),
-                    "atime": old_policy_rule.atime,
-                    "client": old_policy_rule.client,
-                    "fileid_32bit": old_policy_rule.fileid_32bit,
-                    "permission": old_policy_rule.permission,
-                    "secure": old_policy_rule.secure,
-                    "security": sorted(old_policy_rule.security or []),
-                }
-                new_rule = {
-                    "access": _default(module.params["access"], current_rule["access"]),
-                    "anongid": _default(
-                        _anon_id(module.params["anongid"]), current_rule["anongid"]
-                    ),
-                    "anonuid": _default(
-                        _anon_id(module.params["anonuid"]), current_rule["anonuid"]
-                    ),
-                    "atime": _default(module.params["atime"], current_rule["atime"]),
-                    "client": module.params["client"],
-                    "fileid_32bit": _default(
-                        module.params["fileid_32bit"], current_rule["fileid_32bit"]
-                    ),
-                    "permission": _default(
-                        module.params["permission"], current_rule["permission"]
-                    ),
-                    "secure": _default(module.params["secure"], current_rule["secure"]),
-                    "security": (
-                        sorted(module.params["security"])
-                        if module.params["security"]
-                        else current_rule["security"]
-                    ),
-                }
-                if current_rule != new_rule:
-                    changed = True
-                    if not module.check_mode:
-                        if module.params["security"]:
-                            new_rule["security"] = module.params["security"]
-                        else:
-                            new_rule["security"] = old_policy_rule.security
-                        rule = _nfs_rule(versions, patch=True, **new_rule)
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.patch_nfs_export_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=rule,
-                                context_names=[module.params["context"]],
-                            )
-                        else:
-                            res = blade.patch_nfs_export_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=rule,
-                            )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to update NFS export rule {0}. Error: {1}".format(
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index),
-                                    get_error_message(res),
-                                )
-                            )
-                if (
-                    module.params["before_rule"]
-                    and module.params["before_rule"] != old_policy_rule.index
-                ):
-                    changed = True
-                    if not module.check_mode:
-                        before_name = (
-                            module.params["name"]
-                            + "."
-                            + str(module.params["before_rule"])
+            # Fields the task did not set keep their current value. The
+            # anon ids are compared as int (the PATCH body renders them
+            # as strings, see _nfs_rule) and security is compared
+            # order-insensitively but sent in the order it is stored,
+            # since NFS clients can treat sec= order as a preference.
+            current_rule = {
+                "access": getattr(old_policy_rule, "access", None),
+                "anongid": _anon_id(getattr(old_policy_rule, "anongid", None)),
+                "anonuid": _anon_id(getattr(old_policy_rule, "anonuid", None)),
+                "atime": old_policy_rule.atime,
+                "client": old_policy_rule.client,
+                "fileid_32bit": old_policy_rule.fileid_32bit,
+                "permission": old_policy_rule.permission,
+                "secure": old_policy_rule.secure,
+                "security": sorted(old_policy_rule.security or []),
+            }
+            new_rule = {
+                "access": _default(module.params["access"], current_rule["access"]),
+                "anongid": _default(
+                    _anon_id(module.params["anongid"]), current_rule["anongid"]
+                ),
+                "anonuid": _default(
+                    _anon_id(module.params["anonuid"]), current_rule["anonuid"]
+                ),
+                "atime": _default(module.params["atime"], current_rule["atime"]),
+                "client": module.params["client"],
+                "fileid_32bit": _default(
+                    module.params["fileid_32bit"], current_rule["fileid_32bit"]
+                ),
+                "permission": _default(
+                    module.params["permission"], current_rule["permission"]
+                ),
+                "secure": _default(module.params["secure"], current_rule["secure"]),
+                "security": (
+                    sorted(module.params["security"])
+                    if module.params["security"]
+                    else current_rule["security"]
+                ),
+            }
+            if current_rule != new_rule:
+                changed = True
+                if not module.check_mode:
+                    if module.params["security"]:
+                        new_rule["security"] = module.params["security"]
+                    else:
+                        new_rule["security"] = old_policy_rule.security
+                    rule = _nfs_rule(versions, patch=True, **new_rule)
+                    if (
+                        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+                        and module.params["context"]
+                    ):
+                        res = blade.patch_nfs_export_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=rule,
+                            context_names=[module.params["context"]],
                         )
-                        if (
-                            LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
-                            and module.params["context"]
-                        ):
-                            res = blade.patch_nfs_export_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=_nfs_rule(versions),
-                                before_rule_name=before_name,
-                                context_names=[module.params["context"]],
+                    else:
+                        res = blade.patch_nfs_export_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=rule,
+                        )
+                    if res.status_code != 200:
+                        module.fail_json(
+                            msg="Failed to update NFS export rule {0}. Error: {1}".format(
+                                module.params["name"]
+                                + "."
+                                + str(old_policy_rule.index),
+                                get_error_message(res),
                             )
-                        else:
-                            res = blade.patch_nfs_export_policies_rules(
-                                names=[
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index)
-                                ],
-                                rule=_nfs_rule(versions),
-                                before_rule_name=before_name,
+                        )
+            if module.params["before_rule"] and not _rule_in_place(
+                old_policy_rule, module.params["before_rule"]
+            ):
+                changed = True
+                if not module.check_mode:
+                    before_name = (
+                        module.params["name"] + "." + str(module.params["before_rule"])
+                    )
+                    if (
+                        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
+                        and module.params["context"]
+                    ):
+                        res = blade.patch_nfs_export_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=_nfs_rule(versions),
+                            before_rule_name=before_name,
+                            context_names=[module.params["context"]],
+                        )
+                    else:
+                        res = blade.patch_nfs_export_policies_rules(
+                            names=[
+                                module.params["name"] + "." + str(old_policy_rule.index)
+                            ],
+                            rule=_nfs_rule(versions),
+                            before_rule_name=before_name,
+                        )
+                    if res.status_code != 200:
+                        module.fail_json(
+                            msg="Failed to move NFS export rule {0}. Error: {1}".format(
+                                module.params["name"]
+                                + "."
+                                + str(old_policy_rule.index),
+                                get_error_message(res),
                             )
-                        if res.status_code != 200:
-                            module.fail_json(
-                                msg="Failed to move NFS export rule {0}. Error: {1}".format(
-                                    module.params["name"]
-                                    + "."
-                                    + str(old_policy_rule.index),
-                                    get_error_message(res),
-                                )
-                            )
+                        )
     current_policy = _current_policy(
         module,
         blade.get_nfs_export_policies(
@@ -3553,6 +3597,8 @@ def create_os_policy(module, blade):
     changed = True
     policy_name = module.params["account"] + "/" + module.params["name"]
     versions = get_rest_api_version(blade)
+    if module.params["rule"]:
+        _check_new_os_rule(module)
     if not module.check_mode:
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
@@ -3575,11 +3621,6 @@ def create_os_policy(module, blade):
                 )
             )
         if module.params["rule"]:
-            if not module.params["actions"] or not module.params["object_resources"]:
-                module.fail_json(
-                    msg="Parameters `actions` and `object_resources` "
-                    "are required to create a new rule"
-                )
             conditions = PolicyRuleObjectAccessCondition(
                 source_ips=module.params["source_ips"],
                 s3_delimiters=module.params["s3_delimiters"],
@@ -3670,6 +3711,7 @@ def update_os_policy(module, blade):
             current_policy_rule,
             "rule {0} of policy {1}".format(module.params["rule"], policy_name),
         ):
+            _check_new_os_rule(module)
             changed = True
             if not module.check_mode:
                 conditions = PolicyRuleObjectAccessCondition(
@@ -4070,44 +4112,39 @@ def create_snap_policy(module, blade):
     for link in module.params["replica_link"] or []:
         remotes[link] = _replica_link(module, blade, link, ctx).remote.name
 
-    if not module.check_mode:
-        if module.params["at"] and module.params["every"]:
-            if not module.params["every"] % 86400 == 0:
-                module.fail_json(
-                    msg="At time can only be set if every value is a multiple of 86400"
-                )
-            if not module.params["timezone"]:
-                module.params["timezone"] = _get_local_tz(module)
-                if module.params["timezone"] not in pytz.all_timezones_set:
-                    module.fail_json(
-                        msg="Timezone {0} is not valid".format(
-                            module.params["timezone"]
-                        )
-                    )
-        if not module.params["keep_for"]:
-            module.params["keep_for"] = 0
-        if not module.params["every"]:
-            module.params["every"] = 0
-        if module.params["keep_for"] < module.params["every"]:
+    # The rule is checked before the check-mode branch, so check mode fails
+    # for a rule a real run refuses.
+    if module.params["at"] and module.params["every"]:
+        if not module.params["every"] % 86400 == 0:
             module.fail_json(
-                msg="Retention period cannot be less than snapshot interval."
+                msg="At time can only be set if every value is a multiple of 86400"
             )
-        if module.params["at"] and not module.params["timezone"]:
+        if not module.params["timezone"]:
             module.params["timezone"] = _get_local_tz(module)
-            if module.params["timezone"] not in set(pytz.all_timezones_set):
+            if module.params["timezone"] not in pytz.all_timezones_set:
                 module.fail_json(
                     msg="Timezone {0} is not valid".format(module.params["timezone"])
                 )
+    if not module.params["keep_for"]:
+        module.params["keep_for"] = 0
+    if not module.params["every"]:
+        module.params["every"] = 0
+    if module.params["keep_for"] < module.params["every"]:
+        module.fail_json(msg="Retention period cannot be less than snapshot interval.")
+    if module.params["at"] and not module.params["timezone"]:
+        module.params["timezone"] = _get_local_tz(module)
+        if module.params["timezone"] not in set(pytz.all_timezones_set):
+            module.fail_json(
+                msg="Timezone {0} is not valid".format(module.params["timezone"])
+            )
+    if module.params["keep_for"]:
+        if not 300 <= module.params["keep_for"] <= 34560000:
+            module.fail_json(msg="keep_for parameter is out of range (300 to 34560000)")
+        if not 300 <= module.params["every"] <= 34560000:
+            module.fail_json(msg="every parameter is out of range (300 to 34560000)")
 
+    if not module.check_mode:
         if module.params["keep_for"]:
-            if not 300 <= module.params["keep_for"] <= 34560000:
-                module.fail_json(
-                    msg="keep_for parameter is out of range (300 to 34560000)"
-                )
-            if not 300 <= module.params["every"] <= 34560000:
-                module.fail_json(
-                    msg="every parameter is out of range (300 to 34560000)"
-                )
             if module.params["at"]:
                 attr = Policy(
                     enabled=module.params["enabled"],
@@ -4273,33 +4310,34 @@ def update_snap_policy(module, blade):
         # The enabled state is reconciled on its own, not only when a rule is
         # added.
         enable_change = current_policy.enabled != module.params["enabled"]
+        if add_rule:
+            # Checked before the check-mode branch, so check mode fails for
+            # a rule a real run refuses.
+            if new_at is not None and new_every % 86400 != 0:
+                module.fail_json(
+                    msg="At time can only be set if every value is a "
+                    "multiple of 86400"
+                )
+            if new_at is not None and not new_tz:
+                new_tz = _get_local_tz(module)
+                if new_tz not in pytz.all_timezones_set:
+                    module.fail_json(msg="Timezone {0} is not valid".format(new_tz))
+            if new_keep_for < new_every:
+                module.fail_json(
+                    msg="Retention period cannot be less than snapshot interval."
+                )
+            if not 300 <= new_keep_for <= 34560000:
+                module.fail_json(
+                    msg="keep_for parameter is out of range (300 to 34560000)"
+                )
+            if not 300 <= new_every <= 34560000:
+                module.fail_json(
+                    msg="every parameter is out of range (300 to 34560000)"
+                )
         if add_rule or enable_change:
             changed = True
             if not module.check_mode:
                 if add_rule:
-                    if new_at is not None and new_every % 86400 != 0:
-                        module.fail_json(
-                            msg="At time can only be set if every value is a "
-                            "multiple of 86400"
-                        )
-                    if new_at is not None and not new_tz:
-                        new_tz = _get_local_tz(module)
-                        if new_tz not in pytz.all_timezones_set:
-                            module.fail_json(
-                                msg="Timezone {0} is not valid".format(new_tz)
-                            )
-                    if new_keep_for < new_every:
-                        module.fail_json(
-                            msg="Retention period cannot be less than snapshot interval."
-                        )
-                    if not 300 <= new_keep_for <= 34560000:
-                        module.fail_json(
-                            msg="keep_for parameter is out of range (300 to 34560000)"
-                        )
-                    if not 300 <= new_every <= 34560000:
-                        module.fail_json(
-                            msg="every parameter is out of range (300 to 34560000)"
-                        )
                     rule_kwargs = {
                         "keep_for": new_keep_for * 1000,
                         "every": new_every * 1000,
@@ -4823,8 +4861,11 @@ def main():
 
     if state == "absent":
         _settle_removal(module)
+    else:
+        _refuse_name_pattern(module)
     blade = get_system(module)
     versions = get_rest_api_version(blade)
+    fail_if_context_without_fleet(module, blade, versions, CONTEXT_API_VERSION)
     # the context the task names, before a default is put in its place
     task_context = module.params["context"]
     if (
@@ -5087,7 +5128,7 @@ def main():
         # A read the array refuses is reported as such: the policy cannot be
         # created, so "does not exist" would send the user the wrong way.
         if task_context and LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions):
-            _refuse_context_of_another_array(module, blade, task_context)
+            _refuse_context_of_another_array(module, blade, task_context, versions)
         policy, new_policy = _find_policies(
             module,
             blade.get_network_access_policies,

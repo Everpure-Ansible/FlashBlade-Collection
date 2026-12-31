@@ -46,10 +46,10 @@ options:
     - Define whether the API client should exist or not.
     - C(absent) deletes one API client and looks at no option but I(name).
       An API client that the array does not have is reported as absent,
-      whatever its name, and so is a realm-qualified name. No API client has
-      a I(name) that is empty or holds a comma, C(*) or a control character
-      such as a line break, so for such a name the task reports no change,
-      with a warning, and deletes nothing.
+      whatever its name. No API client has a I(name) that is empty, is
+      realm-qualified or holds a comma, C(*) or a control character such as
+      a line break, so for such a name the task reports no change, with a
+      warning, and deletes nothing.
     default: present
     choices: [ absent, present ]
     type: str
@@ -191,6 +191,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 
 MIN_ACCESS_POLICIES_API_VERSION = "2.19"
 DEFAULT_TOKEN_TTL = 86400
+REALM_NAME_ABSENT_MSG = (
+    "name {0!r} is not the name of one API client: API clients are array-level "
+    "objects and their names cannot be realm-qualified (realm::name). Nothing "
+    "was removed."
+)
 
 
 def _requested_policies(module):
@@ -427,12 +432,16 @@ def main():
     # character, and the array reads such a name as a list or a pattern of
     # names. For state=absent that client is absent, which is settled before
     # the array is contacted. API clients are array-level objects, so a
-    # realm-qualified name names no client either.
+    # realm-qualified name names no client either: the task ends unchanged
+    # with a warning that says so, because the client of the unqualified
+    # name is left as it is.
     absent_unless_one_object_name(module, ["name"])
     if state == "absent":
-        module.params["name"] = one_object_name(module.params["name"])
-        if "::" in module.params["name"]:
+        name = one_object_name(module.params["name"])
+        if "::" in name:
+            module.warn(REALM_NAME_ABSENT_MSG.format(module.params["name"]))
             module.exit_json(changed=False)
+        module.params["name"] = name
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if (

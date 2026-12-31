@@ -1909,7 +1909,9 @@ class TestMain:
         check_mode,
     ):
         """No account has a realm-qualified name, so there is nothing to
-        remove and the array is not asked."""
+        remove and the array is not asked. The account of the unqualified
+        name stays, so the task says that the name it was given names no
+        account."""
         module, blade = self._run(
             mock_ansible_module,
             mock_get_system,
@@ -1925,7 +1927,11 @@ class TestMain:
         except SystemExit:
             pass
         module.fail_json.assert_not_called()
-        module.warn.assert_not_called()
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one account: user accounts are "
+            "array-level objects and their names cannot be realm-qualified "
+            "(realm::name). Nothing was removed.".format(name)
+        )
         module.exit_json.assert_called_once_with(changed=False)
         mock_get_system.assert_not_called()
         assert blade.mock_calls == []
@@ -2684,6 +2690,49 @@ class TestRemovalOfARemoteUser:
         )
         assert _writes(blade) == []
         module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            "Unable to find the directory service.",
+            "Unable to reach the directory service.",
+            "Services are restarting.",
+        ],
+    )
+    def test_only_the_answer_for_a_missing_entry_reads_as_no_entry(
+        self, refusal, exists, check_mode
+    ):
+        """An answer that is worded like the one for a missing entry, but
+        is about something else, is a refused read."""
+        blade = _array(
+            admins=[_remote_user(token=True)] if exists else [],
+            cache_refusal=refusal,
+        )
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read the admin cache entry of qa-admin. Error: " + refusal
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "answer", ["Unable to find specified user.", "Admin does not exist."]
+    )
+    def test_answer_for_a_missing_entry_in_either_wording_is_no_entry(
+        self, answer, check_mode
+    ):
+        blade = _array(admins=[_remote_user()], cache_refusal=answer)
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
 
     def test_refused_delete_of_the_entry_fails(self):
         blade = _array(admins=[_remote_user()], cache=[_cache_entry()])

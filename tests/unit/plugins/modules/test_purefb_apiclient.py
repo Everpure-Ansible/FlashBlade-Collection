@@ -1432,16 +1432,28 @@ class TestPurefbApiclientAbsent:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
-        "name", ["tenant1::ansible-client", "tenant1::", "::ansible-client"]
+        "name",
+        [
+            "tenant1::ansible-client",
+            "tenant1::",
+            "::ansible-client",
+            " tenant1::ansible-client\n",
+        ],
     )
     def test_realm_qualified_name_is_absent_before_the_login(self, name, check_mode):
+        """The client of the unqualified name stays, so the task says that
+        the name it was given names no client."""
         blade = Mock()
         blade.get_api_clients.return_value = _answer(200, [_client()])
         module, get_system = _task(
             blade, check_mode=check_mode, state="absent", name=name
         )
         module.fail_json.assert_not_called()
-        module.warn.assert_not_called()
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one API client: API clients are "
+            "array-level objects and their names cannot be realm-qualified "
+            "(realm::name). Nothing was removed.".format(name)
+        )
         module.exit_json.assert_called_once_with(changed=False)
         get_system.assert_not_called()
         assert blade.mock_calls == []

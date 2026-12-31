@@ -46,7 +46,7 @@ options:
       absent. No account has a I(name) that is empty or holds a comma,
       C(*) or a control character such as a line break inside, so for such
       a name the task reports no change, with a warning, and deletes
-      nothing. A realm-qualified name is reported as absent as well.
+      nothing. The same holds for a realm-qualified name.
     default: present
     type: str
     choices: [ absent, present ]
@@ -361,6 +361,13 @@ REALM_NAME_MSG = (
     "policies whose rules are scoped to that realm "
     "(management_access_policies)."
 )
+REALM_NAME_ABSENT_MSG = (
+    "name {0!r} is not the name of one account: user accounts are array-level "
+    "objects and their names cannot be realm-qualified (realm::name). Nothing "
+    "was removed."
+)
+# What the array answers when it has no cached entry for a name
+NO_CACHE_ENTRY_MSG = "unable to find specified user"
 # One OpenSSH authorized_keys entry: "<type> <base64 key> [comment]"
 OPENSSH_KEY_LINE = re.compile(r"^(\S+)\s+([A-Za-z0-9+/=]+)(?:\s+.*)?$")
 
@@ -420,12 +427,15 @@ def settle_removal_name(module):
     character, and the array reads such a name as a list or a pattern of
     names: that account is absent and the task ends unchanged with a
     warning. User accounts are array-level objects, so a realm-qualified
-    name (``realm::name``) names no account either and the task ends
-    unchanged. Any other name is kept without the white space around it.
+    name (``realm::name``) names no account either: the task ends unchanged
+    with a warning that says so, because the account of the unqualified
+    name is left as it is. Any other name is kept without the white space
+    around it.
     """
     absent_unless_one_object_name(module, ["name"])
     name = one_object_name(module.params["name"])
     if "::" in name:
+        module.warn(REALM_NAME_ABSENT_MSG.format(module.params["name"]))
         module.exit_json(changed=False)
     module.params["name"] = name
 
@@ -1027,8 +1037,9 @@ def get_cache_entry(module, blade, name):
 
     The array answers a GET for a name it has no cached entry for with a 400
     "Unable to find specified user." and for a local account with an empty
-    list, so only those read as None. Any other failure fails the task with
-    the message of the array rather than reading as "nothing cached".
+    list, so only those read as None. Any other failure, also one that is
+    worded "Unable to find" something else, fails the task with the message
+    of the array rather than reading as "nothing cached".
     """
     res = blade.get_admins_cache(names=[name])
     if res.status_code == 200:
@@ -1036,7 +1047,7 @@ def get_cache_entry(module, blade, name):
         return items[0] if items else None
     error = get_error_message(res)
     lowered = str(error).lower()
-    if error and ("unable to find" in lowered or "does not exist" in lowered):
+    if error and (NO_CACHE_ENTRY_MSG in lowered or "does not exist" in lowered):
         return None
     module.fail_json(
         msg="Failed to read the admin cache entry of {0}. Error: {1}".format(

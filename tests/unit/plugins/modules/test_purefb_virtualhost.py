@@ -3644,6 +3644,68 @@ class TestDeleteBeforeAttachedServers:
         )
         assert blade.mock_calls == []
 
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.17", "2.19"])
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_host_of_the_array_in_context_is_deleted(
+        self, check_mode, api_version, options
+    ):
+        """From REST 2.17 the delete goes to the array that context names"""
+        module = _module(
+            check_mode=check_mode, state="absent", context="peer1", **options
+        )
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version=api_version)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        blade.get_object_store_virtual_hosts.assert_called_once_with(
+            names=["acme-s3"], context_names=["peer1"]
+        )
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.delete_object_store_virtual_hosts.assert_called_once_with(
+                names=["acme-s3"], context_names=["peer1"]
+            )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_delete_with_a_context_the_array_cannot_take_stays_refused(
+        self, check_mode, api_version, options
+    ):
+        """Before REST 2.17 no context is sent, so the delete would remove
+        the virtual host of that name on the array that receives the request"""
+        module = _module(
+            check_mode=check_mode, state="absent", context="peer1", **options
+        )
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version=api_version)
+        assert _failure(module) == (
+            "hostname, servers and rename require FlashBlade REST 2.20 "
+            "(Purity//FB 4.6.3) or higher"
+        )
+        assert blade.mock_calls == []
+        assert sorted(blade.hosts) == ["acme-s3"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_delete_without_a_context_is_not_held_to_them(
+        self, check_mode, api_version, options
+    ):
+        module = _module(check_mode=check_mode, state="absent", **options)
+        blade = _blade({"acme-s3": _vhost("acme-s3")})
+        _run(module, blade, api_version=api_version)
+        module.fail_json.assert_not_called()
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.delete_object_store_virtual_hosts.assert_called_once_with(
+                names=["acme-s3"]
+            )
+
 
 class TestContextNotInFleet:
     """A context that names no array of the fleet fails the task as that"""

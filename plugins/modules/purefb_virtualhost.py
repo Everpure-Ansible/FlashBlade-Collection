@@ -122,7 +122,8 @@ options:
     description:
     - Define whether the Object Store Virtual Host should be added or deleted
     - I(state=absent) reports no change for a virtual host that does not
-      exist. It takes no notice of I(hostname), I(servers) and I(rename).
+      exist. It takes no notice of I(hostname), I(servers) and I(rename),
+      unless I(context) is given on an array before REST 2.17.
     default: present
     choices: [ absent, present ]
     type: str
@@ -131,6 +132,8 @@ options:
     - Name of fleet member on which to perform the operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - An array before REST 2.17 takes no context. The request is carried
+      out on the array that receives it.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -987,9 +990,17 @@ def main():
     _absent_unless_one_host(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    # A delete uses none of hostname, servers and rename.
+    # A delete uses none of hostname, servers and rename, so only a task
+    # that creates or changes is held to them. One delete keeps the refusal:
+    # an array before REST 2.17 takes no context, so with a context the
+    # requests of the task are carried out on the array that receives them,
+    # and a delete that was refused would remove the virtual host of that
+    # name there.
+    context_not_sent = bool(module.params["context"]) and LooseVersion(
+        CONTEXT_API_VERSION
+    ) > LooseVersion(api_version)
     if (
-        state == "present"
+        (state == "present" or context_not_sent)
         and LooseVersion(SERVER_API_VERSION) > LooseVersion(api_version)
         and (
             module.params["hostname"] is not None

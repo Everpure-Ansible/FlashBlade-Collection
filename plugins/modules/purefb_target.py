@@ -24,7 +24,8 @@ description:
 - Use this for non-FlashBlade targets.
 - Use I(everpure.flashblade.purefb_connect) for FlashBlade targets.
 - Targets are array-level objects. A target cannot be created in a realm,
-  so the module refuses a realm-qualified I(name) (C(realm::name)).
+  so the module refuses a realm-qualified I(name) (C(realm::name)) with
+  I(state=present).
 - To use a target for the buckets of a realm, share it with the realm using
   M(everpure.flashblade.purefb_resource_access) with I(resource_type=targets)
   and I(scope_type=realms). The remote credentials and the bucket replica
@@ -46,7 +47,11 @@ options:
     - Targets are array-level objects, so the name cannot be realm-qualified
       (C(realm::name)).
     - This is the name of one target. A name with a C(*) or a comma, which
-      the array reads as a pattern and as a separator of names, is refused.
+      the array reads as a pattern and as a separator of names, is refused
+      with I(state=present).
+    - With I(state=absent) no target has such a name, an empty name or a
+      realm-qualified name, so there is nothing to delete and the task
+      reports no change, with a warning unless the name is realm-qualified.
     - The array matches the name of a target without regard to letter case.
     type: str
     required: true
@@ -104,7 +109,9 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
+    one_object_name,
 )
 
 NAME_PATTERN_MSG = (
@@ -135,8 +142,9 @@ def _refuse_name_patterns(module):
 
     In a request the array reads * in a name as a pattern and a comma as a
     separator of names, so a create under such a name does not ask for the
-    one target the task names. No target has such a name: left to the lookup,
-    state=absent would report an unchanged no-op and check mode a create.
+    one target the task names, and check mode would report a create. No
+    target has such a name, so state=absent has nothing to delete and does
+    not come here.
     """
     name = module.params["name"]
     if "*" in name or "," in name:
@@ -149,8 +157,9 @@ def _refuse_realm_name(module):
     Targets are array-level objects. The name rule of the array rejects the
     realm separator with a message that does not mention realms, and only on
     the real run, so check mode would report a change that cannot happen. No
-    target has such a name: left to the lookup, state=absent would report an
-    unchanged no-op while the target exists under its unqualified name.
+    target has such a name, so state=absent has nothing to delete and does
+    not come here: the target of the unqualified name is another object,
+    which the task does not name.
     """
     name = module.params["name"]
     if "::" in name:
@@ -281,11 +290,20 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
-    _refuse_name_patterns(module)
-    _refuse_realm_name(module)
+    name = module.params["name"]
+    # A name that is empty or that the array reads as a list or a pattern is
+    # the name of no target: state=absent has nothing to delete, any other
+    # state is refused
+    absent_unless_one_object_name(module, ["name"])
+    if state == "absent":
+        # The array ignores the blanks around a name
+        name = one_object_name(name)
+    else:
+        _refuse_name_patterns(module)
+        _refuse_realm_name(module)
     blade = get_system(module)
     targets = _get_targets(module, blade)
-    target = _find_target(targets, module.params["name"])
+    target = _find_target(targets, name)
     if state == "present" and not target:
         create_connection(module, blade, targets)
     elif state == "present" and target:

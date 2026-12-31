@@ -47,12 +47,16 @@ options:
         use the realm-qualified name.
       - This is the name of one interface. A name with a C(*) or a comma,
         which the array reads as a pattern or as a list of names, is
-        refused.
+        refused for I(state=present).
     required: true
     type: str
   state:
     description:
       - Create, delete or modifies a network interface.
+      - C(absent) deletes one interface. No interface has a I(name) that is
+        empty or holds a comma, C(*) or a control character such as a line
+        break, so for such a name the task reports no change, with a
+        warning, and deletes nothing.
     required: false
     default: present
     choices: [ "present", "absent" ]
@@ -231,6 +235,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -261,13 +266,33 @@ def _same_name(first, second):
     return first.strip().lower() == second.strip().lower()
 
 
+def _absent_unless_one_interface(module):
+    """End a delete for a name that no interface can have, with no change.
+
+    An interface whose name is empty or holds a comma, * or a control
+    character does not exist, so there is nothing to delete. The same holds
+    for the realm and for the interface of a name given as realm::name: the
+    name as a whole can pass although one of the two is empty. Nothing is
+    read for this, and a task that does not delete is left to
+    _single_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, iface = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "interface of name": iface}
+        )
+
+
 def _single_name(module):
     """Refuse a name that the array does not read as the name of one interface.
 
     In a request the array reads * in a name as a pattern and a comma as a
     separator of names, so such a name reaches interfaces that only match
     it, or several at once. This module manages the one interface that has
-    the name given, so the name is refused before anything is read.
+    the name given, so the name is refused before anything is read. A
+    delete for such a name has ended before this, see
+    _absent_unless_one_interface().
     """
     name = module.params["name"]
     if "*" in name or "," in name:
@@ -774,7 +799,11 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
     state = module.params["state"]
-    # Whatever the state, the task names one interface.
+    # No interface has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such an interface is absent, which is
+    # settled before the array is contacted.
+    _absent_unless_one_interface(module)
+    # A task that creates or changes names one interface.
     _single_name(module)
     blade = get_system(module)
     iface = get_iface(module, blade)

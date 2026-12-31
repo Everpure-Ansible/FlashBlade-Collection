@@ -32,7 +32,11 @@ options:
     - The array matches the name without regard to letter case and ignores
       white space around it, and so does the module.
     - This is the name of one syslog server. A name that holds a comma, which
-      the array reads as a list of names, is refused.
+      the array reads as a list of names, is refused for C(present) and
+      C(test).
+    - With I(state=absent) a value that cannot be the name of one syslog
+      server, because it is empty or holds a comma or C(*), removes nothing.
+      The task reports no change and a warning.
     type: str
     required: true
   state:
@@ -151,6 +155,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -164,7 +169,9 @@ def _refuse_name_list(module):
     In a request the array reads a comma as a separator of names, so such a
     name is a list of syslog servers, or one server named with a stray
     comma. This module manages the one server that has the name given, so
-    the name is refused before any request.
+    the name is refused before any request. A task that removes the server
+    does not get here: no server has such a name, so it has nothing to
+    remove.
     """
     name = module.params["name"]
     if "," in name:
@@ -362,6 +369,9 @@ def main():
         argument_spec, required_if=required_if, supports_check_mode=True
     )
 
+    # A removal of something that no syslog server can be called removes
+    # nothing.
+    absent_unless_one_object_name(module, ["name"])
     _refuse_name_list(module)
 
     blade = get_system(module)

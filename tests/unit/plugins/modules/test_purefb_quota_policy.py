@@ -7,11 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import re
 import sys
 import multiprocessing
 import ctypes
 from contextlib import contextmanager
+from fnmatch import fnmatchcase
 from unittest.mock import Mock, patch, MagicMock
 
 import pytest
@@ -84,6 +86,11 @@ from plugins.modules.purefb_quota_policy import (
 
 MODULE = "plugins.modules.purefb_quota_policy"
 GIB = 1073741824
+# Messages of the array, as Purity//FB 4.8.8 sends them
+NO_POLICY = "User Group quota policy does not exist."
+NO_NAME = "Missing or invalid parameter."
+NO_ARRAY = "Cannot find array in fleet"
+NOT_PERMITTED = "Operation not permitted."
 
 
 def _base_params(**overrides):
@@ -127,12 +134,22 @@ def _module(params, check_mode=False):
     return module
 
 
-def _response(status=200, items=None):
+def _response(status=200, items=None, message=None):
+    """An answer of the SDK; message is the text of the array's refusal."""
     res = Mock()
     res.status_code = status
     res.items = items if items is not None else []
     res.errors = []
+    if message is not None:
+        error = Mock()
+        error.message = message
+        res.errors = [error]
     return res
+
+
+def _no_policy():
+    """The answer of the array to the read of a policy that does not exist."""
+    return _response(400, message=NO_POLICY)
 
 
 def _array_rule(
@@ -194,8 +211,8 @@ def _blade(policy=None, rules=None, members=None, attached=None):
     blade = Mock()
     blade.get_versions.return_value.items = ["2.25"]
     blade.get_fleets.return_value = _response(200, [])
-    blade.get_user_group_quota_policies.return_value = _response(
-        200 if policy else 400, [policy] if policy else []
+    blade.get_user_group_quota_policies.return_value = (
+        _response(200, [policy]) if policy else _no_policy()
     )
     blade.get_user_group_quota_policies_rules.return_value = _response(
         200, list(rules or [])
@@ -243,7 +260,7 @@ def _by_name(blade, *policies, fold=False):
 
     def get_policies(**kwargs):
         policy = known.get(key(kwargs["names"][0]))
-        return _response(200 if policy else 400, [policy] if policy else [])
+        return _response(200, [policy]) if policy else _no_policy()
 
     def patch_policies(**kwargs):
         asked = kwargs["names"][0]
@@ -354,23 +371,91 @@ def _assert_no_writes(blade):
         getattr(blade, method).assert_not_called()
 
 
+def _as_the_array_reads(blade, *policies):
+    """Answer the read of policies by name the way the array reads a name.
+
+    A comma separates names, an empty entry is dropped, * makes a pattern,
+    and neither letter case nor white space around a name matters. A name
+    that names nothing is answered with a refusal.
+    """
+
+    def get_policies(**kwargs):
+        parts = [part.strip() for part in kwargs["names"][0].split(",")]
+        parts = [part for part in parts if part]
+        if not parts:
+            return _response(400, message=NO_NAME)
+        found = []
+        for part in parts:
+            hits = [
+                policy
+                for policy in policies
+                if fnmatchcase(policy.name.lower(), part.lower())
+            ]
+            if not hits:
+                return _no_policy()
+            found.extend(hit for hit in hits if hit not in found)
+        return _response(200, found)
+
+    blade.get_user_group_quota_policies.side_effect = get_policies
+
+
+def _error_message(patched_in):
+    """What get_error_message of module_utils.common returns for an answer.
+
+    An answer that carries no message of its own gets the text a test
+    patched in for every answer, if it did.
+    """
+
+    def error_message(res, default="Unknown error"):
+        for error in getattr(res, "errors", None) or []:
+            if isinstance(getattr(error, "message", None), str):
+                return error.message
+        text = patched_in(res)
+        return text if isinstance(text, str) else default
+
+    return error_message
+
+
 @contextmanager
 def _patched(module, blade, api_too_old=False, has_sdk=True):
-    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+    common = importlib.import_module("plugins.module_utils.common")
+    patched_in = getattr(sys.modules[MODULE], "get_error_message")
+    with patch(MODULE + ".AnsibleModule", return_value=module) as ansible_module, patch(
         MODULE + ".get_system", return_value=blade
-    ), patch(MODULE + ".LooseVersion") as loose_version, patch(
+    ) as get_system, patch(MODULE + ".LooseVersion") as loose_version, patch(
         MODULE + ".HAS_PYPURECLIENT", has_sdk
+    ), patch(
+        MODULE + ".get_error_message", _error_message(patched_in)
+    ), patch(
+        MODULE + ".context_not_in_fleet", common.context_not_in_fleet
     ):
         loose_version.return_value.__gt__ = Mock(return_value=api_too_old)
-        yield
+        yield {"AnsibleModule": ansible_module, "get_system": get_system}
 
 
 def _run(module, blade, **kwargs):
-    with _patched(module, blade, **kwargs):
+    """Run main(); returns the stand-ins for AnsibleModule and get_system."""
+    with _patched(module, blade, **kwargs) as stand_ins:
         try:
             main()
         except SystemExit:
             pass
+    return stand_ins
+
+
+def _unchanged(module, warnings=0):
+    """The task ended ok and unchanged; returns the text of its warning."""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once_with(changed=False)
+    assert module.warn.call_count == warnings
+    return module.warn.call_args[0][0] if warnings else None
+
+
+def _failure(module):
+    """The message of the one and only fail_json; nothing may exit after it."""
+    module.fail_json.assert_called_once()
+    module.exit_json.assert_not_called()
+    return module.fail_json.call_args[1]["msg"]
 
 
 class TestPurefbQuotaPolicyHelpers:
@@ -967,7 +1052,7 @@ class TestPurefbQuotaPolicyMain:
         module = _module(_base_params(rename="qp2"))
         blade = _blade()
         blade.get_user_group_quota_policies.side_effect = [
-            _response(400),
+            _no_policy(),
             _response(200, [_array_policy(name="qp2")]),
             _response(200, [_array_policy(name="qp2")]),
         ]
@@ -1085,6 +1170,269 @@ class TestPurefbQuotaPolicyMain:
         _run(module, blade)
         kwargs = blade.patch_user_group_quota_policies.call_args[1]
         assert kwargs["ignore_usage"] is True
+
+
+class TestPurefbQuotaPolicyAbsent:
+    """state=absent reports ok for what is not there and deletes nothing that
+    the task does not name"""
+
+    NO_NAMES = ["qp1,qp2", "qp1,", ",qp1", "qp*", "qp1*", "*", "", "  ", "qp1\nqp2"]
+
+    @staticmethod
+    def _two_policies():
+        blade = _blade()
+        first, second = _array_policy("qp1"), _array_policy("qp2")
+        _as_the_array_reads(blade, first, second)
+        blade.get_user_group_quota_policies_members.return_value = _response(
+            200, [_member("fs1")]
+        )
+        return blade
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", NO_NAMES)
+    def test_name_of_no_policy_ends_the_removal_unchanged(self, check_mode, name):
+        """Also a list or a pattern that the array answers with one policy."""
+        blade = self._two_policies()
+        module = _module(_base_params(name=name, state="absent"), check_mode)
+        stand_ins = _run(module, blade)
+        warning = _unchanged(module, warnings=1)
+        assert warning.startswith("name {0!r} is not the name of one".format(name))
+        assert warning.endswith("Nothing was removed.")
+        stand_ins["get_system"].assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "name, shown",
+        [
+            ("realm1::qp*", "name 'qp*'"),
+            ("realm1::qp1,", "name 'qp1,'"),
+            ("realm1::", "name ''"),
+            ("::qp1", "realm of name ''"),
+            ("realm*::qp1", "realm of name 'realm*'"),
+            ("realm1,realm2::qp1", "realm of name 'realm1,realm2'"),
+        ],
+    )
+    def test_each_part_of_a_name_in_a_realm_is_one_name(self, name, shown):
+        blade = self._two_policies()
+        module = _module(_base_params(name=name, state="absent"))
+        stand_ins = _run(module, blade)
+        assert _unchanged(module, warnings=1).startswith(shown + " is not")
+        stand_ins["get_system"].assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["qp1,qp2", "qp1,", "qp*", "*"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        """state=present reads such a name as before."""
+        blade = self._two_policies()
+        module = _module(_base_params(name=name), check_mode=True)
+        stand_ins = _run(module, blade)
+        module.warn.assert_not_called()
+        stand_ins["get_system"].assert_called_once()
+        first_read = blade.get_user_group_quota_policies.call_args_list[0]
+        assert first_read[1] == {"names": [name]}
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["qp9", "realm1::qp1", "norealm::qp1"])
+    def test_missing_policy_is_unchanged(self, check_mode, name):
+        blade = self._two_policies()
+        module = _module(_base_params(name=name, state="absent"), check_mode)
+        _run(module, blade)
+        _unchanged(module)
+        blade.get_user_group_quota_policies.assert_called_once_with(names=[name])
+        _assert_no_writes(blade)
+
+    @pytest.mark.parametrize("name", ["qp1", "QP1", " qp1 ", "  Qp1"])
+    def test_policy_is_deleted_under_what_the_array_has_for_it(self, name):
+        blade = self._two_policies()
+        module = _module(_base_params(name=name, state="absent"))
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.delete_user_group_quota_policies_file_systems.assert_called_once_with(
+            policy_names=["qp1"], member_names=["fs1"]
+        )
+        blade.delete_user_group_quota_policies.assert_called_once_with(ids=["qp1-id"])
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_fails_with_the_array_message(self, state, check_mode):
+        """A refused read is no proof that the policy does not exist."""
+        blade = _blade()
+        blade.get_user_group_quota_policies.return_value = _response(
+            403, message=NOT_PERMITTED
+        )
+        module = _module(_base_params(state=state), check_mode)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get quota policy qp1. Error: " + NOT_PERMITTED
+        )
+        _assert_no_writes(blade)
+
+    def test_refused_read_without_a_message_fails(self):
+        blade = _blade()
+        blade.get_user_group_quota_policies.return_value = _response(500)
+        module = _module(_base_params(state="absent"))
+        _run(module, blade)
+        assert (
+            _failure(module) == "Failed to get quota policy qp1. Error: Unknown error"
+        )
+
+    def test_refused_read_of_the_new_name_fails(self):
+        blade = _blade()
+        blade.get_user_group_quota_policies.side_effect = [
+            _response(200, [_array_policy()]),
+            _response(403, message=NOT_PERMITTED),
+        ]
+        module = _module(_base_params(rename="qp2"))
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get quota policy qp2. Error: " + NOT_PERMITTED
+        )
+        _assert_no_writes(blade)
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_context_not_in_the_fleet_fails_the_task(self, state, check_mode):
+        blade = _blade()
+        blade.get_user_group_quota_policies.return_value = _response(
+            400, message=NO_ARRAY
+        )
+        module = _module(_base_params(state=state, context="array9"), check_mode)
+        _run(module, blade)
+        assert _failure(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        blade.get_user_group_quota_policies.assert_called_once_with(
+            names=["qp1"], context_names=["array9"]
+        )
+        _assert_no_writes(blade)
+
+    RULES_THAT_ARE_NOT_VALID = [
+        [_rule_param("user", "lots", id=1)],
+        [_rule_param("user", "1G")],
+        [_rule_param("user", None, id=1)],
+        [_rule_param("user", "0", id=1)],
+        [_rule_param("user-default", "1G", id=5)],
+        [_rule_param("group", "1G", sid="S-1-5-21")],
+        [_rule_param("user", "1G", id=1), _rule_param("user", "2G", id=1)],
+    ]
+
+    @pytest.mark.parametrize("rules", RULES_THAT_ARE_NOT_VALID)
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rules_are_not_looked_at(self, rules, exists, check_mode):
+        """A removal uses no rule, so what the rules hold decides nothing."""
+        blade = _blade(policy=_array_policy() if exists else None)
+        module = _module(_base_params(state="absent", rules=rules), check_mode)
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=exists)
+        if exists and not check_mode:
+            blade.delete_user_group_quota_policies.assert_called_once_with(
+                ids=["qp1-id"]
+            )
+        else:
+            _assert_no_writes(blade)
+
+    @pytest.mark.parametrize("rules", RULES_THAT_ARE_NOT_VALID)
+    def test_rules_are_checked_with_state_present(self, rules):
+        blade = _blade()
+        module = _module(_base_params(rules=rules))
+        _run(module, blade)
+        _failure(module)
+        _assert_no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_rule_without_quota_limit_fails_before_the_array_is_contacted(
+        self, check_mode
+    ):
+        """quota_limit is required where the rules are used."""
+        blade = _blade(policy=_array_policy())
+        rules = [_rule_param("user", "1G", id=1), _rule_param("group", None, id=2)]
+        module = _module(_base_params(rules=rules), check_mode)
+        stand_ins = _run(module, blade)
+        assert _failure(module) == (
+            "missing required arguments: quota_limit found in rules"
+        )
+        stand_ins["get_system"].assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_argument_check_does_not_ask_for_quota_limit(self):
+        """It would refuse a state=absent task for a value it does not use."""
+        module = _module(_base_params(state="absent"))
+        with patch(MODULE + ".purefb_argument_spec", return_value={}):
+            stand_ins = _run(module, _blade())
+        rules = stand_ins["AnsibleModule"].call_args[0][0]["rules"]
+        assert rules["options"]["quota_limit"] == {"type": "str"}
+        assert rules["options"]["type"]["required"] is True
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["qp1", "qp*"])
+    def test_array_without_quota_policies_has_nothing_to_delete(self, check_mode, name):
+        """An array below REST 2.25 has no quota policy."""
+        blade = _blade(policy=_array_policy())
+        module = _module(_base_params(name=name, state="absent"), check_mode)
+        _run(module, blade, api_too_old=True)
+        _unchanged(module, warnings=0 if name == "qp1" else 1)
+        blade.get_user_group_quota_policies.assert_not_called()
+        _assert_no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_quota_policies_cannot_ask_another_array(self, check_mode):
+        """With a context the task is for another array of the fleet."""
+        blade = _blade()
+        module = _module(_base_params(state="absent", context="array2"), check_mode)
+        _run(module, blade, api_too_old=True)
+        assert "REST version not supported" in _failure(module)
+        blade.get_user_group_quota_policies.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_fleet_member_defaults_to_the_local_array(self, state):
+        blade = _blade(policy=_array_policy())
+        blade.get_fleets.return_value = _response(200, [Mock()])
+        blade.get_arrays.return_value = _response(200, [_array_policy("array1")])
+        module = _module(_base_params(state=state), check_mode=True)
+        _run(module, blade)
+        module.fail_json.assert_not_called()
+        assert module.params["context"] == "array1"
+        blade.get_user_group_quota_policies.assert_called_with(
+            names=["qp1"], context_names=["array1"]
+        )
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    @pytest.mark.parametrize(
+        "answer, reason",
+        [
+            (_response(403, message=NOT_PERMITTED), NOT_PERMITTED),
+            (_response(200, []), "the array returned no array."),
+        ],
+    )
+    def test_refused_read_of_the_array_name_fails(self, state, answer, reason):
+        """No traceback: the task fails with the reason."""
+        blade = _blade(policy=_array_policy())
+        blade.get_fleets.return_value = _response(200, [Mock()])
+        blade.get_arrays.return_value = answer
+        module = _module(_base_params(state=state))
+        _run(module, blade)
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: " + reason
+        )
+        blade.get_user_group_quota_policies.assert_not_called()
+        _assert_no_writes(blade)
+
+    def test_array_name_is_not_read_outside_a_fleet(self):
+        blade = _blade(policy=_array_policy())
+        module = _module(_base_params(state="absent"), check_mode=True)
+        _run(module, blade)
+        blade.get_arrays.assert_not_called()
+        blade.get_user_group_quota_policies.assert_called_once_with(names=["qp1"])
 
 
 class TestPurefbQuotaPolicyRealm:

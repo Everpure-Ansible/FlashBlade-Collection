@@ -10,7 +10,10 @@ __metaclass__ = type
 import sys
 import multiprocessing
 import ctypes
+from contextlib import ExitStack
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -744,9 +747,8 @@ class TestMain:
         except SystemExit:
             pass
 
-        assert mock_ansible_module.call_args[1]["mutually_exclusive"] == [
-            ["ca_certificate", "ca_certificate_group"]
-        ]
+        # the module refuses a task that sets both references itself
+        assert "mutually_exclusive" not in mock_ansible_module.call_args[1]
         assert mock_ansible_module.call_args[1]["supports_check_mode"] is True
         mock_model.assert_called_once_with(ca_certificate={"name": "ca2"})
         blade.patch_syslog_servers_settings.assert_called_once()
@@ -854,11 +856,11 @@ class TestMain:
         except SystemExit:
             pass
 
-        module.fail_json.assert_called_once()
-        assert "array-wide" in module.fail_json.call_args[1]["msg"]
+        # no settings object has that name: there is nothing to clear
+        module.fail_json.assert_not_called()
         mock_model.assert_not_called()
         blade.patch_syslog_servers_settings.assert_not_called()
-        module.exit_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
 
     @patch(MODULE_PATH + ".SyslogServerSettings")
     @patch(MODULE_PATH + ".LooseVersion")
@@ -960,3 +962,305 @@ class TestMain:
         mock_model.assert_not_called()
         blade.patch_syslog_servers_settings.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
+
+
+LIST_OR_PATTERN = (
+    "name {0!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "name {0!r} is not the name of one object: it is empty. Nothing was removed."
+)
+EXCLUSIVE = "parameters are mutually exclusive: ca_certificate|ca_certificate_group"
+NO_OBJECT = (
+    "Syslog server settings object {0} does not exist. Syslog server settings "
+    "are array-wide and cannot be scoped to a realm; the settings object of "
+    "this array is management."
+)
+EMPTY_NAME_SETS = (
+    "name is empty, which is the name of no syslog server settings object. "
+    "Omit name to change the settings object of the array."
+)
+# Tasks that remove references and set none.
+CLEARING = [
+    {"state": "absent"},
+    {"state": "absent", "ca_certificate": "ca2"},
+    {"ca_certificate": ""},
+    {"ca_certificate_group": ""},
+    {"ca_certificate": "", "ca_certificate_group": ""},
+]
+# Names that are not the name of the settings object of the array, which the
+# array answers with that object all the same.
+OTHER_NAMES = ["nosuch", "realm1::management", " management ", "management2"]
+
+
+def _task(blade, check_mode=False, **params):
+    """Run main() against the stand-in array and return the module.
+
+    The array answers a read of the settings with its settings object
+    whatever name is asked for, as _blade() does. The body of a write is
+    the keyword arguments of SyslogServerSettings.
+    """
+    module = _module(**params)
+    module.check_mode = check_mode
+    with ExitStack() as stack:
+        stack.enter_context(patch(MODULE_PATH + ".AnsibleModule", return_value=module))
+        module.get_system = stack.enter_context(
+            patch(MODULE_PATH + ".get_system", return_value=blade)
+        )
+        stack.enter_context(patch(MODULE_PATH + ".HAS_PYPURECLIENT", True))
+        stack.enter_context(
+            patch(MODULE_PATH + ".get_rest_api_version", return_value="2.30")
+        )
+        loose = stack.enter_context(patch(MODULE_PATH + ".LooseVersion"))
+        loose.return_value.__gt__ = Mock(return_value=False)
+        stack.enter_context(
+            patch(MODULE_PATH + ".SyslogServerSettings", side_effect=lambda **kw: kw)
+        )
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module
+
+
+class TestRemovalName:
+    """A task that only clears, clears the references of the settings object
+    it names, or nothing."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MODULE_PATH].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    @pytest.mark.parametrize("task", CLEARING)
+    def test_empty_name_clears_nothing(self, task, name, check_mode):
+        """An empty name is not an omitted one."""
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(EMPTY_NAME.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name", ["*", "man*", "management,nosuch", "management,", ",management"]
+    )
+    @pytest.mark.parametrize("task", CLEARING)
+    def test_list_or_pattern_clears_nothing(self, task, name, check_mode):
+        blade = _blade(_settings(ca_certificate_group="group1"))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(LIST_OR_PATTERN.format(name))
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", OTHER_NAMES)
+    @pytest.mark.parametrize("task", CLEARING)
+    def test_name_of_no_settings_object_clears_nothing(self, task, name, check_mode):
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_syslog_servers_settings.assert_called_once_with(names=[name])
+        blade.patch_syslog_servers_settings.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [None, "management", "MANAGEMENT"])
+    @pytest.mark.parametrize("task", CLEARING[:3])
+    def test_named_or_omitted_settings_object_is_cleared(self, task, name, check_mode):
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            blade.patch_syslog_servers_settings.assert_not_called()
+        else:
+            blade.patch_syslog_servers_settings.assert_called_once_with(
+                names=["management"],
+                syslog_server_settings={"ca_certificate": {"name": ""}},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["nosuch", "", " ", "*", "management,"])
+    def test_refused_read_fails_only_a_task_whose_name_can_be_one(
+        self, name, check_mode
+    ):
+        """A value that is no name is settled before the array is asked."""
+        blade = _blade(_settings(ca_certificate="ca1"))
+        blade.get_syslog_servers_settings.return_value = _response(403)
+        with patch(MODULE_PATH + ".get_error_message", return_value="Not permitted."):
+            module = _task(blade, check_mode, name=name, state="absent")
+        if name == "nosuch":
+            module.fail_json.assert_called_once_with(
+                msg="Failed to read syslog server settings. Error: Not permitted."
+            )
+            module.exit_json.assert_not_called()
+        else:
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            blade.get_syslog_servers_settings.assert_not_called()
+
+    def test_read_without_an_object_still_fails_a_removal(self):
+        blade = _blade()
+        module = _task(blade, name="nosuch", state="absent")
+        module.fail_json.assert_called_once_with(
+            msg="No syslog server settings object found."
+        )
+
+
+class TestNameOfATaskThatSets:
+    """A task that sets a reference changes the settings object it names."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {"ca_certificate": "ca2"},
+            {"ca_certificate_group": "group1"},
+            {"ca_certificate": "ca1"},
+            {"ca_certificate": "ca2", "ca_certificate_group": ""},
+        ],
+    )
+    @pytest.mark.parametrize("name", ["", " ", "   "])
+    def test_empty_name_is_not_the_settings_object(self, name, task, check_mode):
+        """An empty name is not an omitted one: the task is refused before the
+        array is contacted and nothing is set."""
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name=name, **task)
+        module.fail_json.assert_called_once_with(msg=EMPTY_NAME_SETS)
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_empty_name_does_not_match_an_object_without_a_name(self):
+        nameless = _settings(ca_certificate="ca1")
+        nameless.name = None
+        blade = _blade(nameless)
+        module = _module(name="", ca_certificate="ca2")
+        with pytest.raises(SystemExit):
+            get_settings(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg="Syslog server settings object  does not exist. Syslog server "
+            "settings are array-wide and cannot be scoped to a realm; the "
+            "settings object of this array is ."
+        )
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", OTHER_NAMES + ["*", "management,"])
+    def test_other_name_still_fails(self, name, check_mode):
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name=name, ca_certificate="ca2")
+        module.fail_json.assert_called_once_with(msg=NO_OBJECT.format(name))
+        module.warn.assert_not_called()
+        blade.get_syslog_servers_settings.assert_called_once_with(names=[name])
+        blade.patch_syslog_servers_settings.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_name_of_a_task_that_asks_for_nothing_is_read_as_before(
+        self, check_mode
+    ):
+        """Nothing can change: the task reports the settings object unchanged."""
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, check_mode, name="")
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_syslog_servers_settings.assert_called_once_with()
+        blade.patch_syslog_servers_settings.assert_not_called()
+
+    def test_other_name_of_a_task_that_asks_for_nothing_still_fails(self):
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(blade, name="nosuch")
+        module.fail_json.assert_called_once_with(msg=NO_OBJECT.format("nosuch"))
+
+
+class TestTwoReferences:
+    """Only a task that sets a certificate and a certificate group is refused."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", [None, "management", "nosuch"])
+    def test_two_names_are_refused(self, name, check_mode):
+        blade = _blade(_settings(ca_certificate="ca1"))
+        module = _task(
+            blade,
+            check_mode,
+            name=name,
+            ca_certificate="ca2",
+            ca_certificate_group="group1",
+        )
+        module.fail_json.assert_called_once_with(msg=EXCLUSIVE)
+        module.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removal_ignores_two_names(self, check_mode):
+        blade = _blade(_settings(ca_certificate_group="group1"))
+        module = _task(
+            blade,
+            check_mode,
+            state="absent",
+            ca_certificate="ca2",
+            ca_certificate_group="group2",
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_certificates.assert_not_called()
+        blade.get_certificate_groups.assert_not_called()
+        if not check_mode:
+            blade.patch_syslog_servers_settings.assert_called_once_with(
+                names=["management"],
+                syslog_server_settings={"ca_certificate_group": {"name": ""}},
+            )
+
+    @pytest.mark.parametrize(
+        "current, body",
+        [
+            ({"ca_certificate": "ca1"}, {"ca_certificate": {"name": ""}}),
+            (
+                {"ca_certificate_group": "group1"},
+                {"ca_certificate_group": {"name": ""}},
+            ),
+        ],
+    )
+    def test_two_empty_strings_clear_what_is_set(self, current, body):
+        blade = _blade(_settings(**current))
+        module = _task(blade, ca_certificate="", ca_certificate_group="")
+        module.fail_json.assert_not_called()
+        blade.patch_syslog_servers_settings.assert_called_once_with(
+            names=["management"], syslog_server_settings=body
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_two_empty_strings_with_nothing_set_change_nothing(self):
+        blade = _blade(_settings())
+        module = _task(blade, ca_certificate="", ca_certificate_group="")
+        module.fail_json.assert_not_called()
+        blade.patch_syslog_servers_settings.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_name_and_empty_string_set_one_and_clear_the_other(self):
+        blade = _blade(_settings(ca_certificate_group="group1"))
+        blade.get_certificates.return_value = _response(items=_named("ca2"))
+        module = _task(blade, ca_certificate="ca2", ca_certificate_group="")
+        module.fail_json.assert_not_called()
+        blade.patch_syslog_servers_settings.assert_called_once_with(
+            names=["management"],
+            syslog_server_settings={
+                "ca_certificate": {"name": "ca2"},
+                "ca_certificate_group": {"name": ""},
+            },
+        )
+        module.exit_json.assert_called_once_with(changed=True)

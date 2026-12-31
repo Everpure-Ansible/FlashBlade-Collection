@@ -7,10 +7,13 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -83,9 +86,26 @@ from plugins.modules.purefb_tgroup import (
     get_tgroup,
 )
 
+# What the module says about a fleet context is the collection's own text.
+from plugins.module_utils.common import (
+    context_not_in_fleet as real_context_not_in_fleet,
+)
+
 LOCAL = "fb-a"
 PEER = "fa-b"
 CONTEXT_REFUSED = "Parameter context_names is not supported in the target version."
+NOT_IN_FLEET = "Cannot find array in fleet"
+
+
+@pytest.fixture(autouse=True)
+def _context_helper():
+    """The module runs with context_not_in_fleet() of the collection."""
+    with patch(
+        "plugins.modules.purefb_tgroup.context_not_in_fleet",
+        real_context_not_in_fleet,
+        create=True,
+    ):
+        yield
 
 
 def _base_params(**overrides):
@@ -243,6 +263,7 @@ class TestPurefbTgroupHelpers:
 
     def test_fail_on_error_reports_operation_and_error(self):
         module = Mock()
+        module.params = _base_params()
         fail_on_error(_resp(400, errors=[_err("nope")]), module, "Create failed")
         module.fail_json.assert_called_once()
         kwargs = module.fail_json.call_args[1]
@@ -252,6 +273,7 @@ class TestPurefbTgroupHelpers:
 
     def test_fail_on_error_adds_permission_hint_on_403(self):
         module = Mock()
+        module.params = _base_params()
         fail_on_error(_resp(403, errors=[_err("Forbidden")]), module, "Create failed")
         msg = module.fail_json.call_args[1]["msg"]
         assert msg.startswith("Create failed. Error: Forbidden")
@@ -261,6 +283,7 @@ class TestPurefbTgroupHelpers:
     def test_fail_on_error_adds_permission_hint_on_not_permitted(self):
         # Purity//FB answers a local identity with 400 "Operation not permitted."
         module = Mock()
+        module.params = _base_params()
         fail_on_error(
             _resp(400, errors=[_err("Operation not permitted.")]),
             module,
@@ -274,11 +297,33 @@ class TestPurefbTgroupHelpers:
     def test_fail_on_error_adds_context_hint_when_context_refused(self):
         # Purity//FB refuses context_names on /topology-groups
         module = Mock()
+        module.params = _base_params(context="fb-b")
         fail_on_error(_resp(400, errors=[_err(CONTEXT_REFUSED)]), module, "Read failed")
         msg = module.fail_json.call_args[1]["msg"]
         assert msg.startswith("Read failed. Error: " + CONTEXT_REFUSED)
         assert "retry without the context option" in msg
         assert "directory-backed" not in msg
+
+    def test_fail_on_error_names_a_context_that_is_not_in_the_fleet(self):
+        module = Mock()
+        module.params = _base_params(context="fb-b")
+        fail_on_error(_resp(400, errors=[_err(NOT_IN_FLEET)]), module, "Read failed")
+        module.fail_json.assert_called_once_with(
+            msg="Array fb-b named in context is not in the fleet. "
+            "Error: Cannot find array in fleet",
+            status_code=400,
+            changed=False,
+        )
+
+    def test_fail_on_error_keeps_that_answer_without_a_context(self):
+        module = Mock()
+        module.params = _base_params()
+        fail_on_error(_resp(400, errors=[_err(NOT_IN_FLEET)]), module, "Read failed")
+        module.fail_json.assert_called_once_with(
+            msg="Read failed. Error: Cannot find array in fleet",
+            status_code=400,
+            changed=False,
+        )
 
     def test_is_not_found_recognises_missing_object_text(self):
         assert _is_not_found(
@@ -330,15 +375,14 @@ class TestPurefbTgroupHelpers:
         assert kwargs["status_code"] == 400
 
     def test_check_fleet_membership_passes_inside_fleet(self):
-        module = Mock()
+        module = _module()
         blade = Mock()
         blade.get_fleets.return_value = _resp(items=[_ref("fleet1")])
         check_fleet_membership(module, blade)
         module.fail_json.assert_not_called()
 
     def test_check_fleet_membership_fails_outside_fleet(self):
-        module = Mock()
-        module.fail_json = Mock(side_effect=SystemExit)
+        module = _module()
         blade = Mock()
         blade.get_fleets.return_value = _resp(items=[])
         try:
@@ -348,8 +392,7 @@ class TestPurefbTgroupHelpers:
         assert "member of a fleet" in module.fail_json.call_args[1]["msg"]
 
     def test_check_fleet_membership_fails_when_fusion_disabled(self):
-        module = Mock()
-        module.fail_json = Mock(side_effect=SystemExit)
+        module = _module()
         blade = Mock()
         blade.get_fleets.return_value = _resp(404)
         try:
@@ -1210,3 +1253,532 @@ class TestPurefbTgroupMain:
         blade.get_remote_arrays.assert_not_called()
         blade.get_topology_groups.assert_called_once_with(names=["app-stack"])
         module.exit_json.assert_called_once_with(changed=False)
+
+
+MOD = "plugins.modules.purefb_tgroup"
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_NAMES = [
+    ("tg1,tg2", LIST_OR_PATTERN),
+    ("tg1,tg9", LIST_OR_PATTERN),
+    ("tg1,", LIST_OR_PATTERN),
+    (",tg1", LIST_OR_PATTERN),
+    ("tg*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("", "it is empty"),
+    ("  ", "it is empty"),
+    ("tg1\ntg2", "it holds a control character"),
+]
+WRITES = (
+    "post_topology_groups",
+    "patch_topology_groups",
+    "delete_topology_groups",
+    "post_topology_groups_members",
+    "delete_topology_groups_members",
+)
+
+
+def _array(tgroups=(), members=None, in_fleet=True):
+    """An array that reads the names of topology groups as a list or a pattern.
+
+    A read takes a comma as a separator of names and * as a pattern, matches
+    without regard to letter case and to the blanks around a name, and
+    answers a name that is not there with 200 and no item. A name that is
+    empty is refused. Every write is answered with 200.
+    """
+    stored = dict((name, _tgroup(name)) for name in tgroups)
+    blade = _blade(tgroups=stored, members=members, in_fleet=in_fleet)
+
+    def get_tgroups(names=None, **kwargs):
+        found = []
+        for given in names:
+            if not given.strip():
+                return _resp(400, errors=[_err("Missing or invalid parameter.")])
+            for pattern in given.split(","):
+                found.extend(
+                    group
+                    for name, group in sorted(stored.items())
+                    if fnmatch.fnmatchcase(name.lower(), pattern.strip().lower())
+                    and group not in found
+                )
+        return _resp(items=found)
+
+    blade.get_topology_groups.side_effect = get_tgroups
+    return blade
+
+
+def _writes(blade):
+    """Names of the requests of a run that are not reads."""
+    return [call[0] for call in blade.method_calls if call[0] in WRITES]
+
+
+def _run_absent(blade, check_mode=False, too_old=False, **params):
+    """Run one task with the name helpers of the collection.
+
+    Returns the module and the stand-in for the login to the array.
+    """
+    module = _module(**params)
+    module.check_mode = check_mode
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(MOD + ".LooseVersion") as loose_version, patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ):
+        loose_version.return_value.__gt__ = Mock(return_value=too_old)
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+class TestPurefbTgroupAbsent:
+    """state=absent reports no change for what is not there and removes only
+    what the task names"""
+
+    GROUPS = ("tg1", "tg2", "app-stack", "child")
+    MEMBERS = {
+        "tg1": [_member(LOCAL, "remote-arrays")],
+        "app-stack": [
+            _member(LOCAL, "remote-arrays"),
+            _member(PEER, "remote-arrays"),
+            _member("child", "topology-groups"),
+        ],
+    }
+
+    def _held(self):
+        return _array(self.GROUPS, self.MEMBERS)
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "drop_unless_one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    def test_the_array_reads_a_list_and_a_pattern(self):
+        """What the name check protects from: one read, several groups."""
+        read = self._held().get_topology_groups
+        assert [g.name for g in read(names=["tg1,tg2"]).items] == ["tg1", "tg2"]
+        assert [g.name for g in read(names=["tg1,tg9"]).items] == ["tg1"]
+        assert [g.name for g in read(names=["tg1,"]).items] == ["tg1"]
+        assert [g.name for g in read(names=["tg*"]).items] == ["tg1", "tg2"]
+        assert [g.name for g in read(names=["app-*"]).items] == ["app-stack"]
+        assert [g.name for g in read(names=[" TG1 "]).items] == ["tg1"]
+        assert read(names=["tg9"]).items == []
+        assert read(names=["  "]).status_code == 400
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("members", [None, [LOCAL]])
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_name_of_no_group_ends_the_removal_unchanged(
+        self, name, reason, members, check_mode
+    ):
+        blade = self._held()
+        module, get_system = _run_absent(
+            blade, check_mode=check_mode, state="absent", name=name, array=members
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_pattern_that_matches_one_group_removes_nothing(self, check_mode):
+        """app-* names no group, although the array answers with one."""
+        for members in (None, [LOCAL]):
+            blade = self._held()
+            module, get_system = _run_absent(
+                blade,
+                check_mode=check_mode,
+                state="absent",
+                name="app-*",
+                array=members,
+            )
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once()
+            assert blade.mock_calls == []
+
+    def test_only_a_removing_task_is_settled_by_its_name(self):
+        """state=present does with such a name what it did before."""
+        blade = self._held()
+        module, get_system = _run_absent(blade, check_mode=True, name="tg1,tg*")
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        blade.get_topology_groups.assert_called_once_with(names=["tg1,tg*"])
+
+    @pytest.mark.parametrize("name", ["TG1", " tg1 ", " Tg1"])
+    def test_group_is_deleted_under_the_name_it_is_stored_by(self, name):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", name=name)
+        blade.delete_topology_groups.assert_called_once_with(names=["tg1"])
+        assert _writes(blade) == ["delete_topology_groups"]
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_group_is_unchanged_without_a_warning(self, check_mode):
+        for members in (None, [LOCAL]):
+            blade = self._held()
+            module, _login = _run_absent(
+                blade, check_mode=check_mode, state="absent", name="tg9", array=members
+            )
+            module.fail_json.assert_not_called()
+            module.warn.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "array, tgroup, warnings",
+        [
+            (["fb-*"], None, 1),
+            (["fb-a,fa-b"], None, 1),
+            ([""], None, 1),
+            (None, ["chi*", "child,"], 1),
+            (["*"], ["*"], 2),
+        ],
+    )
+    def test_members_of_no_name_never_delete_the_group(
+        self, array, tgroup, warnings, check_mode
+    ):
+        """The task removes members. With no name left it removes nothing:
+        it does not become the removal of the group."""
+        blade = self._held()
+        module, get_system = _run_absent(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            array=array,
+            tgroup=tgroup,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert module.warn.call_count == warnings
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_member_entries_of_no_name_are_left_out(self):
+        blade = self._held()
+        module, _login = _run_absent(
+            blade,
+            state="absent",
+            array=[LOCAL, "fa-*", "fa-b,fb-a"],
+            tgroup=[" child "],
+        )
+        blade.delete_topology_groups_members.assert_called_once_with(
+            topology_group_names=["app-stack"], member_names=[LOCAL, "child"]
+        )
+        assert _writes(blade) == ["delete_topology_groups_members"]
+        module.warn.assert_called_once_with(
+            "array entries left out, none is the name of one object: "
+            "'fa-*', 'fa-b,fb-a' ({0}). Nothing was removed for them.".format(
+                LIST_OR_PATTERN
+            )
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_removal_check_mode_agrees_with_the_real_run(self):
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=True, state="absent", array=[LOCAL, "fa-*"]
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("members", [None, [LOCAL]])
+    def test_array_in_no_fleet_has_nothing_to_remove(self, members, check_mode):
+        blade = _array(in_fleet=False)
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state="absent", array=members
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_topology_groups.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_without_fusion_has_nothing_to_remove(self, check_mode):
+        blade = self._held()
+        blade.get_fleets.return_value = _resp(404, errors=[_err("Not found")])
+        module, _login = _run_absent(blade, check_mode=check_mode, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_topology_groups.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_array_without_fusion_still_fails_other_states(self):
+        blade = self._held()
+        blade.get_fleets.return_value = _resp(404, errors=[_err("Not found")])
+        module, _login = _run_absent(blade)
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Fusion is not enabled on this system."
+        )
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_of_the_fleet_still_fails_a_removal(self, check_mode):
+        """The state is unknown, so the task does not report ok."""
+        blade = self._held()
+        blade.get_fleets.return_value = _resp(
+            400, errors=[_err("Operation not permitted.")]
+        )
+        module, _login = _run_absent(blade, check_mode=check_mode, state="absent")
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read fleet membership. Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("members", [None, [LOCAL]])
+    def test_array_without_topology_groups_has_nothing_to_remove(
+        self, members, check_mode
+    ):
+        """REST below 2.26 has no topology groups."""
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, too_old=True, state="absent", array=members
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.get_fleets.assert_not_called()
+        blade.get_topology_groups.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_array_without_topology_groups_still_fails_other_states(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, too_old=True)
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"parent": "ghost"},
+            {"parent": "tg1"},
+            {"parent": "tg2", "rename": "tg2"},
+            {"rename": "tg2"},
+        ],
+    )
+    def test_parent_and_rename_are_not_used_by_a_removal(self, options, check_mode):
+        """A parent that is missing, or is the group itself, decides nothing."""
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state="absent", name="tg1", **options
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_topology_groups.assert_called_once_with(names=["tg1"])
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_topology_groups.assert_called_once_with(names=["tg1"])
+            assert _writes(blade) == ["delete_topology_groups"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"parent": "ghost"},
+            {"parent": "tg9"},
+            {"parent": "tg2", "tgroup": ["tg2"]},
+            {"tgroup": ["tg9"]},
+        ],
+    )
+    def test_missing_group_is_unchanged_whatever_the_other_options(
+        self, options, check_mode
+    ):
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state="absent", name="tg9", **options
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"tgroup": ["app-stack"]},
+            {"tgroup": ["child"], "parent": "child"},
+            {"tgroup": ["child"], "parent": "ghost"},
+        ],
+    )
+    def test_member_removal_does_not_check_what_only_an_addition_needs(
+        self, options, check_mode
+    ):
+        """A group is never a member of itself, so that name removes nothing;
+        a parent is not used."""
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state="absent", **options
+        )
+        module.fail_json.assert_not_called()
+        removed = [name for name in options["tgroup"] if name == "child"]
+        module.exit_json.assert_called_once_with(changed=bool(removed))
+        if removed and not check_mode:
+            blade.delete_topology_groups_members.assert_called_once_with(
+                topology_group_names=["app-stack"], member_names=["child"]
+            )
+        else:
+            assert _writes(blade) == []
+        blade.delete_topology_groups.assert_not_called()
+
+    def test_other_states_still_check_the_parent(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, name="tg1", parent="ghost")
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Parent topology group ghost does not exist."
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("members", [None, ["child"]])
+    @pytest.mark.parametrize(
+        "fleets",
+        [_resp(items=[]), _resp(404, errors=[_err("Not found")])],
+    )
+    def test_context_fails_a_removal_on_an_array_in_no_fleet(
+        self, fleets, members, check_mode
+    ):
+        """The task is about another array, and no array is in the fleet of
+        an array that has none: the failure is the one the collection has
+        for a context that is not in the fleet, whatever is removed."""
+        blade = self._held()
+        blade.get_fleets.return_value = fleets
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state="absent", context="fb-b", tgroup=members
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Array fb-b named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        blade.get_topology_groups.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "array, tgroup, warning",
+        [
+            ([], None, "array is empty and names no member"),
+            (None, [], "tgroup is empty and names no member"),
+            ([], [], "array and tgroup are empty and name no member"),
+        ],
+    )
+    def test_member_list_given_empty_never_deletes_the_group(
+        self, array, tgroup, warning, check_mode
+    ):
+        """Left out, the member options make the task the removal of the
+        group. Given empty they name no member: nothing is removed."""
+        blade = self._held()
+        module, get_system = _run_absent(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            name=" app-stack ",
+            array=array,
+            tgroup=tgroup,
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            warning + ", so nothing is removed. To delete topology group "
+            "app-stack leave array and tgroup out."
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    def test_empty_member_list_next_to_a_named_member_removes_that_member(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", array=[], tgroup=["child"])
+        blade.delete_topology_groups_members.assert_called_once_with(
+            topology_group_names=["app-stack"], member_names=["child"]
+        )
+        assert _writes(blade) == ["delete_topology_groups_members"]
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_options_left_out_delete_the_group(self):
+        blade = self._held()
+        module, _login = _run_absent(blade, state="absent", name="tg2")
+        blade.delete_topology_groups.assert_called_once_with(names=["tg2"])
+        assert _writes(blade) == ["delete_topology_groups"]
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_member_list_given_empty_is_used_as_before_by_other_states(self):
+        """state=present with an empty list adds nothing, as before."""
+        blade = self._held()
+        module, _login = _run_absent(blade, name="tg2", array=[], tgroup=[])
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    def test_context_keeps_the_message_of_other_states_on_an_array_in_no_fleet(self):
+        blade = _array(in_fleet=False)
+        module, _login = _run_absent(blade, context="fb-b")
+        module.fail_json.assert_called_once_with(
+            msg="Topology groups require the array to be a member of a fleet."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_context_fails_a_removal_on_an_array_without_topology_groups(
+        self, check_mode
+    ):
+        """The array named in context cannot be asked through this array."""
+        blade = self._held()
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, too_old=True, state="absent", context="fb-b"
+        )
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_is_named(self, state, check_mode):
+        blade = self._held()
+        blade.get_topology_groups.side_effect = None
+        blade.get_topology_groups.return_value = _resp(400, errors=[_err(NOT_IN_FLEET)])
+        module, _login = _run_absent(
+            blade, check_mode=check_mode, state=state, context="fb-b"
+        )
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array fb-b named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        module.exit_json.assert_not_called()
+        assert _writes(blade) == []
+
+    def test_every_request_of_a_removal_carries_the_context(self):
+        for options in ({}, {"array": [LOCAL]}):
+            blade = self._held()
+            module, _login = _run_absent(
+                blade, state="absent", context="fb-b", **options
+            )
+            module.exit_json.assert_called_once_with(changed=True)
+            requests = [
+                call
+                for call in blade.method_calls
+                if call[0] not in ("get_fleets", "get_versions")
+            ]
+            assert len(requests) == 3
+            for request in requests:
+                assert request[2]["context_names"] == ["fb-b"]
+
+    def test_no_request_of_a_removal_carries_a_context_that_is_not_given(self):
+        for options in ({}, {"array": [LOCAL]}):
+            blade = self._held()
+            module, _login = _run_absent(blade, state="absent", **options)
+            module.exit_json.assert_called_once_with(changed=True)
+            assert len(blade.method_calls) >= 4
+            for request in blade.method_calls:
+                assert "context_names" not in request[2]

@@ -7,11 +7,15 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
+import importlib
 import sys
 import multiprocessing
 import ctypes
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -81,6 +85,25 @@ REALM_POLICY = "myrealm::myaccount/second-policy"
 READ = "pure:policy/object-read"
 LIST = "pure:policy/bucket-list"
 REFUSED = "Operation not permitted."
+# what the array answers to a request for an array that is not in the fleet
+NOT_IN_FLEET = "Cannot find array in fleet"
+# the reasons the name check of the collection gives in its warning
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+EMPTY_PART = "a part of the name is empty"
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
 
 
 def _make_module(context="array1", **overrides):
@@ -139,7 +162,10 @@ class _Array:
     case and come back in the stored spelling, an account policy carries its
     account and a built-in policy an empty one, the name of an object in a
     realm carries the realm prefix, a name the array cannot resolve is a 400,
-    and a policy of another account is refused.
+    and a policy of another account is refused. In a read the blanks around
+    a name do not count, a comma separates names and a name with a * is a
+    pattern, which is a 400 of its own when it matches nothing. A request
+    for an array that is not in the fleet is refused.
 
     With scope set to a realm it answers a realm-scoped administrator: what
     lies outside of that realm is answered as if it did not exist, except
@@ -156,8 +182,14 @@ class _Array:
         self.contexts = []
         self.realm_reads = []
         self.scope = None
+        self.fleet = None
         blade = Mock()
-        blade.get_fleets.side_effect = lambda **kwargs: _ok([])
+        blade.get_fleets.side_effect = lambda **kwargs: _ok(
+            [SimpleNamespace(name="fleet1")] if self.fleet else []
+        )
+        blade.get_arrays.side_effect = lambda **kwargs: _ok(
+            [SimpleNamespace(name=self.fleet[0])]
+        )
         blade.get_realms.side_effect = self._get_realms
         blade.get_object_store_users.side_effect = self._get_users
         blade.get_object_store_access_policies.side_effect = self._get_policies
@@ -188,6 +220,35 @@ class _Array:
             return True
         realm = name.split("::")[0] if "::" in name else ""
         return realm.lower() == self.scope.lower()
+
+    def _outside_the_fleet(self, context_names):
+        """True for a request that names an array that is not in the fleet."""
+        return (
+            self.fleet is not None
+            and context_names is not None
+            and context_names[0] not in self.fleet
+        )
+
+    @staticmethod
+    def _named(store, value, missing):
+        """The objects a read names, or the refusal of the array."""
+        if not value.strip():
+            return _error("Missing or invalid parameter.")
+        found = []
+        for name in value.split(","):
+            name = name.strip().lower()
+            if not name:
+                continue
+            if "*" in name:
+                hits = [store[key] for key in store if fnmatch.fnmatchcase(key, name)]
+                if not hits:
+                    return _error(missing.replace("does not exist", "was not found"))
+            else:
+                hits = [store[name]] if name in store else []
+                if not hits:
+                    return _error(missing)
+            found += [hit for hit in hits if hit not in found]
+        return found or _error(missing)
 
     def _get_realms(self, names=None, context_names=None):
         self.realm_reads.append((names, context_names))
@@ -239,36 +300,50 @@ class _Array:
 
     def _get_users(self, names=None, context_names=None):
         self.contexts.append(context_names)
+        if self._outside_the_fleet(context_names):
+            return _error(NOT_IN_FLEET)
         if "users" in self.refuse:
             return _error(self.refuse["users"])
         if names is None:
             return _ok(self.users.values())
-        if names[0].lower() not in self.users or not self._shown(names[0]):
-            return _error("Object store user does not exist.")
-        return _ok([self.users[names[0].lower()]])
+        missing = "Object store user does not exist."
+        found = self._named(self.users, names[0], missing)
+        if not isinstance(found, list):
+            return found
+        found = [user for user in found if self._shown(user.name)]
+        return _ok(found) if found else _error(missing)
 
     def _get_policies(self, names=None, context_names=None):
         self.contexts.append(context_names)
+        if self._outside_the_fleet(context_names):
+            return _error(NOT_IN_FLEET)
         if "policies" in self.refuse:
             return _error(self.refuse["policies"])
         if names is None:
             return _ok(self.policies.values())
-        if names[0].lower() not in self.policies or not self._shown(names[0]):
-            return _error("Policy does not exist.")
-        return _ok([self.policies[names[0].lower()]])
+        missing = "Policy does not exist."
+        found = self._named(self.policies, names[0], missing)
+        if not isinstance(found, list):
+            return found
+        found = [policy for policy in found if self._shown(policy.name)]
+        return _ok(found) if found else _error(missing)
 
     def _get_members(self, member_names=None, policy_names=None, context_names=None):
         self.contexts.append(context_names)
+        if self._outside_the_fleet(context_names):
+            return _error(NOT_IN_FLEET)
         if "members" in self.refuse:
             return _error(self.refuse["members"])
         rows = list(self.attached)
         if member_names is not None:
-            if member_names[0].lower() not in self.users or not self._shown(
-                member_names[0]
-            ):
-                return _error("Member does not exist.")
-            owner = self.users[member_names[0].lower()]
-            rows = [row for row in rows if row[0] is owner]
+            missing = "Member does not exist."
+            owners = self._named(self.users, member_names[0], missing)
+            if not isinstance(owners, list):
+                return owners
+            owners = [user for user in owners if self._shown(user.name)]
+            if not owners:
+                return _error(missing)
+            rows = [row for row in rows if row[0] in owners]
         if policy_names is not None:
             if policy_names[0].lower() not in self.policies:
                 return _error("Policy does not exist.")
@@ -293,6 +368,11 @@ class _Array:
         self.contexts.append(context_names)
         if "delete" in self.refuse:
             return _error(self.refuse["delete"])
+        # a removing request takes one name of each: no list, no pattern
+        if member_names[0].lower() not in self.users:
+            return _error("Member does not exist.")
+        if policy_names[0].lower() not in self.policies:
+            return _error("Policy does not exist.")
         row = (
             self.users[member_names[0].lower()],
             self.policies[policy_names[0].lower()],
@@ -320,7 +400,7 @@ def _run(array, check_mode=False, api="2.30", context="", **params):
     module.check_mode = check_mode
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".get_system", return_value=array.blade
-    ), patch(MOD + ".LooseVersion", RealLooseVersion), patch(
+    ) as login, patch(MOD + ".LooseVersion", RealLooseVersion), patch(
         MOD + ".get_rest_api_version", return_value=api
     ), patch(
         MOD + ".get_error_message", side_effect=_error_message
@@ -329,6 +409,8 @@ def _run(array, check_mode=False, api="2.30", context="", **params):
             main()
         except SystemExit:
             pass
+    # the calls of get_system(), which logs in to the array
+    module.login = login
     return module
 
 
@@ -430,12 +512,18 @@ class TestPurefbUserpolicyUnresolvedPolicy:
         assert _failure(module) == "Access policy myaccount/nopol does not exist."
 
     def test_remove_unknown_policy(self):
-        array = _array()
+        """A policy that does not exist is not attached: nothing to remove"""
+        for check_mode in (False, True):
+            array = _array()
+            array.attach("myaccount/myuser", READ)
 
-        module = _run(array, policy=["myaccount/nopol"], state="absent")
+            module = _run(
+                array, policy=["myaccount/nopol"], state="absent", check_mode=check_mode
+            )
 
-        assert _failure(module) == "Access policy myaccount/nopol does not exist."
-        array.delete.assert_not_called()
+            assert _exit(module) == dict(changed=False, policy_list=[READ])
+            module.warn.assert_not_called()
+            array.delete.assert_not_called()
 
     def test_realm_user_with_a_bare_policy_name_gets_the_realm_form(self):
         """second-policy exists in the account, but its name is realm::account/policy."""
@@ -455,8 +543,13 @@ class TestPurefbUserpolicyUnresolvedPolicy:
 
         module = _run(array, account=REALM_ACCOUNT, policy=[policy], state="absent")
 
-        assert _failure(module) == "Access policy {0} does not exist.".format(policy)
+        assert _exit(module) == dict(changed=False, policy_list=[])
+        module.warn.assert_not_called()
         array.delete.assert_not_called()
+
+        module = _run(array, account=REALM_ACCOUNT, policy=[policy])
+
+        assert _failure(module) == "Access policy {0} does not exist.".format(policy)
 
     def test_unknown_built_in_policy_on_a_realm_user_gets_no_realm_hint(self):
         """A built-in policy has no realm form, so the hint would mislead."""
@@ -479,15 +572,21 @@ class TestPurefbUserpolicyUnresolvedPolicy:
         array.post.assert_not_called()
         assert array.policies_of("myaccount/myuser") == []
 
-    def test_nothing_is_removed_when_a_later_policy_is_unknown(self):
-        array = _array()
-        array.attach("myaccount/myuser", READ)
+    def test_the_other_policies_are_removed_when_one_is_unknown(self):
+        """The policy that does not exist is left alone, the others go"""
+        for policies in ([READ, "myaccount/nopol"], ["myaccount/nopol", READ]):
+            array = _array()
+            array.attach("myaccount/myuser", READ)
+            array.attach("myaccount/myuser", LIST)
 
-        module = _run(array, policy=[READ, "myaccount/nopol"], state="absent")
+            module = _run(array, policy=policies, state="absent")
 
-        assert "myaccount/nopol does not exist" in _failure(module)
-        array.delete.assert_not_called()
-        assert array.policies_of("myaccount/myuser") == [READ]
+            assert _exit(module) == dict(changed=True, policy_list=[LIST])
+            module.warn.assert_not_called()
+            array.delete.assert_called_once_with(
+                member_names=["myaccount/myuser"], policy_names=[READ]
+            )
+            assert array.policies_of("myaccount/myuser") == [LIST]
 
 
 class TestPurefbUserpolicyRefusedReads:
@@ -873,12 +972,30 @@ class TestPurefbUserpolicyAbsentWithoutUser:
 
         assert result == dict(changed=False, policy_list=[LIST])
 
-    def test_unknown_policy_of_an_existing_user_still_fails(self):
+    def test_unknown_policy_of_an_existing_user_is_no_change(self):
+        """The user exists and the policy does not: it is not attached"""
         array = _array()
 
         module = _run(array, policy=["myaccount/nopol"], state="absent")
 
-        assert _failure(module) == "Access policy myaccount/nopol does not exist."
+        assert _exit(module) == dict(changed=False, policy_list=[])
+        array.blade.get_object_store_access_policies.assert_called_once_with(
+            names=["myaccount/nopol"]
+        )
+
+    def test_refused_policy_read_of_an_existing_user_still_fails(self):
+        """Only "does not exist" means that a policy is not there"""
+        for check_mode in (False, True):
+            array = _array()
+            array.attach("myaccount/myuser", READ)
+            array.refuse["policies"] = REFUSED
+
+            module = _run(array, policy=[READ], state="absent", check_mode=check_mode)
+
+            assert _failure(module) == (
+                "Failed to get access policy {0}. Error: {1}".format(READ, REFUSED)
+            )
+            array.delete.assert_not_called()
 
 
 class TestPurefbUserpolicyCheckMode:
@@ -1103,7 +1220,8 @@ class TestPurefbUserpolicyRealm:
 class TestPurefbUserpolicyOneName:
     """The array reads * in a name as a pattern and a comma as a separator of
     names. A task names one user and each entry of policy one policy, so such
-    a name is refused before anything is read, in check mode too."""
+    a name is refused before anything is read, in check mode too. A task
+    that removes is not refused: see TestPurefbUserpolicyRemovingTasks."""
 
     TAIL = (
         ": in {0} the array reads * as a pattern and a comma as a separator "
@@ -1126,7 +1244,7 @@ class TestPurefbUserpolicyOneName:
     def test_user_that_is_a_pattern_or_a_list(self):
         message = "name must be the name of one Object Store User"
         for name in ("myuser*", "*", "myuser,myrealm::myaccount/myuser"):
-            for state in ("present", "absent", "show"):
+            for state in ("present", "show"):
                 for check_mode in (False, True):
                     self._refused(
                         message,
@@ -1140,7 +1258,7 @@ class TestPurefbUserpolicyOneName:
     def test_account_that_is_a_pattern_or_a_list(self):
         message = "account must be the name of one Object Store Account"
         for account in ("*", "myrealm::*", "myaccount/myuser,myrealm::myaccount"):
-            for state in ("present", "absent", "show"):
+            for state in ("present", "show"):
                 for check_mode in (False, True):
                     self._refused(
                         message,
@@ -1154,15 +1272,14 @@ class TestPurefbUserpolicyOneName:
     def test_policy_entry_that_is_a_pattern_or_a_list(self):
         message = "Each entry of policy must be the name of one access policy"
         for entry in ("pure:policy/bucket-*", "*", READ + "," + LIST):
-            for state in ("present", "absent"):
-                for check_mode in (False, True):
-                    self._refused(
-                        message,
-                        entry,
-                        state=state,
-                        check_mode=check_mode,
-                        policy=[LIST, entry],
-                    )
+            for check_mode in (False, True):
+                self._refused(
+                    message,
+                    entry,
+                    state="present",
+                    check_mode=check_mode,
+                    policy=[LIST, entry],
+                )
 
     def test_show_does_not_use_policy(self):
         """state=show ignores policy, so an entry of it cannot stop the listing."""
@@ -1323,3 +1440,355 @@ class TestPurefbUserpolicyShow:
         assert module.exit_json.call_args[1]["policy_list"] == [
             "pure:policy/full-access"
         ]
+
+
+def _no_name_warning(label, shown, reason):
+    return "{0} {1!r} is not the name of one object: {2}. Nothing was removed.".format(
+        label, shown, reason
+    )
+
+
+def _left_out_warning(*groups):
+    """The warning for entries of policy that name no policy; groups are
+    (reason, entry, ...)."""
+    return (
+        "policy entries left out, none is the name of one object: {0}. "
+        "Nothing was removed for them.".format(
+            "; ".join(
+                "{0} ({1})".format(", ".join(repr(e) for e in group[1:]), group[0])
+                for group in groups
+            )
+        )
+    )
+
+
+# account and name of a user that cannot exist, with the part the warning
+# shows and the reason it gives
+NO_USER_NAMES = [
+    ("myaccount", "myuser*", "name", "myuser*", LIST_OR_PATTERN),
+    ("myaccount", "*", "name", "*", LIST_OR_PATTERN),
+    ("myaccount", "myuser,", "name", "myuser,", LIST_OR_PATTERN),
+    ("myaccount", ",myuser", "name", ",myuser", LIST_OR_PATTERN),
+    ("myaccount", "myuser,nouser", "name", "myuser,nouser", LIST_OR_PATTERN),
+    ("myaccount", "", "name", "", EMPTY),
+    ("myaccount", "  ", "name", "  ", EMPTY),
+    ("myaccount", "my\nuser", "name", "my\nuser", CONTROL_CHARACTER),
+    ("*", "myuser", "account", "*", LIST_OR_PATTERN),
+    ("myacc*", "myuser", "account", "myacc*", LIST_OR_PATTERN),
+    ("myaccount,", "myuser", "account", "myaccount,", LIST_OR_PATTERN),
+    (",myaccount", "myuser", "account", ",myaccount", LIST_OR_PATTERN),
+    ("", "myuser", "account", "", EMPTY),
+    ("  ", "myuser", "account", "  ", EMPTY),
+    ("myrealm::*", "myuser", "account", "*", LIST_OR_PATTERN),
+    ("myrealm::myaccount,", "myuser", "account", "myaccount,", LIST_OR_PATTERN),
+    ("my*::myaccount", "myuser", "realm in account", "my*", LIST_OR_PATTERN),
+    ("myrealm::", "myuser", "account", "", EMPTY),
+    ("::myaccount", "myuser", "realm in account", "", EMPTY),
+]
+
+# entries of policy that no policy can have as its name, with the reason
+NO_POLICY_ENTRIES = [
+    ("pure:policy/bucket-*", LIST_OR_PATTERN),
+    ("pure:policy/*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("myacc*/second-policy", LIST_OR_PATTERN),
+    (READ + "," + LIST, LIST_OR_PATTERN),
+    (READ + ",", LIST_OR_PATTERN),
+    ("," + READ, LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("pure:policy/object\nread", CONTROL_CHARACTER),
+    ("myaccount/", EMPTY_PART),
+    ("/second-policy", EMPTY_PART),
+    ("::myaccount/second-policy", EMPTY_PART),
+    ("myrealm::/second-policy", EMPTY_PART),
+    ("pure:policy/", EMPTY_PART),
+]
+
+
+class TestPurefbUserpolicyRemovingTasks:
+    """state=absent reports no change for what is not there, or cannot be
+    there, and removes nothing the task does not name exactly"""
+
+    USER = "myaccount/myuser"
+    OWN = "myaccount/second-policy"
+
+    def _attached(self):
+        array = _array()
+        for policy in (READ, LIST, self.OWN):
+            array.attach(self.USER, policy)
+        array.attach(REALM_USER, READ)
+        array.attach(REALM_USER, REALM_POLICY)
+        return array
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("account,name,label,shown,reason", NO_USER_NAMES)
+    def test_name_of_no_user_ends_the_removal_unchanged(
+        self, check_mode, account, name, label, shown, reason
+    ):
+        """Decided from the task alone: nothing is read and nothing is
+        removed, although the array would answer a list or a pattern with
+        users that hold the policy"""
+        array = self._attached()
+
+        module = _run(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            account=account,
+            name=name,
+            policy=[READ, "pure:policy/*"],
+            context="array9",
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name_warning(label, shown, reason))
+        module.login.assert_not_called()
+        assert array.blade.method_calls == []
+        assert array.policies_of(self.USER) == [READ, LIST, self.OWN]
+        assert array.policies_of(REALM_USER) == [READ, REALM_POLICY]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("entry,reason", NO_POLICY_ENTRIES)
+    def test_entry_that_names_no_policy_ends_the_removal_unchanged(
+        self, check_mode, entry, reason
+    ):
+        """With no entry left that could name a policy the task is done
+        before the array is contacted"""
+        array = self._attached()
+
+        module = _run(array, check_mode=check_mode, state="absent", policy=[entry])
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_left_out_warning((reason, entry)))
+        module.login.assert_not_called()
+        assert array.blade.method_calls == []
+        assert array.policies_of(self.USER) == [READ, LIST, self.OWN]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_entries_that_name_policies_are_removed_next_to_those_left_out(
+        self, check_mode
+    ):
+        """bucket-list matches the pattern of the task and stays attached"""
+        array = self._attached()
+
+        module = _run(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            policy=[READ, "pure:policy/bucket-*", "myaccount/nopol", "", self.OWN, "*"],
+        )
+
+        assert _exit(module) == dict(changed=True, policy_list=[LIST])
+        module.warn.assert_called_once_with(
+            _left_out_warning(
+                (LIST_OR_PATTERN, "pure:policy/bucket-*", "*"), (EMPTY, "")
+            )
+        )
+        if check_mode:
+            array.delete.assert_not_called()
+            assert array.policies_of(self.USER) == [READ, LIST, self.OWN]
+        else:
+            assert [call[1] for call in array.delete.call_args_list] == [
+                dict(member_names=[self.USER], policy_names=[READ]),
+                dict(member_names=[self.USER], policy_names=[self.OWN]),
+            ]
+            assert array.policies_of(self.USER) == [LIST]
+        assert array.policies_of(REALM_USER) == [READ, REALM_POLICY]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_missing_user_with_entries_that_name_no_policy(self, check_mode):
+        """The entries are left out with the warning and the user decides"""
+        array = self._attached()
+
+        module = _run(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            name="nouser",
+            policy=[READ, "pure:policy/*"],
+        )
+
+        result = _exit(module)
+        assert result["changed"] is False
+        assert result["policy_list"] == []
+        assert "does not exist" in result["msg"]
+        module.warn.assert_called_once_with(
+            _left_out_warning((LIST_OR_PATTERN, "pure:policy/*"))
+        )
+        array.delete.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "account,name,policy,user,stored",
+        [
+            ("myaccount", "myuser", READ, "myaccount/myuser", READ),
+            (" myaccount ", " myuser ", " " + READ + " ", "myaccount/myuser", READ),
+            ("MYACCOUNT", "MYUSER", READ.upper(), "myaccount/myuser", READ),
+            ("MyRealm::MyAccount", "MyUser", REALM_POLICY.upper(), REALM_USER, None),
+            (" myrealm::myaccount ", "myuser", REALM_POLICY, REALM_USER, None),
+        ],
+    )
+    def test_removal_is_addressed_by_the_names_the_array_stores(
+        self, check_mode, account, name, policy, user, stored
+    ):
+        """Blanks around a name and another letter case name the user and
+        the policy the array stores; the removal names them as stored"""
+        array = self._attached()
+        stored = stored or REALM_POLICY
+        left = [item for item in array.policies_of(user) if item != stored]
+
+        module = _run(
+            array,
+            check_mode=check_mode,
+            state="absent",
+            account=account,
+            name=name,
+            policy=[policy],
+        )
+
+        assert _exit(module) == dict(changed=True, policy_list=left)
+        module.warn.assert_not_called()
+        if check_mode:
+            array.delete.assert_not_called()
+        else:
+            array.delete.assert_called_once_with(
+                member_names=[user], policy_names=[stored]
+            )
+            assert array.policies_of(user) == left
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_empty_policy_list_removes_nothing(self, check_mode):
+        """No entry was given, so none was left out: the user is read and
+        its policies are listed"""
+        array = self._attached()
+
+        module = _run(array, check_mode=check_mode, state="absent", policy=[])
+
+        assert _exit(module) == dict(changed=False, policy_list=[READ, LIST, self.OWN])
+        module.warn.assert_not_called()
+        array.delete.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["present", "show"])
+    def test_only_a_removing_task_is_settled_by_its_names(self, check_mode, state):
+        """Any other state refuses such a name as before, without a warning"""
+        array = self._attached()
+
+        module = _run(
+            array, check_mode=check_mode, state=state, name="myuser*", policy=[READ]
+        )
+
+        assert _failure(module).startswith(
+            "name must be the name of one Object Store User: in myuser*"
+        )
+        module.warn.assert_not_called()
+        assert array.blade.method_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present", "show"])
+    def test_context_that_is_not_in_the_fleet(self, check_mode, state):
+        """Never 'absent, ok': the task fails and says which array is not in
+        the fleet"""
+        array = self._attached()
+        array.fleet = ["array1", "array2"]
+
+        module = _run(
+            array, check_mode=check_mode, state=state, policy=[READ], context="array9"
+        )
+
+        assert _failure(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        array.delete.assert_not_called()
+        array.post.assert_not_called()
+
+    def test_listing_with_a_context_that_is_not_in_the_fleet(self):
+        """state=show without a user reads the policies first"""
+        array = self._attached()
+        array.fleet = ["array1", "array2"]
+
+        module = _run(
+            array, state="show", name=None, account=None, policy=None, context="array9"
+        )
+
+        assert _failure(module) == (
+            "Array array9 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+
+    def test_context_below_the_rest_version_of_contexts_is_not_sent(self):
+        """Such an array is asked without a context and answers for itself"""
+        array = self._attached()
+        array.fleet = ["array1", "array2"]
+
+        module = _run(
+            array, api="2.16", state="absent", policy=[READ], context="array9"
+        )
+
+        assert _exit(module)["changed"] is True
+        assert all(context is None for context in array.contexts)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "context,array_name", [("array2", "array2"), ("", "array1")]
+    )
+    def test_removal_goes_to_the_array_that_was_read(
+        self, check_mode, context, array_name
+    ):
+        """Reads that carry a context are followed by a removal that carries
+        it too; a fleet member without a context names itself"""
+        array = self._attached()
+        array.fleet = ["array1", "array2"]
+
+        module = _run(
+            array, check_mode=check_mode, state="absent", policy=[READ], context=context
+        )
+
+        assert _exit(module)["changed"] is True
+        assert array.contexts
+        assert all(sent == [array_name] for sent in array.contexts)
+        if check_mode:
+            array.delete.assert_not_called()
+        else:
+            array.delete.assert_called_once_with(
+                member_names=[self.USER],
+                policy_names=[READ],
+                context_names=[array_name],
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present", "show"])
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [
+            (_error(REFUSED), REFUSED),
+            (_ok([]), "the array returned no array."),
+        ],
+    )
+    def test_fleet_member_that_does_not_give_its_name(
+        self, check_mode, state, answer, reason
+    ):
+        """The read of the name of the array is checked: it fails the task
+        with the reason and nothing else is read or changed"""
+        array = self._attached()
+        array.fleet = ["array1", "array2"]
+        array.blade.get_arrays.side_effect = None
+        array.blade.get_arrays.return_value = answer
+
+        module = _run(array, check_mode=check_mode, state=state, policy=[READ])
+
+        assert _failure(module) == (
+            "Failed to get the name of the array. Error: " + reason
+        )
+        array.blade.get_object_store_users.assert_not_called()
+        array.delete.assert_not_called()
+        array.post.assert_not_called()

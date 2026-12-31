@@ -130,6 +130,10 @@ options:
       C(nfs).
     - The value is the name of one server. A value that holds a comma is
       refused, because the array reads it as a list of names.
+    - With I(state=absent) a value that no server can have as its name (a
+      comma or a C(*) in it, blanks only, an empty realm or server part) is
+      the name of no directory service, so the task reports no change with
+      a warning and clears nothing.
     - Only used when I(dstype) is C(nfs).
     type: str
     version_added: 1.23.0
@@ -286,9 +290,28 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
+    same_object_name,
 )
+
+
+def _server_parts(nfs_server):
+    """Return the parts of nfs_server that each name one object.
+
+    A server in a realm is C(realm::server). Either side can be the name of
+    nothing although the whole reads as a name, so a removing task is
+    settled by the parts. An empty value addresses the default server and
+    has no part to check.
+    """
+    if not nfs_server:
+        return {}
+    if "::" in nfs_server:
+        realm, _sep, server = nfs_server.rpartition("::")
+        return {"realm in nfs_server": realm, "nfs_server": server}
+    return {"nfs_server": nfs_server}
 
 
 def _ds_name(module):
@@ -356,18 +379,18 @@ def _fail_missing(module, ds_name):
     module.fail_json(msg=msg)
 
 
-def delete_ds(module, blade):
-    """Delete Directory Service"""
+def delete_ds(module, blade, dirserv):
+    """Clear the configuration of a Directory Service
+
+    dirserv is the directory service as main() read it. The array finds a
+    directory service under another letter case of its name and returns the
+    stored name, which is the name the configuration is cleared under.
+    """
     changed = True
     ds_name = _ds_name(module)
-    res = blade.get_directory_services(names=[ds_name])
-    if res.status_code != 200:
-        module.fail_json(
-            msg="Fetch {0} Directory Service failed. Error: {1}".format(
-                module.params["dstype"], get_error_message(res)
-            )
-        )
-    dirserv = list(res.items)[0]
+    stored_name = getattr(dirserv, "name", None)
+    if same_object_name(stored_name, ds_name):
+        ds_name = stored_name
     dir_service = DirectoryService()  # Initialize for pylint
     if module.params["dstype"] == "management":
         if dirserv.uris:
@@ -581,6 +604,16 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     nfs_server = module.params["nfs_server"]
+    # A removing task for a server name that no server can have is settled
+    # here: no directory service is there to clear, and nothing is read.
+    clears_nfs = module.params["state"] == "absent" and module.params["dstype"] == "nfs"
+    absent_unless_one_object_name(
+        module, _server_parts(nfs_server), removing=clears_nfs
+    )
+    if clears_nfs and nfs_server:
+        # The name of the directory service is built from the server name,
+        # so the blanks that the array ignores around a name are dropped.
+        module.params["nfs_server"] = one_object_name(nfs_server) or nfs_server
     if module.params["dstype"] == "nfs" and nfs_server and "," in nfs_server:
         # The array reads a name that holds a comma as a list of names, so
         # the read and the change would address more than one directory
@@ -621,13 +654,17 @@ def main():
         for uri in module.params["uri"]:
             if "ldap" in uri.lower():
                 set_ldap = True
-    if not module.params["uri"] and ldap_uri or module.params["uri"] and set_ldap:
+    # Clearing uses none of the configuration options of the task, so with
+    # state=absent none of them is checked.
+    if state != "absent" and (
+        not module.params["uri"] and ldap_uri or module.params["uri"] and set_ldap
+    ):
         if module.params["nis_servers"] or module.params["nis_domain"]:
             module.fail_json(
                 msg="NIS configuration not supported in an LDAP environment"
             )
     if state == "absent":
-        delete_ds(module, blade)
+        delete_ds(module, blade, dirserv)
     elif state == "present":
         # The array creates the directory services, so the service exists
         # here and every request is a comparison with its current values;

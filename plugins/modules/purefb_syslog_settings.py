@@ -43,6 +43,16 @@ options:
       regard to case as the array matches names, and fails, in check mode
       too, when they differ. A realm-qualified name such as
       C(realm1::management) therefore fails.
+    - An empty string is the name of no settings object. A task that sets a
+      reference with it fails before the array is contacted, and a task that
+      only clears changes nothing. Only an omitted name stands for the
+      settings object of the array.
+    - A task that only clears, which is I(state=absent) or C(present) with
+      nothing but empty strings for I(ca_certificate) and
+      I(ca_certificate_group), does not fail for a name that differs. No
+      settings object has that name, so nothing is cleared and the task
+      reports no change, with a warning when the value cannot be a name at
+      all because it is empty or holds a comma or C(*).
     type: str
   state:
     description:
@@ -67,7 +77,8 @@ options:
     - An empty string clears a configured CA certificate.
     - The array references at most one of a CA certificate and a CA
       certificate group; when one is set the module clears the other in the
-      same request.
+      same request. A task that names both a certificate and a certificate
+      group is refused.
     type: str
   ca_certificate_group:
     description:
@@ -123,6 +134,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -167,8 +179,36 @@ def _same_name(first, second):
     return (first or "").lower() == (second or "").lower()
 
 
+def _only_clears(module):
+    """Whether the task removes references and sets none.
+
+    That is state=absent, and state=present when every reference the task
+    gives is an empty string.
+    """
+    if module.params["state"] == "absent":
+        return True
+    given = [
+        module.params[param]
+        for param in REFERENCE_PARAMS
+        if module.params[param] is not None
+    ]
+    return bool(given) and not any(given)
+
+
 def get_settings(module, blade):
-    """Return the syslog server settings object the module operates on."""
+    """Return the syslog server settings object the module operates on.
+
+    An omitted name stands for the one settings object of the array. A name
+    that is given, an empty one too, is the name of that object or of none:
+    a task that only clears then has nothing to clear and ends unchanged,
+    any other task fails. An empty name is read as an omitted one only by a
+    task that gives no reference at all, which changes nothing.
+    """
+    name = module.params["name"]
+    if name == "" and not [
+        param for param in REFERENCE_PARAMS if module.params[param] is not None
+    ]:
+        name = None
     if module.params["name"]:
         res = blade.get_syslog_servers_settings(names=[module.params["name"]])
     else:
@@ -182,21 +222,24 @@ def get_settings(module, blade):
     items = list(res.items)
     if not items:
         module.fail_json(msg="No syslog server settings object found.")
-    if module.params["name"]:
+    if name is not None:
         # The array ignores the names query on this endpoint and returns its
         # settings object whatever name was asked for, so match it here, the
         # way the array matches names: without regard to case.
         matching = [
             item
             for item in items
-            if _same_name(getattr(item, "name", None), module.params["name"])
+            if name and _same_name(getattr(item, "name", None), name)
         ]
         if not matching:
+            if _only_clears(module):
+                # No settings object of that name: nothing to clear.
+                module.exit_json(changed=False)
             module.fail_json(
                 msg="Syslog server settings object {0} does not exist. Syslog "
                 "server settings are array-wide and cannot be scoped to a "
                 "realm; the settings object of this array is {1}.".format(
-                    module.params["name"],
+                    name,
                     ", ".join(getattr(item, "name", None) or "" for item in items),
                 )
             )
@@ -294,14 +337,41 @@ def main():
         )
     )
 
-    module = AnsibleModule(
-        argument_spec,
-        mutually_exclusive=[["ca_certificate", "ca_certificate_group"]],
-        supports_check_mode=True,
-    )
+    module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
+
+    # The array references one of the two. An empty string names nothing, so
+    # only a task that sets both is refused; state=absent ignores them.
+    if (
+        module.params["state"] == "present"
+        and module.params["ca_certificate"]
+        and module.params["ca_certificate_group"]
+    ):
+        module.fail_json(
+            msg="parameters are mutually exclusive: "
+            "ca_certificate|ca_certificate_group"
+        )
+
+    # A task that only clears and gives a name that no settings object can
+    # have, an empty one too, clears nothing. An omitted name is not checked:
+    # it stands for the settings object of the array.
+    absent_unless_one_object_name(module, ["name"], removing=_only_clears(module))
+
+    # No settings object has an empty name, so a task that sets a reference
+    # with one is refused before the array is contacted.
+    name = module.params["name"]
+    if (
+        module.params["state"] == "present"
+        and name is not None
+        and not name.strip()
+        and [param for param in REFERENCE_PARAMS if module.params[param]]
+    ):
+        module.fail_json(
+            msg="name is empty, which is the name of no syslog server settings "
+            "object. Omit name to change the settings object of the array."
+        )
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

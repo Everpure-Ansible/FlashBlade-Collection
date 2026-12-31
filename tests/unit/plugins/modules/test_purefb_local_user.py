@@ -3272,6 +3272,58 @@ class TestNewNameOfAUserThatDoesNotExist:
             "Failed to create local user dave. Error: User name is not valid."
         )
 
+    def test_enabled_user_is_created_under_its_new_name_with_its_password(self):
+        """The one create request carries what the create of name carried"""
+        blade = self._blade()
+        module = _run(self._params(enabled=True, password="s3cret!"), blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _writes(blade) == [USERS_POST]
+        assert blade.post_directory_services_local_users.call_args[1] == {
+            "names": ["dave"],
+            "local_directory_service_names": ["myserver_local"],
+            "local_user": {
+                "enabled": True,
+                "password": "s3cret!",
+                "primary_group": "staff",
+            },
+        }
+        assert _warnings(module) == []
+
+    @pytest.mark.parametrize(
+        "request_name, failure",
+        [
+            (
+                "get_directory_services_local_users_members",
+                "Failed to fetch memberships for user dave. "
+                "Error: Operation not permitted.",
+            ),
+            (
+                MEMBERS_POST,
+                "Failed to add group memberships ['developers'] for user dave. "
+                "Error: Operation not permitted.",
+            ),
+        ],
+    )
+    def test_refused_request_after_the_create_names_the_user_as_it_is_now(
+        self, request_name, failure
+    ):
+        """The user exists as new_name by then; the failure holds no password"""
+        blade = self._blade()
+        refused = getattr(blade, request_name)
+        refused.side_effect = None
+        refused.return_value = _error("Operation not permitted.", 403)
+        module = _run(
+            self._params(enabled=True, password="s3cret!", groups=["developers"]),
+            blade,
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1] == {"msg": failure}
+        assert _warnings(module) == []
+        assert _left(blade) == [("myserver_local", "alice"), ("myserver_local", "dave")]
+
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_the_next_run_changes_nothing(self, check_mode):
         blade = self._blade()

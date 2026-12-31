@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 from unittest.mock import Mock, patch, MagicMock
@@ -70,6 +71,11 @@ from plugins.modules.purefb_certs import main
 
 MOD = "plugins.modules.purefb_certs"
 MISSING = "Certificate does not exist."
+NO_MATCH = "Certificate was not found."
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
 NO_REALM = "Realm does not exist."
 NOT_PERMITTED = "Operation not permitted."
 BLANK_NAME = "Missing or invalid parameter."
@@ -152,15 +158,26 @@ def _blade(certs=(), realms=None, read_error=None, csr_error=None):
     known_realms = {"realm1": False} if realms is None else realms
 
     def get_certificates(names=None, **kwargs):
+        # a look-up reads a comma as a separator of names and * as a pattern
         if read_error is not None:
             return read_error
-        name = names[0].strip().lower()
-        if not name:
+        if not names[0].strip():
             return _error_response(BLANK_NAME)
-        cert = stored.get(name)
-        if cert is None:
-            return _error_response(MISSING)
-        return _valid_response([cert])
+        found = []
+        for part in names[0].split(","):
+            part = part.strip().lower()
+            if not part:
+                continue
+            if "*" in part:
+                hits = [key for key in stored if fnmatch.fnmatchcase(key, part)]
+                if not hits:
+                    return _error_response(NO_MATCH)
+            elif part in stored:
+                hits = [part]
+            else:
+                return _error_response(MISSING)
+            found += [key for key in hits if key not in found]
+        return _valid_response([stored[key] for key in found])
 
     def get_realms(names=None, **kwargs):
         if not isinstance(known_realms, dict):
@@ -220,11 +237,15 @@ def _module(check_mode=False, **overrides):
 
 
 def _run(module, blade, api_version="2.30"):
-    """Run main() against I(blade) and return the mock that stands for open()."""
+    """Run main() against I(blade) and return the mock that stands for open().
+
+    module.logins is the number of times the array was logged in to.
+    """
     opened = mock_open()
+    get_system = Mock(return_value=blade)
     patches = [
         patch(MOD + ".AnsibleModule", return_value=module),
-        patch(MOD + ".get_system", return_value=blade),
+        patch(MOD + ".get_system", get_system),
         patch(MOD + ".get_rest_api_version", return_value=api_version),
         patch(MOD + ".LooseVersion", RealLooseVersion),
         patch(MOD + ".HAS_PYPURECLIENT", True),
@@ -243,6 +264,7 @@ def _run(module, blade, api_version="2.30"):
             main()
         except SystemExit:
             pass
+    module.logins = get_system.call_count
     return opened
 
 
@@ -569,6 +591,9 @@ class TestPurefbCerts:
 
         # Certificate exists
         mock_blade.get_certificates.return_value.status_code = 200
+        stored_cert = Mock()
+        stored_cert.name = "global"
+        mock_blade.get_certificates.return_value.items = [stored_cert]
 
         mock_get_system.return_value = mock_blade
 
@@ -627,6 +652,9 @@ class TestPurefbCerts:
 
         # Certificate exists
         mock_blade.get_certificates.return_value.status_code = 200
+        stored_cert = Mock()
+        stored_cert.name = "test-cert"
+        mock_blade.get_certificates.return_value.items = [stored_cert]
 
         # Mock successful deletion
         mock_response = Mock()
@@ -1646,6 +1674,9 @@ class TestPurefbCerts:
 
         # Certificate exists
         mock_blade.get_certificates.return_value.status_code = 200
+        stored_cert = Mock()
+        stored_cert.name = "test-cert"
+        mock_blade.get_certificates.return_value.items = [stored_cert]
 
         # Mock failed delete
         mock_delete_response = Mock()
@@ -2247,11 +2278,17 @@ class TestCheckedRead:
         opened.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("state", ["present", "import", "export", "sign"])
     @pytest.mark.parametrize("name", ["", " "])
     def test_blank_name_is_not_read_as_absent(self, name, state, check_mode):
         """The array answers a blank name with an invalid parameter"""
-        module = _module(check_mode=check_mode, name=name, state=state)
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            state=state,
+            certificate=PEM if state == "import" else None,
+            export_file="/tmp/out",
+        )
         blade = _blade([_cert("global")])
 
         _run(module, blade)
@@ -2422,13 +2459,15 @@ class TestBuiltInCertificate:
         _no_writes(blade)
 
     def test_white_space_around_another_name_is_not_refused(self):
+        """The certificate is deleted under the name the array stores"""
         module = _module(name="cert\n", state="absent")
         blade = _blade([_cert("global"), _cert("cert")])
 
         _run(module, blade)
 
         assert _changed(module) is True
-        blade.delete_certificates.assert_called_once_with(names=["cert\n"])
+        blade.get_certificates.assert_called_once_with(names=["cert\n"])
+        blade.delete_certificates.assert_called_once_with(names=["cert"])
 
     def test_realm_certificate_called_global_is_deleted(self):
         module = _module(name="realm1::global", state="absent")
@@ -2446,7 +2485,7 @@ class TestOneCertificate:
     @pytest.mark.parametrize(
         "name", ["glob*", "*", "realm1::*", "cert,global", "realm1::cert,cert"]
     )
-    @pytest.mark.parametrize("state", ["present", "absent", "import", "export", "sign"])
+    @pytest.mark.parametrize("state", ["present", "import", "export", "sign"])
     def test_pattern_or_list_is_refused_before_any_read(self, state, name):
         module = _module(
             name=name,
@@ -2468,7 +2507,7 @@ class TestOneCertificate:
         opened.assert_not_called()
 
     def test_pattern_is_refused_in_check_mode(self):
-        module = _module(check_mode=True, name="glob*", state="absent")
+        module = _module(check_mode=True, name="glob*")
         blade = _blade([_cert("global")])
 
         _run(module, blade)
@@ -2476,3 +2515,292 @@ class TestOneCertificate:
         assert "is not valid" in _failure(module)
         blade.get_certificates.assert_not_called()
         _no_writes(blade)
+
+
+BOTH_MODES = pytest.mark.parametrize("check_mode", [False, True])
+STORED = ("global", "cert", "realm1::cert")
+
+
+def _stored():
+    return _blade([_cert(name) for name in STORED])
+
+
+class TestDeleteOfNoCertificate:
+    """A delete of a certificate that is not there reports no change"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "same_object_name"):
+            assert getattr(certs_module, helper) is getattr(real_common, helper)
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name, label, reason",
+        [
+            ("cert,global", "name", LIST_OR_PATTERN),
+            ("realm1::cert,cert", "name", LIST_OR_PATTERN),
+            ("cert,", "name", LIST_OR_PATTERN),
+            (",cert", "name", LIST_OR_PATTERN),
+            ("cert*", "name", LIST_OR_PATTERN),
+            ("glob*", "name", LIST_OR_PATTERN),
+            ("*", "name", LIST_OR_PATTERN),
+            ("realm1::*", "name", LIST_OR_PATTERN),
+            ("", "name", EMPTY),
+            (" ", "name", EMPTY),
+            ("ce\nrt", "name", CONTROL_CHARACTER),
+            ("realm1::", "certificate of name", EMPTY),
+            ("realm1:: ", "certificate of name", EMPTY),
+            ("::cert", "realm of name", EMPTY),
+            (" ::cert", "realm of name", EMPTY),
+        ],
+    )
+    def test_name_of_no_certificate_ends_the_delete_unchanged(
+        self, check_mode, name, label, reason
+    ):
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _stored()
+
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        value = name
+        if label != "name":
+            value = name.rpartition("::")[0 if label.startswith("realm") else 2]
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, value, reason)
+        )
+        # settled before the array is contacted
+        assert module.logins == 0
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    def test_pattern_with_one_match_deletes_nothing(self, check_mode):
+        """The array answers the look-up of cer* with the one certificate cert"""
+        blade = _blade([_cert("global"), _cert("cert")])
+        found = blade.get_certificates(names=["cer*"])
+        assert [item.name for item in found.items] == ["cert"]
+        blade.reset_mock()
+        module = _module(check_mode=check_mode, name="cer*", state="absent")
+
+        _run(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["other", "realm1::other", "realm9::cert"])
+    def test_missing_certificate_is_no_change_and_no_warning(self, check_mode, name):
+        """A realm that does not exist holds no certificate either"""
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _stored()
+
+        _run(module, blade)
+
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        blade.get_certificates.assert_called_once_with(names=[name])
+        _no_writes(blade)
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            (" cert ", "cert"),
+            ("CERT", "cert"),
+            (" Realm1::Cert\n", "realm1::cert"),
+        ],
+    )
+    def test_certificate_is_deleted_under_the_name_the_array_stores(self, name, stored):
+        for check_mode in (True, False):
+            module = _module(check_mode=check_mode, name=name, state="absent")
+            blade = _stored()
+
+            _run(module, blade)
+
+            assert _changed(module) is True
+            module.warn.assert_not_called()
+            if check_mode:
+                _no_writes(blade)
+            else:
+                blade.delete_certificates.assert_called_once_with(names=[stored])
+
+    def test_name_returned_in_another_form_is_not_taken_over(self):
+        """The certificate is then deleted under the name the task gives"""
+        module = _module(name="realm1::cert", state="absent")
+        blade = _stored()
+        blade.get_certificates.side_effect = None
+        blade.get_certificates.return_value = _valid_response([_cert("cert")])
+
+        _run(module, blade)
+
+        assert _changed(module) is True
+        blade.delete_certificates.assert_called_once_with(names=["realm1::cert"])
+
+    def test_present_still_sends_the_name_as_given(self):
+        """Only a delete goes on with the stored name"""
+        module = _module(name=" Realm1::Cert", org_unit="Storage")
+        blade = _stored()
+
+        _run(module, blade)
+
+        assert _changed(module) is True
+        assert blade.patch_certificates.call_args[1]["names"] == [" Realm1::Cert"]
+
+    def test_delete_the_array_refuses_still_fails(self):
+        module = _module(state="absent")
+        blade = _stored()
+        blade.delete_certificates.return_value = _error_response(
+            "Certificate is in use."
+        )
+
+        _run(module, blade)
+
+        assert _failure(module) == (
+            "Failed to delete realm1::cert SSL certificate. "
+            "Error: Certificate is in use."
+        )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["cert,global", "glob*", "", " "])
+    @pytest.mark.parametrize("state", ["present", "import", "export", "sign"])
+    def test_only_a_delete_is_settled_by_its_name(self, state, name, check_mode):
+        module = _module(
+            check_mode=check_mode,
+            name=name,
+            state=state,
+            certificate=PEM if state == "import" else None,
+            export_file="/tmp/out",
+        )
+        blade = _stored()
+
+        opened = _run(module, blade)
+
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        _no_writes(blade)
+        opened.assert_not_called()
+
+
+class TestDeleteJudgesNoCertificateOption:
+    """A delete uses neither the e-mail address nor the country"""
+
+    OPTIONS = [
+        {"email": "not-an-address"},
+        {"country": "USA"},
+        {"country": "ZZ"},
+        {"email": "not-an-address", "country": "Z"},
+    ]
+
+    def _run(self, module, blade, has_pycountry=True):
+        """Run main() with the country library present or not."""
+        countries = Mock()
+        countries.countries.get.side_effect = lambda alpha_2: alpha_2 == "US" or None
+        with patch(MOD + ".HAS_PYCOUNTRY", has_pycountry), patch(
+            MOD + ".pycountry", countries
+        ), patch(MOD + ".AnsibleModule", return_value=module), patch(
+            MOD + ".get_system", return_value=blade
+        ), patch(
+            MOD + ".get_rest_api_version", return_value="2.30"
+        ), patch(
+            MOD + ".LooseVersion", RealLooseVersion
+        ), patch(
+            MOD + ".HAS_PYPURECLIENT", True
+        ):
+            try:
+                main()
+            except SystemExit:
+                pass
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_existing_certificate_is_deleted(self, check_mode, options):
+        module = _module(check_mode=check_mode, state="absent", **options)
+        blade = _stored()
+
+        self._run(module, blade)
+
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.delete_certificates.assert_called_once_with(names=["realm1::cert"])
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", OPTIONS)
+    def test_missing_certificate_is_no_change(self, check_mode, options):
+        module = _module(check_mode=check_mode, name="other", state="absent", **options)
+        blade = _stored()
+
+        self._run(module, blade)
+
+        assert _changed(module) is False
+        module.warn.assert_not_called()
+        _no_writes(blade)
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name, changed", [("realm1::cert", True), ("other", False)]
+    )
+    def test_delete_does_not_need_the_country_library(self, check_mode, name, changed):
+        module = _module(check_mode=check_mode, name=name, state="absent", country="US")
+        blade = _stored()
+
+        self._run(module, blade, has_pycountry=False)
+
+        assert _changed(module) is changed
+
+    @pytest.mark.parametrize("state", ["present", "import", "export", "sign"])
+    def test_every_other_state_still_needs_the_country_library(self, state):
+        module = _module(
+            state=state,
+            certificate=PEM if state == "import" else None,
+            export_file="/tmp/out",
+        )
+        blade = _stored()
+
+        self._run(module, blade, has_pycountry=False)
+
+        assert _failure(module) == "pycountry sdk is required for this module"
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            ({"email": "not-an-address"}, "Email not-an-address is not valid"),
+            ({"country": "USA"}, "Country must be a two-letter country (ISO) code"),
+            ({"country": "ZZ"}, "Country code ZZ is not an assigned ISO 3166-1 code"),
+        ],
+    )
+    @pytest.mark.parametrize("state", ["present", "import", "export", "sign"])
+    def test_every_other_state_still_judges_them(
+        self, state, options, message, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            state=state,
+            certificate=PEM if state == "import" else None,
+            export_file="/tmp/out",
+            **options
+        )
+        blade = _stored()
+
+        self._run(module, blade)
+
+        assert _failure(module) == message
+        blade.get_certificates.assert_not_called()
+        _no_writes(blade)
+
+    def test_delete_without_the_sdk_still_fails(self):
+        module = _module(state="absent")
+        with patch(MOD + ".AnsibleModule", return_value=module), patch(
+            MOD + ".HAS_PYPURECLIENT", False
+        ):
+            try:
+                main()
+            except SystemExit:
+                pass
+        assert _failure(module) == "py-pure-client sdk is required for this module"

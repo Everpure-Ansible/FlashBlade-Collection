@@ -1,0 +1,13 @@
+---
+bugfixes:
+  - purefb_virtualhost - ``state=absent`` reports no change instead of failing for a ``name`` that no virtual host can have.
+  - purefb_virtualhost - ``state=absent`` no longer fails for ``hostname``, ``servers`` or ``rename`` on an array before REST 2.20.
+  - purefb_virtualhost - a ``context`` that names no array of the fleet fails the task with a message that says so.
+  - purefb_certgrp - ``state=absent`` reports no change instead of failing for a ``name`` that no certificate group can have.
+  - purefb_certgrp - ``state=absent`` with ``certificates`` reports no change for a certificate of another realm than the group and leaves out an entry that no certificate can have as its name.
+  - purefb_certgrp - ``state=absent`` removes the group, or its members, under the name the array stores for the group.
+  - purefb_certs - ``state=absent`` reports no change instead of failing for a ``name`` that no certificate can have.
+  - purefb_certs - ``state=absent`` no longer checks ``email`` and ``country`` and no longer needs the pycountry library.
+  - purefb_certs - ``state=absent`` deletes the certificate under the name the array stores.
+  - purefb_tls_policy - ``state=absent`` reports no change instead of failing for a ``name`` that no TLS policy can have.
+  - purefb_tls_policy - ``state=absent`` reports no change on an array without TLS policies and no longer checks the mutual TLS options.

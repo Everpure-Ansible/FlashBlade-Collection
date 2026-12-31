@@ -32,13 +32,18 @@ options:
       name is not placed in, or resolved to, the administrator's realm.
     - The name of exactly one certificate. A name that holds C(*) or C(,)
       is refused.
+    - With I(state=absent) such a name, like an empty one, is the name of
+      no certificate. Nothing is deleted and the task reports no change,
+      with a warning.
     type: str
     required: true
   state:
     description:
     - Action for the module to perform
     - I(present) will create or import an SSL certificate including self signed certificates
-    - I(absent) will delete an existing SSL certificate
+    - I(absent) will delete an existing SSL certificate. It reports no
+      change for a certificate that does not exist and takes no notice of
+      the options that describe a certificate.
     - I(sign) will construct a Certificate Signing request (CSR) from an existing (self signed) certificate
     - I(export) will export the existing SSL certificate
     - I(import) will import or create a provided certificate.
@@ -247,8 +252,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 
 CERT_TYPE_VERSION = "2.15"
@@ -284,6 +291,26 @@ def _realm_of(name):
     return ""
 
 
+def _absent_unless_one_certificate(module):
+    """End a delete of a certificate that no certificate can be.
+
+    No certificate and no realm has a name that is empty or that holds a
+    comma, a * or a control character, so a certificate of such a name does
+    not exist and there is nothing to delete. The same holds for the realm
+    and for the certificate of a name given as realm::certificate: the name
+    as a whole can pass although one of the two is empty. Nothing is read
+    for this, so the task ends with a warning before the array is
+    contacted, in check mode too. A task that does not delete is left to
+    _check_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, certificate = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "certificate of name": certificate}
+        )
+
+
 def _check_name(module):
     """Refuse a name the array reads as a pattern or as a list of names.
 
@@ -310,9 +337,20 @@ def _cert_exists(module, blade):
     failure fails the task with the array's message instead of passing for
     a missing certificate, which would let state=absent report ok and
     state=present attempt a create.
+
+    The array finds a certificate without regard to letter case and to
+    white space around the name. A delete goes on with the name as the
+    array stores it, so that it removes the certificate the read returned.
+    A name the array returns in any other form is not taken over.
     """
     res = blade.get_certificates(names=[module.params["name"]])
     if res.status_code == 200:
+        if module.params["state"] == "absent":
+            stored = getattr(next(iter(res.items), None), "name", None)
+            if isinstance(stored, str) and same_object_name(
+                stored, module.params["name"]
+            ):
+                module.params["name"] = stored
         return True
     error = get_error_message(res)
     if "does not exist" in str(error).lower():
@@ -692,7 +730,14 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    if not HAS_PYCOUNTRY:
+    state = module.params["state"]
+    # A delete of a name that no certificate can have has nothing to
+    # delete. That is settled before the array is contacted.
+    _absent_unless_one_certificate(module)
+
+    # A delete uses neither the country nor the e-mail address of a
+    # certificate, so it does not need pycountry and judges neither.
+    if not HAS_PYCOUNTRY and state != "absent":
         module.fail_json(msg="pycountry sdk is required for this module")
 
     _check_name(module)
@@ -701,12 +746,12 @@ def main():
     blade = get_system(module)
     api_versions = get_rest_api_version(blade)
 
-    if module.params["email"]:
+    if state != "absent" and module.params["email"]:
         if not re.search(email_pattern, module.params["email"]):
             module.fail_json(
                 msg="Email {0} is not valid".format(module.params["email"])
             )
-    if module.params["country"]:
+    if state != "absent" and module.params["country"]:
         if len(module.params["country"]) != 2:
             module.fail_json(msg="Country must be a two-letter country (ISO) code")
         if not pycountry.countries.get(alpha_2=module.params["country"].upper()):
@@ -722,7 +767,6 @@ def main():
         else:
             module.params["certificate_type"] = "external"
 
-    state = module.params["state"]
     certificate_type = module.params["certificate_type"]
 
     if state == "sign" and LooseVersion(CSR_API_VERSION) > LooseVersion(api_versions):

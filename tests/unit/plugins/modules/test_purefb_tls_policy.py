@@ -13,6 +13,8 @@ import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock, call
 
+import pytest
+
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
     original_get_context = multiprocessing.get_context
@@ -2052,6 +2054,17 @@ def _writes(blade):
 
 def _run(blade, check_mode=False, api_version="2.30", **overrides):
     """Run main() against blade and return ("exit" or "fail", its keywords)."""
+    module = _run_module(blade, check_mode, api_version, **overrides)
+    if module.fail_json.called:
+        return "fail", module.fail_json.call_args[1]
+    return "exit", module.exit_json.call_args[1]
+
+
+def _run_module(blade, check_mode=False, api_version="2.30", **overrides):
+    """Run main() against blade and return the module.
+
+    module.logins is the number of times the array was logged in to.
+    """
     module = Mock()
     module.params = _params(**overrides)
     module.check_mode = check_mode
@@ -2059,7 +2072,7 @@ def _run(blade, check_mode=False, api_version="2.30", **overrides):
     module.fail_json = Mock(side_effect=SystemExit)
     with patch(MOD + ".AnsibleModule", return_value=module), patch(
         MOD + ".HAS_PYPURECLIENT", True
-    ), patch(MOD + ".get_system", return_value=blade), patch(
+    ), patch(MOD + ".get_system", return_value=blade) as get_system, patch(
         MOD + ".get_rest_api_version", return_value=api_version
     ), patch(
         MOD + ".LooseVersion", RealLooseVersion
@@ -2076,9 +2089,8 @@ def _run(blade, check_mode=False, api_version="2.30", **overrides):
             main()
         except SystemExit:
             pass
-    if module.fail_json.called:
-        return "fail", module.fail_json.call_args[1]
-    return "exit", module.exit_json.call_args[1]
+        module.logins = get_system.call_count
+    return module
 
 
 class TestPurefbTlsPolicyOneName:
@@ -2088,7 +2100,7 @@ class TestPurefbTlsPolicyOneName:
         blade = _array(policies=[_policy("tls1"), _policy("tls2")])
         for check_mode in (True, False):
             outcome, result = _run(
-                blade, check_mode=check_mode, name="tls*", state="absent"
+                blade, check_mode=check_mode, name="tls*", enabled=False
             )
             assert outcome == "fail"
             assert "name of one TLS policy" in result["msg"]
@@ -2109,8 +2121,10 @@ class TestPurefbTlsPolicyOneName:
 
     def test_pattern_in_the_realm_part_is_refused(self):
         blade = _array(policies=[_policy("realm1::data-tls", "realm1::tls-cert")])
-        outcome, result = _run(blade, name="*::data-tls", state="absent")
+        outcome, result = _run(blade, name="*::data-tls", enabled=False)
         assert outcome == "fail"
+        assert "name of one TLS policy" in result["msg"]
+        blade.get_tls_policies.assert_not_called()
         assert _writes(blade) == []
 
     def test_answer_with_another_name_is_not_adopted(self):
@@ -3012,3 +3026,257 @@ class TestPurefbTlsPolicyCheckedReads:
                 "['vip1']. Error: Operation not permitted."
             )
         assert _writes(blade) == []
+
+
+BOTH_MODES = pytest.mark.parametrize("check_mode", [False, True])
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+MUTUAL_TLS = [
+    {"client_certificates_required": True},
+    {"trusted_client_certificate_authority": "corp-ca-group"},
+    {"verify_client_certificate_trust": False},
+    {
+        "client_certificates_required": True,
+        "trusted_client_certificate_authority": "corp-ca-group",
+        "verify_client_certificate_trust": True,
+    },
+]
+
+
+def _stored_policies():
+    return _array(
+        policies=[
+            _policy("tls1"),
+            _policy("tls2"),
+            _policy("realm1::data-tls", "realm1::tls-cert"),
+        ],
+        attached=[("tls1", "vip1"), ("tls2", "vip2")],
+        interfaces=["vip1", "vip2"],
+    )
+
+
+class TestPurefbTlsPolicyDeleteOfNoPolicy:
+    """A delete of a TLS policy that is not there reports no change"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            sys.modules[MOD].absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @BOTH_MODES
+    @pytest.mark.parametrize(
+        "name, label, reason",
+        [
+            ("tls1,tls2", "name", LIST_OR_PATTERN),
+            ("tls1,", "name", LIST_OR_PATTERN),
+            (",tls1", "name", LIST_OR_PATTERN),
+            ("tls1*", "name", LIST_OR_PATTERN),
+            ("tls*", "name", LIST_OR_PATTERN),
+            ("*", "name", LIST_OR_PATTERN),
+            ("realm1::*", "name", LIST_OR_PATTERN),
+            ("*::data-tls", "name", LIST_OR_PATTERN),
+            ("", "name", EMPTY),
+            ("  ", "name", EMPTY),
+            ("tls\n1", "name", CONTROL_CHARACTER),
+            ("realm1::", "policy of name", EMPTY),
+            ("realm1:: ", "policy of name", EMPTY),
+            ("::tls1", "realm of name", EMPTY),
+            (" ::tls1", "realm of name", EMPTY),
+        ],
+    )
+    def test_name_of_no_policy_ends_the_delete_unchanged(
+        self, check_mode, name, label, reason
+    ):
+        blade = _stored_policies()
+        module = _run_module(blade, check_mode=check_mode, name=name, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        value = name
+        if label != "name":
+            value = name.rpartition("::")[0 if label.startswith("realm") else 2]
+        module.warn.assert_called_once_with(
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(label, value, reason)
+        )
+        # settled before the array is contacted
+        assert module.logins == 0
+        assert blade.mock_calls == []
+        assert sorted(blade.policies) == ["realm1::data-tls", "tls1", "tls2"]
+        assert blade.attached == [("tls1", "vip1"), ("tls2", "vip2")]
+
+    @BOTH_MODES
+    def test_pattern_with_one_match_deletes_nothing(self, check_mode):
+        """The array answers the look-up of tls1* with the one policy tls1"""
+        blade = _stored_policies()
+        found = blade.get_tls_policies(names=["tls1*"])
+        assert [item.name for item in found.items] == ["tls1"]
+        blade.reset_mock()
+        module = _run_module(blade, check_mode=check_mode, name="tls1*", state="absent")
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
+        assert sorted(blade.policies) == ["realm1::data-tls", "tls1", "tls2"]
+        assert blade.attached == [("tls1", "vip1"), ("tls2", "vip2")]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["tls1,tls2", "tls*", "realm1::*"])
+    def test_only_a_delete_is_settled_by_its_name(self, check_mode, name):
+        blade = _stored_policies()
+        module = _run_module(blade, check_mode=check_mode, name=name, enabled=False)
+        module.warn.assert_not_called()
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"].startswith(
+            "name must be the name of one TLS policy: in " + name
+        )
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("name", ["tls9", "realm1::tls9", "realm9::data-tls"])
+    def test_missing_policy_is_no_change_and_no_warning(self, check_mode, name):
+        """A realm that does not exist holds no TLS policy either"""
+        blade = _stored_policies()
+        module = _run_module(blade, check_mode=check_mode, name=name, state="absent")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "name, stored",
+        [
+            (" tls1 ", "tls1"),
+            ("TLS1", "tls1"),
+            (" Realm1::Data-TLS\n", "realm1::data-tls"),
+        ],
+    )
+    def test_policy_is_deleted_under_the_name_the_array_stores(self, name, stored):
+        for check_mode in (True, False):
+            blade = _stored_policies()
+            module = _run_module(
+                blade, check_mode=check_mode, name=name, state="absent"
+            )
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=True)
+            module.warn.assert_not_called()
+            if check_mode:
+                assert _writes(blade) == []
+                continue
+            blade.delete_tls_policies.assert_called_once_with(names=[stored])
+            # only the interfaces of that policy were detached
+            for request in blade.delete_tls_policies_network_interfaces.call_args_list:
+                assert request == call(policy_names=["tls1"], member_names=["vip1"])
+            assert stored not in blade.policies and len(blade.policies) == 2
+            assert ("tls2", "vip2") in blade.attached
+
+    def test_second_delete_is_no_change(self):
+        blade = _stored_policies()
+        module = _run_module(blade, name="tls1", state="absent")
+        module.exit_json.assert_called_once_with(changed=True)
+        module = _run_module(blade, name="tls1", state="absent")
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        blade.delete_tls_policies.assert_called_once_with(names=["tls1"])
+
+    def test_delete_the_array_refuses_still_fails(self):
+        blade = _stored_policies()
+        blade.delete_tls_policies = Mock(
+            return_value=_answer(error="TLS policy is in use.")
+        )
+        outcome, result = _run(blade, name="tls2", state="absent")
+        assert outcome == "fail"
+        assert result["msg"].startswith(
+            "Failed to delete TLS policy tls2. Error: TLS policy is in use."
+        )
+
+
+class TestPurefbTlsPolicyDeleteOnOlderArrays:
+    """A delete is not held to what only a policy that is written needs"""
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("options", [{}] + MUTUAL_TLS)
+    def test_array_without_tls_policies_has_none_to_delete(
+        self, check_mode, api_version, options
+    ):
+        blade = _stored_policies()
+        module = _run_module(
+            blade,
+            check_mode=check_mode,
+            api_version=api_version,
+            name="tls1",
+            state="absent",
+            **options
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        # nothing is read: the array has no such endpoint
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    def test_array_without_tls_policies_still_refuses_present(self, check_mode):
+        blade = _stored_policies()
+        outcome, result = _run(
+            blade, check_mode=check_mode, api_version="2.16", name="tls1"
+        )
+        assert outcome == "fail"
+        assert result["msg"] == (
+            "FlashBlade REST version not supported. Minimum version required: 2.17"
+        )
+        assert blade.mock_calls == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", MUTUAL_TLS)
+    def test_delete_takes_no_notice_of_mutual_tls_options(self, check_mode, options):
+        """REST 2.17 has TLS policies, but not the mutual TLS options"""
+        blade = _stored_policies()
+        module = _run_module(
+            blade,
+            check_mode=check_mode,
+            api_version="2.17",
+            name="tls2",
+            state="absent",
+            **options
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_tls_policies.assert_called_once_with(names=["tls2"])
+            assert sorted(blade.policies) == ["realm1::data-tls", "tls1"]
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", MUTUAL_TLS)
+    def test_missing_policy_with_mutual_tls_options_is_no_change(
+        self, check_mode, options
+    ):
+        blade = _stored_policies()
+        module = _run_module(
+            blade,
+            check_mode=check_mode,
+            api_version="2.17",
+            name="tls9",
+            state="absent",
+            **options
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _writes(blade) == []
+
+    @BOTH_MODES
+    @pytest.mark.parametrize("options", MUTUAL_TLS)
+    def test_present_is_still_held_to_mutual_tls_support(self, check_mode, options):
+        blade = _stored_policies()
+        outcome, result = _run(
+            blade, check_mode=check_mode, api_version="2.17", name="tls2", **options
+        )
+        assert outcome == "fail"
+        assert result["msg"].startswith("Mutual TLS options (")
+        assert result["msg"].endswith("require Purity//FB REST API 2.18 or later.")
+        assert blade.mock_calls == []

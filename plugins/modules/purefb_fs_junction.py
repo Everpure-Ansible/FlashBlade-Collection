@@ -59,11 +59,20 @@ options:
     - The realm prefix in the name of a new junction is the exception. The
       array accepts it only in the spelling it stores for the realm, and
       check mode does not predict that refusal.
+    - With I(state=absent) a name that no junction can have ends the task
+      without a change and with a warning, before the array is contacted.
+      That is a name, or one side of its C(::), that is empty or holds a
+      comma or C(*), which the array reads as a list of names and as a
+      pattern.
     type: str
     required: true
   state:
     description:
     - Define whether the junction should exist or not.
+    - C(absent) reports no change for a junction that does not exist, also
+      on an array that is older than junctions. With I(context) set such an
+      array fails the task, because it cannot be asked about the junctions
+      of another array.
     type: str
     default: present
     choices: [ absent, present ]
@@ -111,6 +120,10 @@ options:
     - If C(true) the module deletes the junction and creates it again with
       the requested values. When only the destination changes the junction
       is re-created on its existing directory.
+    - A I(name) that no junction can have, as described for
+      I(state=absent), fails the task before anything is deleted. The
+      array answers such a name with the junctions of a list or a pattern,
+      and none of them is the junction the task names.
     type: bool
     default: false
   context:
@@ -226,8 +239,11 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -269,6 +285,18 @@ def _leaf(name):
 def _same_name(first, second):
     """Compare two names as the array does, without regard to case."""
     return first.lower() == second.lower()
+
+
+def _name_parts(name):
+    """Return the parts of a junction name that each name one object.
+
+    A name in a realm is ``realm::name``. Either side can be the name of
+    nothing although the whole reads as a name, so a removal is settled by
+    the parts.
+    """
+    if "::" in name:
+        return {"realm in name": _realm(name), "name": _leaf(name)}
+    return {"name": name}
 
 
 def _qualify(fs_name, realm):
@@ -336,14 +364,15 @@ def _get_junction(module, blade):
     failed read (an unknown fleet context, authentication, a transient
     fault ...) and fails the task instead of masquerading as "absent",
     which would let state=absent report ok and state=present attempt a
-    create.
+    create. A context that names no array of the fleet is reported as that.
     """
     res = blade.get_file_system_junctions(
         names=[module.params["name"]], **_context_kwargs(module)
     )
     if res.status_code != 200:
         module.fail_json(
-            msg="Failed to read file system junction {0}. Error: {1}".format(
+            msg=context_not_in_fleet(res, module.params["context"])
+            or "Failed to read file system junction {0}. Error: {1}".format(
                 module.params["name"], get_error_message(res)
             )
         )
@@ -578,8 +607,21 @@ def update_junction(module, blade, junction):
                 "re-create it."
             ).format(module.params["name"], ", ".join(drift))
         )
-    changed = True
     stored_name = current["name"] or module.params["name"]
+    parts = _name_parts(module.params["name"]).values()
+    if [part for part in parts if one_object_name(part) is None]:
+        # The array reads a comma in a name as a separator of names and *
+        # as a pattern, so the junction it returned is one of a list or of
+        # a pattern, not the one the task names. It is not deleted.
+        module.fail_json(
+            msg=(
+                "File system junction {0} was returned for the name {1!r}, "
+                "which is not the name of one junction: the array reads a "
+                "comma as a separator of names and * as a pattern. Nothing "
+                "was deleted."
+            ).format(stored_name, module.params["name"])
+        )
+    changed = True
     facts = _requested_facts(module, stored_name)
     if not module.check_mode:
         _delete_junction(module, blade, stored_name)
@@ -626,9 +668,19 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    # A removal of a name that no junction can have is settled by the name
+    # alone, before the array is contacted and in check mode alike.
+    absent_unless_one_object_name(module, _name_parts(module.params["name"]))
+
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
+    state = module.params["state"]
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent" and not module.params["context"]:
+            # An array that is older than junctions holds none. With a
+            # context the junction is on another array, which this array
+            # cannot be asked about, so that removal fails below.
+            module.exit_json(changed=False)
         module.fail_json(
             msg=(
                 "FlashBlade REST version not supported. "
@@ -636,7 +688,6 @@ def main():
             ).format(MIN_REQUIRED_API_VERSION)
         )
 
-    state = module.params["state"]
     junction = _get_junction(module, blade)
 
     if state == "absent":

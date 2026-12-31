@@ -31,6 +31,11 @@ options:
     - An account that still has users or buckets is not deleted and the task
       fails, in check mode too. A destroyed bucket counts until it is
       eradicated.
+    - C(absent) reports no change for an account that does not exist. It
+      reports no change, with a warning, for a I(name) that no account can
+      have, which is one that is empty or holds a comma or a C(*). The
+      options that only apply to an account that is created or changed are
+      not looked at.
     default: present
     choices: [ absent, present ]
     type: str
@@ -40,8 +45,9 @@ options:
     - An account in a realm is named C(realm::account).
     - A realm-scoped administrator must use the realm-qualified name; a bare
       name is not placed in, or resolved to, the administrator's realm.
-    - A task manages one account. Blanks around the name are ignored and a
-      comma-separated list of names is refused.
+    - A task manages one account. Blanks around the name are ignored. With
+      I(state=present) an empty name and a comma-separated list of names are
+      refused.
     type: str
     required: true
   quota:
@@ -231,6 +237,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
+    context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
 )
@@ -248,6 +256,19 @@ MAX_QUOTA = 9223372036854775807
 def _realm_of(name):
     """Return the realm of a realm::name name, empty for an array-level name."""
     return name.rpartition("::")[0]
+
+
+def _name_parts(name):
+    """Return the parts of a name, each under the label a warning gives it.
+
+    An account in a realm is named realm::account. Each part has to be a
+    name: an empty part is hidden by the other one when the whole name is
+    looked at.
+    """
+    realm, separator, account = name.rpartition("::")
+    if separator:
+        return {"realm in name": realm, "name": account}
+    return {"name": name}
 
 
 def _one_name(module, option, value):
@@ -301,17 +322,21 @@ def get_s3acc(module, blade):
 
     Only the array's "does not exist" means absent. Any other refusal fails
     the task with the array's message, so it is never taken for a missing
-    account.
+    account. A context that names no array of the fleet is reported as
+    that.
     """
-    res = blade.get_object_store_accounts(
-        names=[module.params["name"]],
-        **_api_context_kwargs(module, get_rest_api_version(blade))
-    )
+    ctx = _api_context_kwargs(module, get_rest_api_version(blade))
+    res = blade.get_object_store_accounts(names=[module.params["name"]], **ctx)
     if res.status_code == 200:
         items = list(res.items)
         return items[0] if items else None
     error = get_error_message(res)
     if "does not exist" not in str(error).lower():
+        not_in_fleet = ""
+        if ctx:
+            not_in_fleet = context_not_in_fleet(res, module.params["context"])
+        if not_in_fleet:
+            module.fail_json(msg=not_in_fleet)
         module.fail_json(
             msg="Failed to get Object Store Account {0}. Error: {1}".format(
                 module.params["name"], error
@@ -756,15 +781,20 @@ def create_s3acc(module, blade):
     module.exit_json(changed=changed)
 
 
-def delete_s3acc(module, blade):
+def delete_s3acc(module, blade, account):
     """Delete Object Store Account
 
     The array refuses to delete an account that still has buckets, and the
     module does not delete one that still has users. Both are looked up
     before the check mode branch, so check mode reports what a real run does.
+
+    The users and buckets are looked up, and the account is deleted, under
+    the name the array returned for the account. The array names the users
+    and buckets of an account after that name, and the filters that find
+    them take their text as it is.
     """
     changed = True
-    name = module.params["name"]
+    name = account.name
     ctx = _api_context_kwargs(module, get_rest_api_version(blade))
     # Users are named "<account>/<user>"; look for any user of this account.
     users = _checked_items(
@@ -822,6 +852,9 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
+    # No account has a name that is empty or holds a comma or a *: a task
+    # that removes such a name ends here, before the array is contacted.
+    absent_unless_one_object_name(module, _name_parts(module.params["name"]))
     module.params["name"] = _one_name(module, "name", module.params["name"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
@@ -847,7 +880,11 @@ def main():
         module.warn("Changing account name to lowercase...")
         module.params["name"] = module.params["name"].lower()
 
-    export_servers = _requested_export_servers(module)
+    # account_exports only applies to an account that is created or compared:
+    # a task that removes the account does not look at it
+    export_servers = None
+    if state == "present":
+        export_servers = _requested_export_servers(module)
     if export_servers is not None:
         if not HAS_PYPURECLIENT:
             module.fail_json(
@@ -870,7 +907,7 @@ def main():
     s3acc = get_s3acc(module, blade)
 
     if state == "absent" and s3acc:
-        delete_s3acc(module, blade)
+        delete_s3acc(module, blade, s3acc)
     elif state == "present" and s3acc:
         update_s3acc(module, blade, s3acc)
     elif not s3acc and state == "present":

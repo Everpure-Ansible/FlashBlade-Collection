@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import fnmatch
 import sys
 import multiprocessing
 import ctypes
@@ -167,6 +168,7 @@ def _user(
     policies=None,
     admin_type="local-user",
     authorization_model="static",
+    name="qa-admin",
 ):
     """A local admin as GET admins returns it.
 
@@ -174,6 +176,7 @@ def _user(
     management access policies; ``policies`` are the policy names.
     """
     user = Mock()
+    user.name = name
     user.is_local = True
     user.locked = False
     user.role = _reference(role) if role else None
@@ -187,13 +190,19 @@ def _user(
     return user
 
 
-def _remote_user(policies=("array_admin",), authorization_model="dynamic", token=False):
+def _remote_user(
+    policies=("array_admin",),
+    authorization_model="dynamic",
+    token=False,
+    name="qa-admin",
+):
     """A remote (directory service) admin as GET admins returns it"""
     user = _user(
         role=None,
         policies=list(policies),
         admin_type="remote-user",
         authorization_model=authorization_model,
+        name=name,
     )
     user.is_local = False
     if token:
@@ -201,6 +210,32 @@ def _remote_user(policies=("array_admin",), authorization_model="dynamic", token
         user.api_token.created_at = 1700000000000
         user.api_token.expires_at = None
     return user
+
+
+def _cache_entry(name="qa-admin"):
+    """The cached entry of a remote user as GET admins/cache returns it"""
+    entry = Mock()
+    entry.name = name
+    return entry
+
+
+def _answer(status=200, items=None, message=None):
+    """An answer of the array, with its message when it refuses"""
+    res = Mock()
+    res.status_code = status
+    res.items = items if items is not None else []
+    res.errors = []
+    if message is not None:
+        error = Mock(spec=["message"])
+        error.message = message
+        res.errors = [error]
+    return res
+
+
+def _error_message(response, default="Unknown error"):
+    """Stand-in for module_utils.common.get_error_message"""
+    errors = getattr(response, "errors", None) or []
+    return errors[0].message if errors else default
 
 
 def _policy_calls(blade):
@@ -1523,7 +1558,7 @@ class TestCallerConfinedToARealm:
         blade = Mock()
         blade.delete_admins.return_value.status_code = 400
         with pytest.raises(SystemExit):
-            delete_local_user(module, blade)
+            delete_local_user(module, blade, _realm_account())
         module.fail_json.assert_called_once_with(
             msg="User Account qa-admin deletion failed. Error: " + NOT_PERMITTED
         )
@@ -1859,23 +1894,47 @@ class TestMain:
         msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
         assert "array-level" in msg
 
-    def test_realm_qualified_name_absent_is_refused_before_connecting(
-        self, mock_ansible_module, mock_get_system, mock_api_version
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("ad_user", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["realm-a::svc", "realm-a::", "::svc", "realm-a::svc\n"]
+    )
+    def test_realm_qualified_name_absent_is_unchanged_before_connecting(
+        self,
+        mock_ansible_module,
+        mock_get_system,
+        mock_api_version,
+        name,
+        ad_user,
+        check_mode,
     ):
+        """No account has a realm-qualified name, so there is nothing to
+        remove and the array is not asked. The account of the unqualified
+        name stays, so the task says that the name it was given names no
+        account."""
         module, blade = self._run(
             mock_ansible_module,
             mock_get_system,
             mock_api_version,
             "2.30",
-            name="realm-a::svc",
+            name=name,
             state="absent",
+            ad_user=ad_user,
         )
+        module.check_mode = check_mode
         try:
             main()
         except SystemExit:
             pass
-        msg = self._assert_refused_before_connecting(module, blade, mock_get_system)
-        assert "array-level" in msg
+        module.fail_json.assert_not_called()
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one account: user accounts are "
+            "array-level objects and their names cannot be realm-qualified "
+            "(realm::name). Nothing was removed.".format(name)
+        )
+        module.exit_json.assert_called_once_with(changed=False)
+        mock_get_system.assert_not_called()
+        assert blade.mock_calls == []
 
     def test_realm_qualified_remote_user_name_is_refused_before_connecting(
         self, mock_ansible_module, mock_get_system, mock_api_version
@@ -1919,13 +1978,11 @@ class TestMain:
         ["qa-admin\n\n", "qa-admin\r\n", "qa-admin ", "\nqa-admin", "qa\nadmin"],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     def test_name_with_other_white_space_fails_before_connecting(
         self,
         mock_ansible_module,
         mock_get_system,
         mock_api_version,
-        state,
         check_mode,
         name,
     ):
@@ -1935,7 +1992,6 @@ class TestMain:
             mock_api_version,
             "2.30",
             name=name,
-            state=state,
         )
         module.check_mode = check_mode
         try:
@@ -2138,12 +2194,14 @@ class TestMain:
         )
         blade.get_admins.return_value.status_code = 200
         blade.get_admins.return_value.items = [_remote_user(token=True)]
+        blade.get_admins_cache.return_value = _answer(200, [_cache_entry()])
         blade.delete_admins_api_tokens.return_value.status_code = 200
         blade.delete_admins_cache.return_value.status_code = 200
         try:
             main()
         except SystemExit:
             pass
+        blade.get_admins_cache.assert_called_once_with(names=["qa-admin"])
         blade.delete_admins_api_tokens.assert_called_once_with(admin_names=["qa-admin"])
         blade.delete_admins_cache.assert_called_once_with(names=["qa-admin"])
         blade.delete_admins.assert_not_called()
@@ -2263,3 +2321,425 @@ class TestMain:
         blade.post_admins.assert_not_called()
         assert _policy_calls(blade) == []
         assert module.exit_json.call_args[1]["changed"] is False
+
+
+MODULE = "plugins.modules.purefb_user"
+NO_ADMIN = "Admin does not exist."
+NO_CACHE_ENTRY = "Unable to find specified user."
+NO_NAMES = [
+    "qa-admin,other-admin",
+    "qa-admin,",
+    ",qa-admin",
+    "qa-admin*",
+    "qa-*",
+    "*",
+    "",
+    "  ",
+    "qa\nadmin",
+]
+# Names that the rule for the name of a new account refuses
+OTHER_NAMES = ["Other_Admin", "other.admin", "other admin", "-other", "a" * 33]
+
+
+def _array(admins=(), cache=(), cache_refusal=None):
+    """A stand-in array that reads names the way the array does.
+
+    GET admins takes a comma as a separator of names and ``*`` as a pattern,
+    without regard to letter case and to blanks around a name. GET
+    admins/cache answers a local account with an empty list and a name it
+    has no entry for with a 400.
+    """
+    stored = dict((admin.name.lower(), admin) for admin in admins)
+    cached = dict((entry.name.lower(), entry) for entry in cache)
+
+    def get_admins(names):
+        found = []
+        for name in names:
+            for part in name.split(","):
+                part = part.strip().lower()
+                if not part:
+                    continue
+                hits = [
+                    admin
+                    for key, admin in stored.items()
+                    if fnmatch.fnmatchcase(key, part)
+                ]
+                if not hits:
+                    return _answer(400, message=NO_ADMIN)
+                found.extend(hits)
+        if not found:
+            return _answer(400, message="Missing or invalid parameter.")
+        return _answer(200, found)
+
+    def get_admins_cache(names):
+        if cache_refusal:
+            return _answer(400, message=cache_refusal)
+        key = names[0].strip().lower()
+        if key in cached:
+            return _answer(200, [cached[key]])
+        if key in stored and stored[key].is_local:
+            return _answer(200, [])
+        return _answer(400, message=NO_CACHE_ENTRY)
+
+    blade = Mock()
+    blade.get_admins.side_effect = get_admins
+    blade.get_admins_cache.side_effect = get_admins_cache
+    for method in (
+        "delete_admins",
+        "delete_admins_cache",
+        "delete_admins_api_tokens",
+        "patch_admins",
+    ):
+        getattr(blade, method).return_value = _answer(200)
+    return blade
+
+
+def _task(blade, check_mode=False, api_version="2.30", **params):
+    """Run main() for one task and return the module and the login stand-in"""
+    module = _module(**params)
+    module.check_mode = check_mode
+    with patch(MODULE + ".AnsibleModule", return_value=module), patch(
+        MODULE + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MODULE + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MODULE + ".LooseVersion", _Version
+    ), patch(
+        MODULE + ".get_error_message", _error_message
+    ), patch(
+        MODULE + ".AdminPatch", side_effect=lambda **kwargs: kwargs
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+def _writes(blade):
+    """The requests of the task that change something on the array"""
+    return [
+        entry
+        for entry in blade.mock_calls
+        if entry[0].startswith(("post_", "patch_", "delete_"))
+    ]
+
+
+class TestRemovalNamesOneAccount:
+    """state=absent removes the account the task names, and no other, and
+    reports an account that is not there as absent"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        for helper in ("absent_unless_one_object_name", "one_object_name"):
+            assert getattr(sys.modules[MODULE], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("ad_user", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", NO_NAMES)
+    def test_name_of_no_account_ends_the_removal_unchanged(
+        self, name, check_mode, ad_user
+    ):
+        blade = _array(
+            admins=[_user(), _user(name="other-admin")], cache=[_cache_entry()]
+        )
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", name=name, ad_user=ad_user
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        warning = module.warn.call_args[0][0]
+        assert warning.startswith(
+            "name {0!r} is not the name of one object: ".format(name)
+        )
+        assert warning.endswith("Nothing was removed.")
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", NO_NAMES + OTHER_NAMES)
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        blade = _array(admins=[_user()])
+        module, get_system = _task(blade, check_mode=True, name=name)
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "name must contain a minimum of 1 and a maximum of 32" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        get_system.assert_not_called()
+
+    @pytest.mark.parametrize("ad_user", [False, True])
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", OTHER_NAMES + ["other-admin"])
+    def test_account_the_array_does_not_have_is_absent_whatever_its_name(
+        self, name, check_mode, ad_user
+    ):
+        blade = _array(admins=[_user()])
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", name=name, ad_user=ad_user
+        )
+        expected = [call.get_admins(names=[name])]
+        if ad_user:
+            expected.append(call.get_admins_cache(names=[name]))
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            " qa-admin ",
+            "QA-ADMIN",
+            "Qa-Admin\n",
+            "qa-admin\n\n",
+            "qa-admin\r\n",
+            "\nqa-admin",
+        ],
+    )
+    def test_local_account_is_deleted_under_the_name_the_array_returned(
+        self, name, check_mode
+    ):
+        blade = _array(admins=[_user(), _user(name="other-admin")])
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+        expected = [call.get_admins(names=[name.strip()])]
+        if not check_mode:
+            expected.append(call.delete_admins(names=["qa-admin"]))
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize(
+        "params,api_version",
+        [
+            ({"public_key": PEM_KEY}, "2.30"),
+            ({"public_key": "\n".join([RSA_KEY, OTHER_RSA_KEY, ED25519_KEY])}, "2.30"),
+            ({"authorization_model": "static"}, "2.30"),
+            ({"management_access_policies": []}, "2.30"),
+            ({"admin_type": "service-account", "password": "secret"}, "2.30"),
+            ({"management_access_policies": ["readonly"]}, "2.18"),
+            ({"authorization_model": "dynamic"}, "2.23"),
+            ({"admin_type": "service-account"}, "2.25"),
+            ({"api": True, "timeout": "soon"}, "2.30"),
+        ],
+    )
+    def test_removal_looks_at_no_option_of_an_account(
+        self, params, api_version, exists, check_mode
+    ):
+        blade = _array(admins=[_user()] if exists else [])
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            api_version=api_version,
+            state="absent",
+            **params
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=exists)
+        if exists and not check_mode:
+            assert _writes(blade) == [call.delete_admins(names=["qa-admin"])]
+        else:
+            assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_too_old_for_the_module_still_fails_a_removal(self, check_mode):
+        blade = _array(admins=[_user()])
+        module, get_system = _task(
+            blade, check_mode=check_mode, api_version="2.14", state="absent"
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Purity//FB must be upgraded to support managing local users."
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_delete_fails_under_the_stored_name(self, check_mode):
+        blade = _array(admins=[_user(name="pureuser")])
+        blade.delete_admins.return_value = _answer(400, message=NOT_PERMITTED)
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", name="PUREUSER"
+        )
+        if check_mode:
+            module.exit_json.assert_called_once_with(changed=True)
+        else:
+            module.fail_json.assert_called_once_with(
+                msg="User Account pureuser deletion failed. Error: " + NOT_PERMITTED
+            )
+
+
+class TestRemovalOfARemoteUser:
+    """state=absent of a remote user deletes what the user has of an API
+    token, a public key and a cached entry, and reads what is there first"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("empty_list", [False, True])
+    def test_user_without_an_entry_is_unchanged(self, empty_list, check_mode):
+        """The array answers a name it has no cached entry for with a 400,
+        or with an empty list: both mean that nothing is cached."""
+        blade = _array()
+        if empty_list:
+            blade.get_admins_cache.side_effect = None
+            blade.get_admins_cache.return_value = _answer(200, [])
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            ad_user=True,
+            name="other-admin",
+        )
+        assert blade.mock_calls == [
+            call.get_admins(names=["other-admin"]),
+            call.get_admins_cache(names=["other-admin"]),
+        ]
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_cached_entry_alone_is_deleted_under_its_stored_name(self, check_mode):
+        blade = _array(cache=[_cache_entry(name="AD-Ops")])
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True, name="ad-ops"
+        )
+        expected = [
+            call.get_admins(names=["ad-ops"]),
+            call.get_admins_cache(names=["ad-ops"]),
+        ]
+        if not check_mode:
+            expected.append(call.delete_admins_cache(names=["AD-Ops"]))
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("ad_user", [True, False])
+    def test_token_key_and_entry_are_deleted_under_the_stored_name(
+        self, ad_user, check_mode
+    ):
+        user = _remote_user(token=True, name="AD-Ops")
+        user.public_key = RSA_KEY
+        blade = _array(admins=[user], cache=[_cache_entry(name="AD-Ops")])
+        module, get_system = _task(
+            blade,
+            check_mode=check_mode,
+            state="absent",
+            ad_user=ad_user,
+            name=" ad-ops ",
+        )
+        expected = [
+            call.get_admins(names=["ad-ops"]),
+            call.get_admins_cache(names=["AD-Ops"]),
+        ]
+        if not check_mode:
+            expected += [
+                call.delete_admins_api_tokens(admin_names=["AD-Ops"]),
+                call.patch_admins(names=["AD-Ops"], admin={"public_key": ""}),
+                call.delete_admins_cache(names=["AD-Ops"]),
+            ]
+        assert blade.mock_calls == expected
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_user_with_nothing_to_delete_is_unchanged(self, check_mode):
+        blade = _array(admins=[_remote_user(authorization_model="static")])
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        assert blade.mock_calls == [
+            call.get_admins(names=["qa-admin"]),
+            call.get_admins_cache(names=["qa-admin"]),
+        ]
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_token_alone_is_deleted_and_no_entry_delete_is_sent(self, check_mode):
+        blade = _array(admins=[_remote_user(token=True)])
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        expected = []
+        if not check_mode:
+            expected = [call.delete_admins_api_tokens(admin_names=["qa-admin"])]
+        assert _writes(blade) == expected
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    def test_refused_read_of_the_entry_fails_before_any_write(self, exists, check_mode):
+        blade = _array(
+            admins=[_remote_user(token=True)] if exists else [],
+            cache_refusal=NOT_PERMITTED,
+        )
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read the admin cache entry of qa-admin. "
+            "Error: " + NOT_PERMITTED
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("exists", [True, False])
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            "Unable to find the directory service.",
+            "Unable to reach the directory service.",
+            "Services are restarting.",
+        ],
+    )
+    def test_only_the_answer_for_a_missing_entry_reads_as_no_entry(
+        self, refusal, exists, check_mode
+    ):
+        """An answer that is worded like the one for a missing entry, but
+        is about something else, is a refused read."""
+        blade = _array(
+            admins=[_remote_user(token=True)] if exists else [],
+            cache_refusal=refusal,
+        )
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read the admin cache entry of qa-admin. Error: " + refusal
+        )
+        assert _writes(blade) == []
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "answer", ["Unable to find specified user.", "Admin does not exist."]
+    )
+    def test_answer_for_a_missing_entry_in_either_wording_is_no_entry(
+        self, answer, check_mode
+    ):
+        blade = _array(admins=[_remote_user()], cache_refusal=answer)
+        module, get_system = _task(
+            blade, check_mode=check_mode, state="absent", ad_user=True
+        )
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_refused_delete_of_the_entry_fails(self):
+        blade = _array(admins=[_remote_user()], cache=[_cache_entry()])
+        blade.delete_admins_cache.return_value = _answer(400, message=NOT_PERMITTED)
+        module, get_system = _task(blade, state="absent", ad_user=True)
+        module.fail_json.assert_called_once_with(
+            msg="Admin Cache deleteion failed for AD user qa-admin. "
+            "Error: " + NOT_PERMITTED
+        )
+        module.exit_json.assert_not_called()

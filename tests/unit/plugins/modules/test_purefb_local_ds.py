@@ -7,11 +7,14 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import importlib
 import re
 import sys
 import multiprocessing
 import ctypes
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock multiprocessing context for Windows
 if sys.platform == "win32":
@@ -1109,7 +1112,7 @@ class TestPurefbLocalDsOneName:
         blade.patch_directory_services_local_directory_services.assert_not_called()
         blade.delete_directory_services_local_directory_services.assert_not_called()
 
-    def test_delete_of_two_names_refused_before_any_request(self):
+    def test_delete_of_two_names_deletes_nothing(self):
         # the array answers the lookup with both; the server filter on the
         # text "lds-a,lds-b" matches no server although lds-a is attached
         for check_mode in (False, True):
@@ -1119,8 +1122,11 @@ class TestPurefbLocalDsOneName:
                 check_mode=check_mode,
             )
 
-            self._assert_refused(module, blade)
-            assert "lds-a,lds-b" in module.fail_json.call_args[1]["msg"]
+            module.fail_json.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+            module.warn.assert_called_once()
+            assert "'lds-a,lds-b'" in module.warn.call_args[0][0]
+            assert blade.mock_calls == []
 
     def test_domain_change_of_two_names_refused_before_any_request(self):
         for check_mode in (False, True):
@@ -1134,16 +1140,15 @@ class TestPurefbLocalDsOneName:
 
     def test_two_realm_names_refused_before_any_request(self):
         name = "tenant_local,{0}".format(REALM_LDS)
-        for state in ("present", "absent"):
-            module, blade, _post_model, _patch_model = _run_main(
-                params=_base_params(name=name, state=state, domain="tenant1"),
-                existing=[
-                    _lds("tenant_local", "local"),
-                    _lds(REALM_LDS, "tenant1", server=REALM_SERVER),
-                ],
-            )
+        module, blade, _post_model, _patch_model = _run_main(
+            params=_base_params(name=name, state="present", domain="tenant1"),
+            existing=[
+                _lds("tenant_local", "local"),
+                _lds(REALM_LDS, "tenant1", server=REALM_SERVER),
+            ],
+        )
 
-            self._assert_refused(module, blade)
+        self._assert_refused(module, blade)
 
     def test_comma_name_refused_when_nothing_exists(self):
         module, blade, _post_model, _patch_model = _run_main(
@@ -1415,10 +1420,11 @@ class TestPurefbLocalDsLookup:
 
                 module.fail_json.assert_not_called()
                 module.exit_json.assert_called_once_with(changed=False)
-                lookup = blade.get_directory_services_local_directory_services
-                lookup.assert_not_called()
-                blade.get_fleets.assert_not_called()
-                _assert_nothing_written(blade)
+                module.warn.assert_called_once_with(
+                    "name {0!r} is not the name of one object: it is empty. "
+                    "Nothing was removed.".format(name)
+                )
+                assert blade.mock_calls == []
 
     def test_absent_of_a_name_with_blanks_around_it_is_looked_up(self, _mock_err):
         # only a name of nothing but blanks is decided without the array
@@ -1438,9 +1444,10 @@ class TestPurefbLocalDsLookup:
     @patch("plugins.modules.purefb_local_ds.get_system")
     @patch("plugins.modules.purefb_local_ds.AnsibleModule")
     @patch("plugins.modules.purefb_local_ds.HAS_PYPURECLIENT", True)
-    def test_absent_of_a_blank_name_still_needs_a_supported_array(
+    def test_absent_of_a_blank_name_is_settled_without_the_array(
         self, mock_ansible_module, mock_get_system, mock_loose_version, _mock_err
     ):
+        # the name alone decides it, whatever the array is
         mock_loose_version.return_value.__gt__ = Mock(return_value=True)
         module = Mock()
         module.exit_json = Mock(side_effect=SystemExit)
@@ -1455,7 +1462,397 @@ class TestPurefbLocalDsLookup:
         except SystemExit:
             pass
 
-        mock_get_system.assert_called_once_with(module)
-        module.fail_json.assert_called_once()
-        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        mock_get_system.assert_not_called()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+
+
+# ---------------- a removing task for what is not there ----------------
+
+MOD = "plugins.modules.purefb_local_ds"
+MANY_NAMES = "Cannot process more than one Local directory service at a time."
+# The reasons the name check of the collection gives in its warning.
+LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+EMPTY = "it is empty"
+CONTROL_CHARACTER = "it holds a control character"
+# Values that no LDS can have as its name, with the reason of the warning.
+NO_NAMES = [
+    ("lds1,lds2", LIST_OR_PATTERN),
+    ("lds1,", LIST_OR_PATTERN),
+    (",lds1", LIST_OR_PATTERN),
+    ("lds1*", LIST_OR_PATTERN),
+    ("*", LIST_OR_PATTERN),
+    ("realm1::lds1,realm1::lds2", LIST_OR_PATTERN),
+    ("", EMPTY),
+    ("  ", EMPTY),
+    ("lds1\nlds2", CONTROL_CHARACTER),
+]
+WRITES = (
+    "post_directory_services_local_directory_services",
+    "patch_directory_services_local_directory_services",
+    "delete_directory_services_local_directory_services",
+)
+
+
+@pytest.fixture(autouse=True)
+def fleet_message_of_the_collection():
+    """Give the module the function that words a context outside the fleet.
+
+    The module imports it from module_utils, which this file replaces with a
+    stand-in. The function itself needs no client.
+    """
+    common = importlib.import_module("plugins.module_utils.common")
+    with patch(MOD + ".context_not_in_fleet", common.context_not_in_fleet):
+        yield
+
+
+def _version(value):
+    return tuple(int(part) for part in str(value).split("."))
+
+
+def _array(ldses=(), attached=None):
+    """A client that answers like the array for the LDSes given.
+
+    Names match without regard to case and to blanks around them and come
+    back as stored. A comma separates names and an empty entry is dropped:
+    the lookup returns every LDS named when each of them exists, the delete
+    refuses more than one name. A ``*`` is no pattern. ``attached`` maps the
+    name of an LDS to its server; the servers are filtered on the name of
+    the LDS, which a filter matches only without blanks around it.
+    """
+    stored = dict((name.lower(), name) for name in ldses)
+    attached = dict((name.lower(), server) for name, server in (attached or {}).items())
+    blade = Mock()
+    blade.get_fleets.return_value = _response([])
+
+    def asked(names):
+        return [name.strip().lower() for name in ",".join(names).split(",") if name]
+
+    def read(names, **kwargs):
+        wanted = asked(names)
+        if not [name for name in wanted if name]:
+            return _refused(BLANK_NAME)
+        if [name for name in wanted if name not in stored]:
+            return _refused(MISSING)
+        return _response(
+            [_lds(stored[name], "local", attached.get(name)) for name in wanted]
+        )
+
+    def servers(filter=None, **kwargs):
+        owner = filter.partition("='")[2][:-1].lower()
+        return _response([_reference(attached[owner])] if owner in attached else [])
+
+    def delete(names, **kwargs):
+        wanted = asked(names)
+        if len(wanted) > 1:
+            return _refused(MANY_NAMES)
+        if not wanted or wanted[0] not in stored:
+            return _refused(MISSING)
+        del stored[wanted[0]]
+        return _response()
+
+    blade.get_directory_services_local_directory_services.side_effect = read
+    blade.get_servers.side_effect = servers
+    blade.delete_directory_services_local_directory_services.side_effect = delete
+    blade.post_directory_services_local_directory_services.return_value = _response()
+    blade.patch_directory_services_local_directory_services.return_value = _response()
+    blade.stored = stored
+    return blade
+
+
+def _run(blade, check_mode=False, api_version="2.30", **overrides):
+    """Run main() against the client; return the module and get_system"""
+    module = Mock()
+    module.params = _base_params(**overrides)
+    module.check_mode = check_mode
+    module.exit_json = Mock(side_effect=SystemExit)
+    module.fail_json = Mock(side_effect=SystemExit)
+    with patch(MOD + ".AnsibleModule", return_value=module), patch(
+        MOD + ".get_system", return_value=blade
+    ) as get_system, patch(
+        MOD + ".get_rest_api_version", return_value=api_version
+    ), patch(
+        MOD + ".LooseVersion", side_effect=_version
+    ), patch(
+        MOD + ".get_error_message", side_effect=_error_message
+    ), patch(
+        MOD + ".LocalDirectoryServicePost", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MOD + ".LocalDirectoryService", side_effect=lambda **kwargs: kwargs
+    ), patch(
+        MOD + ".HAS_PYPURECLIENT", True
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return module, get_system
+
+
+def _written(blade):
+    """Names of the write requests sent to the array, in order"""
+    return [call[0] for call in blade.method_calls if call[0] in WRITES]
+
+
+class TestPurefbLocalDsAbsent:
+    """state=absent reports no change for what is not, or cannot be, there"""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name, reason", NO_NAMES)
+    def test_name_of_no_lds_ends_the_removal_unchanged(self, name, reason, check_mode):
+        blade = _array(["lds1", "lds2", "realm1::lds1", "realm1::lds2"])
+        module, get_system = _run(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(
+            "name {0!r} is not the name of one object: {1}. "
+            "Nothing was removed.".format(name, reason)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+        assert len(blade.stored) == 4
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["lds1,lds2", "lds1,", ",lds1"])
+    def test_present_still_refuses_a_name_with_a_comma(self, name, check_mode):
+        blade = _array(["lds1", "lds2"])
+        module, get_system = _run(blade, check_mode=check_mode, name=name, domain="d")
+
         module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "name {0} is not valid: the array reads a comma as the separator "
+            "of a list of names, so this would address more than one local "
+            "directory service. Give one name.".format(name)
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["lds1*", "*", ""])
+    def test_present_is_not_settled_by_its_name(self, name, check_mode):
+        # the name goes to the array, as before
+        blade = _array(["lds1"])
+        module, get_system = _run(blade, check_mode=check_mode, name=name)
+
+        module.warn.assert_not_called()
+        get_system.assert_called_once()
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.assert_called_once_with(names=[name])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["lds9", "LDS9", " lds9 ", "realm1::lds9"])
+    def test_missing_lds_is_unchanged_without_a_warning(self, name, check_mode):
+        blade = _array(["lds1"])
+        module, _get_system = _run(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert _written(blade) == []
+        blade.get_servers.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["lds1", "LDS1", " lds1 ", "Lds1 "])
+    def test_lds_is_deleted_under_the_stored_name(self, name):
+        blade = _array(["lds1", "lds2"])
+        module, _get_system = _run(blade, state="absent", name=name)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_servers.assert_called_once_with(
+            filter="local_directory_service.name='lds1'"
+        )
+        blade.delete_directory_services_local_directory_services.assert_called_once_with(
+            names=["lds1"]
+        )
+        assert list(blade.stored) == ["lds2"]
+
+    @pytest.mark.parametrize("name", ["lds1", "LDS1", " lds1 "])
+    def test_check_mode_reports_the_delete_and_sends_nothing(self, name):
+        blade = _array(["lds1", "lds2"])
+        module, _get_system = _run(blade, check_mode=True, state="absent", name=name)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _written(blade) == []
+        assert len(blade.stored) == 2
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["lds1", "LDS1", " lds1 "])
+    def test_attached_lds_is_refused_however_it_is_named(self, name, check_mode):
+        # the servers are filtered on the stored name: a filter on the name
+        # with blanks around it finds no server
+        blade = _array(["lds1"], attached={"lds1": "server1"})
+        module, _get_system = _run(
+            blade, check_mode=check_mode, state="absent", name=name
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Local directory service '{0}' is attached to server 'server1'. "
+            "Detach it via purefb_server before deleting.".format(name)
+        )
+        assert _written(blade) == []
+
+    def test_refused_delete_is_reported_with_the_array_message(self):
+        blade = _array(["lds1"])
+        delete = blade.delete_directory_services_local_directory_services
+        delete.side_effect = None
+        delete.return_value = _refused("Local directory service is in use.")
+        module, _get_system = _run(blade, state="absent", name="lds1")
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to delete local directory service lds1. "
+            "Error: Local directory service is in use."
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_refused_read_still_fails(self, check_mode):
+        blade = _array(["lds1"])
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _refused("Operation not permitted.", 403)
+        module, _get_system = _run(
+            blade, check_mode=check_mode, state="absent", name="lds1"
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Failed to read local directory service lds1. "
+            "Error: Operation not permitted."
+        )
+        assert _written(blade) == []
+
+
+class TestPurefbLocalDsOlderArray:
+    """An array that is older than local directory services holds none"""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.23"])
+    def test_absent_is_unchanged(self, api_version, check_mode):
+        blade = _array()
+        module, get_system = _run(
+            blade,
+            check_mode=check_mode,
+            api_version=api_version,
+            state="absent",
+            name="lds1",
+        )
+
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_on_another_array_of_the_fleet_fails(self, check_mode):
+        # the array of the task cannot be asked about the LDS of another one
+        blade = _array()
+        module, _get_system = _run(
+            blade,
+            check_mode=check_mode,
+            api_version="2.23",
+            state="absent",
+            name="lds1",
+            context="array2",
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "FlashBlade REST version not supported. "
+            "Minimum version required: 2.24 (Purity//FB 4.6.8+)"
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_present_fails(self, check_mode):
+        blade = _array()
+        module, _get_system = _run(
+            blade, check_mode=check_mode, api_version="2.23", name="lds1"
+        )
+
+        module.exit_json.assert_not_called()
+        assert "REST version not supported" in module.fail_json.call_args[1]["msg"]
+        assert blade.mock_calls == []
+
+    def test_array_with_local_directory_services_is_asked(self):
+        blade = _array(["lds1"])
+        module, _get_system = _run(
+            blade, api_version="2.24", state="absent", name="lds1"
+        )
+
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _written(blade) == ["delete_directory_services_local_directory_services"]
+
+
+class TestPurefbLocalDsContext:
+    """Every request of a task goes to the array its context names"""
+
+    CASES = [
+        (dict(state="absent", name="lds1"), ["lds1"]),
+        (dict(state="absent", name="lds9"), ["lds1"]),
+        (dict(state="present", name="lds1", domain="other"), ["lds1"]),
+        (dict(state="present", name="lds9", domain="other"), ["lds1"]),
+    ]
+
+    @staticmethod
+    def _requests(blade):
+        return [
+            call
+            for call in blade.method_calls
+            if call[0] not in ("get_fleets", "get_arrays")
+        ]
+
+    @pytest.mark.parametrize("params, ldses", CASES)
+    def test_with_a_context_every_request_carries_it(self, params, ldses):
+        blade = _array(ldses)
+        module, _get_system = _run(blade, context="array2", **params)
+
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert call[2]["context_names"] == ["array2"], call
+
+    @pytest.mark.parametrize("params, ldses", CASES)
+    def test_without_a_context_no_request_carries_one(self, params, ldses):
+        blade = _array(ldses)
+        module, _get_system = _run(blade, **params)
+
+        module.fail_json.assert_not_called()
+        requests = self._requests(blade)
+        assert requests
+        for call in requests:
+            assert "context_names" not in call[2], call
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_context_that_is_not_in_the_fleet_fails_and_names_the_array(
+        self, state, check_mode
+    ):
+        blade = _array(["lds1"])
+        lookup = blade.get_directory_services_local_directory_services
+        lookup.side_effect = None
+        lookup.return_value = _refused(NOT_IN_FLEET)
+        module, _get_system = _run(
+            blade, check_mode=check_mode, state=state, name="lds1", context="Array2"
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "Array Array2 named in context is not in the fleet. "
+            "Error: Cannot find array in fleet"
+        )
+        assert _written(blade) == []

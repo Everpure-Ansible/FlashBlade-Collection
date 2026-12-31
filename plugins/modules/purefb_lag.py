@@ -28,12 +28,15 @@ options:
     description:
     - Name of the Link Aggregation Group
     - This is the name of one LAG. A name that holds a comma, which the
-      array reads as a list of names, is refused.
+      array reads as a list of names, is refused for I(state=present).
     type: str
     default: uplink
   state:
     description:
     - Define whether the LAG should be added or deleted
+    - C(absent) deletes one LAG. No LAG has a I(name) that is empty or holds
+      a comma, C(*) or a control character such as a line break, so for such
+      a name the task reports no change, with a warning, and deletes nothing.
     default: present
     choices: [ absent, present ]
     type: str
@@ -118,6 +121,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
 )
 
@@ -165,7 +169,8 @@ def _single_name(module):
     In a request the array reads a comma as a separator of names, so such a
     name reaches several LAGs at once while only one of them is compared.
     This module manages the one LAG that has the name given, so the name is
-    refused before anything is read.
+    refused before anything is read. A delete for such a name has ended
+    before this: no LAG has that name, so there is nothing to delete.
     """
     name = module.params["name"]
     if name and "," in name:
@@ -229,11 +234,11 @@ def get_used_ports(module, blade):
     return [port.name for lag in _get_lags(module, blade) for port in (lag.ports or [])]
 
 
-def delete_lag(module, blade):
-    """Delete Link Aggregation Group"""
+def delete_lag(module, blade, name):
+    """Delete Link Aggregation Group, named as the array stores it"""
     changed = True
     if not module.check_mode:
-        res = blade.delete_link_aggregation_groups(names=[module.params["name"]])
+        res = blade.delete_link_aggregation_groups(names=[name])
         if res.status_code != 200:
             module.fail_json(
                 msg="Failed to delete LAG {0}. Error: {1}".format(
@@ -344,7 +349,11 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    # Whatever the state, the task names one LAG.
+    # No LAG has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such a LAG is absent, which is settled
+    # before the array is contacted.
+    absent_unless_one_object_name(module, ["name"])
+    # A task that creates or changes names one LAG.
     _single_name(module)
     # A LAG that is to exist holds at least one port, and every entry names one.
     _ports_given(module)
@@ -372,8 +381,18 @@ def main():
             module.fail_json(
                 msg="Preconfigured Link Aggregation Group cannot be deleted"
             )
+        elif len(current_lags) > 1:
+            # Nothing in the task picks one of them, so none is deleted
+            module.fail_json(
+                msg="LAG {0} was not deleted: the array answered the name "
+                "with {1} Link Aggregation Groups.".format(
+                    module.params["name"], len(current_lags)
+                )
+            )
         else:
-            delete_lag(module, blade)
+            # The read finds a LAG whatever the white space around the name,
+            # so the delete names it as the array stores it
+            delete_lag(module, blade, current_lags[0].name)
 
     module.exit_json(changed=False)
 

@@ -403,15 +403,12 @@ class TestPurefbLagName:
     """The task names one LAG, in whatever way the array reads the name."""
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize(
         "name", ["uplink,uplink", "uplink,", ",uplink", "lag2,uplink", "lag2, lag3"]
     )
-    def test_list_of_names_is_refused_before_any_request(self, name, state, check_mode):
+    def test_list_of_names_is_refused_before_any_request(self, name, check_mode):
         """The array would read the LAGs lag2 and uplink for lag2,uplink."""
-        module = _module(
-            check_mode=check_mode, name=name, state=state, ports=["CH1.ETH5"]
-        )
+        module = _module(check_mode=check_mode, name=name, ports=["CH1.ETH5"])
         blade = _blade(
             lags=[
                 _lag("uplink", UPLINK_PORTS),
@@ -443,10 +440,9 @@ class TestPurefbLagName:
         assert _failure(module) == PRECONFIGURED
         _no_write(blade)
 
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("name", ["", " "])
-    def test_blank_name_reports_the_answer_of_the_array(self, name, state):
-        module = _module(name=name, state=state, ports=["CH1.ETH5"])
+    def test_blank_name_reports_the_answer_of_the_array(self, name):
+        module = _module(name=name, ports=["CH1.ETH5"])
         blade = _blade()
         assert _run(module, blade).outcome == "fail"
         assert _failure(module) == READ_FAILED.format(
@@ -454,11 +450,13 @@ class TestPurefbLagName:
         )
         _no_write(blade)
 
-    def test_white_space_around_a_name_reaches_the_lag(self):
-        module = _module(name=" lag2 ", state="absent")
+    @pytest.mark.parametrize("name", [" lag2 ", "lag2 ", " lag2"])
+    def test_white_space_around_a_name_reaches_the_lag(self, name):
+        """The read finds the LAG and the delete names it as it is stored."""
+        module = _module(name=name, state="absent")
         blade = _blade(lags=[_lag("uplink", UPLINK_PORTS), _lag("lag2", ["CH1.ETH5"])])
         assert _run(module, blade).outcome == "exit"
-        blade.delete_link_aggregation_groups.assert_called_once_with(names=[" lag2 "])
+        blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
         assert _result(module) == {"changed": True}
 
     def test_name_in_another_letter_case_is_another_lag(self):
@@ -971,3 +969,132 @@ class TestPurefbLagMain:
         kwargs = run.ansible_module.call_args[1]
         assert kwargs["supports_check_mode"] is True
         assert kwargs["required_if"] == [["state", "present", ["ports"]]]
+
+
+ABSENT_WARNING = "name {0!r} is not the name of one object: {1}. Nothing was removed."
+A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_OBJECT_NAMES = [
+    ("lag2,lag3", A_LIST_OR_PATTERN),
+    ("lag2, lag3", A_LIST_OR_PATTERN),
+    ("lag2,", A_LIST_OR_PATTERN),
+    (",lag2", A_LIST_OR_PATTERN),
+    ("lag2,lag2", A_LIST_OR_PATTERN),
+    ("lag2,uplink", A_LIST_OR_PATTERN),
+    ("uplink,", A_LIST_OR_PATTERN),
+    ("lag*", A_LIST_OR_PATTERN),
+    ("*", A_LIST_OR_PATTERN),
+    ("", "it is empty"),
+    ("  ", "it is empty"),
+    ("lag2\nlag3", "it holds a control character"),
+]
+
+
+def _three_lags():
+    return [
+        _lag("uplink", UPLINK_PORTS),
+        _lag("lag2", ["CH1.ETH5"]),
+        _lag("lag3", ["CH1.ETH6"]),
+    ]
+
+
+class TestPurefbLagAbsent:
+    """state=absent reports ok for a LAG that is not, or cannot be, there."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name,reason", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, name, reason, check_mode
+    ):
+        """Every LAG such a name could reach exists, and none is deleted."""
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(lags=_three_lags())
+        run = _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(ABSENT_WARNING.format(name, reason))
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["lag*", "*", "lag2,"])
+    def test_name_the_array_would_answer_with_one_lag_removes_nothing(
+        self, name, check_mode
+    ):
+        """An array that reads the name as a pattern or a list finds lag2."""
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(
+            lags=_three_lags(), named_read=_valid([_lag("lag2", ["CH1.ETH5"])])
+        )
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["lag2,lag3", "lag2,"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        """A task that creates or changes still refuses a list of names."""
+        module = _module(check_mode=True, name=name, ports=["CH1.ETH5"])
+        blade = _blade(lags=_three_lags())
+        _run(module, blade)
+        assert _failure(module) == ONE_NAME.format(name)
+        module.warn.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["lag9", " lag9 ", "LAG2"])
+    def test_missing_lag_is_unchanged_without_a_warning(self, name, check_mode):
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(lags=_three_lags())
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        blade.get_link_aggregation_groups.assert_called_once_with(names=[name])
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "ports", [[], [""], ["bogus"], ["CH1.ETH1"], ["CH1.ETH5,CH1.ETH6"]]
+    )
+    def test_ports_are_not_judged_for_a_removal(self, ports, check_mode):
+        """A removal names no port: whatever is given, the LAG is deleted."""
+        module = _module(
+            check_mode=check_mode, name="lag2", state="absent", ports=ports
+        )
+        blade = _blade(lags=_three_lags())
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_link_aggregation_groups.assert_called_once_with(names=["lag2"])
+            blade.post_link_aggregation_groups.assert_not_called()
+            blade.patch_link_aggregation_groups.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_answer_with_several_lags_deletes_none(self, check_mode):
+        """Nothing in the task says which of the LAGs returned it names."""
+        module = _module(check_mode=check_mode, name="lag2", state="absent")
+        blade = _blade(
+            lags=_three_lags(),
+            named_read=_valid([_lag("lag2", ["CH1.ETH5"]), _lag("lag3", ["CH1.ETH6"])]),
+        )
+        _run(module, blade)
+        assert _failure(module) == (
+            "LAG lag2 was not deleted: the array answered the name with 2 "
+            "Link Aggregation Groups."
+        )
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["uplink", " uplink ", "Uplink"])
+    def test_preconfigured_lag_still_fails(self, name, check_mode):
+        """The refusal for the built-in LAG is kept, whatever the spelling."""
+        module = _module(check_mode=check_mode, name=name, state="absent")
+        blade = _blade(named_read=_valid([_lag("uplink", UPLINK_PORTS)]))
+        _run(module, blade)
+        assert _failure(module) == PRECONFIGURED
+        _no_write(blade)

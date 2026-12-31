@@ -49,12 +49,17 @@ options:
     - Name of the server
     - A server in a realm is named C(realm::server).
     - This is the name of one server. A name with a comma, which the array
-      reads as a list of names, is refused.
+      reads as a list of names, is refused for I(state=present).
     type: str
     required: true
   state:
     description:
     - Define whether the server should be added or deleted
+    - C(absent) deletes one server. No server has a I(name) that is empty or
+      holds a comma, C(*) or a control character such as a line break, so
+      for such a name the task reports no change, with a warning, and
+      deletes nothing. An array without servers (REST below 2.16) has no
+      server to delete, so there the task reports no change as well.
     default: present
     choices: [ absent, present ]
     type: str
@@ -186,6 +191,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.purefb import 
     purefb_argument_spec,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -235,13 +241,31 @@ def _same_names(first, second):
     return set(name.lower() for name in first) == set(name.lower() for name in second)
 
 
+def _absent_unless_one_server(module):
+    """End a delete for a name that no server can have, with no change.
+
+    A server whose name is empty or holds a comma, * or a control character
+    does not exist, so there is nothing to delete. The same holds for the
+    realm and for the server of a name given as realm::server: the name as
+    a whole can pass although one of the two is empty. Nothing is read for
+    this, and a task that does not delete is left to _single_name().
+    """
+    absent_unless_one_object_name(module, ["name"])
+    realm, separator, server = module.params["name"].rpartition("::")
+    if separator:
+        absent_unless_one_object_name(
+            module, {"realm of name": realm, "server of name": server}
+        )
+
+
 def _single_name(module):
     """Refuse a name that the array does not read as the name of one server.
 
     In a request the array reads a comma as a separator of names, so such a
     name is a list of servers, or one server named with a stray comma. This
     module manages the one server that has the name given, so the name is
-    refused before any request and in check mode as well.
+    refused before any request and in check mode as well. A delete for such
+    a name has ended before this, see _absent_unless_one_server().
     """
     name = module.params["name"]
     if "," in name:
@@ -447,9 +471,18 @@ def delete_server(module, blade, api_version, servers):
                     "purefb_virtualhost first.".format(", ".join(shared))
                 )
             module.fail_json(msg=msg)
+    if len(servers) > 1:
+        # Nothing in the task picks one of them, so none is deleted
+        module.fail_json(
+            msg="Server {0} was not deleted: the array answered the name "
+            "with {1} servers.".format(module.params["name"], len(servers))
+        )
+    # The read finds a server whatever the letter case of the name and the
+    # white space around it, so the delete names it as the array stores it
+    stored_name = _field(servers[0], "name") or module.params["name"]
     if not module.check_mode:
         res = blade.delete_servers(
-            names=[module.params["name"]], cascade_delete="directory-services"
+            names=[stored_name], cascade_delete="directory-services"
         )
         if res.status_code != 200:
             module.fail_json(
@@ -619,11 +652,20 @@ def main():
     )
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
-    # Decided from the name alone, before the array is contacted
+    state = module.params["state"]
+    # No server has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such a server is absent, which is settled
+    # before the array is contacted.
+    _absent_unless_one_server(module)
+    # A task that creates or changes names one server: decided from the
+    # name alone, before the array is contacted
     _single_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
+        if state == "absent":
+            # An array without servers has no server to delete
+            module.exit_json(changed=False)
         module.fail_json(
             msg="FlashBlade REST version not supported. "
             "Minimum version required: {0}".format(MIN_REQUIRED_API_VERSION)
@@ -631,14 +673,17 @@ def main():
     # local_directory_service treats "" as a request to clear the LDS on
     # update, so any given value needs the 2.24 API. For
     # create_local_directory_service "" is the same as omitting it, as in
-    # add_server and update_server, so only a name trips the gate.
+    # add_server and update_server, so only a name trips the gate. A delete
+    # uses neither option, so the gate is for state=present only.
     lds_options_given = []
     if module.params["local_directory_service"] is not None:
         lds_options_given.append("local_directory_service")
     if module.params["create_local_directory_service"]:
         lds_options_given.append("create_local_directory_service")
-    if lds_options_given and LooseVersion(LOCAL_DS_API_VERSION) > LooseVersion(
-        api_version
+    if (
+        state == "present"
+        and lds_options_given
+        and LooseVersion(LOCAL_DS_API_VERSION) > LooseVersion(api_version)
     ):
         module.fail_json(
             msg="FlashBlade REST version {0} does not support "
@@ -646,7 +691,6 @@ def main():
                 api_version, lds_options_given[0], LOCAL_DS_API_VERSION
             )
         )
-    state = module.params["state"]
 
     servers = _get_servers(module, blade)
 

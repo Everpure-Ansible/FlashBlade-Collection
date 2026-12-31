@@ -573,12 +573,9 @@ class TestPurefbSubnetName:
     """Names the array does not read as the name of one array-level subnet."""
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_realm_prefix_is_refused_before_any_request(self, state, check_mode):
+    def test_realm_prefix_is_refused_before_any_request(self, check_mode):
         name = "realm1::prod-net"
-        module = _module(
-            check_mode=check_mode, state=state, name=name, prefix=PREFIX, vlan=VLAN
-        )
+        module = _module(check_mode=check_mode, name=name, prefix=PREFIX, vlan=VLAN)
         blade = _blade(write=_error(NAME_RULE))
         run = _run(module, blade)
         assert _failure(module) == REALM_NAME.format(name)
@@ -586,13 +583,10 @@ class TestPurefbSubnetName:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    def test_list_of_names_is_refused_before_any_request(self, state, check_mode):
-        """Both subnets exist: the array would return, change or delete both."""
+    def test_list_of_names_is_refused_before_any_request(self, check_mode):
+        """Both subnets exist: the array would return or change both."""
         name = "prod-net,mgmt"
-        module = _module(
-            check_mode=check_mode, state=state, name=name, prefix=PREFIX, mtu=1400
-        )
+        module = _module(check_mode=check_mode, name=name, prefix=PREFIX, mtu=1400)
         blade = _blade(subnets=_others() + [_own()])
         run = _run(module, blade)
         assert _failure(module) == ONE_NAME.format(name)
@@ -600,15 +594,10 @@ class TestPurefbSubnetName:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
     @pytest.mark.parametrize("name", ["", " "])
-    def test_blank_name_is_reported_with_the_error_of_the_array(
-        self, name, state, check_mode
-    ):
+    def test_blank_name_is_reported_with_the_error_of_the_array(self, name, check_mode):
         """The answer to a blank name is an error, not a missing subnet."""
-        module = _module(
-            check_mode=check_mode, state=state, name=name, prefix=PREFIX, vlan=VLAN
-        )
+        module = _module(check_mode=check_mode, name=name, prefix=PREFIX, vlan=VLAN)
         blade = _blade(subnets=_others() + [_own()])
         _run(module, blade)
         assert _failure(module) == READ_FAILED.format(name, NO_NAME)
@@ -1000,9 +989,139 @@ class TestPurefbSubnetRequirements:
         assert _failure(module) == "py-pure-client sdk is required for this module"
         run.get_system.assert_not_called()
 
-    def test_netaddr_is_required(self):
-        module = _module(state="absent")
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [NAME, "realm1::prod-net", "prod-net,mgmt"])
+    def test_netaddr_is_required(self, name, check_mode):
+        """A task that creates or changes parses the prefix and the gateway."""
+        module = _module(check_mode=check_mode, name=name, prefix=PREFIX)
         blade = _blade()
         run = _run(module, blade, has_netaddr=False)
         assert _failure(module) == "netaddr module is required"
         run.get_system.assert_not_called()
+
+
+ABSENT_WARNING = "name {0!r} is not the name of one object: {1}. Nothing was removed."
+A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
+NO_OBJECT_NAMES = [
+    ("prod-net,mgmt", A_LIST_OR_PATTERN),
+    ("prod-net,", A_LIST_OR_PATTERN),
+    (",prod-net", A_LIST_OR_PATTERN),
+    ("prod-net,prod-net", A_LIST_OR_PATTERN),
+    ("prod-net*", A_LIST_OR_PATTERN),
+    ("*", A_LIST_OR_PATTERN),
+    ("realm1::prod-net,mgmt", A_LIST_OR_PATTERN),
+    ("", "it is empty"),
+    ("  ", "it is empty"),
+    ("prod-net\nmgmt", "it holds a control character"),
+]
+
+
+class TestPurefbSubnetAbsent:
+    """state=absent reports ok for a subnet that is not, or cannot be, there."""
+
+    def test_module_runs_with_the_name_helpers_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        helper = "absent_unless_one_object_name"
+        assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name,reason", NO_OBJECT_NAMES)
+    def test_name_of_no_object_ends_the_removal_unchanged(
+        self, name, reason, check_mode
+    ):
+        """Every subnet such a name could reach exists, and none is deleted."""
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade(subnets=_others() + [_own()])
+        run = _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_called_once_with(ABSENT_WARNING.format(name, reason))
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name", ["realm1::prod-net", "::prod-net", "realm1::", "a::b::prod-net"]
+    )
+    def test_realm_prefix_is_no_subnet_to_delete(self, name, check_mode):
+        """No subnet has a realm prefix: nothing is read and nothing deleted."""
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade(subnets=_others() + [_own()])
+        run = _run(module, blade)
+        assert _result(module) == {
+            "changed": False,
+            "msg": "Subnets are array-level objects, so no subnet is named "
+            "{0}. Nothing was removed.".format(name),
+        }
+        module.warn.assert_not_called()
+        run.get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["prod-net,mgmt", "prod-net*", "realm1::prod-net"])
+    def test_only_a_removing_task_is_settled_by_its_name(self, name):
+        """A task that creates or changes keeps its own answer to the name."""
+        module = _module(check_mode=True, name=name, prefix=PREFIX, vlan=VLAN)
+        blade = _blade()
+        _run(module, blade)
+        module.warn.assert_not_called()
+        if "*" in name:
+            assert _result(module) == {"changed": True}
+        else:
+            module.exit_json.assert_not_called()
+            module.fail_json.assert_called_once()
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["other-net", " other-net ", "OTHER-NET"])
+    def test_missing_subnet_is_unchanged_without_a_warning(self, name, check_mode):
+        module = _module(check_mode=check_mode, state="absent", name=name)
+        blade = _blade(subnets=_others() + [_own()])
+        _run(module, blade)
+        assert _result(module) == {"changed": False}
+        module.warn.assert_not_called()
+        assert blade.get_subnets.call_args_list == [call(names=[name])]
+        _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"prefix": "bogus"},
+            {"gateway": "bogus"},
+            {"prefix": PREFIX, "gateway": "10.99.0.1"},
+            {"mtu": 1},
+            {"vlan": 5000},
+            {"lag": "no-such-lag"},
+        ],
+    )
+    def test_values_a_removal_does_not_use_are_not_judged(self, values, check_mode):
+        module = _module(check_mode=check_mode, state="absent", **values)
+        blade = _blade(subnets=_others() + [_own()])
+        _run(module, blade)
+        assert _result(module) == {"changed": True}
+        blade.get_link_aggregation_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.delete_subnets.assert_called_once_with(names=[NAME])
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_netaddr_is_not_needed_to_delete(self, existing, check_mode):
+        """A removal parses no address, so it does not need the library."""
+        module = _module(check_mode=check_mode, state="absent")
+        blade = _blade(subnets=_others() + ([_own()] if existing else []))
+        _run(module, blade, has_netaddr=False, netaddr_lib=None)
+        assert _result(module) == {"changed": existing}
+        if existing and not check_mode:
+            blade.delete_subnets.assert_called_once_with(names=[NAME])
+        else:
+            _no_write(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_refused_read_still_fails(self, check_mode):
+        """State unknown: the array did not say that the subnet is missing."""
+        module = _module(check_mode=check_mode, state="absent")
+        blade = _blade(named_read=_error())
+        _run(module, blade)
+        assert _failure(module) == READ_FAILED.format(NAME, REFUSED)
+        _no_write(blade)

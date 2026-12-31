@@ -43,6 +43,10 @@ options:
       control character such as a line break, also as the realm or the
       policy of C(realm::policy). With I(state=absent) the task reports no
       change for such a name, with a warning, and deletes nothing.
+    - With I(state=present) and I(file_systems), a name with a C(*) or with
+      two or more names separated by commas, which the array reads as a
+      pattern or as a list of names, is refused. The file systems of a task
+      are attached to and detached from one policy.
     type: str
     required: true
   state:
@@ -83,6 +87,8 @@ options:
       longer exists but a policy with the new name exists in the same
       realm, the rename is treated as already applied and that policy is
       managed under its new name.
+    - With I(file_systems), a new name with a C(*) or with two or more
+      names separated by commas is refused, as for I(name).
     type: str
   file_systems:
     description:
@@ -96,6 +102,11 @@ options:
       a policy in a realm name each file system C(realm::filesystem). A
       file system of another realm or of no realm is refused, and so is a
       file system in a realm for a policy that is not in one.
+    - Each entry is the name of one file system. Blanks around a name are
+      ignored, and an entry that holds several names separated by commas is
+      taken as those names.
+    - An entry that is empty or holds a C(*) fails the task. It is never
+      taken as an empty list.
     type: list
     elements: str
   context:
@@ -270,6 +281,76 @@ def _absent_unless_one_policy(module):
         absent_unless_one_object_name(
             module, {"realm of name": realm, "policy of name": policy}
         )
+
+
+def _names_several_policies(value):
+    """Return whether the array reads a value as more than one policy name.
+
+    The array reads * in a name as a pattern and a comma as the separator
+    of a list of names. A comma at either end of one name leaves that name
+    and is no list of names.
+    """
+    if not value:
+        return False
+    if "*" in value:
+        return True
+    return len([part for part in value.split(",") if part.strip()]) > 1
+
+
+def _check_file_systems(module):
+    """Settle from the task alone what its file systems are attached to.
+
+    The file systems of a task are attached to, and detached from, the
+    policy under the name of the task. Under a list of names or a pattern
+    those requests would also address policies whose file systems the task
+    does not list, so such a name fails the task. The same holds for
+    rename, which is the name the policy is managed under once the rename
+    has been applied.
+
+    Each entry of file_systems is compared with the attached file systems
+    by its name. The array ignores the blanks around a name and reads a
+    comma as the separator of names, so an entry is taken without its
+    blanks and an entry with a comma as the names it holds. A file system
+    that is attached is then found under every form of its name, and is
+    never attached again and then detached. An entry that holds a * is a
+    pattern and an entry without a name is no file system: both fail the
+    task, and neither is taken for an empty list, which detaches the
+    policy from every file system.
+
+    This is decided before the array is contacted, in check mode too.
+    """
+    for option in ("name", "rename"):
+        value = module.params[option]
+        if _names_several_policies(value):
+            module.fail_json(
+                msg=(
+                    "Cannot attach or detach the file systems of data eviction "
+                    "policy {0}: {1} is not the name of one policy. The array "
+                    "reads a comma as a separator of names and * as a pattern, "
+                    "and file_systems is the list of the file systems of one "
+                    "policy."
+                ).format(value, option)
+            )
+    names = []
+    for entry in module.params["file_systems"]:
+        found = [one_object_name(part) for part in entry.split(",") if part.strip()]
+        if "*" in entry:
+            reason = "the array reads * as a pattern"
+        elif not found:
+            reason = "it is empty"
+        elif None in found:
+            reason = "it holds a control character"
+        else:
+            names.extend(found)
+            continue
+        module.fail_json(
+            msg=(
+                "file_systems entry '{0}' is not the name of a file system: {1}. "
+                "Data eviction policy {2} is attached to file systems by their "
+                "names."
+            ).format(entry, reason, module.params["name"])
+        )
+    module.params["file_systems"] = names
 
 
 def _check_realms(module):
@@ -642,6 +723,13 @@ def main():
     # character: a delete for such a name is settled before the array is
     # contacted. Any other state is left alone.
     _absent_unless_one_policy(module)
+    if (
+        module.params["state"] == "present"
+        and module.params["file_systems"] is not None
+    ):
+        # A task that lists file systems names one policy and file systems
+        # by their names; a delete does not use the list.
+        _check_file_systems(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):

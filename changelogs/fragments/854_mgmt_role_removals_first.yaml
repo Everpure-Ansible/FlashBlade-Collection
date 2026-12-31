@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - purefb_mgmt_role - permissions the list leaves out are removed first, as before, and a held permission that the
+    task lists in another spelling is no longer lost when the array refuses a later request.

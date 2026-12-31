@@ -4863,7 +4863,7 @@ def _permission_writes(blade):
 
 class TestPermissionsOfTheRoleAsTheArrayStoresThem:
     """A permission the task lists in another spelling is the one the role
-    holds, and a permission is removed only after the others are settled."""
+    holds: it is neither removed nor added."""
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
@@ -4907,34 +4907,18 @@ class TestPermissionsOfTheRoleAsTheArrayStoresThem:
             [] if check_mode else [("patch", "backup-operator.file-systems")]
         )
 
-    def test_permissions_are_added_and_changed_before_others_are_removed(self):
-        blade = _role_array(
-            [_permission("arrays"), _permission("buckets"), _permission("certificates")]
-        )
+    def test_refused_permission_does_not_cost_a_held_one_in_another_spelling(self):
+        """The permission the task lists in another spelling is the one the
+        role holds: it is not removed, so a refused addition cannot lose it"""
+        resource = RESOURCE_PREFIX + "no-such-resource"
+        blade = _role_array([_permission("file-systems")], refused=[resource])
 
         module = _role_task(
             blade,
             [
-                {"resource": "buckets", "actions": ["get", "post"]},
-                {"resource": "file-systems", "actions": ["get"]},
+                {"resource": " File-Systems ", "actions": ["get"]},
+                {"resource": "no-such-resource", "actions": ["get"]},
             ],
-        )
-
-        module.fail_json.assert_not_called()
-        module.exit_json.assert_called_once_with(changed=True)
-        assert _permission_writes(blade) == [
-            ("post", RESOURCE_PREFIX + "file-systems"),
-            ("patch", "backup-operator.buckets"),
-            ("delete", "backup-operator.arrays"),
-            ("delete", "backup-operator.certificates"),
-        ]
-
-    def test_refused_permission_leaves_the_role_as_it_was(self):
-        resource = RESOURCE_PREFIX + "no-such-resource"
-        blade = _role_array([_permission("arrays")], refused=[resource])
-
-        module = _role_task(
-            blade, [{"resource": "no-such-resource", "actions": ["get"]}]
         )
 
         module.exit_json.assert_not_called()
@@ -5343,3 +5327,169 @@ class TestAttachOfAPolicyTheArrayDoesNotHave:
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=state == "absent")
         blade.get_management_access_policies.assert_not_called()
+
+
+# ---------------- the order of the permission requests ----------------
+
+
+def _refusing(blade, verb, at=1):
+    """Make the ``at``-th request of a kind (post, patch or delete of a
+    permission) of ``blade`` an answer the array refuses; the others stay."""
+    name = verb + "_management_access_policies_roles_permissions"
+    inner = getattr(blade, name)
+    seen = []
+
+    def call(**kwargs):
+        seen.append(kwargs)
+        if len(seen) == at:
+            return _refused(REFUSED)
+        if inner.side_effect is not None:
+            return inner.side_effect(**kwargs)
+        return inner.return_value
+
+    setattr(blade, name, Mock(side_effect=call))
+    return blade
+
+
+class TestPermissionsAreRemovedFirst:
+    """The permissions the list leaves out are removed, then the missing
+    ones are added, then the actions of the others are changed. A task that
+    the array refuses part-way ends there, so the role is left with less
+    than the list names and never with the permissions of both lists."""
+
+    HELD = ("arrays", "buckets", "certificates")
+    TASK = [
+        {"resource": "buckets", "actions": ["get", "post"]},
+        {"resource": "file-systems", "actions": ["get"]},
+        {"resource": "nfs-export-policies", "actions": ["get"]},
+    ]
+    ORDER = [
+        ("delete", "backup-operator.arrays"),
+        ("delete", "backup-operator.certificates"),
+        ("post", RESOURCE_PREFIX + "file-systems"),
+        ("post", RESOURCE_PREFIX + "nfs-export-policies"),
+        ("patch", "backup-operator.buckets"),
+    ]
+
+    def _array(self):
+        return _role_array([_permission(resource) for resource in self.HELD])
+
+    def test_removals_come_before_additions_and_changes(self):
+        blade = self._array()
+
+        module = _role_task(blade, self.TASK)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _permission_writes(blade) == self.ORDER
+
+    def test_check_mode_sends_none_of_them(self):
+        blade = self._array()
+
+        module = _role_task(blade, self.TASK, check_mode=True)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _permission_writes(blade) == []
+
+    @pytest.mark.parametrize(
+        "verb, at, sent, message",
+        [
+            (
+                "delete",
+                1,
+                1,
+                "Failed to remove permission backup-operator.arrays from role "
+                "backup-operator. Error: " + REFUSED,
+            ),
+            (
+                "delete",
+                2,
+                2,
+                "Failed to remove permission backup-operator.certificates from "
+                "role backup-operator. Error: " + REFUSED,
+            ),
+            (
+                "post",
+                1,
+                3,
+                "Failed to add permission on purestorage.com/v2/file-systems to "
+                "role backup-operator. Error: " + REFUSED,
+            ),
+            (
+                "post",
+                2,
+                4,
+                "Failed to add permission on purestorage.com/v2/nfs-export-policies "
+                "to role backup-operator. Error: " + REFUSED,
+            ),
+            (
+                "patch",
+                1,
+                5,
+                "Failed to update permission backup-operator.buckets on role "
+                "backup-operator. Error: " + REFUSED,
+            ),
+        ],
+    )
+    def test_refused_request_ends_the_task_where_it_stands(
+        self, verb, at, sent, message
+    ):
+        """Nothing is sent after the refused request: a refused removal adds
+        nothing, a refused addition changes nothing"""
+        blade = _refusing(self._array(), verb, at)
+
+        module = _role_task(blade, self.TASK)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=message)
+        assert _permission_writes(blade) == self.ORDER[:sent]
+
+    def test_resource_the_array_does_not_know_fails_after_the_removals(self):
+        """The array alone knows its resources, so the addition is refused
+        once it is sent, after the permissions the list leaves out are gone"""
+        resource = RESOURCE_PREFIX + "no-such-resource"
+        blade = _role_array(
+            [_permission("arrays"), _permission("buckets")], refused=[resource]
+        )
+
+        module = _role_task(
+            blade,
+            [
+                {"resource": "buckets", "actions": ["get", "post"]},
+                {"resource": "no-such-resource", "actions": ["get"]},
+            ],
+        )
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to add permission on {0} to role backup-operator. "
+            "Error: {1}".format(resource, INVALID_RESOURCE)
+        )
+        assert _permission_writes(blade) == [
+            ("delete", "backup-operator.arrays"),
+            ("post", resource),
+        ]
+
+    def test_held_permission_in_another_spelling_is_kept_through_a_reconcile(self):
+        blade = _role_array([_permission("arrays"), _permission("file-systems")])
+
+        module = _role_task(
+            blade,
+            [
+                {"resource": " File-Systems ", "actions": ["get"]},
+                {"resource": "Buckets", "actions": ["get"]},
+            ],
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _permission_writes(blade) == [
+            ("delete", "backup-operator.arrays"),
+            ("post", RESOURCE_PREFIX + "Buckets"),
+        ]
+
+    def test_option_text_names_the_order(self):
+        text = " ".join(sys.modules[MOD].DOCUMENTATION.split())
+        assert "are removed first" in text
+        assert "added and changed before others are removed" not in text

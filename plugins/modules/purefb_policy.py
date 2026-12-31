@@ -53,6 +53,14 @@ options:
       reported as unchanged. A value that cannot be the name of one policy,
       account, rule or user, because it is empty or holds a comma or C(*),
       is reported as unchanged with a warning, and nothing is removed.
+    - With I(absent) the whole policy is removed only when none of the
+      options that select a part of it is given. These are I(rule) and
+      I(user) for an access policy, I(client) for an NFS, SMB client or
+      network access policy, I(principal) for an SMB share policy, and
+      I(at), I(timezone), I(every), I(keep_for), I(filesystem) and
+      I(replica_link) for a snapshot policy. Such an option given as an
+      empty string, an empty list or 0 selects nothing, so the task is
+      reported as unchanged with a warning and the policy is kept.
     default: present
     type: str
     choices: [ absent, present, copy ]
@@ -179,7 +187,7 @@ options:
       C(realm::name).
     - The name of an object store access policy never carries a realm, see
       I(account).
-    - Required when I(state=absent).
+    - Required for every policy type.
     type: str
   enabled:
     description:
@@ -1010,8 +1018,20 @@ def _refuse_context_of_another_array(module, blade, context):
     The network-access-policies endpoints take no fleet context, so every
     request of such a task goes to the array that receives it. A task that
     names another array in I(context) would read, change and remove rules
-    of the wrong array, so it is refused before anything is read.
+    of the wrong array, so it is refused before any policy is read.
+
+    The array is asked about the context first, with a read that does take
+    one: a context that names no array of the fleet fails with the same
+    message as for every other policy type.
     """
+    res = blade.get_arrays(context_names=[context])
+    if res.status_code != 200:
+        _read_refused(
+            module,
+            res,
+            "array {0}, named in context".format(context),
+            get_error_message(res),
+        )
     local = _local_array_name(module, blade)
     if not same_object_name(local, context):
         module.fail_json(
@@ -1032,14 +1052,65 @@ def _stored_name(item, given):
     return name if isinstance(name, str) and name else given
 
 
+# The options that select, for each policy type, what a removing task removes
+# from the policy. A task that gives none of them removes the whole policy.
+_REMOVAL_SELECTORS = {
+    "access": ("rule", "user"),
+    "nfs": ("client",),
+    "smb_client": ("client",),
+    "network": ("client",),
+    "smb_share": ("principal",),
+    "snapshot": ("at", "timezone", "every", "keep_for", "filesystem", "replica_link"),
+    "worm": (),
+}
+
+
+def _settle_empty_selector(module):
+    """End a removing task unchanged when an option that selects what to
+    remove from the policy is given but empty.
+
+    An empty string or list, blanks or 0 selects no rule, user or member:
+    there is nothing to remove. It is never read as an option that is not
+    given, which would remove the whole policy for a value that a template
+    left empty. The task ends with one warning that says how the whole
+    policy is removed.
+    """
+    params = module.params
+    policy_type = params["policy_type"]
+    if policy_type == "snapshot" and (params["filesystem"] or params["replica_link"]):
+        # members are detached and no other option is looked at
+        return
+    for option in _REMOVAL_SELECTORS[policy_type]:
+        value = params[option]
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+        if value:
+            continue
+        msg = (
+            "{0} is {1} and selects nothing in policy {2}: nothing was removed.".format(
+                option,
+                "0" if isinstance(value, int) else "empty",
+                params["name"].strip(),
+            )
+        )
+        if policy_type != "network":
+            # a network access policy cannot be removed
+            msg += " To remove the whole policy leave {0} out.".format(option)
+        module.warn(msg)
+        module.exit_json(changed=False)
+
+
 def _settle_removal(module):
     """Settle from the task alone what a removing task cannot remove.
 
     Called before the array is contacted, so check mode and a real run
-    agree. A removal that names no policy fails. A name that cannot be the
-    name of one policy, account, rule or user ends the task unchanged with
-    the warning of the collection: the array would read a comma as a list of
-    names and ``*`` as a pattern, and neither may select what is removed.
+    agree. A name that cannot be the name of one policy, account, rule or
+    user ends the task unchanged with the warning of the collection: the
+    array would read a comma as a list of names and ``*`` as a pattern, and
+    neither may select what is removed. So does an option that selects what
+    to remove from the policy and is empty, see _settle_empty_selector().
     The names that pass are kept without the blanks around them.
 
     A I(client) is a pattern in its own right and a I(principal) is a name
@@ -1048,19 +1119,14 @@ def _settle_removal(module):
     is the client of no rule and would only break the filter of the read.
     """
     policy_type = module.params["policy_type"]
-    if module.params["name"] is None:
-        module.fail_json(
-            msg="policy_type is {0} but all of the following are missing: "
-            "name".format(policy_type)
-        )
     names = ["name"]
     members = []
     if policy_type == "access":
         names = ["account", "name"]
-        # an empty rule or user is not given, as for every other state
         members = ["rule", "user"]
     absent_unless_one_object_name(module, names)
-    absent_unless_one_object_name(module, members, skip_empty=True)
+    _settle_empty_selector(module)
+    absent_unless_one_object_name(module, members)
     for option in names + members:
         if module.params[option]:
             module.params[option] = one_object_name(module.params[option])
@@ -1950,21 +2016,15 @@ def delete_smb_client_policy(module, blade, policy=None):
             "the rules of SMB client policy {0}".format(module.params["name"]),
         ):
             rules = _rules_of_client(module, res)
-        for rule in rules:
+        if rules:
             changed = True
             if not module.check_mode:
-                res = blade.delete_smb_client_policies_rules(
-                    names=[rule.name], **_context_kwargs(module, versions)
+                _remove_client_rules(
+                    module,
+                    blade.delete_smb_client_policies_rules,
+                    rules,
+                    _context_kwargs(module, versions),
                 )
-                if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to delete rule for client {0} in policy {1}. "
-                        "Error: {2}".format(
-                            module.params["client"],
-                            module.params["name"],
-                            get_error_message(res),
-                        )
-                    )
     if policy_delete:
         changed = True
         if not module.check_mode:
@@ -2471,6 +2531,34 @@ def _last_rule_first(rules):
     return sorted(rules, key=index, reverse=True)
 
 
+def _remove_client_rules(module, deleter, rules, ctx):
+    """Remove the client rules I(rules), in the order given, with I(deleter).
+
+    When the array refuses one of several rules, the failure names the rule
+    and says which rules were removed before it and which were not, so the
+    state the policy is left in is known.
+    """
+    removed = []
+    for position, rule in enumerate(rules):
+        res = deleter(names=[rule.name], **ctx)
+        if res.status_code != 200:
+            msg = (
+                "Failed to delete rule for client {0} in policy {1}. Error: {2}".format(
+                    module.params["client"],
+                    module.params["name"],
+                    get_error_message(res),
+                )
+            )
+            if len(rules) > 1:
+                msg += " (rule {0} was refused; removed before it: {1}; not removed: {2})".format(
+                    rule.name,
+                    ", ".join(removed) or "none",
+                    ", ".join(left.name for left in rules[position:]),
+                )
+            module.fail_json(msg=msg)
+        removed.append(rule.name)
+
+
 def delete_nfs_policy(module, blade, policy=None):
     """Delete NFS Export Policy, or Rule
 
@@ -2507,21 +2595,15 @@ def delete_nfs_policy(module, blade, policy=None):
             "the rules of NFS export policy {0}".format(module.params["name"]),
         ):
             rules = _rules_of_client(module, res)
-        for rule in rules:
+        if rules:
             changed = True
             if not module.check_mode:
-                res = blade.delete_nfs_export_policies_rules(
-                    names=[rule.name], **_context_kwargs(module, versions)
+                _remove_client_rules(
+                    module,
+                    blade.delete_nfs_export_policies_rules,
+                    rules,
+                    _context_kwargs(module, versions),
                 )
-                if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to delete rule for client {0} in policy {1}. "
-                        "Error: {2}".format(
-                            module.params["client"],
-                            module.params["name"],
-                            get_error_message(res),
-                        )
-                    )
     if policy_delete:
         changed = True
         if not module.check_mode:
@@ -2687,19 +2769,13 @@ def delete_network_access_policy(module, blade):
             msg="Network access policies cannot be deleted. Specify `client` "
             "to delete a rule from policy {0}.".format(module.params["name"])
         )
-    for rule in _last_rule_first(_network_rules_for_client(blade, module)):
+    rules = _last_rule_first(_network_rules_for_client(blade, module))
+    if rules:
         changed = True
         if not module.check_mode:
-            res = blade.delete_network_access_policies_rules(names=[rule.name])
-            if res.status_code != 200:
-                module.fail_json(
-                    msg="Failed to delete rule for client {0} in policy {1}. "
-                    "Error: {2}".format(
-                        module.params["client"],
-                        module.params["name"],
-                        get_error_message(res),
-                    )
-                )
+            _remove_client_rules(
+                module, blade.delete_network_access_policies_rules, rules, {}
+            )
     module.exit_json(changed=changed)
 
 
@@ -4733,6 +4809,14 @@ def main():
                 msg="policy_type is network but all of the following are "
                 "missing: interfaces"
             )
+    if module.params["name"] is None:
+        # Every task is about one policy. Without a name the requests would
+        # carry None, which the array takes for a policy called None: such
+        # a policy would be read, created, changed, copied or removed.
+        module.fail_json(
+            msg="policy_type is {0} but all of the following are missing: "
+            "name".format(module.params["policy_type"])
+        )
 
     if not HAS_PYTZ:
         module.fail_json(msg="pytz is required for this module")

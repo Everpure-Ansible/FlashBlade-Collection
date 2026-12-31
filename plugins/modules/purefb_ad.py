@@ -156,6 +156,10 @@ options:
     - This is the name of one server. A value that holds a comma is refused.
       With I(state=absent) a value that no server can have as its name is
       handled like such a I(name).
+    - Servers require FlashBlade REST version 2.16 or later. An older array
+      has the default server only and does not use this option. With
+      I(state=absent) the account of any other server is not there, so the
+      task reports no change.
     version_added: "1.23.0"
     type: str
   local_only:
@@ -441,6 +445,28 @@ def _leaf(name):
     return name.rpartition("::")[2]
 
 
+def _name_key(name):
+    """Parts of a name as the array compares them: no blanks around, one case."""
+    return [part.strip().lower() for part in name.split("::")]
+
+
+def _server_cannot_exist(module, api_version):
+    """Tell whether the task names an account of a server the array cannot have.
+
+    Servers need REST 2.16. An older array has the default server only and
+    the server option is not used there, so the plain name next to another
+    server is the name of the account of the default server, which is not
+    the account the task names.
+    """
+    server = module.params["server"]
+    return bool(
+        server
+        and LooseVersion(SERVERS_API_VERSION) > LooseVersion(api_version)
+        and not _server_of(module.params["name"])
+        and server.lower() != DEFAULT_SERVER
+    )
+
+
 def _name_parts(module):
     """Return the parts of name and server that each name one object.
 
@@ -513,7 +539,12 @@ def _account_name(module, api_version):
         return name
     named_server = _server_of(name)
     if named_server:
-        if named_server.lower() != server.lower():
+        same_server = named_server.lower() == server.lower()
+        if not same_server and module.params["state"] == "absent":
+            # The blanks that the array ignores around a name do not make
+            # a second server of the one a removing task names twice.
+            same_server = _name_key(named_server) == _name_key(server)
+        if not same_server:
             module.fail_json(
                 msg=(
                     "Active Directory Account {0} is named for server {1}, "
@@ -1002,6 +1033,11 @@ def main():
         for crypt in module.params["encryption"]
     ]
     api_version = get_rest_api_version(blade)
+    if state == "absent" and _server_cannot_exist(module, api_version):
+        # Nothing to remove: the account of a server that this array cannot
+        # have is not there, and the account of the default server that has
+        # the same plain name is not the one the task names.
+        module.exit_json(changed=False)
     # The full name is settled before the first read, so that the lookup and
     # every later request address the same account.
     module.params["name"] = _account_name(module, api_version)

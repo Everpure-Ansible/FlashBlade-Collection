@@ -2436,6 +2436,76 @@ class TestAbsentNames:
         )
 
     @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("server", ["srv1", " SRV1 ", "realm1::srv1"])
+    def test_account_of_another_server_is_not_there_before_rest_2_16(
+        self, server, check_mode
+    ):
+        """Such an array has the default server only. Its account of the same
+        plain name is not the account the task names, so it stays"""
+        blade = _pattern_array("acct1")
+        module, _login = _remove(
+            blade,
+            api_version="2.15",
+            check_mode=check_mode,
+            name="acct1",
+            server=server,
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert blade.mock_calls == []
+        assert blade.stored == ["acct1"]
+
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
+    def test_server_is_still_not_used_by_other_states_before_rest_2_16(self, state):
+        blade = _pattern_array("acct1")
+        blade.get_active_directory_test.return_value = _response(items=[])
+        module, _login = _remove(
+            blade,
+            api_version="2.15",
+            check_mode=True,
+            name="acct1",
+            server="srv1",
+            state=state,
+        )
+        module.warn.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=["acct1"])
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "name, server",
+        [
+            ("srv1 ::acct9", "srv1"),
+            ("SRV1 :: acct9", " srv1"),
+            ("realm1 :: srv1::acct9", "realm1::srv1"),
+        ],
+    )
+    def test_one_server_named_twice_is_not_two_servers(self, name, server, check_mode):
+        """Blanks around the server that name carries do not make it another
+        server than the one in server. The name goes to the array as given"""
+        blade = _pattern_array(*STORED)
+        module, _login = _remove(blade, check_mode=check_mode, name=name, server=server)
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        blade.get_active_directory.assert_called_once_with(names=[name])
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_active_directory.assert_not_called()
+        assert blade.stored == STORED
+
+    @pytest.mark.parametrize("state", ["present", "test", "rotate"])
+    def test_other_states_compare_the_two_servers_as_given(self, state):
+        blade = _pattern_array(*STORED)
+        module, _login = _remove(
+            blade, check_mode=True, name="srv1 ::acct1", server="srv1", state=state
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "is named for server srv1 , but server is srv1" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("held", [True, False])
     @pytest.mark.parametrize(
         "option, has_model, api_version",

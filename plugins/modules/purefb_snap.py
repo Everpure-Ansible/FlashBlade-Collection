@@ -332,6 +332,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
+    local_array_name,
     one_object_name,
     same_object_name,
 )
@@ -460,24 +461,6 @@ def _context_kwargs(module, blade):
     ):
         return {"context_names": [module.params["context"]]}
     return {}
-
-
-def _local_array_name(module, blade):
-    """Return the name of the array, the context of a task that gives none."""
-    res = blade.get_arrays()
-    if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: {0}".format(
-                get_error_message(res)
-            )
-        )
-    arrays = list(res.items)
-    if not arrays:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: the array "
-            "returned no array."
-        )
-    return arrays[0].name
 
 
 def _first_item(module, res, what):
@@ -1180,7 +1163,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = _local_array_name(module, blade)
+            module.params["context"] = local_array_name(module, blade)
 
     if LooseVersion(SNAP_NOW_API) > LooseVersion(api_version) and module.params["now"]:
         module.fail_json(

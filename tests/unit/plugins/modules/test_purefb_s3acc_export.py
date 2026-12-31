@@ -911,6 +911,7 @@ class TestPurefbS3accExport:
         mock_blade.get_fleets.return_value.items = [Mock()]
         local_array = Mock()
         local_array.name = "fb-a"
+        mock_blade.get_arrays.return_value.status_code = 200
         mock_blade.get_arrays.return_value.items = [local_array]
         mock_get_system.return_value = mock_blade
 
@@ -1132,6 +1133,7 @@ class TestPurefbS3accExport:
         mock_blade.get_fleets.return_value.items = [Mock()]
         local_array = Mock()
         local_array.name = "local-array"
+        mock_blade.get_arrays.return_value.status_code = 200
         mock_blade.get_arrays.return_value.items = [local_array]
         mock_get_system.return_value = mock_blade
 

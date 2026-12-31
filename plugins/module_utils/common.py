@@ -199,6 +199,65 @@ def context_not_in_fleet(response, context):
     return ""
 
 
+def _array_name_or_reason(blade, no_array, no_name):
+    """Read the name of the array that receives the requests.
+
+    The array is asked about itself with one request, which carries no
+    context. The answer is checked: the array can refuse the read, answer
+    without an array or report an array without a name.
+
+    Args:
+        blade: FlashBlade client object
+        no_array: What to say for an answer that holds no array
+        no_name: What to say for an array that is reported without a name
+
+    Returns:
+        tuple: The name of the array and an empty string, or None and the
+        reason why there is no name: the message of the array for a read
+        it refused, else no_array or no_name.
+    """
+    res = blade.get_arrays()
+    if res.status_code != 200:
+        return None, get_error_message(res)
+    items = list(res.items or [])
+    if not items:
+        return None, no_array
+    name = getattr(items[0], "name", None)
+    if not name:
+        return None, no_name
+    return name, ""
+
+
+def local_array_name(module, blade):
+    """Return the name of the array that receives the requests, the
+    context of a task that gives none.
+
+    A module names the array itself as the context of a task without one
+    when the array is a member of a fleet. The name is read with one
+    request. A read that gives no name fails the task with the reason, so
+    the caller is never left with an answer it cannot use.
+
+    Args:
+        module: Ansible module object of the task
+        blade: FlashBlade client object
+
+    Returns:
+        str: The name of the array. Otherwise the task fails with "Failed
+        to get the name of the array. Error: <reason>", the reason being
+        the message of the array for a read it refused, "the array
+        returned no array." for an answer that holds none and "the array
+        returned no name." for an array that is reported without a name.
+    """
+    name, reason = _array_name_or_reason(
+        blade, "the array returned no array.", "the array returned no name."
+    )
+    if not name:
+        module.fail_json(
+            msg="Failed to get the name of the array. Error: {0}".format(reason)
+        )
+    return name
+
+
 def fail_if_context_without_fleet(
     module, blade, api_version, minimum=FLEET_API_VERSION
 ):
@@ -250,15 +309,8 @@ def fail_if_context_without_fleet(
         minimum = FLEET_API_VERSION
     if LooseVersion(minimum) <= LooseVersion(api_version):
         return
-    res = blade.get_arrays()
-    name = None
-    detail = "The array returned no name."
-    if res.status_code == 200:
-        items = list(res.items or [])
-        if items:
-            name = getattr(items[0], "name", None)
-    else:
-        detail = get_error_message(res)
+    no_name = "The array returned no name."
+    name, detail = _array_name_or_reason(blade, no_name, no_name)
     if not name:
         module.fail_json(
             msg="Failed to read the name of the array, which context {0} is "

@@ -360,6 +360,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    local_array_name,
     one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
@@ -687,24 +688,6 @@ def _named_objects(module):
     parts = {"realm of name": realm} if separator else {}
     parts["name"] = name
     return parts
-
-
-def _local_array_name(module, blade):
-    """Return the name of the array, the context of a task that gives none."""
-    res = blade.get_arrays()
-    if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: {0}".format(
-                get_error_message(res)
-            )
-        )
-    arrays = list(res.items)
-    if not arrays:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: the array "
-            "returned no array."
-        )
-    return arrays[0].name
 
 
 def _get_policy(module, blade, name):
@@ -1277,7 +1260,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = _local_array_name(module, blade)
+            module.params["context"] = local_array_name(module, blade)
 
     # state=absent uses no rule, so the rules of such a task are not looked at
     desired_rules = _normalise_rules(module) if state == "present" else None

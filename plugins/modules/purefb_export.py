@@ -255,6 +255,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
+    local_array_name,
     one_object_name,
 )
 
@@ -1108,7 +1109,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = local_array_name(module, blade)
     if state == "present":
         # state=absent does not ask for the server: the array answers the
         # lookup of an export on a server it does not have with no export

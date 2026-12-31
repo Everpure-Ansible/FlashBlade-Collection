@@ -209,6 +209,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    local_array_name,
     one_object_name,
     same_object_name,
 )
@@ -251,24 +252,6 @@ def _name_parts(name):
     if separator:
         return {"realm in name": realm, "name": policy}
     return {"name": name}
-
-
-def _local_array_name(module, blade):
-    """Return the name of the array, the context of a task that gives none."""
-    res = blade.get_arrays()
-    if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: {0}".format(
-                get_error_message(res)
-            )
-        )
-    arrays = list(res.items)
-    if not arrays:
-        module.fail_json(
-            msg="Failed to get the name of the array. Error: the array "
-            "returned no array."
-        )
-    return arrays[0].name
 
 
 def _check_one_name(module, option):
@@ -679,7 +662,7 @@ def main():
         # unset - no context_names is then sent.
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = _local_array_name(module, blade)
+            module.params["context"] = local_array_name(module, blade)
 
     name = module.params["name"]
     _check_one_name(module, "name")

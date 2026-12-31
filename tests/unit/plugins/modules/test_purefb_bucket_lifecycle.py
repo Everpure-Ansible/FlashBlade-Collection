@@ -904,6 +904,7 @@ class TestPurefbBucketLifecycle:
         blade.get_fleets.return_value = _response(200, [Mock()])
         local_array = Mock()
         local_array.name = "local-fb"
+        blade.get_arrays.return_value.status_code = 200
         blade.get_arrays.return_value.items = [local_array]
         _run(module, blade)
         assert module.params["context"] == "local-fb"
@@ -1556,6 +1557,7 @@ class TestPurefbBucketLifecycleRealmBucket:
         blade.get_fleets.return_value = _response(200, [Mock()])
         local_array = Mock()
         local_array.name = "local-fb"
+        blade.get_arrays.return_value.status_code = 200
         blade.get_arrays.return_value.items = [local_array]
         _run(module, blade)
 
@@ -2357,6 +2359,7 @@ class TestContextOnEveryRequest:
             blade.get_fleets.return_value = _response(200, [Mock()])
             local_array = Mock()
             local_array.name = fleet
+            blade.get_arrays.return_value.status_code = 200
             blade.get_arrays.return_value.items = [local_array]
         params = _base_params(bucket="logs", context=context)
         params.update(task)

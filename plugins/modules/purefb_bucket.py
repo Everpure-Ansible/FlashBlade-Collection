@@ -358,6 +358,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_rest_api_version,
     human_to_bytes,
+    local_array_name,
     one_object_name,
 )
 
@@ -1527,7 +1528,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = local_array_name(module, blade)
 
     # From REST 2.12 classic is no longer the default mode
     if LooseVersion(MODE_VERSION) <= LooseVersion(api_version):

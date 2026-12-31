@@ -622,6 +622,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_filesystem,
     get_rest_api_version,
+    local_array_name,
 )
 
 EXPORT_POLICY_API_VERSION = "2.3"
@@ -2208,7 +2209,7 @@ def main():
         # fleet context, so leave context unset - no context_names is then sent.
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = local_array_name(module, blade)
 
     # Check if filesystem exists, under the name resolved above
     fsys = get_filesystem(module, blade)

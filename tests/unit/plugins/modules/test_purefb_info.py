@@ -11301,6 +11301,13 @@ READS_REPORTED_EMPTY = [
         "realm connections connection key",
         lambda info: info["realm_connection_keys"] == {},
     ),
+    # the array itself, whose product type says whether it has drives
+    (
+        "drives",
+        _failing("get_arrays"),
+        "arrays",
+        lambda info: info["drives"] == {},
+    ),
 ]
 
 # (subset, the reads of the array, what the gather reports): answers of an
@@ -11342,6 +11349,135 @@ READS_LEFT_OUT_ON_PURPOSE = [
         lambda info: info["bucket_access_policies"] == {},
     ),
 ]
+
+
+def _array_with_drives(product_type="FlashBlade//S200", **overrides):
+    """An array of that product type with one drive"""
+    reads = dict(
+        get_arrays=_listing([_Row(name="fb1", product_type=product_type)]),
+        get_drives=_listing(
+            [
+                _Row(
+                    name="CH1.FB1.BAY1",
+                    progress=None,
+                    raw_capacity=1000,
+                    status="healthy",
+                    details=None,
+                    type="DFM",
+                )
+            ]
+        ),
+    )
+    reads.update(overrides)
+    return _array_admin_client(**reads)
+
+
+class TestPurefbInfoDrives:
+    """The drives subset reads the array for its product type, which says
+    whether the array has drives to list"""
+
+    def test_drives_of_an_array_that_has_them(self):
+        client = _array_with_drives()
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {
+            "drives": {
+                "CH1.FB1.BAY1": {
+                    "progress": None,
+                    "raw_capacity": 1000,
+                    "status": "healthy",
+                    "details": None,
+                    "type": "DFM",
+                }
+            }
+        }
+        assert client.calls == [("get_arrays", {}), ("get_drives", {})]
+        module.warn.assert_not_called()
+
+    def test_array_of_a_product_type_without_drives(self):
+        client = _array_with_drives(product_type="FlashBlade")
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {"drives": {}}
+        assert client.calls == [("get_arrays", {})]
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "array",
+        [_Row(name="fb1", product_type=None), _Row(name="fb1"), _Row()],
+        ids=["product_type_none", "no_product_type", "no_field"],
+    )
+    def test_array_reported_without_its_product_type(self, array):
+        """A field the array left out is None on the model, or is not
+        there at all: no drives are listed, and the run does not end in a
+        traceback."""
+        client = _array_with_drives(get_arrays=_listing([array]))
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {"drives": {}}
+        assert client.calls == [("get_arrays", {})]
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "answer",
+        [_listing(), _Row(status_code=200, items=None, headers=None)],
+        ids=["empty", "no_items"],
+    )
+    def test_answer_without_an_array(self, answer):
+        client = _array_with_drives(get_arrays=answer)
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {"drives": {}}
+        assert client.calls == [("get_arrays", {})]
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "failure, named",
+        [
+            (_SdkError(500, "Unexpected error."), "arrays (Unexpected error.)"),
+            (
+                _SdkError(503, "Services are restarting."),
+                "arrays (Services are restarting.)",
+            ),
+            (_SdkError(429, None), "arrays (429)"),
+        ],
+        ids=["server_error", "restarting", "no_message"],
+    )
+    def test_failed_read_of_the_array_lists_no_drives(self, failure, named):
+        """The run goes on: the drives are reported empty, they are not
+        read, and the warning of the run names the read of the array with
+        the message of the array."""
+        client = _array_with_drives(get_arrays=failure)
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {"drives": {}}
+        assert client.calls == [("get_arrays", {})]
+        module.warn.assert_called_once_with(_warning(failed=[named]))
+
+    def test_refused_read_of_the_array_lists_no_drives(self):
+        """Regression: the section is named among the refused ones."""
+        client = _array_with_drives(get_arrays=_refused())
+
+        module, info = _run_main(client, "drives")
+
+        assert info == {"drives": {}}
+        assert client.calls == [("get_arrays", {})]
+        module.warn.assert_called_once_with(_warning(["drives"]))
+
+    def test_array_before_the_rest_version_of_drives_is_not_read(self):
+        """Regression: the subset makes no read on an older array."""
+        client = _array_with_drives(get_arrays=_server_error())
+
+        module, info = _run_main(client, "drives", version="2.4")
+
+        assert info == {}
+        assert client.calls == []
+        module.warn.assert_not_called()
 
 
 class TestPurefbInfoFailedReads:

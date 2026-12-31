@@ -211,6 +211,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
+    local_array_name,
     one_object_name,
 )
 from datetime import datetime
@@ -718,7 +719,7 @@ def main():
         # If no context is provided set the context to the local array name
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
-            module.params["context"] = list(blade.get_arrays().items)[0].name
+            module.params["context"] = local_array_name(module, blade)
 
     bucket = _get_bucket(module, blade, api_version)
     if not bucket:

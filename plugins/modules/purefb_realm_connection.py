@@ -205,6 +205,8 @@ connection:
   description:
   - The realm connection between I(realm) and I(remote_realm) after the task.
   - C(null) when the connection does not exist.
+  - Not returned by a task with I(state=absent) that ends with the warning
+    that a name is not the name of one object.
   returned: when I(remote_realm) is set
   type: dict
   contains:
@@ -247,7 +249,10 @@ key:
       type: str
       sample: finance-dr
 keys_invalidated:
-  description: Number of outstanding connection keys that were invalidated.
+  description:
+  - Number of outstanding connection keys that were invalidated.
+  - Not returned by a task that ends with the warning that I(realm) is not
+    the name of one object.
   returned: when I(invalidate_keys) is true
   type: int
   sample: 1

@@ -5,6 +5,7 @@ bugfixes:
     no change, with a warning, instead of failing.
   - purefb_snmp_mgr - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with
     a warning.
+  - purefb_snmp_mgr - the ``community`` string is no longer shown in the invocation of a verbose run or in the logs.
   - purefb_syslog - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a
     warning, instead of failing for a comma.
   - purefb_syslog_settings - ``ca_certificate`` together with ``ca_certificate_group`` is refused only when both name

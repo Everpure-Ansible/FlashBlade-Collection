@@ -1027,3 +1027,56 @@ class TestPurefbSnmpMgrRemovalValues:
         assert _run(module, blade) == "exit"
         kwargs = module.ansible_module.call_args[1]
         assert kwargs == {"supports_check_mode": True}
+
+
+# The options that hold a secret: the community string of SNMP v2c and the
+# passphrases of SNMP v3.
+SECRET_OPTIONS = ["auth_passphrase", "community", "privacy_passphrase"]
+COMMUNITY = "a-made-up-community-string"
+
+
+class TestPurefbSnmpMgrSecrets:
+    """The secrets of a task stay out of its invocation and its messages."""
+
+    def _spec(self):
+        module = _module(state="absent")
+        assert _run(module, _blade()) == "exit"
+        return module.ansible_module.call_args[0][0]
+
+    def test_every_secret_option_is_no_log(self):
+        spec = self._spec()
+        marked = sorted(option for option in spec if spec[option].get("no_log"))
+        assert marked == SECRET_OPTIONS
+
+    @pytest.mark.parametrize("option", SECRET_OPTIONS)
+    def test_secret_option_is_a_no_log_string(self, option):
+        assert self._spec()[option] == {"type": "str", "no_log": True}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state", STATES)
+    @pytest.mark.parametrize(
+        "name, refused",
+        [
+            ("manager1", False),
+            ("manager1", True),
+            ("MANAGER1", False),
+            ("manager2", True),
+        ],
+    )
+    def test_community_is_in_no_message_warning_or_result(
+        self, name, refused, state, check_mode
+    ):
+        module = _module(
+            check_mode=check_mode,
+            state=state,
+            name=name,
+            version="v2c",
+            community=COMMUNITY,
+            host="192.0.2.99",
+        )
+        blade = _blade([_v2c_manager()], write=_error() if refused else None)
+        _run(module, blade)
+        said = module.fail_json.call_args_list + module.exit_json.call_args_list
+        said += module.warn.call_args_list
+        assert said
+        assert COMMUNITY not in repr(said)

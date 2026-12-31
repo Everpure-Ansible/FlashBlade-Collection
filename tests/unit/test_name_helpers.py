@@ -1,0 +1,106 @@
+# Copyright: (c) 2026, Everpure Ansible Team <pure-ansible-team@everpuredata.com>
+# GNU General Public License v3.0+ (see COPYING.GPLv3 or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+"""The name helpers of module_utils reach every module under test.
+
+The test files of the modules replace module_utils with stand-ins, so a
+helper a module imports from there would be a stand-in that checks nothing.
+tests/conftest.py gives each module the name helpers themselves before every
+test. These tests hold a stand-in module to that, so that no test file has
+to do anything for it.
+"""
+
+from __future__ import absolute_import, division, print_function
+
+__metaclass__ = type
+
+import importlib
+import inspect
+import sys
+import types
+from unittest.mock import MagicMock
+
+import pytest
+
+PROBE = "plugins.modules.purefb_name_helper_probe"
+
+
+def _common():
+    """plugins/module_utils/common.py itself, which no test file replaces."""
+    return importlib.import_module("plugins.module_utils.common")
+
+
+def _name_helpers():
+    """The public functions of common.py that deal with the name of one object."""
+    return sorted(
+        name
+        for name, function in vars(_common()).items()
+        if inspect.isfunction(function)
+        and name.endswith("_object_name")
+        and not name.startswith("_")
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def probe():
+    """A module of plugins/modules whose imports from module_utils are stand-ins."""
+    module = types.ModuleType(PROBE)
+    for helper in _name_helpers():
+        setattr(module, helper, MagicMock(name=helper))
+    module.get_error_message = MagicMock(name="get_error_message")
+    sys.modules[PROBE] = module
+    yield module
+    del sys.modules[PROBE]
+
+
+class TestNameHelpersReachTheModules:
+    """What tests/conftest.py does before each test."""
+
+    def test_there_are_name_helpers(self):
+        assert _name_helpers() == [
+            "absent_unless_one_object_name",
+            "drop_unless_one_object_name",
+            "one_object_name",
+            "same_object_name",
+        ]
+
+    def test_module_gets_every_name_helper_itself(self, probe):
+        """Also a helper added later: none is left a stand-in."""
+        for helper in _name_helpers():
+            assert getattr(probe, helper) is getattr(_common(), helper), helper
+
+    def test_stand_in_put_back_is_replaced_before_the_next_test(self, probe):
+        """As after a reload of the module, which imports the stand-ins again."""
+        assert probe.one_object_name is _common().one_object_name
+        probe.one_object_name = MagicMock(name="one_object_name")
+
+    def test_stand_in_was_replaced_again(self, probe):
+        assert probe.one_object_name is _common().one_object_name
+
+    def test_nothing_else_of_the_module_is_touched(self, probe):
+        """Every other import from module_utils stays the stand-in it was."""
+        assert isinstance(probe.get_error_message, MagicMock)
+        module = types.ModuleType(PROBE + "_bare")
+        assert not [helper for helper in _name_helpers() if hasattr(module, helper)]
+
+    def test_module_under_test_ends_a_removing_task_for_a_pattern(self, probe):
+        """The helper does its work: a stand-in would end nothing."""
+        task = MagicMock()
+        task.params = {"state": "absent", "name": "fs*"}
+        task.exit_json.side_effect = SystemExit
+        with pytest.raises(SystemExit):
+            probe.absent_unless_one_object_name(task, ["name"])
+        task.warn.assert_called_once()
+        task.exit_json.assert_called_once_with(changed=False)
+
+    def test_every_imported_module_has_the_name_helpers_themselves(self):
+        """Every module of plugins/modules that the test files of this run imported."""
+        common = _common()
+        for name, module in sorted(sys.modules.items()):
+            if not name.startswith("plugins.modules."):
+                continue
+            if not isinstance(module, types.ModuleType):
+                continue
+            for helper in _name_helpers():
+                if helper in vars(module):
+                    assert vars(module)[helper] is getattr(common, helper), name

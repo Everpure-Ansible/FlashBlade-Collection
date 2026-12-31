@@ -37,8 +37,9 @@ options:
       M(everpure.flashblade.purefb_ad) with I(state=rotate) does the same for
       the account it names.
     - C(absent) deletes one keytab. No keytab has a I(name) that is empty or
-      holds a comma or C(*), so for such a name the task reports no change,
-      with a warning, and deletes nothing.
+      holds a comma, C(*) or a control character such as a line break, so for
+      such a name the task reports no change, with a warning, and deletes
+      nothing.
     default: import
     type: str
     choices: [ absent, import, export, rotate ]
@@ -630,10 +631,10 @@ def main():
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
     state = module.params["state"]
-    if state == "absent":
-        # No keytab has a name that is empty or holds a comma or *: such a
-        # keytab is absent, which is settled before the array is contacted.
-        absent_unless_one_object_name(module, ["name"])
+    # No keytab has a name that is empty or holds a comma, * or a control
+    # character: for state=absent such a keytab is absent, which is settled
+    # before the array is contacted. Any other state is left alone.
+    absent_unless_one_object_name(module, ["name"])
     blade = get_system(module)
 
     if state == "import":

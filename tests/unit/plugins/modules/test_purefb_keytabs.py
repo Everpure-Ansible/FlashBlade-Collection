@@ -78,7 +78,6 @@ sys.modules["ansible_collections.everpure.flashblade.plugins.module_utils.versio
     MagicMock()
 )
 
-from plugins.module_utils import common as real_common
 from plugins.module_utils.version import LooseVersion as RealLooseVersion
 from plugins.modules.purefb_keytabs import (
     main,
@@ -104,6 +103,10 @@ LIST_OR_PATTERN = (
 )
 EMPTY_NAME = (
     "name '{0}' is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_CHARACTER = (
+    "name {0!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
 )
 UNEXPECTED = "Unexpected error."
 posix_only = pytest.mark.skipif(os.name != "posix", reason="file modes are POSIX")
@@ -426,17 +429,6 @@ def _ended_unchanged(module):
     module.get_system.assert_not_called()
     module.warn.assert_called_once()
     return module.warn.call_args[0][0]
-
-
-@pytest.fixture(autouse=True)
-def _real_name_helpers():
-    """module_utils is mocked: the module gets the name helpers themselves."""
-    with patch.multiple(
-        MOD,
-        absent_unless_one_object_name=real_common.absent_unless_one_object_name,
-        one_object_name=real_common.one_object_name,
-    ):
-        yield
 
 
 @pytest.fixture(autouse=True)
@@ -1044,6 +1036,19 @@ class TestAbsent:
         assert blade.mock_calls == []
         assert len(blade.slots) == 6
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["kt.1\nkt.2", "kt.1\x00", "kt\t.1"])
+    def test_name_with_a_control_character_is_the_name_of_no_keytab(
+        self, tmp_path, check_mode, name
+    ):
+        """Such a name is not sent to the array"""
+        blade = self._array(tmp_path)
+        blade.reset_mock()
+        module = _run(blade, check_mode=check_mode, state="absent", name=name)
+        assert _ended_unchanged(module) == CONTROL_CHARACTER.format(name)
+        assert blade.mock_calls == []
+        assert len(blade.slots) == 6
+
     @pytest.mark.parametrize(
         "name,read,stored",
         [
@@ -1367,10 +1372,15 @@ class TestMain:
     """Argument handling"""
 
     def test_module_runs_with_the_name_helpers_of_the_collection(self):
-        """Not with the stand-ins that replace module_utils in this file"""
+        """Not with the stand-ins that replace module_utils in this file.
+
+        tests/conftest.py gives them to the module before each test.
+        """
         module_under_test = sys.modules[MOD]
+        real_common = sys.modules["plugins.module_utils.common"]
         for helper in ("absent_unless_one_object_name", "one_object_name"):
             assert getattr(module_under_test, helper) is getattr(real_common, helper)
+            assert not isinstance(getattr(module_under_test, helper), Mock)
 
     @pytest.mark.parametrize("state", ["import", "export", "rotate"])
     def test_only_a_removing_task_is_settled_by_its_name(self, tmp_path, state):

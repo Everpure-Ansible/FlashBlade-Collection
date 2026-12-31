@@ -196,6 +196,42 @@ def context_not_in_fleet(response, context):
     return ""
 
 
+def _no_object_name_reason(value):
+    """Say why a string cannot be the name of one object.
+
+    Args:
+        value: Value of an option, a string
+
+    Returns:
+        str: The reason, as the warnings give it, or an empty string for a
+        value that can be the name of one object
+    """
+    name = value.strip()
+    if not name:
+        return "it is empty"
+    if "," in name or "*" in name:
+        return "the array reads a comma as a separator of names and * as a pattern"
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        return "it holds a control character"
+    return ""
+
+
+def _removing_task(module, removing):
+    """Say whether a task removes something.
+
+    Args:
+        module: Ansible module object of the task
+        removing: What the caller says, or None when it leaves that to the
+            state of the task
+
+    Returns:
+        bool: removing when it is given, else True for state=absent
+    """
+    if removing is None:
+        return module.params.get("state") == "absent"
+    return bool(removing)
+
+
 def one_object_name(value):
     """Return a value as the name of one object, or None when it cannot be
     one.
@@ -206,25 +242,40 @@ def one_object_name(value):
     name. A removing request refuses a pattern for nearly every object, but
     it drops an empty entry of a list, so ``name,`` removes ``name``, and
     for some objects it removes the first or every name of a list. No
-    object has a name that holds a comma or ``*``, or an empty name.
+    object has a name that is empty or holds a comma, ``*`` or a control
+    character such as a line break.
+
+    This is for the names of objects of the array only. A value in which a
+    comma or ``*`` has a meaning of its own, such as a client pattern, a
+    path, an address or a list of them, is not a name.
 
     Args:
-        value: Value of an option, as the task gives it
+        value: Value of an option, as the task gives it: a string, or None
+            for an option that is not given
 
     Returns:
         str: The value without the white space around it, or None for a
-        value that is None, no string, empty, white space only, or that
-        holds a comma or ``*``
+        value that is None, empty, white space only, or that holds a comma,
+        ``*`` or a control character
+
+    Raises:
+        TypeError: For a value that is neither a string nor None. A list of
+            names is checked entry by entry, see
+            ``drop_unless_one_object_name()``.
     """
+    if value is None:
+        return None
     if not isinstance(value, str):
+        raise TypeError(
+            "The name of an object is a string, not {0}. The entries of a list "
+            "are checked one by one.".format(type(value).__name__)
+        )
+    if _no_object_name_reason(value):
         return None
-    name = value.strip()
-    if not name or "," in name or "*" in name:
-        return None
-    return name
+    return value.strip()
 
 
-def absent_unless_one_object_name(module, options, skip_empty=False):
+def absent_unless_one_object_name(module, options, skip_empty=False, removing=None):
     """End a removing task without a change when a value cannot be the name
     of one object.
 
@@ -236,48 +287,115 @@ def absent_unless_one_object_name(module, options, skip_empty=False):
 
     The values alone decide this and nothing is read, so this is called
     before the array is contacted and before check mode is looked at:
-    check mode and a real run agree. A task that creates or changes
-    something is not for this function.
+    check mode and a real run agree. Nothing is done for a task that does
+    not remove: there a value that is no name is left to the module.
 
     Args:
         module: Ansible module object of the task
-        options: Names of the options to check, whose values are taken
-            from module.params, or a mapping of option name to value for a
-            value that is not used as module.params holds it, such as a
-            name with its realm or one entry of a list. A value is one
-            string. An option that is None is not given and is not checked.
+        options: Name of the option to check or a list of such names, whose
+            values are taken from module.params, or a mapping of option name
+            to value for a value that is not used as module.params holds it,
+            such as one part of a name. A value is one string. An option
+            that is None is not given and is not checked.
         skip_empty: True when an empty string means that the option is not
             given, as for an option that addresses a default object or
             nothing when it is empty. By default an empty string is the
             name of no object and ends the task. A value of white space
             only ends the task either way.
+        removing: Whether the task removes what the options name. By
+            default that is the case for state=absent. A module that
+            removes on another state or option says so here.
 
     Returns:
-        None, when every value given is the name of one object
+        None, when the task does not remove or every value given is the
+        name of one object
+
+    Raises:
+        KeyError: For an option that the task does not have
+        TypeError: For a value that is neither a string nor None
     """
     if isinstance(options, dict):
         given = list(options.items())
+    elif isinstance(options, str):
+        given = [(options, module.params[options])]
     else:
         given = [(option, module.params[option]) for option in options]
+    if not _removing_task(module, removing):
+        return
     for option, value in given:
         if value is None or (skip_empty and value == ""):
             continue
         if one_object_name(value) is not None:
             continue
-        if not isinstance(value, str):
-            reason = "it is not a string"
-        elif not value.strip():
-            reason = "it is empty"
-        else:
-            reason = (
-                "the array reads a comma as a separator of names and * as a pattern"
-            )
         module.warn(
-            "{0} '{1}' is not the name of one object: {2}. "
-            "Nothing was removed.".format(option, value, reason)
+            "{0} {1!r} is not the name of one object: {2}. "
+            "Nothing was removed.".format(option, value, _no_object_name_reason(value))
         )
         module.exit_json(changed=False)
         return
+
+
+def drop_unless_one_object_name(module, option, values=None, removing=None):
+    """Return the names a removing task lists in an option, without the
+    entries that cannot be the name of one object.
+
+    For an option that takes a list of names, such as the members to remove
+    from something. An entry that no object can have as its name, see
+    ``one_object_name()``, names nothing that is there, so it is left out
+    and the other entries are removed. One warning names the option, shows
+    the entries left out as given and says that nothing was removed for
+    them. Nothing is read and the task is not ended: a caller that is left
+    with no name reports ``changed=False``.
+
+    Args:
+        module: Ansible module object of the task
+        option: Name of the option, whose value is taken from module.params
+        values: The list to check, when it is not used as module.params
+            holds it
+        removing: Whether the task removes what the option names. By
+            default that is the case for state=absent. A module that
+            removes on another state or option says so here.
+
+    Returns:
+        list: The entries that can be the name of one object, each without
+        the white space around it, in the order given. The value as given,
+        which can be None, for an option that is not given and for a task
+        that does not remove.
+
+    Raises:
+        KeyError: For an option that the task does not have
+        TypeError: For a value that is no list, or an entry that is neither
+            a string nor None
+    """
+    if values is None:
+        values = module.params[option]
+    if values is None or not _removing_task(module, removing):
+        return values
+    if not isinstance(values, (list, tuple)):
+        raise TypeError(
+            "{0} is a list of names, not {1}.".format(option, type(values).__name__)
+        )
+    names = []
+    left_out = {}
+    for value in values:
+        name = one_object_name(value)
+        if name is not None:
+            names.append(name)
+            continue
+        reason = "it is empty" if value is None else _no_object_name_reason(value)
+        left_out.setdefault(reason, []).append(repr(value))
+    if left_out:
+        module.warn(
+            "{0} entries left out, none is the name of one object: {1}. "
+            "Nothing was removed for them.".format(
+                option,
+                "; ".join(
+                    "{0} ({1})".format(", ".join(entries), reason)
+                    for reason, entries in left_out.items()
+                ),
+            )
+        )
+    return names
 
 
 def same_object_name(first, second):

@@ -16,6 +16,15 @@ import pytest
 from unittest.mock import Mock, MagicMock
 
 COLLECTION = "ansible_collections.everpure.flashblade"
+# The functions of plugins/module_utils/common.py that say whether a value is
+# the name of one object. A module under test always runs with the functions
+# themselves, see real_name_helpers().
+NAME_HELPERS = (
+    "absent_unless_one_object_name",
+    "drop_unless_one_object_name",
+    "one_object_name",
+    "same_object_name",
+)
 
 
 @pytest.hookimpl(trylast=True)
@@ -42,6 +51,37 @@ def pytest_configure(config):
         sys.modules[name] = module
         if depth > 1:
             setattr(sys.modules[".".join(parts[: depth - 1])], parts[depth - 1], module)
+
+
+@pytest.fixture(autouse=True)
+def real_name_helpers():
+    """Give every module under test the name helpers themselves.
+
+    The test files replace module_utils with stand-ins before they import a
+    module, so a helper the module imports from there is a stand-in: called,
+    it returns another stand-in and never ends a task, and a test of a
+    removing task would pass without the name being checked at all. The
+    name helpers need no client and no array, so before each test every
+    imported module of plugins/modules gets the functions of
+    plugins/module_utils/common.py under the names it imports. That holds
+    for every test file, whatever stand-in it uses, whichever file imported
+    the module first and after a module was reloaded. A test that wants a
+    stand-in for a name helper patches it itself.
+    """
+    modules = [
+        module
+        for name, module in list(sys.modules.items())
+        if name.startswith("plugins.modules.")
+        and isinstance(module, types.ModuleType)
+        and [helper for helper in NAME_HELPERS if helper in vars(module)]
+    ]
+    if not modules:
+        return
+    common = importlib.import_module("plugins.module_utils.common")
+    for module in modules:
+        for helper in NAME_HELPERS:
+            if helper in vars(module):
+                setattr(module, helper, getattr(common, helper))
 
 
 @pytest.fixture

@@ -2067,3 +2067,65 @@ class TestUserNameTheFilterReadsDifferently:
             "file_system_names": [FS],
             "filter": "user.id=1234",
         }
+
+
+class TestUserNamesThatDifferInLetterCaseOnly:
+    """A directory can hold two user names that differ in letter case only
+
+    The filter compares without regard to letter case and answers with the
+    quotas of both users, in the order of the array. The quota of the user
+    spelled as the task gives it is the quota of the task.
+    """
+
+    SIZES = {"Alice": 2 * GIB, "alice": GIB}
+    ORDERS = [("Alice", "alice"), ("alice", "Alice")]
+
+    def _quotas(self, order):
+        return dict(((FS, user), self.SIZES[user]) for user in order)
+
+    @pytest.mark.parametrize("order", ORDERS)
+    @pytest.mark.parametrize("uname", ["alice", "Alice"])
+    def test_quota_of_the_user_spelled_as_given_is_taken(self, uname, order):
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=True, uname=uname, quota="1G")
+        found = _lookup(module, blade)
+
+        assert found.user.name == uname
+        assert found.quota == self.SIZES[uname]
+        assert _kwargs(blade.get_quotas_users) == {
+            "file_system_names": [FS],
+            "filter": "user.name='{0}'".format(uname),
+        }
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("order", ORDERS)
+    @pytest.mark.parametrize("uname, quota", [("alice", "1G"), ("Alice", "2G")])
+    def test_present_is_unchanged_when_that_quota_has_the_size(
+        self, uname, quota, order, check_mode
+    ):
+        """The quota of the other user has another size: compared with it,
+        the task would report a change on every run."""
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=check_mode, uname=uname, quota=quota)
+        _run(module, blade)
+
+        assert _changed(module) is False
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("order", ORDERS)
+    def test_another_spelling_takes_the_first_quota_the_array_answers_with(self, order):
+        """No user is spelled as the task gives it: as before, the first."""
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=True, uname="ALICE", quota="1G")
+
+        assert _lookup(module, blade).user.name == order[0]
+
+    def test_name_given_with_blanks_is_sent_to_the_array_as_given(self):
+        """The filter compares the whole value and answers with nothing, so
+        the create is sent under the name of the task, as before."""
+        blade = _blade(quotas=self._quotas(self.ORDERS[0]))
+        module = _module(uname=" alice ", quota="1G")
+        _run(module, blade)
+
+        assert _kwargs(blade.get_quotas_users)["filter"] == "user.name=' alice '"
+        assert _kwargs(blade.post_quotas_users)["user_names"] == [" alice "]

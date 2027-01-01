@@ -2277,3 +2277,46 @@ class TestUpdateTakesTheConnectionToTheRemoteArrayOnly:
 
         module.exit_json.assert_called_once_with(changed=False)
         assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("first", ["PEER-ARRAY", REMOTE_NAME])
+    def test_connection_spelled_as_the_remote_array_names_itself_is_compared(
+        self, client, first, check_mode
+    ):
+        """Two connected arrays whose names differ in letter case only: the
+        filter answers with both connections. The one to the other array
+        has other replication addresses than the task asks for."""
+        second = REMOTE_NAME if first != REMOTE_NAME else "PEER-ARRAY"
+        held = [_connection_to(first), _connection_to(second)]
+        for connection in held:
+            if connection.remote.name != REMOTE_NAME:
+                connection.replication_addresses = ["10.0.9.9"]
+        module = _module(check_mode=check_mode, target_repl=["10.0.1.2"])
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(held)
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.get_array_connections.assert_called_once_with(
+            filter="remote.name='{0}'".format(REMOTE_NAME)
+        )
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+
+    def test_connection_in_another_letter_case_is_taken_when_it_is_the_only_one(
+        self, client
+    ):
+        """As before: the first connection the array answers with."""
+        held = [_connection_to("PEER-ARRAY"), _connection_to("Peer-Array")]
+        held[0].replication_addresses = ["10.0.9.9"]
+        module = _module(check_mode=True, target_repl=["10.0.9.9"])
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(held)
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=False)

@@ -251,18 +251,25 @@ def _quota_of_user(quotas, uname):
 
 
 def _first_quota_of_user(quotas, uname):
-    """Return the first quota whose user is called uname, None when none is.
+    """Return the quota whose user is called uname, None when none is.
 
-    The name is compared without regard to letter case and to white space
-    around it, the way the array compares names. A filter reads a * in its
-    value as a pattern and a value in parentheses as a list of names, so its
-    answer can hold the quota of a user the task does not name: such a quota
-    is never returned.
+    A quota whose user is spelled as given is preferred: user names come
+    from a directory, which can hold two names that differ in letter case
+    only, while a filter of the array compares without regard to it.
+    Otherwise the first quota is taken whose user has the name without
+    regard to letter case and to white space around it. A filter reads a *
+    in its value as a pattern and a value in parentheses as a list of names,
+    so its answer can hold the quota of a user the task does not name: such
+    a quota is never returned.
     """
+    other_case = None
     for quota in quotas:
-        if same_object_name(getattr(getattr(quota, "user", None), "name", None), uname):
+        name = getattr(getattr(quota, "user", None), "name", None)
+        if name == uname:
             return quota
-    return None
+        if other_case is None and same_object_name(name, uname):
+            other_case = quota
+    return other_case
 
 
 def _user_name_filter(module):

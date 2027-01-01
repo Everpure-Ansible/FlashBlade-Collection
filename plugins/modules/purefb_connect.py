@@ -467,6 +467,9 @@ def update_connection(module, blade):
             getattr(getattr(connection, "remote", None), "name", None), remote_name
         )
     ]
+    # Two connected arrays can have names that differ in letter case only:
+    # the connection to the array spelled as that array names itself is first
+    connections.sort(key=lambda connection: connection.remote.name != remote_name)
     if not connections:
         module.fail_json(
             msg="No connection to remote array {0} found".format(remote_name)

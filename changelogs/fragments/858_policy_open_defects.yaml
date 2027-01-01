@@ -1,8 +1,8 @@
 bugfixes:
   - purefb_policy - a task that creates an NFS or SMB client policy with ``before_rule`` can be run again, it no
     longer fails because the new policy has no rule at that index.
-  - purefb_policy - an SMB share rule task whose ``principal`` holds a ``*`` fails in check mode as in a real run,
-    before the array is contacted.
-  - purefb_policy - ``state=absent`` with ``principal`` removes one SMB share rule, the rule written as the task
-    writes it or else the only one in another letter case, and fails when several differ only in letter case.
-  - purefb_policy - a ``client`` or ``principal`` that holds a quote no longer fails the read of the rules.
+  - purefb_policy - an SMB share rule task with ``state=present`` whose ``principal`` holds a ``*`` fails before the
+    array is contacted, in check mode too.
+  - purefb_policy - ``state=absent`` with ``principal`` removes the SMB share rule written as the task writes it, or
+    else the only one in another letter case, and fails when several differ only in letter case and none is written so.
+  - purefb_policy - a ``principal`` that holds a quote no longer fails the read of the rules of an SMB share policy.

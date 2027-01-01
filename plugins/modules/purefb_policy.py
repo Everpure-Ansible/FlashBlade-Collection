@@ -491,9 +491,9 @@ options:
     - An array on a Purity//FB version without fleets (REST API below 2.17)
       takes no context. There the option is ignored and the task is carried
       out on the array that receives the request.
-    - Network access policies take no context. A task for one is refused
-      when I(context) names another array than the one that receives the
-      request.
+    - Network access policies take no context. On an array with fleets a
+      task for one is refused when I(context) names another array than the
+      one that receives the request.
     type: str
     default: ""
     version_added: "1.22.0"

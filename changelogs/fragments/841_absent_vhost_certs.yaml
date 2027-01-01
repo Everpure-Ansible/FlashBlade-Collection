@@ -1,7 +1,7 @@
 ---
 bugfixes:
   - purefb_virtualhost - ``state=absent`` reports no change instead of failing for a ``name`` that no virtual host can have.
-  - purefb_virtualhost - ``state=absent`` no longer fails for ``hostname``, ``servers`` or ``rename`` on an array before REST 2.20.
+  - purefb_virtualhost - ``state=absent`` no longer fails for ``hostname``, ``servers`` or ``rename`` on an array before REST 2.20, unless the task has a ``context`` and the array takes none (REST API below 2.17).
   - purefb_virtualhost - a ``context`` that names no array of the fleet fails the task with a message that says so.
   - purefb_certgrp - ``state=absent`` reports no change instead of failing for a ``name`` that no certificate group can have.
   - purefb_certgrp - ``state=absent`` with ``certificates`` reports no change for a certificate of another realm than the group and leaves out an entry that no certificate can have as its name.

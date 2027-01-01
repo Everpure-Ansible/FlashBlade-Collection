@@ -55,8 +55,11 @@ options:
     description:
     - Name of the rule. Must be unique within the bucket.
     - Rules cannot be renamed.
-    - The letter case of a rule name matters. C(absent) deletes the rule
-      whose name is spelled as I(name) is, without the blanks around it.
+    - The letter case of a rule name matters, C(Rule1) and C(rule1) are two
+      rules. C(absent) deletes the rule whose name is spelled as I(name) is,
+      without the blanks around it. When a bucket holds the name in several
+      spellings, C(present) compares and changes the rule spelled as I(name)
+      is.
     - A name that holds a comma is refused, the array reads it as a list of
       names. With I(state=absent) see I(state).
     - A C(*) is a character of the name like any other, never a pattern.
@@ -69,6 +72,9 @@ options:
       durations and date hold. They are not used and not checked.
     - C(absent) reports no change when the array says that the bucket does
       not exist. Any other failure to read the bucket fails the task.
+    - C(absent) reports no change, with a message, for a rule of a destroyed
+      bucket. The array hides the rules of a destroyed bucket until the
+      bucket is recovered.
     - When I(bucket) names a realm, C(absent) reads that realm before it
       reports no change for a missing bucket. The task fails when the realm
       is not shown to the identity of the task, because the bucket may then
@@ -121,6 +127,8 @@ options:
     description:
     - Time after which previous (non-current) versions are marked expired.
     - Enter as whole days (C(d)) or weeks (C(w)), for example C(30d) or C(2w).
+    - Any other text, for this option and for I(keep_current_for) and
+      I(abort_uploads_after), fails the task before the array is contacted.
     type: str
   keep_previous_versions_count:
     description:
@@ -256,6 +264,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     one_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils import (
+    TimeConversionError,
     time_to_milliseconds,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
@@ -266,6 +275,8 @@ MIN_REQUIRED_API_VERSION = "2.29"
 # What the array answers when the object asked for is not there. Any other
 # failed read is reported with the message of the array.
 NOT_FOUND = "does not exist"
+# What the array answers a read of the rules of a destroyed bucket with
+BUCKET_DESTROYED = "bucket has been destroyed"
 MAX_PREFIX_LENGTH = 1024
 MAX_TAGS = 10
 MAX_TAG_KEY_LENGTH = 128
@@ -476,6 +487,29 @@ def _check_one_rule(module):
         )
 
 
+def _check_duration(module, option):
+    """Fail when a duration is not a whole number of days or weeks.
+
+    A duration is a whole number followed by d or w, and 0d removes the
+    setting from a rule. Any other text, an empty one included, is refused
+    before the array is contacted, so check mode and a real run agree.
+    """
+    value = module.params[option]
+    if value is None:
+        return
+    if value[-1:].lower() not in ["w", "d"]:
+        module.fail_json(
+            msg="'{0}' format incorrect - specify as 'd' or 'w'".format(option)
+        )
+    try:
+        time_to_milliseconds(value)
+    except TimeConversionError:
+        module.fail_json(
+            msg="'{0}' format incorrect - specify a whole number of days or "
+            "weeks, for example 30d or 2w".format(option)
+        )
+
+
 def _get_bucket(module, blade):
     """Return the bucket named by the task, or None when the array says that
     it does not exist.
@@ -530,7 +564,23 @@ def _check_realm_is_shown(module, blade):
 
 
 def _get_rule(module, blade):
-    """Return the named rule of the bucket's lifecycle policy, or None."""
+    """Return the rule of the bucket that a task with state present is
+    compared with, or None.
+
+    The array reads a rule name whatever its letter case and answers with
+    every rule of the bucket whose name differs from it by letter case
+    alone, and a bucket can hold several of them. The rule of the task is
+    the one that has the name as the task spells it, without the blanks
+    around it: among several spellings that rule is compared and changed,
+    never another one in its place.
+
+    When no rule has the name as the task spells it, the first rule the
+    array answered with is taken, as it always was: a task that is in line
+    with it reports no change, and a change is sent under the name of the
+    task, which the array refuses because it changes a rule under its
+    stored spelling only. No second rule is created next to it.
+    """
+    name = module.params["name"].strip()
     res = blade.get_buckets_lifecycle_policies_rules(
         bucket_names=[module.params["bucket"]],
         names=[module.params["name"]],
@@ -543,6 +593,9 @@ def _get_rule(module, blade):
             )
         )
     items = list(res.items)
+    for rule in items:
+        if rule.name == name:
+            return rule
     if items:
         return items[0]
     return None
@@ -557,15 +610,29 @@ def _get_rule_to_delete(module, blade, bucket):
     one that has the name as the task spells it, without the blanks around
     it. A rule that only differs from it by letter case is another rule
     and is never deleted in its place.
+
+    The array hides the rules of a destroyed bucket and answers the read
+    with "Bucket has been destroyed.". There is then no rule to delete,
+    which is no change. Any other refusal of the read fails the task.
     """
     name = module.params["name"].strip()
     res = blade.get_buckets_lifecycle_policies_rules(
         bucket_names=[bucket.name], names=[name], **_context_kwargs(module)
     )
     if res.status_code != 200:
+        error = get_error_message(res)
+        if BUCKET_DESTROYED in str(error).lower():
+            module.exit_json(
+                changed=False,
+                msg="Bucket {0} is destroyed. The array hides the lifecycle "
+                "rules of a destroyed bucket until it is recovered, so "
+                "lifecycle rule {1} is taken as absent.".format(
+                    module.params["bucket"], module.params["name"]
+                ),
+            )
         module.fail_json(
             msg="Failed to read lifecycle rule {0} for bucket {1}. Error: {2}".format(
-                module.params["name"], module.params["bucket"], get_error_message(res)
+                module.params["name"], module.params["bucket"], error
             )
         )
     for rule in list(res.items):
@@ -717,12 +784,6 @@ def update_rule(module, blade, rule, until_ms):
 
 
 def _validate_params(module):
-    for option in DURATION_FIELDS:
-        value = module.params[option]
-        if value and value[-1:].lower() not in ["w", "d"]:
-            module.fail_json(
-                msg="'{0}' format incorrect - specify as 'd' or 'w'".format(option)
-            )
     count = module.params["keep_previous_versions_count"]
     if count is not None and not 1 <= count <= 100:
         module.fail_json(msg="keep_previous_versions_count must be between 1 and 100")
@@ -813,6 +874,10 @@ def main():
     if state == "present":
         # A rule is created or changed for one rule of one bucket
         _check_one_rule(module)
+        # A rule is deleted whatever its durations hold, so they are read
+        # only for a rule that is created or changed
+        for option in DURATION_FIELDS:
+            _check_duration(module, option)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

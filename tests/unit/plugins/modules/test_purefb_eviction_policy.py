@@ -1812,9 +1812,11 @@ class TestPurefbEvictionPolicyAbsent:
         assert module.exit_json.call_args[1]["changed"] is False
         assert _writes(blade) == []
 
-    @pytest.mark.parametrize("name", ["edge_cache,site_b", "edge*", "", "tenant1::"])
+    @pytest.mark.parametrize("name", ["edge_cache,", ",edge_cache", "", "tenant1::"])
     def test_only_a_delete_is_settled_by_its_name(self, name):
-        """state=present sends such a name to the array, as before"""
+        """state=present sends such a name to the array, as before. A list of
+        names and a pattern are refused for it, see
+        TestPurefbEvictionPolicyFileSystemsOfOnePolicy."""
         blade = _array([_policy(), _policy(name="site_b")])
         module, get_system = _run_array(
             _base_params(name=name, keep_size="100G"), blade, check_mode=True
@@ -2080,6 +2082,18 @@ SEVERAL_POLICIES = (
     "separator of names and * as a pattern, and file_systems is the list of "
     "the file systems of one policy."
 )
+ONE_POLICY = (
+    "Cannot create or change data eviction policy {0}: {1} is not the name of "
+    "one policy. The array reads a comma as a separator of names and * as a "
+    "pattern, and a task manages one policy."
+)
+# What a task without file_systems can ask of a policy.
+TASKS_WITHOUT_FILE_SYSTEMS = [
+    {},
+    {"enabled": False},
+    {"keep_size": "200G"},
+    {"rename": "site_c"},
+]
 NO_FILE_SYSTEM = (
     "file_systems entry '{0}' is not the name of a file system: {1}. Data "
     "eviction policy {2} is attached to file systems by their names."
@@ -2205,10 +2219,61 @@ class TestPurefbEvictionPolicyFileSystemsOfOnePolicy:
         get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("name", ["edge_cache,site_b", "edge*"])
-    def test_such_a_name_without_file_systems_is_left_to_the_array(self, name):
-        """Unchanged: no file system is attached or detached, and the
-        change is sent under the name as given"""
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", TASKS_WITHOUT_FILE_SYSTEMS)
+    @pytest.mark.parametrize("name", SEVERAL_NAMES)
+    def test_such_a_name_without_file_systems_fails_before_the_array(
+        self, name, task, check_mode
+    ):
+        """A read of such a name answers with every policy it stands for. The
+        first would be taken for the policy of the task and the change sent
+        under the name as given."""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(name=name, **task), blade, check_mode=check_mode
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(msg=ONE_POLICY.format(name, "name"))
+        module.warn.assert_not_called()
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["edge_cache", "gone"])
+    @pytest.mark.parametrize("rename", ["edge_cache,site_b", "site*", "*"])
+    def test_such_a_new_name_without_file_systems_fails_before_the_array(
+        self, rename, name, check_mode
+    ):
+        """The new name is read to see whether the rename has been applied,
+        and is the name the policy is managed under once it has"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(name=name, rename=rename), blade, check_mode=check_mode
+        )
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg=ONE_POLICY.format(rename, "rename")
+        )
+        get_system.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("name", ["edge*", "edge_cache,site_b"])
+    def test_read_of_such_a_name_answers_with_a_policy_the_task_does_not_name(
+        self, name
+    ):
+        """What the refusal keeps a task from: the array answers the read
+        with the policies the name stands for, the first of them first"""
+        blade = _two_policies()
+        res = blade.get_data_eviction_policies(names=[name])
+        assert res.status_code == 200
+        assert res.items[0].name == "edge_cache"
+
+    @pytest.mark.parametrize("name", ONE_NAME_AND_A_COMMA)
+    def test_one_name_with_a_comma_at_either_end_changes_the_policy_as_before(
+        self, name
+    ):
+        """Unchanged: such a name stands for one policy, and the change is
+        sent under the name as given"""
         blade = _two_policies()
         module, get_system = _run_array(_base_params(name=name, enabled=False), blade)
         get_system.assert_called_once()
@@ -2217,6 +2282,45 @@ class TestPurefbEvictionPolicyFileSystemsOfOnePolicy:
         assert blade.patch_data_eviction_policies.call_args[1]["names"] == [name]
         assert _attached(blade) == []
         assert _detached(blade) == []
+
+    @pytest.mark.parametrize("rename", ["site_c,", ",site_c"])
+    def test_new_name_with_a_comma_at_either_end_is_sent_as_before(self, rename):
+        """Unchanged: such a new name goes to the array"""
+        blade = _two_policies()
+        module, get_system = _run_array(_base_params(rename=rename), blade)
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        blade.patch_data_eviction_policies.assert_called_once()
+        assert blade.patch_data_eviction_policies.call_args[1]["names"] == [
+            "edge_cache"
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("task", TASKS_WITHOUT_FILE_SYSTEMS)
+    def test_one_name_without_file_systems_is_not_refused(self, task, check_mode):
+        """Unchanged: the name of one policy reaches the array"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(**task), blade, check_mode=check_mode
+        )
+        get_system.assert_called_once()
+        module.fail_json.assert_not_called()
+        assert blade.get_data_eviction_policies.call_args_list[0][1] == {
+            "names": ["edge_cache"]
+        }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["edge*", "edge_cache,site_b", "*"])
+    def test_removing_task_for_such_a_name_still_ends_unchanged(self, name, check_mode):
+        """Unchanged: only a task that creates or changes is refused"""
+        blade = _two_policies()
+        module, get_system = _run_array(
+            _base_params(state="absent", name=name), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        get_system.assert_not_called()
 
     @pytest.mark.parametrize("name", ONE_NAME_AND_A_COMMA)
     def test_one_name_with_a_comma_at_either_end_is_sent_as_before(self, name):

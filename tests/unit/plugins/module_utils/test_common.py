@@ -630,9 +630,7 @@ class PagedItems:
         return len(self.pages[0])
 
     def __iter__(self):
-        for page in self.pages:
-            for item in page:
-                yield item
+        return iter([item for page in self.pages for item in page])
 
 
 def realm_client(answer):

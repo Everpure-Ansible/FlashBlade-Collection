@@ -82,6 +82,10 @@ options:
         or to use I(replicate_now), for a file system that has replica links
         to more than one array. Without it the task fails, changing nothing.
         A I(policy) that is on every one of them already is no change.
+      - Required with I(state=present) and I(link_type) for such a file
+        system as well, because I(link_type) is compared with the replica
+        link the task names. Without it the task fails, unless every one of
+        the replica links has that type.
       - An existing replica link is found by the name or the management
         address of its array whatever the status of the array connection.
     required: false
@@ -117,7 +121,9 @@ options:
         metadata and transfers file data on demand.
       - When omitted the array creates a C(full-replica) link.
       - The type of an existing link cannot be changed; specifying a
-        different type for an existing link fails.
+        different type for an existing link fails. For a file system that
+        has replica links to more than one array the link is the one
+        I(target_array) names.
       - A C(partial-replica) link cannot carry policies and cannot be deleted
         with I(state=absent); the array removes it when the replica
         filesystem on the target array is destroyed and eradicated.
@@ -368,20 +374,43 @@ def get_local_rl(module, blade):
     A filesystem can replicate to several arrays (fan-out). When target_array
     is given, only the link to that array counts. Without it the only link
     of the file system is the one. Where the file system has several links,
-    nothing in the task picks the link that a policy is added to or that
-    replicates now: the task fails, in check mode as well, and nothing is
-    changed, as a removing task does. A task that changes no link goes on
-    with the first one: a task that adds no policy and does not replicate,
-    and a task whose policy is on every link already.
+    nothing in the task picks the link that a policy is added to, that
+    replicates now or that link_type is compared with: the task fails, in
+    check mode as well, and nothing is changed, as a removing task does. A
+    task that says the same of every link goes on with the first one: a
+    task that adds no policy, does not replicate and gives no link_type,
+    and a task whose policy is on every link already and whose link_type
+    is the type of every link.
     """
     links = _local_links(module, blade)
     if not links:
         return None
     if not module.params["target_array"]:
-        if len(links) > 1 and _changes_a_link(module, blade, links):
+        if len(links) > 1 and (
+            _link_type_of_some_links_only(module, links)
+            or _changes_a_link(module, blade, links)
+        ):
             module.fail_json(msg=_several_links_message(module, links))
         return links[0]
     return _link_to_target(module, blade, links)
+
+
+def _link_type_of_some_links_only(module, links):
+    """Return True when link_type is not the type of every one of several
+    replica links.
+
+    link_type is compared with the type of the link the task means. Where
+    one of the links has another type, the answer depends on the link, and
+    the first link the array lists is not the link of the task. A type
+    that every link has is the type of the link whichever is meant, as a
+    policy that is on every link is no change. A link whose type the array
+    does not return is not compared, as for the only link of a file system.
+    """
+    link_type = module.params["link_type"]
+    if not link_type:
+        return False
+    types = [getattr(link, "link_type", None) for link in links]
+    return any(existing and existing != link_type for existing in types)
 
 
 def _changes_a_link(module, blade, links):

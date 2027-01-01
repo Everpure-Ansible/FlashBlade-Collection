@@ -75,6 +75,10 @@ options:
         as a separator of names, is refused with I(state=present). With
         I(state=absent) no resource access is held under such a name and
         the task reports no change.
+      - With I(state=absent) a I(resource_name) or I(scope_name) that is
+        empty or holds a comma, a C(*) or a control character is not the
+        name of one object. The task reports no change, with a warning,
+        and revokes nothing.
     type: str
     required: true
   state:
@@ -105,7 +109,8 @@ options:
         found under any letter case of it.
       - These names are refused with I(state=present). With I(state=absent)
         no resource access is held under such a name, so the task reports
-        no change and revokes nothing.
+        no change and revokes nothing. It gives a warning, see
+        I(resource_name).
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -211,6 +216,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
+    absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
 )
@@ -276,7 +282,7 @@ def _refuse_list_of_names(module):
     absent the module reads nothing by name, and the look-up returns a
     resource access only under the names and types of the task: no resource
     access is held under such a name, so the task finds none and reports no
-    change.
+    change, with the warning of _nothing_to_revoke().
     """
     if module.params["state"] == "absent":
         return
@@ -547,6 +553,22 @@ def delete_resource_access(module, blade, access_id):
     module.exit_json(changed=changed)
 
 
+def _nothing_to_revoke(module):
+    """End a revoke that found no resource access, without a change
+
+    A scope name or a resource name that is empty or holds a comma, a * or
+    a control character is not the name of one object, and the collection
+    reports a removal under such a name with one warning. Here the warning
+    is given when the task ends and not before the array is contacted: the
+    look-up is made as for any other name and returns a resource access
+    only under the names and types of the task, so whatever the array
+    holds is compared, a look-up the array refuses still fails the task,
+    and nothing the task does not name is revoked.
+    """
+    absent_unless_one_object_name(module, ["scope_name", "resource_name"])
+    module.exit_json(changed=False)
+
+
 def main():
     argument_spec = purefb_argument_spec()
     argument_spec.update(
@@ -570,7 +592,7 @@ def main():
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):
         if state == "absent":
             # an array without resource accesses has none to revoke
-            module.exit_json(changed=False)
+            _nothing_to_revoke(module)
         module.fail_json(
             msg="Resource Access is not supported. Purity//FB 4.6.1, or higher, is required."
         )
@@ -580,6 +602,8 @@ def main():
         create_resource_access(module, blade)
     elif resource and state == "absent":
         delete_resource_access(module, blade, access_id)
+    elif state == "absent":
+        _nothing_to_revoke(module)
 
     module.exit_json(changed=False)
 

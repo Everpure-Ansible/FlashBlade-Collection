@@ -25,14 +25,11 @@ NAME_HELPERS = (
     "one_object_name",
     "same_object_name",
 )
-# The function of the same file that fails a task whose context names another
-# array on an array without fleets. A module under test runs with it as well.
-CONTEXT_HELPERS = ("fail_if_context_without_fleet",)
 # The function of the same file that reads the name of the array, which a
 # module takes as the context of a task without one on a member of a fleet.
 # A module under test runs with it as well.
 ARRAY_NAME_HELPERS = ("local_array_name",)
-REAL_HELPERS = NAME_HELPERS + CONTEXT_HELPERS + ARRAY_NAME_HELPERS
+REAL_HELPERS = NAME_HELPERS + ARRAY_NAME_HELPERS
 
 
 @pytest.hookimpl(trylast=True)
@@ -66,10 +63,11 @@ def pytest_sessionstart(session):
 
     The test files of the modules replace the module_utils of the collection
     with stand-ins. Imported after one of them, common.py is built with a
-    stand-in for LooseVersion, and the check of a context that the modules
-    under test get from it, see real_name_helpers(), cannot compare REST
-    versions. That is the case when the test file of a module is run alone
-    or first. Imported here, common.py is the same in every run.
+    stand-in for LooseVersion and cannot compare REST versions: its
+    get_rest_api_version() then fails in the tests of common.py. That is the
+    case when those tests run after the test file of a module. The functions
+    that the modules under test get from common.py, see real_name_helpers(),
+    compare no versions. Imported here, common.py is the same in every run.
     """
     importlib.import_module("plugins.module_utils.common")
 
@@ -88,11 +86,6 @@ def real_name_helpers():
     for every test file, whatever stand-in it uses, whichever file imported
     the module first and after a module was reloaded. A test that wants a
     stand-in for a name helper patches it itself.
-
-    The same is done for the check of a context on an array without fleets.
-    It asks the client of the test for the name of the array, and only for
-    a task with a context below the REST version from which the module
-    sends one: such a test gives its client that answer.
 
     The same is done for the read of the name of the array. A module asks
     for it only for a task without a context on a member of a fleet: a test

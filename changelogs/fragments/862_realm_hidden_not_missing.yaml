@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - purefb_remote_cred - ``state=absent`` fails for a credential in a realm that is not shown to the identity of the
+    task, instead of reporting no change.

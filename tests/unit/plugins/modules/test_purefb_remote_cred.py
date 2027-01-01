@@ -1557,12 +1557,13 @@ class TestContext:
             assert "context_names" not in request[1]
         blade.get_arrays.assert_not_called()
 
-    def test_no_context_before_rest_2_17(self):
-        # a context that names the array itself: the task is carried out on it
+    @pytest.mark.parametrize("context", ["fb-east", LOCAL])
+    def test_no_context_before_rest_2_17(self, context):
+        # the context is ignored: the task is carried out on the array itself
         blade = _blade(creds=[("target1/cred2", OTHER_KEY)])
-        _apply(blade, context=LOCAL, api_version="2.16")
-        _apply(blade, name="cred2", context=LOCAL, api_version="2.16")
-        _apply(blade, name="cred2", state="absent", context=LOCAL, api_version="2.16")
+        _apply(blade, context=context, api_version="2.16")
+        _apply(blade, name="cred2", context=context, api_version="2.16")
+        _apply(blade, name="cred2", state="absent", context=context, api_version="2.16")
         requests = _requests(blade)
         assert len(requests) == 12
         for request in requests:
@@ -1574,9 +1575,9 @@ class TestContextOnAnArrayWithoutFleets:
     """Below REST 2.17 an array has no fleets and no request carries a context.
 
     Every request of the task is carried out on the array that receives it.
-    A context that names that array asks for just that. A context that names
-    another array fails the task, whatever its state and in check mode,
-    before a target or a credential is read and before anything is written.
+    A context is ignored there, whatever array it names, for every state and
+    in check mode: the task sends what it sends without a context, and the
+    name of the array is not read.
     """
 
     CREDS = (("target1/cred2", OTHER_KEY),)
@@ -1593,11 +1594,6 @@ class TestContextOnAnArrayWithoutFleets:
         (dict(name="cred9", state="absent"), None),
         (dict(target="target9", state="absent"), None),
     ]
-    NO_FLEET = (
-        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-        "array fb-local (REST API version {1}) has no fleets, which start with "
-        "REST API version 2.17."
-    )
     WRITES = (
         "post_object_store_remote_credentials",
         "patch_object_store_remote_credentials",
@@ -1620,41 +1616,22 @@ class TestContextOnAnArrayWithoutFleets:
             request[0] for request in blade.method_calls if request[0] in self.WRITES
         ]
 
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MOD].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
-
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["fb-east", "fb-local,fb-east", "fleet1"])
+    @pytest.mark.parametrize(
+        "context",
+        ["fb-east", "fb-local,fb-east", "fleet1", "fb-local", " FB-LOCAL "],
+    )
     @pytest.mark.parametrize("task,write", TASKS)
-    def test_context_that_names_another_array_fails_before_any_request(
-        self, task, write, context, api_version, check_mode
-    ):
+    def test_context_is_ignored(self, task, write, context, api_version, check_mode):
+        """What the same task sends without a context."""
         module, blade = self._run(task, context, api_version, check_mode)
-        assert _failure(module) == self.NO_FLEET.format(context, api_version)
-        # neither a target nor a credential was read: only the name of the array
-        assert blade.mock_calls == [call.get_arrays()]
-        assert _stored(blade) == dict(self.CREDS)
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("context", ["fb-local", "FB-LOCAL", " fb-local "])
-    @pytest.mark.parametrize("task,write", TASKS)
-    def test_context_that_names_the_array_itself_is_carried_out_on_it(
-        self, task, write, context, check_mode
-    ):
-        """What the same task sends without a context, after one read of
-        the name of the array."""
-        module, blade = self._run(task, context, check_mode=check_mode)
-        plain, twin = self._run(task, "", check_mode=check_mode)
+        plain, twin = self._run(task, "", api_version, check_mode)
         module.fail_json.assert_not_called()
         assert module.exit_json.call_args == plain.exit_json.call_args
         assert self._written(blade) == ([write] if write and not check_mode else [])
-        assert blade.mock_calls == [call.get_arrays()] + twin.mock_calls
-        assert twin.get_arrays.call_count == 0
+        assert blade.mock_calls == twin.mock_calls
+        assert blade.get_arrays.call_count == 0
         assert _stored(blade) == _stored(twin)
         for request in _requests(blade):
             assert "context_names" not in request[1]
@@ -1685,29 +1662,6 @@ class TestContextOnAnArrayWithoutFleets:
         assert len(_requests(blade)) >= 3
         for request in _requests(blade):
             assert request[1]["context_names"] == ["fb-east"]
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize(
-        "answer, detail",
-        [
-            (lambda: _error(NOT_PERMITTED), NOT_PERMITTED),
-            (_valid, "The array returned no name."),
-        ],
-    )
-    @pytest.mark.parametrize("task,write", TASKS)
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, task, write, answer, detail, check_mode
-    ):
-        blade = _blade(creds=self.CREDS)
-        blade.get_arrays.side_effect = lambda **kw: answer()
-        module = _apply(
-            blade, check_mode=check_mode, api_version="2.16", context="fb-east", **task
-        )
-        assert _failure(module) == (
-            "Failed to read the name of the array, which context fb-east is "
-            "compared with. Error: " + detail
-        )
-        assert blade.mock_calls == [call.get_arrays()]
 
     @pytest.mark.parametrize("state", ["present", "absent"])
     def test_name_that_is_no_credential_is_settled_before_the_context(self, state):

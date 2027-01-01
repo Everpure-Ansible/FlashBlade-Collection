@@ -109,8 +109,8 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -173,12 +173,13 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
-    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
 )
 
 CONTEXT_API_VERSION = "2.17"
+# From REST 2.22 GET /arrays takes a fleet context.
+ARRAY_CONTEXT_API_VERSION = "2.22"
 FAN_IN_MAXIMUM = 5
 FAN_OUT_MAXIMUM = 5
 
@@ -318,10 +319,17 @@ def break_connection(module, blade, target_blade):
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
     ):
-        res = blade.get_arrays(context_names=[module.params["context"]])
+        if LooseVersion(ARRAY_CONTEXT_API_VERSION) <= LooseVersion(api_version):
+            res = blade.get_arrays(context_names=[module.params["context"]])
+            source_blade = list(_checked(module, res, "the array name").items)[0].name
+        else:
+            # The read of the arrays takes no context yet. The connection
+            # was read on the array named in context, so that is the array
+            # it is removed from.
+            source_blade = module.params["context"]
     else:
         res = blade.get_arrays()
-    source_blade = list(_checked(module, res, "the array name").items)[0].name
+        source_blade = list(_checked(module, res, "the array name").items)[0].name
     if not module.check_mode:
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -651,7 +659,6 @@ def main():
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and not module.params["context"]

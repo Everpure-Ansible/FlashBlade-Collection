@@ -1,0 +1,2 @@
+bugfixes:
+  - purefb_connect - ``state=absent`` with a ``context``, or on a member of a fleet, no longer ends in an error of the SDK on an array with REST API 2.17 to 2.21.

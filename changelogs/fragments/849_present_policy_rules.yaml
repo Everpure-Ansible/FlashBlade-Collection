@@ -11,8 +11,6 @@ bugfixes:
     no longer reports a change on every run.
   - purefb_policy - ``state=present`` and ``state=copy`` fail for a ``name`` or ``account`` that holds a ``*``,
     instead of acting on the first policy the pattern matches.
-  - purefb_policy - a ``context`` that names another array fails the task on an array whose Purity//FB version has no
-    fleets (REST API below 2.17), instead of being ignored.
   - purefb_policy - check mode fails for a snapshot policy rule that a real run refuses.
   - purefb_policy - a new access policy rule without ``actions`` or ``object_resources`` fails in check mode too, and
     before the policy is created.

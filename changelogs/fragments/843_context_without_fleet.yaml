@@ -1,6 +1,2 @@
 bugfixes:
-  - purefb_fs - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
   - purefb_fs - the realm of a new filesystem is read on the array named in ``context`` (REST API 2.24 and later).
-  - purefb_bucket - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
-trivial:
-  - module_utils - shared check for a ``context`` on an array whose Purity//FB version has no fleets.

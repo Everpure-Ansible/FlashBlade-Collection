@@ -2273,16 +2273,11 @@ class TestContextOnAnArrayWithoutFleets:
     """Below REST 2.17 an array has no fleets and no request carries a context.
 
     Every request of the task is carried out on the array that receives it.
-    A context that names that array asks for just that. A context that names
-    another array fails the task, whatever its state and in check mode,
-    before a filesystem or a snapshot is read and before anything is written.
+    A context is ignored there, whatever array it names, for every state and
+    in check mode: the task sends what it sends without a context, and the
+    name of the array is not read.
     """
 
-    NO_FLEET = (
-        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-        "array array1 (REST API version {1}) has no fleets, which start with "
-        "REST API version 2.17."
-    )
     # the task, the snapshot fs.snap as the array has it (exists, destroyed),
     # and the requests that change something
     TASKS = [
@@ -2371,43 +2366,23 @@ class TestContextOnAnArrayWithoutFleets:
             for request in blade.mock_calls
         ]
 
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MODULE].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
-
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize(
+        "context", ["array2", "array1,array2", "fleet1", "array1", " ARRAY1 "]
+    )
     @pytest.mark.parametrize("task,snapshot,writes", TASKS)
-    def test_context_that_names_another_array_fails_before_any_request(
+    def test_context_is_ignored(
         self, task, snapshot, writes, context, api_version, check_mode
     ):
-        module, blade = self._run(task, snapshot, context, api_version, check_mode)
-        module.exit_json.assert_not_called()
-        assert _fail_msg(module) == self.NO_FLEET.format(context, api_version)
-        # no filesystem and no snapshot was read: only the name of the array
-        assert blade.mock_calls == [call.get_arrays()]
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
-    @pytest.mark.parametrize("task,snapshot,writes", TASKS)
-    def test_context_that_names_the_array_itself_is_carried_out_on_it(
-        self, task, snapshot, writes, context, api_version, check_mode
-    ):
-        """What the same task sends without a context, after one read of
-        the name of the array."""
+        """What the same task sends without a context."""
         module, blade = self._run(task, snapshot, context, api_version, check_mode)
         plain, twin = self._run(task, snapshot, "", api_version, check_mode)
         module.fail_json.assert_not_called()
         assert module.exit_json.call_args == plain.exit_json.call_args
         assert module.exit_json.call_args.kwargs["changed"] is bool(writes)
-        assert blade.mock_calls[0] == call.get_arrays()
-        assert self._requests(blade)[1:] == self._requests(twin)
-        assert twin.get_arrays.call_count == 0
+        assert self._requests(blade) == self._requests(twin)
+        assert blade.get_arrays.call_count == 0
         assert self._written(blade) == ([] if check_mode else writes)
         for request in blade.mock_calls:
             assert "context_names" not in request[2]
@@ -2440,52 +2415,26 @@ class TestContextOnAnArrayWithoutFleets:
             assert request[2]["context_names"] == ["array2"]
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("answer", ["refused", "empty", "no name"])
-    @pytest.mark.parametrize("state", ["present", "restore", "absent", "copy"])
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, state, answer, check_mode
-    ):
-        blade = _blade(snapshots=[_snapshot()])
-        refused = Mock(spec=["status_code", "errors"])
-        refused.status_code = 403
-        refused.errors = [Mock(message=REFUSED)]
-        unnamed = Mock()
-        unnamed.name = None
-        blade.get_arrays.return_value = {
-            "refused": refused,
-            "empty": _response([]),
-            "no name": _response([unnamed]),
-        }[answer]
-        module = _module(state=state, context="array2")
-        module.check_mode = check_mode
-        _run_main(module, blade, _filesystem(), api_version="2.16", expect=FailJson)
-        assert _fail_msg(module) == (
-            "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: "
-            + (REFUSED if answer == "refused" else "The array returned no name.")
-        )
-        assert blade.mock_calls == [call.get_arrays()]
-
-    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
         "context, api_version, message",
         [
-            ("array2", "2.16", NO_FLEET.format("array2", "2.16")),
+            ("array2", "2.16", "Minimum FlashBlade REST version for keep_for: 2.31"),
             ("array1", "2.16", "Minimum FlashBlade REST version for keep_for: 2.31"),
             ("", "2.16", "Minimum FlashBlade REST version for keep_for: 2.31"),
             ("array2", "2.30", "Minimum FlashBlade REST version for keep_for: 2.31"),
         ],
     )
-    def test_keep_for_is_refused_as_before_once_the_context_is_settled(
+    def test_keep_for_is_refused_with_a_context_as_without_one(
         self, context, api_version, message, check_mode
     ):
-        """The context is settled first; keep_for is judged as it was."""
+        """keep_for is judged by the REST version alone, before anything is
+        read."""
         module, blade = self._run(
             {"state": "present", "keep_for": 60}, None, context, api_version, check_mode
         )
         module.exit_json.assert_not_called()
         assert _fail_msg(module) == message
-        assert self._written(blade) == []
+        assert blade.mock_calls == []
 
     @pytest.mark.parametrize("context", ["", "array2"])
     def test_keep_for_is_sent_as_before_where_the_array_takes_it(self, context):

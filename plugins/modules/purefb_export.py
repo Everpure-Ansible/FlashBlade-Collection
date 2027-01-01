@@ -138,8 +138,8 @@ options:
       and the context name to be a member of the same fleet. The task fails
       for an array that is not in the fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     type: str
     default: ""
 extends_documentation_fragment:
@@ -252,7 +252,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
-    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     local_array_name,
@@ -1094,14 +1093,10 @@ def main():
         _check_policies(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    # An array below the REST version of the context is in no fleet and its
-    # requests take no context, so a context that names another array fails
-    # the task here, for every state and in check mode, before anything is
-    # read.
-    fail_if_context_without_fleet(module, blade, api_version, MIN_API_VERSION)
     if LooseVersion(MIN_API_VERSION) > LooseVersion(api_version):
-        # What is left is a context that names this array itself: the task
-        # is carried out on it, with requests that take no context.
+        # An array below the REST version of the context is in no fleet and
+        # its requests take no context: a context is ignored there, and the
+        # task is carried out on the array that receives it.
         module.params["context"] = ""
         if LooseVersion(EXPORT_API_VERSION) > LooseVersion(api_version):
             if state == "absent":

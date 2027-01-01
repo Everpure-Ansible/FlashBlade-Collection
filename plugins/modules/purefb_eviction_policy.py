@@ -43,10 +43,11 @@ options:
       control character such as a line break, also as the realm or the
       policy of C(realm::policy). With I(state=absent) the task reports no
       change for such a name, with a warning, and deletes nothing.
-    - With I(state=present) and I(file_systems), a name with a C(*) or with
-      two or more names separated by commas, which the array reads as a
-      pattern or as a list of names, is refused. The file systems of a task
-      are attached to and detached from one policy.
+    - With I(state=present), a name with a C(*) or with two or more names
+      separated by commas, which the array reads as a pattern or as a list
+      of names, is refused before the array is contacted. A task creates or
+      changes one policy, and its file systems are attached to and detached
+      from one policy.
     type: str
     required: true
   state:
@@ -87,8 +88,8 @@ options:
       longer exists but a policy with the new name exists in the same
       realm, the rename is treated as already applied and that policy is
       managed under its new name.
-    - With I(file_systems), a new name with a C(*) or with two or more
-      names separated by commas is refused, as for I(name).
+    - A new name with a C(*) or with two or more names separated by commas
+      is refused, as for I(name).
     type: str
   file_systems:
     description:
@@ -313,15 +314,52 @@ def _file_system_name(name):
     return name
 
 
+def _check_one_policy(module):
+    """Fail a task that creates or changes a policy unless it names one.
+
+    The array answers a read of a list of names or of a pattern with every
+    policy it stands for. The first of them would be taken for the policy
+    of the task: its settings would be compared, and the change, the rename
+    and the file systems of the task would be sent under the list or the
+    pattern, which addresses policies the task does not name. Such a name
+    fails the task. The same holds for rename, which is read to see whether
+    the rename has been applied and is the name the policy is managed under
+    once it has.
+
+    A comma at either end of one name leaves that name and is not refused.
+    This is decided before the array is contacted, in check mode too. A
+    task with state absent never gets here.
+    """
+    for option in ("name", "rename"):
+        value = module.params[option]
+        if not _names_several_policies(value):
+            continue
+        if module.params["file_systems"] is not None:
+            module.fail_json(
+                msg=(
+                    "Cannot attach or detach the file systems of data eviction "
+                    "policy {0}: {1} is not the name of one policy. The array "
+                    "reads a comma as a separator of names and * as a pattern, "
+                    "and file_systems is the list of the file systems of one "
+                    "policy."
+                ).format(value, option)
+            )
+        module.fail_json(
+            msg=(
+                "Cannot create or change data eviction policy {0}: {1} is not "
+                "the name of one policy. The array reads a comma as a "
+                "separator of names and * as a pattern, and a task manages "
+                "one policy."
+            ).format(value, option)
+        )
+
+
 def _check_file_systems(module):
-    """Settle from the task alone what its file systems are attached to.
+    """Settle from the task alone which file systems it lists.
 
     The file systems of a task are attached to, and detached from, the
-    policy under the name of the task. Under a list of names or a pattern
-    those requests would also address policies whose file systems the task
-    does not list, so such a name fails the task. The same holds for
-    rename, which is the name the policy is managed under once the rename
-    has been applied.
+    policy under the name of the task, which _check_one_policy has settled
+    to be the name of one policy.
 
     Each entry of file_systems is compared with the attached file systems
     by its name. The array ignores the blanks around a name and reads a
@@ -336,18 +374,6 @@ def _check_file_systems(module):
 
     This is decided before the array is contacted, in check mode too.
     """
-    for option in ("name", "rename"):
-        value = module.params[option]
-        if _names_several_policies(value):
-            module.fail_json(
-                msg=(
-                    "Cannot attach or detach the file systems of data eviction "
-                    "policy {0}: {1} is not the name of one policy. The array "
-                    "reads a comma as a separator of names and * as a pattern, "
-                    "and file_systems is the list of the file systems of one "
-                    "policy."
-                ).format(value, option)
-            )
     names = []
     for entry in module.params["file_systems"]:
         found = [one_object_name(part) for part in entry.split(",") if part.strip()]
@@ -740,13 +766,13 @@ def main():
     # character: a delete for such a name is settled before the array is
     # contacted. Any other state is left alone.
     _absent_unless_one_policy(module)
-    if (
-        module.params["state"] == "present"
-        and module.params["file_systems"] is not None
-    ):
-        # A task that lists file systems names one policy and file systems
-        # by their names; a delete does not use the list.
-        _check_file_systems(module)
+    if module.params["state"] == "present":
+        # A task that creates or changes a policy names one policy
+        _check_one_policy(module)
+        if module.params["file_systems"] is not None:
+            # A task that lists file systems names them by their names; a
+            # delete does not use the list.
+            _check_file_systems(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):

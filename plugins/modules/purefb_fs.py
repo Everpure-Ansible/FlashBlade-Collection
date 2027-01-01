@@ -382,8 +382,8 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -618,7 +618,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
-    fail_if_context_without_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -2174,10 +2173,6 @@ def main():
     _check_policy_name(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    # Below the REST version of the context no request carries it, so a
-    # context that names another array fails the task here, for every state
-    # and before anything is read or written.
-    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     # The checks of option values below belong to state=present. A removal
     # uses none of those options, so state=absent checks none of them.
     if state == "present" and (

@@ -178,6 +178,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
+# From REST 2.22 GET /arrays takes a fleet context.
+ARRAY_CONTEXT_API_VERSION = "2.22"
 FAN_IN_MAXIMUM = 5
 FAN_OUT_MAXIMUM = 5
 
@@ -317,10 +319,17 @@ def break_connection(module, blade, target_blade):
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
     ):
-        res = blade.get_arrays(context_names=[module.params["context"]])
+        if LooseVersion(ARRAY_CONTEXT_API_VERSION) <= LooseVersion(api_version):
+            res = blade.get_arrays(context_names=[module.params["context"]])
+            source_blade = list(_checked(module, res, "the array name").items)[0].name
+        else:
+            # The read of the arrays takes no context yet. The connection
+            # was read on the array named in context, so that is the array
+            # it is removed from.
+            source_blade = module.params["context"]
     else:
         res = blade.get_arrays()
-    source_blade = list(_checked(module, res, "the array name").items)[0].name
+        source_blade = list(_checked(module, res, "the array name").items)[0].name
     if not module.check_mode:
         if (
             LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)

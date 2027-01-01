@@ -2059,3 +2059,144 @@ class TestContextOnAnArrayWithoutFleets:
         module.exit_json.assert_called_once_with(changed=False)
         login.assert_not_called()
         assert blade.mock_calls == []
+
+
+class TestDisconnectBeforeTheArraysTakeAContext:
+    """From REST 2.17 the requests for the array connections carry the context.
+
+    The read of the arrays takes a context from REST 2.22 only: before it the
+    client of the SDK refuses the argument. A disconnect with a context, or
+    on a member of a fleet, needs no such read there: the connection is
+    removed from the array named in context.
+    """
+
+    BEFORE = ["2.17", "2.19", "2.21"]
+
+    @staticmethod
+    def _run(context, api_version, check_mode=False, fleet=False, refuse=False):
+        """Disconnect from the target on an array whose client takes a
+        context for the read of the arrays from REST 2.22, as the SDK does."""
+        module = _module(
+            check_mode=check_mode, state="absent", target_api=None, context=context
+        )
+        blade = _blade([_target()])
+        local = Mock(spec=["name"])
+        local.name = LOCAL_NAME
+
+        def get_arrays(**kwargs):
+            if "context_names" in kwargs and LooseVersion(api_version) < LooseVersion(
+                "2.22"
+            ):
+                raise TypeError(
+                    "get_arrays() got an unexpected keyword argument 'context_names'"
+                )
+            return _ok([local])
+
+        blade.get_arrays.side_effect = get_arrays
+        if fleet:
+            blade.get_fleets.side_effect = lambda **kwargs: _ok([Mock()])
+        if refuse:
+            blade.delete_array_connections.return_value = _refused()
+        with patch(MOD + ".get_rest_api_version", return_value=api_version):
+            _run_main(module, blade)
+        return module, blade
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", BEFORE)
+    def test_disconnect_with_a_context_does_not_read_the_arrays(
+        self, client, api_version, check_mode
+    ):
+        module, blade = self._run("fb-east", api_version, check_mode)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_arrays.assert_not_called()
+        wanted = [call.get_array_connections(context_names=["fb-east"])]
+        if not check_mode:
+            wanted.append(
+                call.delete_array_connections(
+                    remote_names=[REMOTE_NAME], context_names=["fb-east"]
+                )
+            )
+        assert blade.mock_calls == wanted
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", BEFORE)
+    def test_member_of_a_fleet_disconnects_without_a_context(
+        self, client, api_version, check_mode
+    ):
+        """Its own name is the context: it is read once, without a context."""
+        module, blade = self._run("", api_version, check_mode, fleet=True)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        wanted = [
+            call.get_fleets(),
+            call.get_arrays(),
+            call.get_array_connections(context_names=[LOCAL_NAME]),
+        ]
+        if not check_mode:
+            wanted.append(
+                call.delete_array_connections(
+                    remote_names=[REMOTE_NAME], context_names=[LOCAL_NAME]
+                )
+            )
+        assert blade.mock_calls == wanted
+
+    @pytest.mark.parametrize("api_version", BEFORE)
+    def test_refused_disconnect_names_the_array_of_the_context(
+        self, client, api_version
+    ):
+        module, blade = self._run("fb-east", api_version, refuse=True)
+        assert _failure(module) == (
+            "Failed to disconnect peer-array from fb-east. "
+            "Error: Operation not permitted."
+        )
+        module.exit_json.assert_not_called()
+        blade.get_arrays.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", BEFORE)
+    def test_array_in_no_fleet_reads_its_name_without_a_context(
+        self, client, api_version, check_mode
+    ):
+        """Unchanged: a task without a context on an array in no fleet."""
+        module, blade = self._run("", api_version, check_mode)
+        module.exit_json.assert_called_once_with(changed=True)
+        wanted = [call.get_fleets(), call.get_array_connections(), call.get_arrays()]
+        if not check_mode:
+            wanted.append(call.delete_array_connections(remote_names=[REMOTE_NAME]))
+        assert blade.mock_calls == wanted
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("api_version", ["2.22", "2.24", "2.30"])
+    def test_arrays_are_read_with_the_context_where_they_take_one(
+        self, client, api_version, check_mode
+    ):
+        """Unchanged from REST 2.22: the name comes from the array named in
+        context, in check mode too."""
+        module, blade = self._run("fb-east", api_version, check_mode)
+        module.exit_json.assert_called_once_with(changed=True)
+        wanted = [
+            call.get_array_connections(context_names=["fb-east"]),
+            call.get_arrays(context_names=["fb-east"]),
+        ]
+        if not check_mode:
+            wanted.append(
+                call.delete_array_connections(
+                    remote_names=[REMOTE_NAME], context_names=["fb-east"]
+                )
+            )
+        assert blade.mock_calls == wanted
+
+    def test_refused_read_of_the_arrays_is_reported_where_they_take_a_context(
+        self, client
+    ):
+        """Unchanged from REST 2.22."""
+        module = _module(state="absent", target_api=None, context="fb-east")
+        blade = _blade([_target()])
+        blade.get_arrays.side_effect = lambda **kwargs: _refused()
+        with patch(MOD + ".get_rest_api_version", return_value="2.22"):
+            _run_main(module, blade)
+        assert _failure(module) == (
+            "Failed to read the array name. Error: Operation not permitted."
+        )
+        assert _writes(blade) == []

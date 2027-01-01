@@ -615,6 +615,26 @@ class RealmItem:
         self.destroyed = destroyed
 
 
+class PagedItems:
+    """The items of a listing as the SDK hands them over.
+
+    The SDK fetches the next page when the items are read beyond the page
+    it has. Asked for its length, it gives the total the array sent and,
+    without one, the length of the page it has.
+    """
+
+    def __init__(self, *pages):
+        self.pages = list(pages)
+
+    def __len__(self):
+        return len(self.pages[0])
+
+    def __iter__(self):
+        for page in self.pages:
+            for item in page:
+                yield item
+
+
 def realm_client(answer):
     """A client that answers the read of a realm and has nothing else."""
     client = Mock(spec=["get_realms"])
@@ -672,6 +692,22 @@ class TestFailIfRealmIsNotShown:
         assert self._read(module, client) is True
         module.fail_json.assert_not_called()
         assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    def test_realm_on_a_later_page_of_the_listing_is_shown(self):
+        """The items are read to their end: a first page without the realm
+        does not say that the realm is not shown."""
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse(PagedItems([], [RealmItem("realm1")])))
+        assert self._read(module, client) is True
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    def test_realm_on_no_page_of_the_listing_fails_the_task(self):
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse(PagedItems([], [])))
+        with pytest.raises(SystemExit):
+            self._read(module, client)
+        module.fail_json.assert_called_once_with(msg=self.HIDDEN)
 
     @pytest.mark.parametrize("message", [NO_REALM, "Realm Does Not Exist."])
     def test_realm_that_does_not_exist_has_no_object(self, message):

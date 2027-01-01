@@ -305,7 +305,9 @@ def fail_if_realm_is_not_shown(
         return False
     res = blade.get_realms(names=[realm], **kwargs)
     if res.status_code == 200:
-        if not list(res.items or []):
+        # The items are read to their end: the SDK fetches a listing page by
+        # page, and the length of its items says nothing of a later page.
+        if not ([] if res.items is None else list(res.items)):
             module.fail_json(
                 msg="{0} cannot be looked up: realm {1} is not shown to the "
                 "identity of this task.".format(what, realm)

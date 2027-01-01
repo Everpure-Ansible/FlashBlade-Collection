@@ -281,9 +281,29 @@ options:
     description:
       - The access control style that is utilized for client actions such
         as setting file and directory ACLs.
+      - Changing an existing filesystem from C(nfs), C(smb) or C(shared) to
+        C(independent) or C(mode-bits) requires
+        I(discard_detailed_permissions).
     type: str
     default: shared
     choices: [ 'nfs', 'smb', 'shared', 'independent', 'mode-bits' ]
+  discard_detailed_permissions:
+    description:
+      - Confirm that the detailed permissions of an existing filesystem are
+        discarded when I(access_control) changes from C(nfs), C(smb) or
+        C(shared) to C(independent) or C(mode-bits).
+      - Such a change loses the access control lists set within the
+        filesystem, and NFS permissions are then enforced by mode bits
+        only. The array requires the confirmation for an empty filesystem
+        as well. Without it the task fails before anything is changed, in
+        check mode too.
+      - Used only for that change. Nothing is sent for it with any other
+        change, so a task that keeps it set to C(true) reports no change
+        once the filesystem has the wanted I(access_control).
+      - Not used when the filesystem is created and with I(state=absent).
+    type: bool
+    default: false
+    version_added: "1.31.0"
   safeguard_acls:
     description:
       - Safeguards ACLs on a filesystem.
@@ -548,6 +568,15 @@ EXAMPLES = """
     fb_url: 10.10.10.2
     api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
 
+- name: Change filesystem foo to mode-bits access control and discard its ACLs
+  everpure.flashblade.purefb_fs:
+    name: foo
+    access_control: mode-bits
+    discard_detailed_permissions: true
+    state: present
+    fb_url: 10.10.10.2
+    api_token: T-55a68eb5-c785-4720-a2ca-8b03903bf641
+
 - name: Attach export_policy to filesystem foo (deprecated - prefer purefb_export)
   everpure.flashblade.purefb_fs:
     name: foo
@@ -634,6 +663,10 @@ CONTEXT_API_VERSION = "2.17"
 REALM_API_VERSION = "2.19"
 REALM_CONTEXT_API_VERSION = "2.24"
 QUIESCE_API_VERSION = "2.28"
+# Access control styles that keep access control lists, and the styles that
+# keep mode bits only for NFS clients.
+DETAILED_ACCESS_CONTROL = ("nfs", "smb", "shared")
+MODE_BITS_ACCESS_CONTROL = ("independent", "mode-bits")
 
 
 def _item_count(res):
@@ -1427,6 +1460,20 @@ def _check_create_only_options(module, blade, fsys, api_version):
             )
 
 
+def _discards_detailed_permissions(current, wanted):
+    """Return True when a change of the access control style discards the
+    detailed permissions of the filesystem.
+
+    The array changes a filesystem from ``nfs``, ``smb`` or ``shared`` to
+    ``independent`` or ``mode-bits`` only in a request that carries
+    ``discard_detailed_permissions``, also when the filesystem is empty. It
+    refuses that parameter in every other request: for any other change of
+    the style, for a style that stays as it is and for a request that
+    carries no style.
+    """
+    return current in DETAILED_ACCESS_CONTROL and wanted in MODE_BITS_ACCESS_CONTROL
+
+
 def _patch_body(before, after):
     """Return the FileSystemPatch arguments for the attributes that differ.
 
@@ -1617,6 +1664,17 @@ def modify_fs(module, blade):
             new_fsys[key] = module.params[param]
     if module.params["access_control"] != fsys.multi_protocol.access_control_style:
         new_fsys["acs"] = module.params["access_control"]
+    # The confirmation is sent only with the change that needs it. The array
+    # refuses the change without it, and would do so after the recovery and
+    # the policy membership of the task were written.
+    discard_permissions = _discards_detailed_permissions(before["acs"], new_fsys["acs"])
+    if discard_permissions and not module.params.get("discard_detailed_permissions"):
+        module.fail_json(
+            msg="Changing access_control of filesystem {0} from {1} to {2} "
+            "discards the detailed permissions (access control lists) set "
+            "within the filesystem; set discard_detailed_permissions=true to "
+            "confirm.".format(fs_name, before["acs"], new_fsys["acs"])
+        )
     if module.params["writable"] is not None:
         if not module.params["writable"] and fsys.writable:
             new_fsys["writable"] = module.params["writable"]
@@ -1693,12 +1751,17 @@ def modify_fs(module, blade):
     if patch_body:
         changed = True
         if not module.check_mode:
+            patch_kwargs = dict(context_kwargs)
+            if discard_permissions and module.params.get(
+                "discard_detailed_permissions"
+            ):
+                patch_kwargs["discard_detailed_permissions"] = True
             res = blade.patch_file_systems(
                 names=[fs_name],
                 file_system=FileSystemPatch(**patch_body),
                 discard_non_snapshotted_data=module.params["discard_snaps"],
                 ignore_usage=module.params["ignore_usage"],
-                **context_kwargs
+                **patch_kwargs
             )
             if res.status_code != 200:
                 module.fail_json(
@@ -2147,6 +2210,7 @@ def main():
                 default="shared",
                 choices=["nfs", "smb", "shared", "independent", "mode-bits"],
             ),
+            discard_detailed_permissions=dict(type="bool", default=False),
             size=dict(type="str"),
             export_policy=dict(type="str"),
             share_policy=dict(type="str"),

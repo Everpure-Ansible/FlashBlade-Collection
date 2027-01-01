@@ -2849,6 +2849,8 @@ class TestPurefbFs:
             {
                 "name": "test-fs",
                 "access_control": "independent",  # Change from shared
+                # the array only makes this change with the confirmation
+                "discard_detailed_permissions": True,
             }
         )
         mock_module.params = params
@@ -2894,7 +2896,10 @@ class TestPurefbFs:
         modify_fs(mock_module, mock_blade)
 
         # Verify
+        mock_module.fail_json.assert_not_called()
         mock_blade.patch_file_systems.assert_called()
+        patch_kwargs = mock_blade.patch_file_systems.call_args_list[0].kwargs
+        assert patch_kwargs["discard_detailed_permissions"] is True
         mock_module.exit_json.assert_called()
 
     @patch("plugins.modules.purefb_fs.get_filesystem")
@@ -9234,3 +9239,414 @@ class TestPurefbFs:
         assert _patch_body(before, dict(before, provisioned=2, destroyed=True)) == {
             "provisioned": 2
         }
+
+    # ---- discard_detailed_permissions ----
+
+    # The styles that keep access control lists, and the styles that keep
+    # mode bits only for NFS clients.
+    DETAILED_STYLES = ("nfs", "smb", "shared")
+    MODE_BITS_STYLES = ("independent", "mode-bits")
+    STYLES = DETAILED_STYLES + MODE_BITS_STYLES
+    # Answers of the array to a change of the style.
+    NEEDS_CONFIRMATION = (
+        'Cannot change the access control style to "mode-bits" or "independent", '
+        'or set SMB ACL mode, when the access control style is one of "nfs", '
+        '"shared", or "smb", unless the discard detailed permissions option is '
+        "specified."
+    )
+    CONFIRMATION_NOT_ALLOWED = (
+        "The discard detailed permissions option cannot be specified unless the "
+        'access control style is being changed from one of "nfs", "shared", or '
+        '"smb" to "mode-bits" or "independent".'
+    )
+
+    def _discarding(self):
+        """Every change of the style that discards the detailed permissions."""
+        return [
+            (current, wanted)
+            for current in self.DETAILED_STYLES
+            for wanted in self.MODE_BITS_STYLES
+        ]
+
+    def _not_discarding(self):
+        """Every other pair of styles, a style that stays included."""
+        return [
+            (current, wanted)
+            for current in self.STYLES
+            for wanted in self.STYLES
+            if (current, wanted) not in self._discarding()
+        ]
+
+    def _styled_fs(self, style, **overrides):
+        fs = self._existing_fs(name="fs1", **overrides)
+        fs.multi_protocol.access_control_style = style
+        return fs
+
+    def _confirmations(self, mock_blade):
+        """What each PATCH of the filesystem carried as the confirmation."""
+        return [
+            call.kwargs.get("discard_detailed_permissions", "not sent")
+            for call in mock_blade.patch_file_systems.call_args_list
+        ]
+
+    def _array_rules(self, fs):
+        """An array that answers a PATCH of ``fs`` as the array does: a
+        change of the style that discards the detailed permissions needs the
+        confirmation, and the confirmation is refused in every other request.
+        A request that is accepted is applied to ``fs``."""
+        import plugins.modules.purefb_fs as under_test
+
+        def prepare(mock_blade):
+            def patch_fs(**kwargs):
+                body = under_test.FileSystemPatch.call_args.kwargs
+                wanted = None
+                if "multi_protocol" in body:
+                    wanted = under_test.MultiProtocol.call_args.kwargs.get(
+                        "access_control_style"
+                    )
+                current = fs.multi_protocol.access_control_style
+                needed = (
+                    current in self.DETAILED_STYLES and wanted in self.MODE_BITS_STYLES
+                )
+                confirmed = kwargs.get("discard_detailed_permissions")
+                if confirmed and not needed:
+                    return self._refused(self.CONFIRMATION_NOT_ALLOWED)
+                if needed and not confirmed:
+                    return self._refused(self.NEEDS_CONFIRMATION)
+                if wanted:
+                    fs.multi_protocol.access_control_style = wanted
+                if "destroyed" in body:
+                    fs.destroyed = body["destroyed"]
+                if "provisioned" in body:
+                    fs.provisioned = body["provisioned"]
+                return self._ok()
+
+            mock_blade.patch_file_systems.side_effect = patch_fs
+
+        return prepare
+
+    def _unconfirmed(self, current, wanted):
+        return (
+            "Changing access_control of filesystem fs1 from {0} to {1} discards "
+            "the detailed permissions (access control lists) set within the "
+            "filesystem; set discard_detailed_permissions=true to "
+            "confirm.".format(current, wanted)
+        )
+
+    def test_discard_detailed_permissions_is_an_option(self):
+        captured = {}
+
+        def make(argument_spec, **kwargs):
+            captured.update(argument_spec)
+            raise SystemExit(0)
+
+        target = "plugins.modules.purefb_fs."
+        with patch(target + "purefb_argument_spec", Mock(return_value={})):
+            with patch(target + "AnsibleModule", make):
+                with pytest.raises(SystemExit):
+                    main()
+
+        assert captured["discard_detailed_permissions"] == {
+            "type": "bool",
+            "default": False,
+        }
+        start = DOCUMENTATION.index("\n  discard_detailed_permissions:\n")
+        end = DOCUMENTATION.index("\n  safeguard_acls:\n", start)
+        text = " ".join(DOCUMENTATION[start:end].split())
+        assert "type: bool default: false" in text
+        styles = "from C(nfs), C(smb) or C(shared) to C(independent) or C(mode-bits)"
+        assert styles in text
+
+    def test_style_change_that_discards_permissions_needs_the_confirmation(self):
+        """Without the option, or with it set to false, the task fails
+        before anything is sent, in check mode as in a real run."""
+        for current, wanted in self._discarding():
+            for check_mode in (False, True):
+                for given in ({}, {"discard_detailed_permissions": False}):
+                    mock_module, mock_blade, models = self._modify(
+                        self._styled_fs(current),
+                        check_mode=check_mode,
+                        access_control=wanted,
+                        **given
+                    )
+
+                    mock_module.fail_json.assert_called_once_with(
+                        msg=self._unconfirmed(current, wanted)
+                    )
+                    mock_module.exit_json.assert_not_called()
+                    assert self._writes(mock_blade) == []
+
+    def test_unconfirmed_style_change_leaves_the_rest_of_the_task_unsent(self):
+        """The recovery of a destroyed filesystem, the policy membership
+        and the other attributes of the task are not written either."""
+        for check_mode in (False, True):
+            mock_module, mock_blade, models = self._modify(
+                self._styled_fs("shared", destroyed=True),
+                check_mode=check_mode,
+                access_control="mode-bits",
+                policy="snap",
+                size="2G",
+                export_policy="export1",
+            )
+
+            mock_module.fail_json.assert_called_once_with(
+                msg=self._unconfirmed("shared", "mode-bits")
+            )
+            mock_blade.get_policies_file_systems.assert_not_called()
+            assert self._writes(mock_blade) == []
+
+    def test_unconfirmed_style_change_fails_through_main(self):
+        for check_mode in (False, True):
+            params = self._fu_params(name="fs1", access_control="independent")
+            mock_module, mock_blade = self._run_main_at(
+                "2.30", params, self._styled_fs("nfs"), check_mode
+            )
+
+            mock_module.fail_json.assert_called_once_with(
+                msg=self._unconfirmed("nfs", "independent")
+            )
+            assert self._written_names(mock_blade) == []
+
+    def test_confirmed_style_change_sends_the_confirmation(self):
+        for current, wanted in self._discarding():
+            mock_module, mock_blade, models = self._modify(
+                self._styled_fs(current),
+                access_control=wanted,
+                discard_detailed_permissions=True,
+            )
+
+            mock_module.fail_json.assert_not_called()
+            models["MultiProtocol"].assert_called_once_with(access_control_style=wanted)
+            models["FileSystemPatch"].assert_called_once_with(
+                multi_protocol=models["MultiProtocol"].return_value
+            )
+            mock_blade.patch_file_systems.assert_called_once_with(
+                names=["fs1"],
+                file_system=models["FileSystemPatch"].return_value,
+                discard_non_snapshotted_data=False,
+                ignore_usage=False,
+                discard_detailed_permissions=True,
+            )
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_confirmed_style_change_in_check_mode_sends_nothing(self):
+        for current, wanted in self._discarding():
+            mock_module, mock_blade, models = self._modify(
+                self._styled_fs(current),
+                check_mode=True,
+                access_control=wanted,
+                discard_detailed_permissions=True,
+            )
+
+            mock_module.fail_json.assert_not_called()
+            assert self._writes(mock_blade) == []
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_confirmation_is_sent_with_every_rest_version(self):
+        """The array takes the confirmation from the first version of the
+        REST 2 API, so no version of it refuses the option. The fleet
+        context is sent from REST 2.17 as before."""
+        for api, context in (
+            ("2.0", {}),
+            ("2.15", {}),
+            ("2.16", {}),
+            ("2.17", {"context_names": ["fb1"]}),
+            ("2.30", {"context_names": ["fb1"]}),
+            ("2.31", {"context_names": ["fb1"]}),
+        ):
+            params = self._fu_params(
+                name="fs1",
+                access_control="mode-bits",
+                discard_detailed_permissions=True,
+                context="fb1",
+            )
+            mock_module, mock_blade, models = self._run_fu(
+                modify_fs, params, self._styled_fs("shared"), api=api
+            )
+
+            mock_module.fail_json.assert_not_called()
+            mock_blade.patch_file_systems.assert_called_once_with(
+                names=["fs1"],
+                file_system=models["FileSystemPatch"].return_value,
+                discard_non_snapshotted_data=False,
+                ignore_usage=False,
+                discard_detailed_permissions=True,
+                **context
+            )
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_unconfirmed_style_change_fails_with_every_rest_version(self):
+        for api in ("2.0", "2.15", "2.16", "2.17", "2.30", "2.31"):
+            params = self._fu_params(name="fs1", access_control="mode-bits")
+            mock_module, mock_blade, models = self._run_fu(
+                modify_fs, params, self._styled_fs("shared"), api=api
+            )
+
+            mock_module.fail_json.assert_called_once_with(
+                msg=self._unconfirmed("shared", "mode-bits")
+            )
+            assert self._writes(mock_blade) == []
+
+    def test_confirmation_rides_on_the_style_change_only(self):
+        """A destroyed filesystem is recovered first, and the attributes
+        that are compared after the change are written after it. Neither
+        request carries the confirmation."""
+        fs = self._styled_fs("smb", destroyed=True)
+        after = self._styled_fs("mode-bits", group_ownership="parent-directory")
+
+        def reread(mock_blade):
+            mock_blade.get_file_systems.return_value = self._ok(after)
+
+        mock_module, mock_blade, models = self._modify(
+            fs,
+            prepare=reread,
+            access_control="mode-bits",
+            size="2G",
+            discard_detailed_permissions=True,
+        )
+
+        mock_module.fail_json.assert_not_called()
+        assert [call.kwargs for call in models["FileSystemPatch"].call_args_list] == [
+            {"destroyed": False},
+            {
+                "provisioned": 2 * self.GIB,
+                "multi_protocol": models["MultiProtocol"].return_value,
+            },
+            {"group_ownership": "creator"},
+        ]
+        assert self._confirmations(mock_blade) == ["not sent", True, "not sent"]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_confirmation_is_not_sent_for_a_change_that_discards_nothing(self):
+        """Every other change of the style is the request it was, whatever
+        the option is set to, and the array is not given a confirmation
+        that it would refuse."""
+        for current, wanted in self._not_discarding():
+            for given in (
+                {},
+                {"discard_detailed_permissions": False},
+                {"discard_detailed_permissions": True},
+            ):
+                for check_mode in (False, True):
+                    fs = self._styled_fs(current)
+                    mock_module, mock_blade, models = self._modify(
+                        fs,
+                        check_mode=check_mode,
+                        prepare=self._array_rules(fs),
+                        access_control=wanted,
+                        **given
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    changes = current != wanted
+                    mock_module.exit_json.assert_called_once_with(changed=changes)
+                    if check_mode or not changes:
+                        assert self._writes(mock_blade) == []
+                        continue
+                    models["MultiProtocol"].assert_called_once_with(
+                        access_control_style=wanted
+                    )
+                    mock_blade.patch_file_systems.assert_called_once_with(
+                        names=["fs1"],
+                        file_system=models["FileSystemPatch"].return_value,
+                        discard_non_snapshotted_data=False,
+                        ignore_usage=False,
+                    )
+
+    def test_task_with_the_confirmation_left_set_is_idempotent(self):
+        """The task that changed the style is run again as it is: nothing
+        is sent. A later change of another attribute by the same task is
+        sent without the confirmation, which the array would refuse."""
+        for current, wanted in self._discarding():
+            fs = self._styled_fs(current)
+            task = {"access_control": wanted, "discard_detailed_permissions": True}
+
+            mock_module, mock_blade, models = self._modify(
+                fs, prepare=self._array_rules(fs), **task
+            )
+
+            mock_module.fail_json.assert_not_called()
+            assert self._confirmations(mock_blade) == [True]
+            mock_module.exit_json.assert_called_once_with(changed=True)
+            assert fs.multi_protocol.access_control_style == wanted
+
+            for check_mode in (True, False):
+                mock_module, mock_blade, models = self._modify(
+                    fs, check_mode=check_mode, prepare=self._array_rules(fs), **task
+                )
+
+                mock_module.fail_json.assert_not_called()
+                assert self._writes(mock_blade) == []
+                mock_module.exit_json.assert_called_once_with(changed=False)
+
+            mock_module, mock_blade, models = self._modify(
+                fs, prepare=self._array_rules(fs), size="2G", **task
+            )
+
+            mock_module.fail_json.assert_not_called()
+            models["FileSystemPatch"].assert_called_once_with(provisioned=2 * self.GIB)
+            assert self._confirmations(mock_blade) == ["not sent"]
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_array_refusal_of_an_unconfirmed_change_is_not_reached(self):
+        """The array answers the unconfirmed change with a refusal. The
+        task ends before that request, and before the writes that used to
+        be sent ahead of it."""
+        fs = self._styled_fs("shared", destroyed=True)
+        mock_module, mock_blade, models = self._modify(
+            fs,
+            prepare=self._array_rules(fs),
+            access_control="independent",
+            policy="snap",
+        )
+
+        mock_module.fail_json.assert_called_once_with(
+            msg=self._unconfirmed("shared", "independent")
+        )
+        assert self._writes(mock_blade) == []
+        assert fs.destroyed is True
+
+    def test_create_and_removal_do_not_use_the_confirmation(self):
+        """A new filesystem has no permissions to discard and a removal
+        changes no style: neither request carries the confirmation, and
+        neither task is refused for the option."""
+        for given in (True, False):
+            mock_module, mock_blade, models = self._create(
+                access_control="mode-bits",
+                safeguard_acls=False,
+                discard_detailed_permissions=given,
+            )
+
+            mock_module.fail_json.assert_not_called()
+            assert self._writes(mock_blade) == ["post_file_systems"]
+            post_kwargs = mock_blade.post_file_systems.call_args.kwargs
+            assert sorted(post_kwargs) == ["file_system", "names"]
+            mock_module.exit_json.assert_called_once_with(changed=True)
+
+            for destroyed, eradicate in ((False, False), (False, True), (True, True)):
+                params = self._fu_params(
+                    state="absent",
+                    name="fs1",
+                    eradicate=eradicate,
+                    access_control="mode-bits",
+                    discard_detailed_permissions=given,
+                )
+                mock_module, mock_blade = self._run_main_at(
+                    "2.30", params, self._styled_fs("shared", destroyed=destroyed)
+                )
+
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                for write in ("patch_file_systems", "delete_file_systems"):
+                    for call in getattr(mock_blade, write).call_args_list:
+                        assert "discard_detailed_permissions" not in call.kwargs
+
+    def test_discards_detailed_permissions_helper(self):
+        from plugins.modules.purefb_fs import _discards_detailed_permissions
+
+        for current in self.STYLES:
+            for wanted in self.STYLES:
+                assert _discards_detailed_permissions(current, wanted) is (
+                    (current, wanted) in self._discarding()
+                )
+        assert _discards_detailed_permissions(None, "mode-bits") is False

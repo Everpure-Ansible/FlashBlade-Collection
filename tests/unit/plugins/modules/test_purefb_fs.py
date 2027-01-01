@@ -9199,6 +9199,87 @@ class TestPurefbFs:
             }
             mock_module.exit_json.assert_called_once_with(changed=True)
 
+    def _listed_under(self, stored, fs):
+        """Answers of the array to the read by a filter on the name: the
+        filter compares the whole value, so a name with blanks around it
+        lists nothing."""
+
+        def prepare(mock_blade):
+            def listing(**kwargs):
+                if kwargs.get("filter") == "name='{0}'".format(stored):
+                    return self._ok(fs)
+                return self._ok()
+
+            mock_blade.get_file_systems.side_effect = listing
+
+        return prepare
+
+    def test_read_after_the_patch_finds_a_name_given_with_blanks(self):
+        """The array reads a name without the blanks around it. A task that
+        gives the name with blanks is read again under the name without
+        them, so it ends with its change instead of failing after the
+        change was sent."""
+        for given in (" fs1 ", "fs1 ", " fs1", " realm1::fs1 "):
+            stored = given.strip()
+            for check_mode in (False, True):
+                fs = self._existing_fs(name=stored)
+                params = self._fu_params(name=given, size="2G")
+                mock_module, mock_blade, models = self._run_fu(
+                    modify_fs,
+                    params,
+                    fs,
+                    check_mode,
+                    prepare=self._listed_under(stored, fs),
+                )
+
+                mock_blade.get_file_systems.assert_called_once_with(
+                    filter="name='{0}'".format(stored)
+                )
+                mock_module.fail_json.assert_not_called()
+                mock_module.exit_json.assert_called_once_with(changed=True)
+                if check_mode:
+                    assert self._writes(mock_blade) == []
+                else:
+                    # the change is addressed as the task names the filesystem
+                    mock_blade.patch_file_systems.assert_called_once_with(
+                        names=[given],
+                        file_system=models["FileSystemPatch"].return_value,
+                        discard_non_snapshotted_data=False,
+                        ignore_usage=False,
+                    )
+
+    def test_name_given_with_blanks_and_nothing_to_change_ends_unchanged(self):
+        for check_mode in (False, True):
+            fs = self._existing_fs(name="fs1")
+            params = self._fu_params(name=" fs1 ")
+            mock_module, mock_blade, models = self._run_fu(
+                modify_fs,
+                params,
+                fs,
+                check_mode,
+                prepare=self._listed_under("fs1", fs),
+            )
+
+            assert self._writes(mock_blade) == []
+            mock_module.fail_json.assert_not_called()
+            mock_module.exit_json.assert_called_once_with(changed=False)
+
+    def test_read_after_the_patch_carries_the_context_for_a_name_with_blanks(self):
+        fs = self._existing_fs(name="fs1")
+
+        def prepare(mock_blade):
+            mock_blade.get_file_systems.return_value = self._ok(fs)
+
+        params = self._fu_params(name=" fs1 ", size="2G", context="fb1")
+        mock_module, mock_blade, models = self._run_fu(
+            modify_fs, params, fs, prepare=prepare
+        )
+
+        mock_blade.get_file_systems.assert_called_once_with(
+            filter="name='fs1'", context_names=["fb1"]
+        )
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
     def test_patch_body_and_realm_helpers(self):
         from plugins.modules.purefb_fs import _patch_body, _realm_of
 

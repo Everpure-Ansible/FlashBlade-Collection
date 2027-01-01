@@ -1,12 +1,12 @@
 bugfixes:
   - purefb_bucket - a new bucket with only one of ``default_retention`` and ``retention_mode`` fails before it is
-    created, in check mode too, instead of being left without the setting.
+    created instead of being left without the setting, and check mode warns about it.
   - purefb_bucket - a change that would leave a bucket with only one of ``default_retention`` and ``retention_mode``
     fails before anything is changed, in check mode too.
   - purefb_bucket - a new bucket is removed again when the array refuses one of the settings that follow its creation.
   - purefb_bucket - a bucket is created in an ``account`` that is given with blanks around its name.
-  - purefb_bucket_lifecycle - ``state=present`` takes the rule whose name is spelled as ``name`` is, not one that
-    differs by letter case.
+  - purefb_bucket_lifecycle - ``state=present`` compares and changes the rule whose name is spelled as ``name`` is
+    when a bucket holds rules that differ by letter case only.
   - purefb_bucket_lifecycle - a duration that is no whole number of days or weeks fails before the array is contacted
     instead of ending in a traceback.
   - purefb_bucket_lifecycle - ``state=absent`` reports no change for a rule of a destroyed bucket instead of failing.

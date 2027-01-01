@@ -80,6 +80,10 @@ from plugins.module_utils.common import (
     context_not_in_fleet as real_context_not_in_fleet,
     get_error_message as real_get_error_message,
 )
+from plugins.module_utils.time_utils import (
+    TimeConversionError as RealTimeConversionError,
+    time_to_milliseconds as real_time_to_milliseconds,
+)
 from plugins.modules.purefb_bucket_lifecycle import (
     main,
     _context_kwargs,
@@ -126,12 +130,6 @@ def read_the_answers_of_the_array():
         MODULE + "context_not_in_fleet", side_effect=real_context_not_in_fleet
     ):
         yield
-
-
-def _ms(value):
-    """Real d/w conversion standing in for the mocked time_to_milliseconds."""
-    unit = value[-1].lower()
-    return int(value[:-1]) * (7 * DAY if unit == "w" else DAY)
 
 
 def _base_params(**overrides):
@@ -223,13 +221,16 @@ def _blade(rule=None, bucket_exists=True, rule_status=200):
 def _run(module, blade, loose_version_gt=False):
     """Run main() with the module-level collaborators patched.
 
-    module.login stands in for get_system.
+    module.login stands in for get_system. The durations are read by the
+    function of the collection, which says what is no duration.
     """
     module.login = Mock(return_value=blade)
     with patch(MODULE + "AnsibleModule", return_value=module), patch(
         MODULE + "get_system", module.login
     ), patch(MODULE + "LooseVersion") as mock_loose_version, patch(
-        MODULE + "time_to_milliseconds", side_effect=_ms
+        MODULE + "time_to_milliseconds", side_effect=real_time_to_milliseconds
+    ), patch(
+        MODULE + "TimeConversionError", RealTimeConversionError, create=True
     ), patch(
         MODULE + "BucketLifecyclePolicyRulePost"
     ) as mock_post, patch(
@@ -2056,7 +2057,8 @@ class TestAbsentRule:
         module.exit_json.assert_called_once_with(changed=True)
 
 
-# option values that state=present refuses, and one that ends it in a traceback
+# option values that state=present refuses, and a date in the past, which it
+# warns about
 BAD_SETTINGS = [
     {"keep_previous_for": "5h"},
     {"keep_current_for": "x"},
@@ -2114,7 +2116,7 @@ class TestAbsentIgnoresSettings:
         module.warn.assert_not_called()
         assert _no_rule_written(blade)
 
-    @pytest.mark.parametrize("settings", BAD_SETTINGS[:8] + BAD_SETTINGS[9:10])
+    @pytest.mark.parametrize("settings", BAD_SETTINGS[:10])
     def test_same_settings_are_still_refused_for_state_present(self, settings):
         buckets = _two_buckets()
         blade = _array(buckets)
@@ -2411,3 +2413,407 @@ class TestContextOnEveryRequest:
         blade = self._run(task, "")
         assert self._writes(blade) == writes
         assert self._contexts(blade) == [None] * (writes + 2)
+
+
+def _rules_that_differ():
+    """The buckets of _two_buckets(), where rule1 keeps previous versions for
+    five days and RULE1, like every other rule, for two.
+    """
+    buckets = _two_buckets()
+    for bucket in ("logs", REALM_BUCKET):
+        buckets[bucket]["rule1"] = _existing_rule(
+            name="rule1", keep_previous_version_for=5 * DAY
+        )
+    return buckets
+
+
+class TestPresentRuleBySpelling:
+    """state=present compares, changes and creates the rule the task spells.
+
+    The array answers the read of a rule name with every rule of the bucket
+    whose name differs from it by letter case alone, the upper case one
+    first. The rule of the task is the one spelled as the task spells it.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("bucket", ["logs", REALM_BUCKET])
+    @pytest.mark.parametrize("name,days", [("rule1", 5), ("RULE1", 2)])
+    def test_rule_that_is_in_line_is_unchanged(self, name, days, bucket, check_mode):
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(
+                bucket=bucket, name=name, keep_previous_for="{0}d".format(days)
+            ),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _no_rule_written(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("bucket", ["logs", REALM_BUCKET])
+    @pytest.mark.parametrize("name,days", [("rule1", 2), ("RULE1", 5)])
+    def test_rule_that_differs_is_changed(self, name, days, bucket, check_mode):
+        # the other rule of the pair has the value the task asks for
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(
+                bucket=bucket, name=name, keep_previous_for="{0}d".format(days)
+            ),
+            check_mode=check_mode,
+        )
+        _post, mock_patch = _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _no_rule_written(blade)
+            return
+        blade.post_buckets_lifecycle_policies_rules.assert_not_called()
+        blade.patch_buckets_lifecycle_policies_rules.assert_called_once()
+        sent = blade.patch_buckets_lifecycle_policies_rules.call_args[1]
+        assert (sent["bucket_names"], sent["names"]) == ([bucket], [name])
+        mock_patch.assert_called_once_with(keep_previous_version_for=days * DAY)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", ["Rule1", "rULE1"])
+    def test_rule_of_a_spelling_the_bucket_does_not_hold_is_created(
+        self, name, check_mode
+    ):
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(bucket="logs", name=name, keep_previous_for="2d"),
+            check_mode=check_mode,
+        )
+        mock_post, _patch = _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.patch_buckets_lifecycle_policies_rules.assert_not_called()
+        if check_mode:
+            assert _no_rule_written(blade)
+            return
+        blade.post_buckets_lifecycle_policies_rules.assert_called_once()
+        sent = blade.post_buckets_lifecycle_policies_rules.call_args[1]
+        assert (sent["bucket_names"], sent["names"]) == (["logs"], [name])
+        mock_post.assert_called_once_with(keep_previous_version_for=2 * DAY)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_only_rule_of_another_spelling_is_not_the_rule_of_the_task(
+        self, check_mode
+    ):
+        # the read answers with Solo, and the task is in line with it
+        buckets = {"logs": _rules("Solo")}
+        blade = _array(buckets)
+        module = _module(
+            _base_params(
+                bucket="logs",
+                name="solo",
+                prefix="logs/",
+                keep_previous_for="2d",
+                keep_previous_versions_count=3,
+            ),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.patch_buckets_lifecycle_policies_rules.assert_not_called()
+        assert blade.post_buckets_lifecycle_policies_rules.call_count == (
+            0 if check_mode else 1
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_new_spelling_needs_what_a_new_rule_needs(self, check_mode):
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(bucket="logs", name="Rule1", enabled=False),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once()
+        assert "is required to create a lifecycle rule" in (
+            module.fail_json.call_args[1]["msg"]
+        )
+        assert _no_rule_written(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_blanks_around_the_name_are_not_part_of_it(self, check_mode):
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(bucket="logs", name=" rule1 ", keep_previous_for="5d"),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _no_rule_written(blade)
+
+    def test_name_with_blanks_is_sent_as_it_is_given(self):
+        blade = _array(_rules_that_differ())
+        module = _module(
+            _base_params(bucket="logs", name=" rule1 ", keep_previous_for="2d")
+        )
+        _run(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_buckets_lifecycle_policies_rules.assert_called_once_with(
+            bucket_names=["logs"], names=[" rule1 "]
+        )
+        sent = blade.patch_buckets_lifecycle_policies_rules.call_args[1]
+        assert (sent["bucket_names"], sent["names"]) == (["logs"], [" rule1 "])
+
+    def test_get_rule_takes_the_rule_of_the_spelling(self):
+        buckets = _rules_that_differ()
+        blade = _array(buckets)
+        for name in ("rule1", "RULE1", " rule1 "):
+            module = _module(_base_params(bucket="logs", name=name))
+            assert _get_rule(module, blade) is buckets["logs"][name.strip()]
+        module = _module(_base_params(bucket="logs", name="Rule1"))
+        assert _get_rule(module, blade) is None
+
+
+NOT_A_NUMBER = (
+    "'{0}' format incorrect - specify a whole number of days or weeks, for "
+    "example 30d or 2w"
+)
+NO_UNIT = "'{0}' format incorrect - specify as 'd' or 'w'"
+DURATION_OPTIONS = ["keep_previous_for", "keep_current_for", "abort_uploads_after"]
+# text that is no duration, and what the task says of it
+NO_DURATIONS = [
+    ("xd", NOT_A_NUMBER),
+    ("1.5d", NOT_A_NUMBER),
+    ("d", NOT_A_NUMBER),
+    ("w", NOT_A_NUMBER),
+    ("-1d", NOT_A_NUMBER),
+    ("1e3w", NOT_A_NUMBER),
+    ("two w", NOT_A_NUMBER),
+    ("", NO_UNIT),
+    ("10", NO_UNIT),
+    ("3h", NO_UNIT),
+    ("x", NO_UNIT),
+    ("2d ", NO_UNIT),
+]
+
+
+class TestDurations:
+    """A duration that is no whole number of days or weeks fails the task.
+
+    That is decided from the task alone, before the array is contacted, so
+    check mode and a real run agree.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", DURATION_OPTIONS)
+    @pytest.mark.parametrize("value,message", NO_DURATIONS)
+    @pytest.mark.parametrize("name", ["rule1", "rule9"])
+    def test_text_that_is_no_duration_fails_before_the_array(
+        self, name, value, message, option, check_mode
+    ):
+        buckets = _two_buckets()
+        blade = _array(buckets)
+        params = _base_params(bucket="logs", name=name)
+        params[option] = value
+        module = _module(params, check_mode=check_mode)
+        _run(module, blade)
+
+        module.fail_json.assert_called_once_with(msg=message.format(option))
+        module.exit_json.assert_not_called()
+        module.login.assert_not_called()
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_abort_with_tags_that_is_no_duration_fails_the_same_way(self, check_mode):
+        blade = _array(_two_buckets())
+        module = _module(
+            _base_params(
+                bucket="logs",
+                tags=[{"key": "env", "value": "dev"}],
+                abort_uploads_after="xd",
+            ),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg=NOT_A_NUMBER.format("abort_uploads_after")
+        )
+        module.login.assert_not_called()
+
+    def test_first_of_several_is_named(self):
+        blade = _array(_two_buckets())
+        module = _module(
+            _base_params(
+                bucket="logs", keep_previous_for="xd", abort_uploads_after="yd"
+            )
+        )
+        _run(module, blade)
+        module.fail_json.assert_called_once_with(
+            msg=NOT_A_NUMBER.format("keep_previous_for")
+        )
+
+    def test_names_are_judged_before_the_durations(self):
+        blade = _array(_two_buckets())
+        module = _module(_base_params(bucket="logs*", keep_previous_for="xd"))
+        _run(module, blade)
+        module.fail_json.assert_called_once_with(msg=ONE_BUCKET.format("logs*"))
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", DURATION_OPTIONS)
+    @pytest.mark.parametrize("value", ["30d", "2w", "30D", "2W", "007d", "0d", "0w"])
+    def test_whole_number_of_days_or_weeks_is_taken(self, value, option, check_mode):
+        blade = _array(_two_buckets())
+        params = _base_params(bucket="bkt", prefix="tmp/")
+        params[option] = value
+        module = _module(params, check_mode=check_mode)
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", DURATION_OPTIONS)
+    @pytest.mark.parametrize("value", ["xd", "", "1.5d", "10"])
+    def test_removing_task_does_not_read_a_duration(self, value, option, check_mode):
+        buckets = _two_buckets()
+        blade = _array(buckets)
+        params = _base_params(bucket="bkt", state="absent")
+        params[option] = value
+        module = _module(params, check_mode=check_mode)
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert _rule_names(buckets)["bkt"] == (["rule1"] if check_mode else [])
+
+
+DESTROYED = "Bucket has been destroyed."
+
+
+def _destroyed_bucket_msg(bucket, name):
+    return (
+        "Bucket {0} is destroyed. The array hides the lifecycle rules of a "
+        "destroyed bucket until it is recovered, so lifecycle rule {1} is taken "
+        "as absent.".format(bucket, name)
+    )
+
+
+def _with_destroyed(blade, *destroyed):
+    """Mark buckets of a stand-in array as destroyed.
+
+    The array returns a destroyed bucket as that, and refuses to read its
+    rules.
+    """
+    get_buckets = blade.get_buckets.side_effect
+    get_rules = blade.get_buckets_lifecycle_policies_rules.side_effect
+
+    def buckets(names=None, **kwargs):
+        res = get_buckets(names=names, **kwargs)
+        if res.status_code == 200:
+            for item in res.items:
+                item.destroyed = item.name in destroyed
+        return res
+
+    def rules(bucket_names, names, **kwargs):
+        res = get_buckets(names=bucket_names)
+        if res.status_code == 200 and [
+            item for item in res.items if item.name in destroyed
+        ]:
+            return _response(400, message=DESTROYED)
+        return get_rules(bucket_names, names, **kwargs)
+
+    blade.get_buckets = Mock(side_effect=buckets)
+    blade.get_buckets_lifecycle_policies_rules = Mock(side_effect=rules)
+    return blade
+
+
+class TestAbsentRuleOfADestroyedBucket:
+    """state=absent changes nothing for a rule of a destroyed bucket.
+
+    The array hides the rules of a destroyed bucket and refuses to read
+    them, so the task has no rule to delete. It says so and does not fail.
+    """
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "bucket,stored",
+        [("logs", "logs"), (" LOGS ", "logs"), (REALM_BUCKET, REALM_BUCKET)],
+    )
+    @pytest.mark.parametrize("name", ["rule1", "RULE1", "rule9", "rule*"])
+    def test_rule_of_a_destroyed_bucket_is_no_change(
+        self, name, bucket, stored, check_mode
+    ):
+        buckets = _two_buckets()
+        blade = _with_destroyed(_array(buckets), stored)
+        module = _module(
+            _base_params(bucket=bucket, name=name, state="absent"),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, msg=_destroyed_bucket_msg(bucket, name)
+        )
+        module.warn.assert_not_called()
+        blade.get_buckets_lifecycle_policies_rules.assert_not_called()
+        assert _no_rule_written(blade)
+        assert _rule_names(buckets) == _rule_names(_two_buckets())
+
+    def test_array_refuses_to_read_the_rules_of_a_destroyed_bucket(self):
+        blade = _with_destroyed(_array(_two_buckets()), "logs")
+        res = blade.get_buckets_lifecycle_policies_rules(
+            bucket_names=["logs"], names=["rule1"]
+        )
+        assert (res.status_code, res.errors[0].message) == (400, DESTROYED)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_rule_of_a_bucket_that_is_not_destroyed_is_deleted(self, check_mode):
+        buckets = _two_buckets()
+        blade = _with_destroyed(_array(buckets), "bkt")
+        module = _module(
+            _base_params(bucket="logs", state="absent"), check_mode=check_mode
+        )
+        _run(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        assert blade.delete_buckets_lifecycle_policies_rules.call_count == (
+            0 if check_mode else 1
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_name_of_no_rule_is_settled_first(self, check_mode):
+        blade = _with_destroyed(_array(_two_buckets()), "logs")
+        module = _module(
+            _base_params(bucket="logs", name="rule1,", state="absent"),
+            check_mode=check_mode,
+        )
+        _run(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name("name", "rule1,"))
+        module.login.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_state_present_fails_with_the_message_of_the_array_as_before(
+        self, check_mode
+    ):
+        blade = _with_destroyed(_array(_two_buckets()), "logs")
+        module = _module(
+            _base_params(bucket="logs", keep_previous_for="9d"), check_mode=check_mode
+        )
+        _run(module, blade)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read lifecycle rule rule1 for bucket logs. Error: "
+            + DESTROYED
+        )
+        assert _no_rule_written(blade)

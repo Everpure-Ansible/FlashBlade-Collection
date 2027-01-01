@@ -23,6 +23,12 @@ version_added: "1.0.0"
 short_description:  Manage Object Store Buckets on a  Everpure FlashBlade.
 description:
     - This module managess object store (s3) buckets on Everpure FlashBlade.
+    - A bucket is created with one request and is given its versioning, its
+      object lock and retention settings, its public access settings and its
+      eradication mode with requests of their own. When the array refuses one
+      of them, the task fails and removes the bucket it has just created, so
+      that no bucket is left without the settings it was asked for. A bucket
+      that existed before the task is never removed that way.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -48,6 +54,8 @@ options:
         comma, which the array reads as a pattern or as a list of names, is
         refused.
       - An account in a realm is named C(realm::account).
+      - Blanks around the account name are not part of it. A bucket is
+        created in, and found in, the account of the name without them.
       - The task fails, and nothing is changed, when I(name) and I(account)
         are not in the same realm or when the bucket exists and belongs to
         another account. With I(state=absent) the bucket of the task is not
@@ -150,6 +158,10 @@ options:
      - I(safemode) is available if global Per-Bucket Safemode config is enabled
      - Use "" to clear
      - Once set to I(compliance) this can only be changed by contacting Pure Technical Services
+     - The array takes a default retention mode and a default retention
+       period only together. A task that would leave the bucket with one of
+       them and without the other, see I(default_retention), fails before
+       anything is created or changed, in check mode too.
     type: str
     choices: [ "compliance", "governance", "safemode", "" ]
     version_added: '1.12.0'
@@ -178,6 +190,12 @@ options:
      - Use "" to clear
      - On an existing bucket this is compared with the current value and
        changed when it differs. On a I(ratcheted) bucket it can only be raised.
+     - The array takes a default retention period and a default retention
+       mode only together. A new bucket needs I(retention_mode) in the same
+       task, and a bucket that exists needs it unless it already has a mode.
+       To clear the period of a bucket that has a mode, clear both. A task
+       that would leave the bucket with one of them and without the other
+       fails before anything is created or changed, in check mode too.
     type: str
     version_added: '1.12.0'
   block_new_public_policies:
@@ -376,9 +394,12 @@ REALM_CONTEXT_API_VERSION = "2.24"
 # The public_status the array reports for a bucket without a public rule,
 # whatever its own blocks and those of its account are set to.
 NOT_PUBLIC = "bucket-and-objects-not-public"
-# Added to the failure of the two requests that make a new bucket public,
-# which the array answers after it has created the bucket.
-LEFT_BEHIND = "The bucket was created without its public rule and is not public."
+# What is left of a default retention period and a default retention mode
+# when only one of them is there, and the option that sets the other.
+RETENTION_PAIR = {
+    True: ("default_retention", "retention_mode"),
+    False: ("retention_mode", "default_retention"),
+}
 
 
 def _context_kwargs(module, api_version):
@@ -404,25 +425,86 @@ def _eradication_mode_patch(mode):
     )
 
 
-def _retention_to_ms(module, value):
-    """Convert default_retention (days, optional trailing d; "" clears) to ms"""
+def _read_retention(value):
+    """Read default_retention (days, optional trailing d; "" clears).
+
+    Returns the milliseconds and None, or None and what to say of a value
+    that is no number of days.
+    """
     if value is None:
-        return 0
+        return 0, None
     text = str(value).strip().lower()
     if text == "":
-        return 0
+        return 0, None
     if text.endswith("d"):
         text = text[:-1]
     try:
         days = int(text)
     except ValueError:
-        module.fail_json(
-            msg='default_retention must be a number of days (1-365000) or "" '
+        return None, (
+            'default_retention must be a number of days (1-365000) or "" '
             "to clear, got {0}".format(value)
         )
     if not 1 <= days <= 365000:
-        module.fail_json(msg="default_retention must be between 1 and 365000 days")
-    return days * MS_PER_DAY
+        return None, "default_retention must be between 1 and 365000 days"
+    return days * MS_PER_DAY, None
+
+
+def _retention_to_ms(module, value):
+    """Convert default_retention (days, optional trailing d; "" clears) to ms"""
+    milliseconds, error = _read_retention(value)
+    if error:
+        module.fail_json(msg=error)
+    return milliseconds
+
+
+def _object_lock_plan(module, bucket_detail):
+    """Work out the object_lock_config fields that differ from the request.
+
+    Returns the fields to change, the warnings for the settings the array
+    does not allow to be lowered and, for a default_retention that is no
+    number of days, what to say of it. Nothing is said or changed here.
+    """
+    current = getattr(bucket_detail, "object_lock_config", None)
+    cur_enabled = bool(getattr(current, "enabled", False))
+    cur_freeze = bool(getattr(current, "freeze_locked_objects", False))
+    cur_mode = getattr(current, "default_retention_mode", None) or ""
+    cur_retention = getattr(current, "default_retention", None) or 0
+    ratcheted = getattr(bucket_detail, "retention_lock", None) == "ratcheted"
+    changes = {}
+    warnings = []
+    if module.params["object_lock_enabled"] and not cur_enabled:
+        changes["enabled"] = True
+    elif not module.params["object_lock_enabled"] and cur_enabled:
+        warnings.append("Object lock cannot be disabled.")
+    if module.params["freeze_locked_objects"] and not cur_freeze:
+        changes["freeze_locked_objects"] = True
+    elif not module.params["freeze_locked_objects"] and cur_freeze:
+        warnings.append("Freeze locked objects cannot be disabled.")
+    if (
+        module.params["retention_mode"] is not None
+        and module.params["retention_mode"] != cur_mode
+    ):
+        if ratcheted and cur_mode == "compliance":
+            warnings.append(
+                "Changing retention_mode can only be performed by Pure Technical Support."
+            )
+        else:
+            changes["default_retention_mode"] = module.params["retention_mode"]
+    if module.params["default_retention"] is not None:
+        new_retention, error = _read_retention(module.params["default_retention"])
+        if error:
+            return changes, warnings, error
+        if new_retention != cur_retention:
+            if ratcheted and new_retention < cur_retention:
+                warnings.append(
+                    "Default retention can only be reduced by Pure Technical Support."
+                )
+            else:
+                changes["default_retention"] = (
+                    str(new_retention) if new_retention else ""
+                )
+    return changes, warnings, None
 
 
 def _object_lock_changes(module, bucket_detail):
@@ -432,43 +514,74 @@ def _object_lock_changes(module, bucket_detail):
     minimal and a repeat run finds nothing to change. Settings the array
     does not allow to be lowered are reported with a warning instead.
     """
-    current = getattr(bucket_detail, "object_lock_config", None)
-    cur_enabled = bool(getattr(current, "enabled", False))
-    cur_freeze = bool(getattr(current, "freeze_locked_objects", False))
-    cur_mode = getattr(current, "default_retention_mode", None) or ""
-    cur_retention = getattr(current, "default_retention", None) or 0
-    ratcheted = getattr(bucket_detail, "retention_lock", None) == "ratcheted"
-    changes = {}
-    if module.params["object_lock_enabled"] and not cur_enabled:
-        changes["enabled"] = True
-    elif not module.params["object_lock_enabled"] and cur_enabled:
-        module.warn("Object lock cannot be disabled.")
-    if module.params["freeze_locked_objects"] and not cur_freeze:
-        changes["freeze_locked_objects"] = True
-    elif not module.params["freeze_locked_objects"] and cur_freeze:
-        module.warn("Freeze locked objects cannot be disabled.")
-    if (
-        module.params["retention_mode"] is not None
-        and module.params["retention_mode"] != cur_mode
-    ):
-        if ratcheted and cur_mode == "compliance":
-            module.warn(
-                "Changing retention_mode can only be performed by Pure Technical Support."
-            )
-        else:
-            changes["default_retention_mode"] = module.params["retention_mode"]
-    if module.params["default_retention"] is not None:
-        new_retention = _retention_to_ms(module, module.params["default_retention"])
-        if new_retention != cur_retention:
-            if ratcheted and new_retention < cur_retention:
-                module.warn(
-                    "Default retention can only be reduced by Pure Technical Support."
-                )
-            else:
-                changes["default_retention"] = (
-                    str(new_retention) if new_retention else ""
-                )
+    changes, warnings, error = _object_lock_plan(module, bucket_detail)
+    for warning in warnings:
+        module.warn(warning)
+    if error:
+        module.fail_json(msg=error)
     return changes
+
+
+def _check_retention_pair(module, mode, retention, new):
+    """Fail when a bucket would have a default retention period or a default
+    retention mode, and not both.
+
+    The array takes the two only together. It refuses a request that leaves
+    a bucket with one of them and without the other, whichever of the two
+    the request holds, and that request follows the one that creates a new
+    bucket. mode and retention are what the bucket would have after the
+    task, each empty or 0 when it would have none, and new says whether the
+    bucket is created by the task. The task is refused before anything is
+    created or changed, so check mode and a real run agree.
+    """
+    if bool(mode) == bool(retention):
+        return
+    given, missing = RETENTION_PAIR[bool(retention)]
+    if new:
+        module.fail_json(
+            msg="Bucket {0} cannot be created with {1} and without {2}: the "
+            "array takes a default retention period and a default retention "
+            "mode only together. Set {2} as well. Nothing was created.".format(
+                module.params["name"], given, missing
+            )
+        )
+    module.fail_json(
+        msg="Bucket {0} would be left with {1} and without {2}: the array "
+        "takes a default retention period and a default retention mode only "
+        'together. Set both, or clear both with "". Nothing was '
+        "changed.".format(module.params["name"], given, missing)
+    )
+
+
+def _check_kept_retention_pair(module, bucket):
+    """Fail when a change would leave a bucket with a default retention
+    period or a default retention mode, and not both.
+
+    What the bucket would have is what it has, with the changes of its
+    object lock settings the task makes. A task that gives neither option
+    changes neither and is never refused here, and a default_retention that
+    is no number of days is left to be said where the settings are changed.
+    """
+    if (
+        module.params["retention_mode"] is None
+        and module.params["default_retention"] is None
+    ):
+        return
+    changes, _warnings, error = _object_lock_plan(module, bucket)
+    if error:
+        return
+    current = getattr(bucket, "object_lock_config", None)
+    _check_retention_pair(
+        module,
+        changes.get(
+            "default_retention_mode",
+            getattr(current, "default_retention_mode", None) or "",
+        ),
+        changes.get(
+            "default_retention", getattr(current, "default_retention", None) or 0
+        ),
+        False,
+    )
 
 
 def _realm_of(name):
@@ -814,8 +927,7 @@ def _not_public_result(module, bucket, api_version):
 
     The rule that makes a bucket public is added only when the bucket is
     created. A bucket that exists is given no rule, so one that was created
-    without it, or whose rule the array refused after the bucket had been
-    created, stays not public although the task asks for both blocks to be
+    without it stays not public although the task asks for both blocks to be
     false. The array reports such a bucket with a public_status that no
     setting of the blocks changes, so the result says what the bucket is
     instead of leaving an unchanged task to be read as a public bucket.
@@ -840,9 +952,9 @@ def _check_public_bucket(module, account, api_version):
     A bucket created with both of its blocks lifted is made public with a
     bucket access policy rule for all principals. The array refuses that
     rule while the account blocks new public policies, but only after it
-    has created the bucket, which would then be left behind without the
-    rule. The account has been read, so the task is refused before anything
-    is created, and check mode and a real run agree.
+    has created the bucket, which would then have to be removed again. The
+    account has been read, so the task is refused before anything is
+    created, and check mode and a real run agree.
     """
     if not _asks_for_public_bucket(module, api_version):
         return
@@ -878,15 +990,78 @@ def get_bucket(module, blade):
     return _get_one(module, res, "Object Store Bucket", module.params["name"])
 
 
+def _created_name(module, res):
+    """Return the name the array gave the bucket it has just created.
+
+    That is the name the answer to the create carries. An answer without a
+    bucket leaves the name of the task.
+    """
+    try:
+        items = list(res.items)
+    except (AttributeError, TypeError):
+        items = []
+    name = getattr(items[0], "name", None) if items else None
+    if name and isinstance(name, str):
+        return name
+    return module.params["name"]
+
+
+def _fail_new_bucket(module, blade, api_version, name, msg):
+    """Fail after removing the bucket this task has just created.
+
+    The settings of a new bucket are sent with requests of their own, after
+    the one that creates it. When the array refuses one of them the bucket
+    is destroyed and eradicated again, under the name the array created it
+    with, so a failed task does not leave a bucket without the settings it
+    was asked for. Only a bucket this task created gets here: a bucket that
+    existed before the task is changed by update_bucket, which removes
+    nothing. When the array refuses to remove the bucket the failure says
+    what is left.
+    """
+    ctx = _context_kwargs(module, api_version)
+    res = blade.patch_buckets(names=[name], bucket=BucketPatch(destroyed=True), **ctx)
+    if res.status_code != 200:
+        module.fail_json(
+            changed=True,
+            msg="{0} The new bucket could not be removed and is left without "
+            "the settings the array refused. Error: {1}".format(
+                msg, get_error_message(res)
+            ),
+        )
+    res = blade.delete_buckets(names=[name], **ctx)
+    if res.status_code != 200:
+        module.fail_json(
+            changed=True,
+            msg="{0} The new bucket has been destroyed but could not be "
+            "eradicated. Error: {1}".format(msg, get_error_message(res)),
+        )
+    module.fail_json(msg="{0} The new bucket has been removed.".format(msg))
+
+
 def create_bucket(module, blade):
-    """Create bucket"""
+    """Create bucket
+
+    Every request after the one that creates the bucket sets something the
+    task asks of it. A refusal of one of them ends in _fail_new_bucket.
+    """
     changed = True
     api_version = get_rest_api_version(blade)
     if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):
         # A real run reads default_retention before it creates the bucket.
         # It is read here as well, so that check mode fails for a value
-        # that a real run refuses instead of reporting a change.
-        _retention_to_ms(module, module.params["default_retention"])
+        # that a real run refuses instead of reporting a change. A new
+        # bucket has no default retention period and no default retention
+        # mode, so it gets what the task gives, which must be both or none.
+        _check_retention_pair(
+            module,
+            module.params["retention_mode"],
+            _retention_to_ms(module, module.params["default_retention"]),
+            True,
+        )
+    # The array reads an account name without the blanks around it, but
+    # takes the account of a new bucket as it is sent, so it is sent
+    # without them.
+    account = module.params["account"].strip()
     if not module.check_mode:
         if LooseVersion(VSO_VERSION) <= LooseVersion(api_version):
             if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):
@@ -911,13 +1086,13 @@ def create_bucket(module, blade):
                     str(retention_ms) if retention_ms else ""
                 )
                 bucket = BucketPost(
-                    account=ReferenceWritable(name=module.params["account"]),
+                    account=ReferenceWritable(name=account),
                     bucket_type=module.params["mode"],
                     **limits
                 )
             else:
                 bucket = BucketPost(
-                    account=ReferenceWritable(name=module.params["account"]),
+                    account=ReferenceWritable(name=account),
                     bucket_type=module.params["mode"],
                 )
             if (
@@ -938,6 +1113,7 @@ def create_bucket(module, blade):
                         get_error_message(res),
                     )
                 )
+            created = _created_name(module, res)
             if module.params["versioning"] not in [None, "absent"]:
                 if LooseVersion(QUOTA_VERSION) <= LooseVersion(api_version):
                     bucket = BucketPatch(
@@ -989,15 +1165,19 @@ def create_bucket(module, blade):
             else:
                 res = blade.patch_buckets(names=[module.params["name"]], bucket=bucket)
             if res.status_code != 200:
-                module.fail_json(
-                    msg="Object Store Bucket {0} creation update failed. Error: {1}".format(
+                _fail_new_bucket(
+                    module,
+                    blade,
+                    api_version,
+                    created,
+                    "Object Store Bucket {0} creation update failed. Error: {1}".format(
                         module.params["name"],
                         get_error_message(res),
-                    )
+                    ),
                 )
         else:
             bucket = BucketPost(
-                account=ReferenceWritable(name=module.params["account"]),
+                account=ReferenceWritable(name=account),
             )
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -1017,6 +1197,7 @@ def create_bucket(module, blade):
                         get_error_message(res),
                     )
                 )
+            created = _created_name(module, res)
             if module.params["versioning"] not in [None, "absent"]:
                 if (
                     LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -1033,10 +1214,14 @@ def create_bucket(module, blade):
                         bucket=BucketPatch(versioning=module.params["versioning"]),
                     )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Object Store Bucket {0} created but versioning state failed. Error: {1}".format(
+                    _fail_new_bucket(
+                        module,
+                        blade,
+                        api_version,
+                        created,
+                        "Object Store Bucket {0} created but versioning state failed. Error: {1}".format(
                             module.params["name"], get_error_message(res)
-                        )
+                        ),
                     )
         if LooseVersion(MODE_VERSION) <= LooseVersion(api_version):
             ctx = _context_kwargs(module, api_version)
@@ -1056,11 +1241,15 @@ def create_bucket(module, blade):
                     bucket=pac, names=[module.params["name"]], **ctx
                 )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to set Public Access config for bucket {0}. "
+                    _fail_new_bucket(
+                        module,
+                        blade,
+                        api_version,
+                        created,
+                        "Failed to set Public Access config for bucket {0}. "
                         "Error: {1}".format(
                             module.params["name"], get_error_message(res)
-                        )
+                        ),
                     )
             if block_policies is False and block_access is False:
                 # Both blocks were explicitly lifted: the caller wants a public
@@ -1073,11 +1262,15 @@ def create_bucket(module, blade):
                     bucket_names=[module.params["name"]], policy=policy, **ctx
                 )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to set bucket access policy for bucket {0}. "
-                        "Error: {1} {2}".format(
-                            module.params["name"], get_error_message(res), LEFT_BEHIND
-                        )
+                    _fail_new_bucket(
+                        module,
+                        blade,
+                        api_version,
+                        created,
+                        "Failed to set bucket access policy for bucket {0}. "
+                        "Error: {1}".format(
+                            module.params["name"], get_error_message(res)
+                        ),
                     )
                 rule = BucketAccessPolicyRulePost(
                     actions=["s3:GetObject"],
@@ -1092,11 +1285,15 @@ def create_bucket(module, blade):
                     **ctx
                 )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Failed to set bucket access policy rule for bucket {0}. "
-                        "Error: {1} {2}".format(
-                            module.params["name"], get_error_message(res), LEFT_BEHIND
-                        )
+                    _fail_new_bucket(
+                        module,
+                        blade,
+                        api_version,
+                        created,
+                        "Failed to set bucket access policy rule for bucket {0}. "
+                        "Error: {1}".format(
+                            module.params["name"], get_error_message(res)
+                        ),
                     )
         if (
             LooseVersion(WORM_VERSION) <= LooseVersion(api_version)
@@ -1108,9 +1305,13 @@ def create_bucket(module, blade):
                 **_context_kwargs(module, api_version)
             )
             if res.status_code != 200:
-                module.fail_json(
-                    msg="Failed to set Bucket Eradication config for bucket {0}. "
-                    "Error: {1}".format(module.params["name"], get_error_message(res))
+                _fail_new_bucket(
+                    module,
+                    blade,
+                    api_version,
+                    created,
+                    "Failed to set Bucket Eradication config for bucket {0}. "
+                    "Error: {1}".format(module.params["name"], get_error_message(res)),
                 )
     module.exit_json(changed=changed)
 
@@ -1202,6 +1403,7 @@ def update_bucket(module, blade, bucket):
         # decided before the first change, so that a refused task changes
         # nothing
         _check_hard_limit(module, bucket_detail)
+        _check_kept_retention_pair(module, bucket_detail)
     if LooseVersion(VSO_VERSION) <= LooseVersion(api_version):
         if module.params["mode"] and bucket_detail.bucket_type != module.params["mode"]:
             module.warn("Changing bucket type is not permitted.")

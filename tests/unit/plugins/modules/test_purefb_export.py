@@ -3455,3 +3455,59 @@ class TestTheWarningAboutTheOtherProtocol:
 
         assert _changed(module) is True
         module.warn.assert_not_called()
+
+
+class TestTheProtocolOfAnExportIsCompared:
+    """The export of the task has its protocol as well as its names
+
+    The filter of the lookup names the protocol, and it only narrows the
+    answer: an export of the other protocol that an answer holds is not the
+    export of the task, although it has its name, file system and server.
+    """
+
+    PROTOCOLS = [("NFS", "SMB"), ("SMB", "NFS")]
+
+    def _module(self, **overrides):
+        module = Mock()
+        module.params = {
+            "name": "exp1",
+            "type": "NFS",
+            "filesystem": "fs1",
+            "server": "_array_server",
+            "state": "present",
+            "context": "",
+        }
+        module.params.update(overrides)
+        return module
+
+    def _answering(self, *exports):
+        """An array that answers with these exports whatever the filter says"""
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _response(list(exports))
+        return blade
+
+    @pytest.mark.parametrize("protocol, other", PROTOCOLS)
+    def test_export_of_the_other_protocol_is_not_the_export_of_the_task(
+        self, protocol, other
+    ):
+        blade = self._answering(_export(protocol=other))
+
+        assert get_export(self._module(type=protocol), blade) is None
+
+    @pytest.mark.parametrize("protocol, other", PROTOCOLS)
+    def test_export_of_the_protocol_is_found_behind_one_of_the_other(
+        self, protocol, other
+    ):
+        mine = _export(protocol=protocol)
+        blade = self._answering(_export(protocol=other), mine)
+
+        assert get_export(self._module(type=protocol), blade) is mine
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_does_not_remove_the_export_of_the_other_protocol(self, check_mode):
+        blade = self._answering(_export(protocol="SMB"))
+        module, body, login = _run(blade, check_mode=check_mode, state="absent")
+
+        assert _changed(module) is False
+        assert _writes(blade) == []

@@ -659,8 +659,8 @@ def get_export(module, blade, name=None):
 
     The filter of the lookup matches an asterisk as a pattern, and a quote
     in a name ends the quoted text of the filter, so the answer can hold
-    another export. Only the export that has the name, the file system and
-    the server asked for is returned.
+    another export. Only the export that has the name, the protocol, the
+    file system and the server asked for is returned.
 
     A name that cannot stand in the filter is left out of it, see
     _filter_of(), and compared here only, so the export of that name is
@@ -691,14 +691,8 @@ def get_export(module, blade, name=None):
                 get_error_message(res),
             )
         )
-    asked = [name, module.params["filesystem"], module.params["server"]]
     for item in list(res.items):
-        found = [
-            getattr(item, "export_name", None),
-            getattr(getattr(item, "member", None), "name", None),
-            getattr(getattr(item, "server", None), "name", None),
-        ]
-        if all(_same_name(*pair) for pair in zip(found, asked)):
+        if all(_same_name(_attribute(item, path), want) for path, want in wanted):
             return item
     return None
 

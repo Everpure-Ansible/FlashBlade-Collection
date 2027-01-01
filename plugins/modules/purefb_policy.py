@@ -489,8 +489,8 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     - Network access policies take no context. A task for one is refused
       when I(context) names another array than the one that receives the
       request.
@@ -811,7 +811,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     _findstr,
     absent_unless_one_object_name,
     context_not_in_fleet,
-    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     one_object_name,
@@ -4865,7 +4864,6 @@ def main():
         _refuse_name_pattern(module)
     blade = get_system(module)
     versions = get_rest_api_version(blade)
-    fail_if_context_without_fleet(module, blade, versions, CONTEXT_API_VERSION)
     # the context the task names, before a default is put in its place
     task_context = module.params["context"]
     if (

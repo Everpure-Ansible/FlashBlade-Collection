@@ -13,7 +13,7 @@ import sys
 import multiprocessing
 import ctypes
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 
@@ -1795,11 +1795,6 @@ class TestPurefbUserpolicyRemovingTasks:
         array.post.assert_not_called()
 
 
-NO_FLEET = (
-    "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-    "array array1 (REST API version {1}) has no fleets, which start with "
-    "REST API version 2.17."
-)
 # a task and whether it changes the user, who holds the policy LIST
 CONTEXT_TASKS = [
     (dict(state="present", policy=[READ]), True),
@@ -1822,51 +1817,28 @@ class TestPurefbUserpolicyContextWithoutFleets:
     """Below REST 2.17 an array has no fleets and no request carries a context.
 
     Every request of the task is carried out on the array that receives it.
-    A context that names that array asks for just that. A context that names
-    another array fails the task, whatever its state and in check mode,
-    before the user is read and before anything is written.
+    A context is ignored there, whatever array it names, for every state and
+    in check mode: the task sends what it sends without a context, and the
+    name of the array is not read.
     """
-
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MOD].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("api", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize(
+        "context", ["array2", "array1,array2", "fleet1", "array1", " ARRAY1 "]
+    )
     @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
-    def test_context_that_names_another_array_fails_before_any_request(
-        self, task, changed, context, api, check_mode
-    ):
+    def test_context_is_ignored(self, task, changed, context, api, check_mode):
+        """What the same task sends without a context."""
         array = _holder()
         module = _run(array, check_mode=check_mode, api=api, context=context, **task)
-
-        assert _failure(module) == NO_FLEET.format(context, api)
-        # neither the user nor a policy was read: only the name of the array
-        assert array.blade.mock_calls == [call.get_arrays()]
-        assert array.contexts == []
-        assert array.policies_of("myaccount/myuser") == [LIST]
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
-    @pytest.mark.parametrize("task,changed", CONTEXT_TASKS)
-    def test_context_that_names_the_array_itself_is_carried_out_on_it(
-        self, task, changed, context, check_mode
-    ):
-        """What the same task sends without a context, after one read of
-        the name of the array."""
-        array = _holder()
-        module = _run(array, check_mode=check_mode, api="2.16", context=context, **task)
         twin = _holder()
-        plain = _run(twin, check_mode=check_mode, api="2.16", **task)
+        plain = _run(twin, check_mode=check_mode, api=api, **task)
 
         assert _exit(module)["changed"] is changed
         assert module.exit_json.call_args == plain.exit_json.call_args
-        assert array.blade.mock_calls == [call.get_arrays()] + twin.blade.mock_calls
-        assert twin.blade.get_arrays.call_count == 0
+        assert array.blade.mock_calls == twin.blade.mock_calls
+        assert array.blade.get_arrays.call_count == 0
         assert array.contexts
         assert set(array.contexts) == {None}
         assert array.policies_of("myaccount/myuser") == twin.policies_of(
@@ -1901,36 +1873,6 @@ class TestPurefbUserpolicyContextWithoutFleets:
         assert array.blade.get_arrays.call_count == 0
         assert array.contexts
         assert array.contexts == [["array2"]] * len(array.contexts)
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent", "show"])
-    @pytest.mark.parametrize(
-        "answer,reason",
-        [
-            (_error(REFUSED), REFUSED),
-            (_ok([]), "The array returned no name."),
-        ],
-    )
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, answer, reason, state, check_mode
-    ):
-        array = _holder()
-        array.blade.get_arrays.side_effect = lambda **kwargs: answer
-        module = _run(
-            array,
-            check_mode=check_mode,
-            api="2.16",
-            context="array2",
-            state=state,
-            policy=[READ],
-        )
-
-        assert _failure(module) == (
-            "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: " + reason
-        )
-        assert array.contexts == []
-        assert array.post.call_count + array.delete.call_count == 0
 
     @pytest.mark.parametrize("state", ["present", "absent"])
     def test_name_that_is_no_user_is_settled_before_the_context(self, state):

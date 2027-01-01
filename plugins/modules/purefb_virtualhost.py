@@ -137,8 +137,8 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -231,7 +231,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
-    fail_if_context_without_fleet,
     get_error_message,
     get_rest_api_version,
     one_object_name,
@@ -1050,14 +1049,12 @@ def main():
     _absent_unless_one_host(module)
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
-    # Below the REST version of the context no request carries it, so a
-    # context that names another array fails the task here, for every state
-    # and before anything is read or written.
-    fail_if_context_without_fleet(module, blade, api_version, CONTEXT_API_VERSION)
     # A delete uses none of hostname, servers and rename, so only a task
     # that creates or changes is held to them. One delete keeps the refusal:
-    # a delete with a context on an array before REST 2.17, which takes no
-    # context. A context that gets here names that array itself.
+    # an array before REST 2.17 takes no context, so with a context the
+    # requests of the task are carried out on the array that receives them,
+    # and a delete that was refused would remove the virtual host of that
+    # name there.
     context_not_sent = bool(module.params["context"]) and LooseVersion(
         CONTEXT_API_VERSION
     ) > LooseVersion(api_version)

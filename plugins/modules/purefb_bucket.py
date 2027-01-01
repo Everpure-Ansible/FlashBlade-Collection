@@ -29,6 +29,10 @@ description:
       of them, the task fails and removes the bucket it has just created, so
       that no bucket is left without the settings it was asked for. A bucket
       that existed before the task is never removed that way.
+    - The new bucket is destroyed and eradicated under the name the task
+      created it with. When the array refuses to destroy it, or to eradicate
+      it, the bucket is left, or recovered, as it was created, and the failure
+      says so.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -161,7 +165,7 @@ options:
      - The array takes a default retention mode and a default retention
        period only together. A task that would leave the bucket with one of
        them and without the other, see I(default_retention), fails before
-       anything is created or changed, in check mode too.
+       anything is created or changed.
     type: str
     choices: [ "compliance", "governance", "safemode", "" ]
     version_added: '1.12.0'
@@ -195,7 +199,10 @@ options:
        task, and a bucket that exists needs it unless it already has a mode.
        To clear the period of a bucket that has a mode, clear both. A task
        that would leave the bucket with one of them and without the other
-       fails before anything is created or changed, in check mode too.
+       fails before anything is created or changed.
+     - Check mode fails the same way for a bucket that exists. For a bucket
+       that does not exist it reports the change with a warning, because
+       the bucket can be one that an earlier task of the play creates.
     type: str
     version_added: '1.12.0'
   block_new_public_policies:
@@ -378,6 +385,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     human_to_bytes,
     local_array_name,
     one_object_name,
+    same_object_name,
 )
 
 MS_PER_DAY = 86400000
@@ -532,18 +540,32 @@ def _check_retention_pair(module, mode, retention, new):
     bucket. mode and retention are what the bucket would have after the
     task, each empty or 0 when it would have none, and new says whether the
     bucket is created by the task. The task is refused before anything is
-    created or changed, so check mode and a real run agree.
+    created or changed.
+
+    Check mode fails the same way for a bucket that exists. A bucket that
+    does not exist can be one that an earlier task of the play creates,
+    which check mode did not create either, and on a bucket that has the
+    other of the two the task is a change the array takes. So check mode
+    goes on for a bucket that does not exist and reports the change with a
+    warning.
     """
     if bool(mode) == bool(retention):
         return
     given, missing = RETENTION_PAIR[bool(retention)]
     if new:
-        module.fail_json(
-            msg="Bucket {0} cannot be created with {1} and without {2}: the "
+        reason = (
+            "Bucket {0} cannot be created with {1} and without {2}: the "
             "array takes a default retention period and a default retention "
-            "mode only together. Set {2} as well. Nothing was created.".format(
-                module.params["name"], given, missing
+            "mode only together.".format(module.params["name"], given, missing)
+        )
+        if module.check_mode:
+            module.warn(
+                "{0} A real run fails unless an earlier task has created the "
+                "bucket with {1} set.".format(reason, missing)
             )
+            return
+        module.fail_json(
+            msg="{0} Set {1} as well. Nothing was created.".format(reason, missing)
         )
     module.fail_json(
         msg="Bucket {0} would be left with {1} and without {2}: the array "
@@ -991,17 +1013,22 @@ def get_bucket(module, blade):
 
 
 def _created_name(module, res):
-    """Return the name the array gave the bucket it has just created.
+    """Return the name under which the bucket this task has just created is
+    removed again.
 
-    That is the name the answer to the create carries. An answer without a
-    bucket leaves the name of the task.
+    That is the name the create was sent with. The array stores it without
+    the blanks around it and answers the create with the bucket under its
+    stored name, which is taken when it is the name of the task, letter
+    case and blanks aside. An answer without a bucket, with several or with
+    a bucket of any other name leaves the name of the task, so the bucket
+    that is removed is never another one than the create was sent for.
     """
     try:
         items = list(res.items)
     except (AttributeError, TypeError):
         items = []
-    name = getattr(items[0], "name", None) if items else None
-    if name and isinstance(name, str):
+    name = getattr(items[0], "name", None) if len(items) == 1 else None
+    if isinstance(name, str) and same_object_name(name, module.params["name"]):
         return name
     return module.params["name"]
 
@@ -1011,12 +1038,16 @@ def _fail_new_bucket(module, blade, api_version, name, msg):
 
     The settings of a new bucket are sent with requests of their own, after
     the one that creates it. When the array refuses one of them the bucket
-    is destroyed and eradicated again, under the name the array created it
-    with, so a failed task does not leave a bucket without the settings it
-    was asked for. Only a bucket this task created gets here: a bucket that
-    existed before the task is changed by update_bucket, which removes
-    nothing. When the array refuses to remove the bucket the failure says
-    what is left.
+    is destroyed and eradicated again, under the name and with the context
+    it was created with, so a failed task does not leave a bucket without
+    the settings it was asked for. Only a bucket this task created gets
+    here: a bucket that existed before the task is changed by update_bucket,
+    which removes nothing.
+
+    A bucket the array refuses to destroy is left as it is. A bucket it
+    refuses to eradicate is recovered, so that it does not wait to be
+    eradicated with whatever it holds and the next run finds the bucket as
+    this one leaves it. The failure says what is left.
     """
     ctx = _context_kwargs(module, api_version)
     res = blade.patch_buckets(names=[name], bucket=BucketPatch(destroyed=True), **ctx)
@@ -1030,10 +1061,21 @@ def _fail_new_bucket(module, blade, api_version, name, msg):
         )
     res = blade.delete_buckets(names=[name], **ctx)
     if res.status_code != 200:
+        error = get_error_message(res)
+        res = blade.patch_buckets(
+            names=[name], bucket=BucketPatch(destroyed=False), **ctx
+        )
+        if res.status_code != 200:
+            module.fail_json(
+                changed=True,
+                msg="{0} The new bucket has been destroyed but could not be "
+                "eradicated. Error: {1} It could not be recovered either. "
+                "Error: {2}".format(msg, error, get_error_message(res)),
+            )
         module.fail_json(
             changed=True,
-            msg="{0} The new bucket has been destroyed but could not be "
-            "eradicated. Error: {1}".format(msg, get_error_message(res)),
+            msg="{0} The new bucket could not be eradicated and is left "
+            "without the settings the array refused. Error: {1}".format(msg, error),
         )
     module.fail_json(msg="{0} The new bucket has been removed.".format(msg))
 
@@ -1051,7 +1093,8 @@ def create_bucket(module, blade):
         # It is read here as well, so that check mode fails for a value
         # that a real run refuses instead of reporting a change. A new
         # bucket has no default retention period and no default retention
-        # mode, so it gets what the task gives, which must be both or none.
+        # mode, so it gets what the task gives, which must be both or none:
+        # a real run fails for one of the two, check mode warns.
         _check_retention_pair(
             module,
             module.params["retention_mode"],

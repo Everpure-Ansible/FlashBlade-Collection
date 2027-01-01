@@ -141,9 +141,14 @@ NEW_LEFT = (
     " The new bucket could not be removed and is left without the settings the "
     "array refused. Error: "
 )
+NEW_NOT_ERADICATED = (
+    " The new bucket could not be eradicated and is left without the settings "
+    "the array refused. Error: "
+)
 NEW_DESTROYED = (
     " The new bucket has been destroyed but could not be eradicated. Error: "
 )
+NOT_RECOVERED = "Bucket cannot be recovered."
 # The public_status of a bucket without a rule for all principals
 NOT_PUBLIC = "bucket-and-objects-not-public"
 
@@ -4226,29 +4231,64 @@ class TestRetentionPairOfANewBucket:
 
     The array refuses the request that sets one of the two without the
     other, and that request follows the one that creates the bucket. Such a
-    task is refused before the bucket is created, in check mode too.
+    task is refused before the bucket is created. In check mode the bucket
+    can be one that an earlier task of the play creates, so check mode
+    reports the change with a warning.
     """
 
-    @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("params,given,missing", ONE_OF_THE_PAIR)
-    def test_one_of_the_two_fails_before_the_create(
-        self, params, given, missing, check_mode
-    ):
+    def test_one_of_the_two_fails_before_the_create(self, params, given, missing):
         array = _twins()
-        module = _module(check_mode=check_mode, name="new", **params)
+        module = _module(name="new", **params)
         _run(module, array)
         assert _failure(module) == _no_pair_for_a_new_bucket("new", given, missing)
+        module.warn.assert_not_called()
         assert array.writes == []
         assert "new" not in array.buckets
 
     @pytest.mark.parametrize("params,given,missing", ONE_OF_THE_PAIR)
-    def test_check_mode_and_a_real_run_say_the_same(self, params, given, missing):
-        results = []
-        for check_mode in (True, False):
-            module = _module(check_mode=check_mode, name="new", **params)
-            _run(module, _twins())
-            results.append((module.fail_json.call_args, module.exit_json.call_args))
-        assert results[0] == results[1]
+    def test_check_mode_warns_and_reports_the_change(self, params, given, missing):
+        # the bucket may be created, with the other of the two, by an earlier
+        # task of the play, which check mode did not create either
+        array = _twins()
+        module = _module(check_mode=True, name="new", **params)
+        _run(module, array)
+        assert _changed(module) is True
+        module.warn.assert_called_once_with(
+            "Bucket new cannot be created with {0} and without {1}: the array "
+            "takes a default retention period and a default retention mode only "
+            "together. A real run fails unless an earlier task has created the "
+            "bucket with {1} set.".format(given, missing)
+        )
+        assert array.writes == []
+        assert "new" not in array.buckets
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_task_that_follows_the_create_is_a_change_the_array_takes(self, check_mode):
+        # what the warning of check mode speaks of: once the bucket has a
+        # mode, the period alone is a change of that bucket
+        array = _twins()
+        array.strict = True
+        create = _module(
+            name="new",
+            versioning="enabled",
+            object_lock_enabled=True,
+            retention_mode="governance",
+            default_retention="7",
+        )
+        _run(create, array)
+        assert _changed(create) is True
+        module = _module(
+            check_mode=check_mode,
+            name="new",
+            object_lock_enabled=True,
+            default_retention="14",
+        )
+        _run(module, array)
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+        days = array.bucket("new").object_lock_config.default_retention // MS_PER_DAY
+        assert days == (7 if check_mode else 14)
 
     def test_the_array_refuses_such_a_bucket_after_it_has_created_it(self):
         # what the refusal saves the task from: the request that follows the
@@ -4698,7 +4738,9 @@ class TestNewBucketIsRemoved:
         assert array.sent("DELETE") == []
         assert array.bucket("foo").destroyed is False
 
-    def test_refused_eradication_says_that_the_bucket_is_destroyed(self):
+    def test_refused_eradication_recovers_the_bucket_and_says_that_it_is_left(self):
+        # a bucket the array does not eradicate is not left destroyed, to be
+        # eradicated later: it is recovered, as the create left it
         array = self._array()
         array.refuse["delete_buckets"] = NOT_PERMITTED
         module = _module(eradication_mode="retention-based")
@@ -4706,11 +4748,104 @@ class TestNewBucketIsRemoved:
         assert _failure(module) == (
             "Failed to set Bucket Eradication config for bucket foo. Error: "
             + MODE_NEEDS_LOCK
-            + NEW_DESTROYED
+            + NEW_NOT_ERADICATED
             + NOT_PERMITTED
         )
         assert module.fail_json.call_args[1]["changed"] is True
+        assert array.writes[-3:] == [
+            ("PATCH", "foo", {"destroyed": True}),
+            ("DELETE", "foo", None),
+            ("PATCH", "foo", {"destroyed": False}),
+        ]
+        assert array.bucket("foo").destroyed is False
+        # the next run finds the bucket and is refused by the array, as a
+        # change of a bucket that exists: nothing is removed
+        again = _module(eradication_mode="retention-based")
+        _run(again, array)
+        assert _failure(again) == (
+            "Failed to update Eradication config correctly for bucket foo. "
+            "Error: " + MODE_NEEDS_LOCK
+        )
+        assert array.bucket("foo").destroyed is False
+
+    def test_refused_eradication_and_recovery_says_that_the_bucket_is_destroyed(self):
+        array = self._array()
+        array.refuse["delete_buckets"] = NOT_PERMITTED
+        array.refuse_change = lambda body: (
+            NOT_RECOVERED if body.get("destroyed") is False else None
+        )
+        module = _module(eradication_mode="retention-based")
+        _run(module, array)
+        assert _failure(module) == (
+            "Failed to set Bucket Eradication config for bucket foo. Error: "
+            + MODE_NEEDS_LOCK
+            + NEW_DESTROYED
+            + NOT_PERMITTED
+            + " It could not be recovered either. Error: "
+            + NOT_RECOVERED
+        )
+        assert module.fail_json.call_args[1]["changed"] is True
         assert array.bucket("foo").destroyed is True
+
+    @pytest.mark.parametrize("other", ["foo", "tenant1::foo"])
+    def test_answer_that_names_another_bucket_never_removes_that_bucket(self, other):
+        # the bucket is removed under the name the create was sent with,
+        # whatever the answer to the create carries
+        array = _twins()
+        array.strict = True
+        created = array.client.post_buckets.side_effect
+
+        def post(**kwargs):
+            res = created(**kwargs)
+            return _ok([array.bucket(other)]) if res.status_code == 200 else res
+
+        array.client.post_buckets.side_effect = post
+        module = _module(name="new", eradication_mode="retention-based")
+        _run(module, array)
+        assert MODE_NEEDS_LOCK + NEW_REMOVED in _failure(module)
+        assert array.writes[-2:] == [
+            ("PATCH", "new", {"destroyed": True}),
+            ("DELETE", "new", None),
+        ]
+        assert sorted(array.buckets) == ["foo", "tenant1::foo"]
+        assert array.bucket(other).destroyed is False
+
+    def test_answer_with_several_buckets_leaves_the_name_of_the_task(self):
+        array = _twins()
+        array.strict = True
+        created = array.client.post_buckets.side_effect
+
+        def post(**kwargs):
+            res = created(**kwargs)
+            if res.status_code != 200:
+                return res
+            return _ok([array.bucket("foo"), array.bucket("new")])
+
+        array.client.post_buckets.side_effect = post
+        module = _module(name="new", eradication_mode="retention-based")
+        _run(module, array)
+        assert MODE_NEEDS_LOCK + NEW_REMOVED in _failure(module)
+        assert sorted(array.buckets) == ["foo", "tenant1::foo"]
+        assert array.bucket("foo").destroyed is False
+
+    @pytest.mark.parametrize("raises", [True, False])
+    def test_create_that_is_not_accepted_removes_nothing(self, raises):
+        # a create that raises, and one that is refused, have created nothing
+        array = _twins()
+        array.strict = True
+        if raises:
+            array.client.post_buckets.side_effect = RuntimeError("connection lost")
+        else:
+            array.refuse["post_buckets"] = OTHER_REALM
+        module = _module(name="new", eradication_mode="retention-based")
+        try:
+            _run(module, array)
+        except RuntimeError:
+            assert raises
+        assert [body for body in array.sent("PATCH") if "destroyed" in body] == []
+        assert array.sent("DELETE") == []
+        assert sorted(array.buckets) == ["foo", "tenant1::foo"]
+        assert not [key for key in array.buckets if array.buckets[key].destroyed]
 
     @pytest.mark.parametrize("message", [OTHER_REALM, QUOTA_RANGE])
     def test_refused_create_removes_nothing(self, message):

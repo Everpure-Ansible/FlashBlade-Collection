@@ -1,0 +1,9 @@
+---
+bugfixes:
+  - purefb_connect - an update compares and changes only the connection to the array at ``target_url``, whatever the filter of the lookup makes of the name of that array.
+  - purefb_export - ``state=present`` with a quote in ``name`` or ``filesystem`` no longer fails with ``Syntax error in query.``, and the warning about an export of the other protocol is given only for an export that has the name of the task.
+  - purefb_local_user - a ``local_directory_service`` that holds a quote or stands in parentheses no longer fails the lookup of the user, and a user of another local directory service is never taken for the user of the task.
+  - purefb_realm_connection - ``state=present`` takes only the connection of the two realms it names, where a ``*``, a quote or parentheses in a name selected the connection of another pair or failed the lookup.
+  - purefb_s3acc_export - ``state=present`` with a quote in ``account`` or ``server`` no longer fails with ``Syntax error in query.``.
+  - purefb_sessions - a ``user`` or an ``event`` that holds a single quote is looked for as it is instead of failing with ``Syntax error in query.`` or adding to the filter.
+  - purefb_userquota - ``uname`` selects only the quota of the user of that name, where a ``*``, a quote or parentheses selected the quota of another user or failed the lookup.

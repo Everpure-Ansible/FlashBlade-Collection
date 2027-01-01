@@ -1956,17 +1956,6 @@ class TestPresentNamesTheLinkOfTheTask:
         module.exit_json.assert_called_once_with(changed=False)
         assert _written(blade) == []
 
-    def test_link_type_is_still_compared_with_the_first_link(self):
-        """Unchanged: nothing is written for it."""
-        module = _module(_params(link_type="partial-replica"))
-        blade = _blade(links=self._links())
-        _run_main(module, blade)
-        assert _fail_msg(module) == (
-            "Replica link from fs1 to arrayB is full-replica; link_type cannot "
-            "be changed"
-        )
-        assert _written(blade) == []
-
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_refusals_of_the_task_alone_still_come_first(self, check_mode):
         module = _module(
@@ -2034,4 +2023,203 @@ class TestAbsentRemovesUnderTheStoredNames:
         assert _fail_msg(module) == (
             "Failed to delete replica link from fs1 to arrayB:fs1. Error: "
             "Replica link is in use."
+        )
+
+
+class TestLinkTypeNamesTheLinkOfTheTask:
+    """link_type is compared with the replica link the task names. Where the
+    file system has several links, target_array names none and one of them
+    has another type, nothing picks the link: the task fails, in check mode
+    as well, as for a policy, and nothing is written. A type that every
+    link has is the type of the link whichever is meant."""
+
+    FULL = "full-replica"
+    PARTIAL = "partial-replica"
+    READS = ["get_file_systems", "get_file_system_replica_links"]
+
+    @classmethod
+    def _links(cls, first, second):
+        return [_link("arrayB", link_type=first), _link("arrayC", link_type=second)]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "first, second",
+        [(FULL, PARTIAL), (PARTIAL, FULL)],
+    )
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"link_type": FULL},
+            {"link_type": PARTIAL},
+            {"link_type": FULL, "target_fs": "fs1-dr"},
+            {"link_type": PARTIAL, "remote_default_exports": ["nfs"]},
+            {"link_type": FULL, "target_array": ""},
+        ],
+    )
+    def test_type_of_one_of_several_links_fails_without_target_array(
+        self, options, first, second, check_mode
+    ):
+        """The first link the array listed used to decide: the task was no
+        change or failed for a link it did not name."""
+        module = _module(_params(**options), check_mode=check_mode)
+        blade = _blade(links=self._links(first, second))
+        _run_main(module, blade)
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == SEVERAL_LINKS
+        assert _written(blade) == []
+        assert [request[0] for request in blade.method_calls] == self.READS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("link_type, held", [(PARTIAL, FULL), (FULL, PARTIAL)])
+    def test_type_of_none_of_several_links_fails_without_target_array(
+        self, link_type, held, check_mode
+    ):
+        """The failure used to name the first link the array listed."""
+        module = _module(_params(link_type=link_type), check_mode=check_mode)
+        blade = _blade(links=self._links(held, held))
+        _run_main(module, blade)
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == SEVERAL_LINKS
+        assert _written(blade) == []
+        assert [request[0] for request in blade.method_calls] == self.READS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("attached_to", [[], ["arrayB"], ["arrayB", "arrayC"]])
+    def test_other_type_comes_before_the_policy(self, attached_to, check_mode):
+        """No link is asked for the policy once the type does not pick one."""
+        module = _module(
+            _params(link_type=self.FULL, policy="daily"), check_mode=check_mode
+        )
+        blade = _blade(
+            links=self._links(self.FULL, self.PARTIAL), attached_to=attached_to
+        )
+        _run_main(module, blade)
+        module.exit_json.assert_not_called()
+        assert _fail_msg(module) == SEVERAL_LINKS
+        assert _written(blade) == []
+        blade.get_file_system_replica_links_policies.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("link_type", [FULL, PARTIAL])
+    def test_type_of_every_link_is_no_change(self, link_type, check_mode):
+        """Unchanged: the answer is the same whichever link is meant."""
+        module = _module(_params(link_type=link_type), check_mode=check_mode)
+        blade = _blade(links=self._links(link_type, link_type))
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert [request[0] for request in blade.method_calls] == self.READS
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("first, second", [(FULL, None), (None, FULL), (None, "")])
+    def test_link_without_a_type_is_not_compared(self, first, second, check_mode):
+        """Unchanged: a type the array does not return is not compared."""
+        module = _module(_params(link_type=self.FULL), check_mode=check_mode)
+        blade = _blade(links=self._links(first, second))
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "target, link_type, refused",
+        [
+            ("arrayB", FULL, None),
+            ("arrayC", PARTIAL, None),
+            ("ARRAYC", PARTIAL, None),
+            ("10.0.0.3", PARTIAL, None),
+            ("arrayB", PARTIAL, ("arrayB", FULL)),
+            ("arrayC", FULL, ("arrayC", PARTIAL)),
+            (" arrayC ", FULL, ("arrayC", PARTIAL)),
+        ],
+    )
+    def test_type_is_compared_with_the_link_target_array_names(
+        self, target, link_type, refused, check_mode
+    ):
+        """Unchanged: with target_array the task names its link."""
+        module = _module(
+            _params(link_type=link_type, target_array=target), check_mode=check_mode
+        )
+        blade = _blade(
+            links=self._links(self.FULL, self.PARTIAL),
+            connections=[_connection("arrayC", address="10.0.0.3")],
+        )
+        _run_main(module, blade)
+        assert _written(blade) == []
+        if refused:
+            module.exit_json.assert_not_called()
+            assert _fail_msg(module) == (
+                "Replica link from fs1 to {0} is {1}; link_type cannot be "
+                "changed".format(*refused)
+            )
+            return
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "held, link_type, refused",
+        [(FULL, FULL, False), (PARTIAL, PARTIAL, False), (FULL, PARTIAL, True)],
+    )
+    def test_only_link_is_compared_without_target_array(
+        self, held, link_type, refused, check_mode
+    ):
+        """Unchanged: one link needs no target_array."""
+        module = _module(_params(link_type=link_type), check_mode=check_mode)
+        blade = _blade(links=[_link("arrayB", link_type=held)])
+        _run_main(module, blade)
+        assert _written(blade) == []
+        if refused:
+            assert _fail_msg(module) == (
+                "Replica link from fs1 to arrayB is full-replica; link_type "
+                "cannot be changed"
+            )
+            return
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_task_without_link_type_goes_on_with_links_of_two_types(self, check_mode):
+        """Unchanged: nothing is compared for a task without link_type."""
+        module = _module(_params(), check_mode=check_mode)
+        blade = _blade(links=self._links(self.FULL, self.PARTIAL))
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _written(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_removing_task_does_not_use_link_type(self, check_mode):
+        """Unchanged: a policy that is on none of the links is no change."""
+        module = _module(
+            _params(link_type=self.PARTIAL, policy="daily", state="absent"),
+            check_mode=check_mode,
+        )
+        blade = _blade(links=self._links(self.FULL, self.FULL), attached_to=[])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _written(blade) == []
+
+    def test_new_link_is_created_with_its_type_as_before(self):
+        """Unchanged: a file system without a link has nothing to compare."""
+        module = _module(_params(link_type=self.PARTIAL, target_array="arrayB"))
+        blade = _blade(connections=[_connection()])
+        _run_main(module, blade)
+        module.fail_json.assert_not_called()
+        assert _written(blade) == ["post_file_system_replica_links"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_options_document_the_case(self):
+        text = " ".join(sys.modules[MODULE].DOCUMENTATION.split())
+        assert (
+            "Required with I(state=present) and I(link_type) for such a file "
+            "system as well, because I(link_type) is compared with the replica "
+            "link the task names. Without it the task fails, unless every one "
+            "of the replica links has that type." in text
+        )
+        assert (
+            "For a file system that has replica links to more than one array "
+            "the link is the one I(target_array) names." in text
         )

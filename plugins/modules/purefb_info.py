@@ -240,8 +240,11 @@ options:
         section is empty or, where other reads add to it, incomplete. A
         failed read of the local directory services or of the user and
         group quotas of a file system is the exception and fails the
-        module with the message of the array. The read of a feature that
-        is not set up is not
+        module with the message of the array. An answer that carries no
+        list of items is reported as a failed read. A read that cannot
+        be completed, because the array gives no answer or a later page
+        of a listing cannot be fetched, fails the module with the reason.
+        The read of a feature that is not set up is not
         named. That holds for the RoCE congestion control settings, and
         for the link aggregation groups when the array answers their
         read with a client error, as an array in Layer 3 (BGP) mode
@@ -251,6 +254,13 @@ options:
     type: list
     elements: str
     default: minimum
+notes:
+  - A read that the array refuses or fails does not fail the module. The
+    entries built from it are returned empty or C(null) and one warning
+    names the sections or the reads concerned, so an empty entry shows
+    that nothing is configured only when the task gave no such warning.
+    The description of C(gather_subset) names the reads whose failure
+    fails the module.
 extends_documentation_fragment:
   - everpure.flashblade.everpure.fb
 """
@@ -326,7 +336,11 @@ EXAMPLES = r"""
 
 RETURN = r"""
 purefb_info:
-  description: Returns the information collected from the FlashBlade
+  description:
+    - Returns the information collected from the FlashBlade.
+    - The entries built from a read that the array refused or failed are
+      empty or C(null), and the warning of the task names the sections or
+      the reads concerned. See the description of C(gather_subset).
   returned: always
   type: dict
   contains:
@@ -631,11 +645,16 @@ class _NoItems(object):
     items and with an unknown item count, as a refused read does, and the
     entry built from it comes back empty or null. The status code and the
     errors of the real response are kept for the callers that check them.
+    An answer of status 200 that carries no list of items is the
+    exception: it reports no status code, so that a caller that goes by
+    the status code does not take it for a listing that holds nothing.
     ``on_read`` is called when the items or their count are read.
     """
 
     def __init__(self, response, on_read=None):
         self.status_code = getattr(response, "status_code", None)
+        if self.status_code == 200:
+            self.status_code = None
         self.errors = getattr(response, "errors", None)
         self.headers = getattr(response, "headers", None)
         self._on_read = on_read
@@ -652,6 +671,59 @@ class _NoItems(object):
     @property
     def total_item_count(self):
         return self._read(None)
+
+
+# What the warning of the run, or the failure of the module, says of an
+# answer of status 200 that carries no list of items
+NO_ITEMS_MESSAGE = "the answer holds no list of items"
+# Reads made through a shared helper that reports their failure itself
+READS_REPORTED_BY_THEIR_CALLER = ("get_versions",)
+
+
+class _Pages(object):
+    """The items of a served listing that the SDK reads page by page
+
+    The first page comes with the answer. The SDK asks the array for the
+    next one while the items are read, and raises when that request fails.
+    What was read until then is part of a listing, which is neither an
+    answer of the array nor a listing to report: ``failure`` makes the
+    error that ends the gather from the one the SDK raised.
+    """
+
+    def __init__(self, items, failure):
+        self._items = items
+        self._failure = failure
+        self._iterator = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._iterator is None:
+            self._iterator = iter(self._items)
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            raise
+        except Exception as error:
+            raise self._failure(error)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __bool__(self):
+        try:
+            return len(self._items) > 0
+        except TypeError:
+            return True
+
+
+def _sdk_error(error):
+    """What the SDK raised, as its type and its text"""
+    detail = str(error)
+    if not detail.startswith(type(error).__name__):
+        detail = "{0}: {1}".format(type(error).__name__, detail)
+    return detail
 
 
 def _error_messages(response):
@@ -687,6 +759,14 @@ def _served_without_items(response):
     return (
         getattr(response, "status_code", None) == 200
         and getattr(response, "items", None) is None
+    )
+
+
+def _read_in_pages(response):
+    """True for a served answer whose items the SDK reads as they are
+    asked for, and not for one that holds them as a list"""
+    return getattr(response, "status_code", None) == 200 and not isinstance(
+        getattr(response, "items", None), (list, tuple)
     )
 
 
@@ -765,8 +845,14 @@ def _guard_reads(blade):
     one without items and with an unknown item count that keeps the status
     code and the errors of the array, so the callers that check them act
     on the failure as before and no other caller ends in a traceback. So
-    does an answer the array gives without a list of items. Any other
-    response is passed on untouched.
+    does an answer of status 200 without a list of items, which is
+    recorded as a failed read. Any other response is passed on, with its
+    items guarded where the SDK reads them page by page.
+
+    A read the SDK cannot make, or a later page it cannot fetch, is no
+    answer of the array: the SDK raises, and the gather ends with the
+    reason (``_ReadFailure``) instead of a traceback. The read of the REST
+    versions is left to the shared helper that reports it.
 
     Returns the record of what was not served: the refused reads, the
     read failed for such an identity and every other read the array
@@ -786,11 +872,26 @@ def _guard_reads(blade):
     restricted = []
     unserved = _Unserved()
 
+    def not_made(name):
+        # the failure of the gather for a read the SDK could not make
+        def failure(error):
+            return _ReadFailure(
+                "Failed to read {0}. Error: {1}".format(
+                    name[4:].replace("_", " "), _sdk_error(error)
+                )
+            )
+
+        return failure
+
     def is_restricted():
         # asked once, and only after a read that fails for a restricted
         # identity has failed
         if not restricted:
-            restricted.append(callable(probe) and _read_refused(probe()))
+            try:
+                answer = probe() if callable(probe) else None
+            except Exception as error:
+                raise not_made("get_hardware")(error)
+            restricted.append(_read_refused(answer))
         return restricted[0]
 
     def failed(name, response):
@@ -799,14 +900,26 @@ def _guard_reads(blade):
         )
 
     def guarded(name, method):
+        reported_here = name not in READS_REPORTED_BY_THEIR_CALLER
+
         def read(*args, **kwargs):
-            response = method(*args, **kwargs)
+            try:
+                response = method(*args, **kwargs)
+            except Exception as error:
+                if not reported_here:
+                    raise
+                raise not_made(name)(error)
             if _read_refused(response):
                 unserved.refused = True
                 return _RefusedRead(response)
             if not _read_failed(response):
+                if not reported_here:
+                    return response
                 if _served_without_items(response):
+                    unserved.failed.setdefault(name, NO_ITEMS_MESSAGE)
                     return _NoItems(response)
+                if _read_in_pages(response):
+                    response.items = _Pages(response.items, not_made(name))
                 return response
             if name in READS_FAILING_WHEN_RESTRICTED and is_restricted():
                 failed(name, response)
@@ -940,9 +1053,14 @@ def _served_items(response, what):
 
     A read the array refused the identity in use holds none. Any other
     failed read is reported with the message of the array; it is never
-    taken for an empty listing.
+    taken for an empty listing, and neither is an answer that carries no
+    list of items.
     """
     if not _read_failed(response):
+        if isinstance(response, _NoItems):
+            raise _ReadFailure(
+                "Failed to read {0}. Error: {1}".format(what, NO_ITEMS_MESSAGE)
+            )
         return list(response.items)
     if isinstance(response, _RefusedRead) or _read_refused(response):
         return []
@@ -2080,7 +2198,8 @@ def generate_file_repl_dict(blade):
         fs_name = file_link.local_file_system.name
         file_repl_info[fs_name] = {
             "direction": file_link.direction,
-            "link_type": file_link.link_type,
+            # the array reports the link type from REST 2.17
+            "link_type": getattr(file_link, "link_type", None),
             "lag": file_link.lag,
             "status": file_link.status,
             # the SDK model calls this status_details; the key is kept for

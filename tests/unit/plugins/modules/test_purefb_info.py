@@ -11438,7 +11438,13 @@ class TestPurefbInfoDrives:
 
         assert info == {"drives": {}}
         assert client.calls == [("get_arrays", {})]
-        module.warn.assert_not_called()
+        if answer.items is None:
+            # an answer without a list of items is named as a failed read
+            module.warn.assert_called_once_with(
+                _warning(failed=["arrays (the answer holds no list of items)"])
+            )
+        else:
+            module.warn.assert_not_called()
 
     @pytest.mark.parametrize(
         "failure, named",
@@ -13467,29 +13473,33 @@ class TestPurefbInfoUncheckedReads:
         assert any(info[section] != served[section] for section in built_from_the_read)
 
     @pytest.mark.parametrize("read", READS_OF_A_GATHER)
-    def test_answer_without_items_reads_as_an_empty_listing(self, read):
-        """An answer of status 200 without a list of items is no failure:
-        nothing is warned about, its entries are those of an array that
-        lists nothing, and a count taken from it is unknown."""
+    def test_answer_without_items_is_reported_as_a_failed_read(self, read):
+        """An answer of status 200 without a list of items is not a listing
+        that holds nothing: its entries are those of a refused read, a
+        count taken from it is unknown, and the warning names the read. A
+        read the gather cannot do without fails the module."""
         module = _gather_everything(_array_in_use(**{read: _without_items()}))
 
+        if read in READS_THE_GATHER_NEEDS:
+            module.exit_json.assert_not_called()
+            module.warn.assert_not_called()
+            assert module.fail_json.call_args[1]["msg"].startswith("Failed to read ")
+            assert module.fail_json.call_args[1]["msg"].endswith(
+                "Error: the answer holds no list of items"
+            )
+            return
         info = _gathered(module)
-        module.warn.assert_not_called()
-        empty = _gathered(_gather_everything(_array_in_use(**{read: _listing()})))
-        assert list(info) == list(empty)
-        for section in empty:
-            if section == "default":
-                counts = [
-                    key
-                    for key in empty["default"]
-                    if info["default"][key] != empty["default"][key]
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=[
+                    "{0} (the answer holds no list of items)".format(
+                        read[4:].replace("_", " ")
+                    )
                 ]
-                assert all(
-                    info["default"][key] is None and empty["default"][key] == 0
-                    for key in counts
-                ), counts
-            else:
-                assert info[section] == empty[section], section
+            )
+        )
+        refused = _gather_everything(_array_in_use(**{read: _refused()}))
+        assert info == _gathered(refused)
 
     def test_array_that_fails_every_read_is_reported_as_one_that_refuses_them(self):
         """Every read fails at once, but for the ones the gather cannot do
@@ -13764,7 +13774,18 @@ class TestPurefbInfoUncheckedReads:
             "transmitted_bytes_per_sec": 20.0,
         }
         assert performance["aggregate"]["reads_per_sec"] == 1.0
-        module.warn.assert_not_called()
+        if getattr(sample, "items", None) is None:
+            # an answer without a list of items is named as a failed read
+            module.warn.assert_called_once_with(
+                _warning(
+                    failed=[
+                        "array connections performance replication "
+                        "(the answer holds no list of items)"
+                    ]
+                )
+            )
+        else:
+            module.warn.assert_not_called()
 
     def test_failed_replication_sample_is_null_and_named(self):
         client = _array_in_use(
@@ -14066,3 +14087,217 @@ class TestPurefbInfoUncheckedReads:
         assert client.get_subnets() is empty
         assert client.get_access_token() == "token"
         assert unserved.warning() is None
+
+
+# ---------------------------------------------------------------------------
+# A read the SDK cannot complete is no answer of the array. The SDK raises
+# when it cannot make a request, and while the items of a listing are read
+# when it cannot fetch a later page of them.
+# ---------------------------------------------------------------------------
+
+
+class PureError(Exception):
+    """Stand-in for the error the SDK raises for a request it cannot complete"""
+
+
+NOT_ANSWERED = "HTTPSConnectionPool(host='fb1', port=443): Read timed out."
+PAGE_NOT_FETCHED = "Failed to collect more items: (503) Service Unavailable"
+# Reads of which a gather of everything only takes the number of items
+READS_ONLY_COUNTED = ("get_api_clients", "get_blades")
+
+
+def _not_answered(**_kwargs):
+    raise PureError(NOT_ANSWERED)
+
+
+class _SdkItems(object):
+    """The items of a listing as the SDK holds them: they have a length and
+    are read as they are asked for; with ``fails`` the page after the ones
+    given cannot be fetched"""
+
+    def __init__(self, rows, fails=False):
+        self._rows = list(rows)
+        self._fails = fails
+        self._given = 0
+
+    def __iter__(self):
+        return self
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __next__(self):
+        if self._given < len(self._rows):
+            self._given += 1
+            return self._rows[self._given - 1]
+        if self._fails:
+            raise PureError(PAGE_NOT_FETCHED)
+        raise StopIteration
+
+
+def _in_pages(answer, fails=False):
+    """The read that gives ``answer`` with its items held as the SDK holds
+    them, anew for every call"""
+
+    def read(**kwargs):
+        listing = answer(**kwargs) if callable(answer) else answer
+        if getattr(listing, "status_code", None) != 200:
+            return listing
+        return _Row(
+            status_code=200,
+            items=_SdkItems(listing.items, fails),
+            total_item_count=listing.total_item_count,
+            headers=None,
+        )
+
+    return read
+
+
+class TestPurefbInfoReadsNotCompleted:
+    """A read the SDK cannot complete fails the module with the reason; it
+    is not reported empty, and it does not end in a traceback"""
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    def test_read_the_sdk_cannot_make_fails_the_module_with_the_reason(self, read):
+        module = _gather_everything(_array_in_use(**{read: _not_answered}))
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read {0}. Error: PureError: {1}".format(
+                read[4:].replace("_", " "), NOT_ANSWERED
+            )
+        )
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    def test_later_page_the_sdk_cannot_fetch_fails_the_module_with_the_reason(
+        self, read
+    ):
+        """The rows of the first page are no listing to report: the module
+        fails, unless the gather only takes the number of items."""
+        answer = _array_in_use_reads()[read]
+        client = _array_in_use(**{read: _in_pages(answer, fails=True)})
+
+        module = _gather_everything(client)
+
+        if read in READS_ONLY_COUNTED:
+            served = _gathered(_gather_everything(_array_in_use()))
+            assert _gathered(module) == served
+            module.warn.assert_not_called()
+            return
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read {0}. Error: PureError: {1}".format(
+                read[4:].replace("_", " "), PAGE_NOT_FETCHED
+            )
+        )
+
+    def test_listings_read_in_pages_give_the_facts_of_plain_ones(self):
+        """Regression: every listing held as the SDK holds it is read
+        through the guard and the gather returns what it returns for plain
+        lists, without a warning."""
+        reads = _array_in_use_reads()
+        client = _array_in_use(
+            **{read: _in_pages(answer) for read, answer in reads.items()}
+        )
+
+        module = _gather_everything(client)
+
+        assert _gathered(module) == _gathered(_gather_everything(_array_in_use()))
+        module.warn.assert_not_called()
+        assert sorted(set(name for name, _kwargs in client.calls)) == READS_OF_A_GATHER
+
+    def test_guard_keeps_the_answer_and_guards_its_pages(self):
+        rows = [_Row(name="dns1"), _Row(name="dns2")]
+        served = _in_pages(_listing(rows))()
+        partial = _in_pages(_listing(rows[:1]), fails=True)()
+        client = _fake_client({"get_dns": served, "get_subnets": partial})
+
+        unserved = purefb_info_module._guard_reads(client)
+        answer = client.get_dns()
+
+        assert answer is served
+        assert len(answer.items) == 2
+        assert bool(answer.items) is True
+        assert purefb_info_module._listed(answer) == 2
+        assert list(answer.items) == rows
+        with pytest.raises(purefb_info_module._ReadFailure) as raised:
+            list(client.get_subnets().items)
+        assert str(raised.value) == (
+            "Failed to read subnets. Error: PureError: " + PAGE_NOT_FETCHED
+        )
+        assert unserved.warning() is None
+
+    def test_items_without_a_length_are_read_as_before(self):
+        """Regression: items that are a plain iterator keep their truth
+        value and are read to their end."""
+        served = _Row(
+            status_code=200,
+            items=iter([_Row(name="dns1")]),
+            total_item_count=1,
+            headers=None,
+        )
+        client = _fake_client({"get_dns": served})
+        purefb_info_module._guard_reads(client)
+
+        items = client.get_dns().items
+
+        assert bool(items) is True
+        assert [row.name for row in items] == ["dns1"]
+
+    def test_read_of_the_rest_versions_is_left_to_the_helper_that_reports_it(self):
+        """Regression: what the SDK raises for the REST versions reaches the
+        shared helper, which fails the task with its own message."""
+        client = _fake_client({"get_versions": _not_answered})
+        purefb_info_module._guard_reads(client)
+
+        with pytest.raises(PureError):
+            client.get_versions()
+
+    def test_probe_the_sdk_cannot_make_fails_the_module_with_the_reason(self):
+        """The keytabs fail, and the read that tells whether the identity
+        is limited to a realm cannot be made."""
+        client = _array_in_use(get_keytabs=_server_error(), get_hardware=_not_answered)
+
+        module = _gather_everything(client)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read hardware. Error: PureError: " + NOT_ANSWERED
+        )
+
+    def test_needed_read_without_items_is_never_an_empty_listing(self):
+        answer = purefb_info_module._NoItems(_without_items())
+
+        with pytest.raises(purefb_info_module._ReadFailure) as raised:
+            purefb_info_module._served_items(answer, "the local users")
+
+        assert str(raised.value) == (
+            "Failed to read the local users. Error: the answer holds no list of items"
+        )
+        # a listing that holds nothing is one
+        assert purefb_info_module._served_items(_listing(), "the local users") == []
+
+
+class TestPurefbInfoReplicaLinkType:
+    """The link type of a file system replica link is reported from REST
+    2.17; an array before it lists its links without one"""
+
+    def test_replica_link_without_a_link_type_reports_it_null(self):
+        link = _array_in_use_reads()["get_file_system_replica_links"].items[0]
+        del link.link_type
+        client = _array_in_use(get_file_system_replica_links=_listing([link]))
+
+        module, info = _run_main(client, "replication", version="2.15")
+
+        assert info["file_replication"]["fs1"]["link_type"] is None
+        assert info["file_replication"]["fs1"]["direction"] == "outbound"
+        assert info["file_replication"]["fs1"]["policies"] == ["daily"]
+        module.warn.assert_not_called()
+
+    def test_replica_link_with_a_link_type_reports_it(self):
+        """Regression: the link type the array reports is returned."""
+        info = _run_main(_array_in_use(), "replication")[1]
+
+        assert info["file_replication"]["fs1"]["link_type"] == "promoted"

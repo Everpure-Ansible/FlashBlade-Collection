@@ -1500,9 +1500,14 @@ def _read_again(module, blade, fs_name, api_version):
     The remaining attributes are compared with this answer. A read that is
     refused, or that does not list the filesystem, fails the task: there is
     then nothing to compare with.
+
+    The array reads a name without the blanks around it, and a filter
+    compares the whole value. The filesystem is therefore looked for under
+    the name without them, so that a task which gives the name with blanks
+    does not fail here after its changes were sent.
     """
     res = blade.get_file_systems(
-        filter="name='" + fs_name + "'", **_context_kwargs(module, api_version)
+        filter="name='" + fs_name.strip() + "'", **_context_kwargs(module, api_version)
     )
     if res.status_code != 200:
         module.fail_json(

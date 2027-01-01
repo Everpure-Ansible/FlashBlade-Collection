@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 import importlib
 import multiprocessing
@@ -2667,19 +2668,21 @@ class TestPurefbS3accExportAbsent:
         """state=present refuses what state=absent finds not to be there"""
         _refusal(check_mode=check_mode, policy="acme-export", **names)
 
-    def test_present_with_a_quote_is_left_to_the_lookup(self):
+    def test_present_with_a_quote_is_left_to_the_create(self):
+        """The name is left out of the filter, no export has it, and the
+        array answers the create"""
         module = _module(account="acme'", policy="acme-export")
         blade = _blade()
-        blade.get_object_store_account_exports.return_value = _refused(
-            "Syntax error in query."
-        )
+        blade.post_object_store_account_exports.return_value = _refused(NO_ACCOUNT)
 
         _run(module, blade)
 
         module.warn.assert_not_called()
+        blade.get_object_store_account_exports.assert_called_once_with(
+            filter="server.name='fb-01'"
+        )
         module.fail_json.assert_called_once_with(
-            msg="Failed to get account export for account acme' on server "
-            "fb-01. Error: Syntax error in query."
+            msg=CREATE_FAILED.format("acme'", "fb-01", NO_ACCOUNT)
         )
 
     def test_policy_is_no_name_of_a_removal(self):
@@ -2840,4 +2843,153 @@ class TestPurefbS3accExportAbsent:
             assert "context_names" not in request[2]
         blade.delete_object_store_account_exports.assert_called_once_with(
             names=["fb-01::acme"]
+        )
+
+
+EXPORT_TERM = r"(member|server)\.name='([^']*)'"
+EXPORT_FILTER = re.compile("^{0}( and {0})*$".format(EXPORT_TERM))
+
+
+def _filtered_exports(exports):
+    """The read of the account exports as the array serves a filter
+
+    Terms are joined with and; a value is quoted, compared whatever the
+    letter case and ends at the next quote, so a filter with a quote left
+    over is answered "Syntax error in query.".
+    """
+
+    def read(**kwargs):
+        found = list(exports)
+        if "filter" in kwargs:
+            if not EXPORT_FILTER.match(kwargs["filter"]):
+                return _refused("Syntax error in query.")
+            for side, value in re.findall(EXPORT_TERM, kwargs["filter"]):
+                found = [
+                    export
+                    for export in found
+                    if getattr(export, side).name.lower() == value.lower()
+                ]
+        return _found(found)
+
+    return Mock(side_effect=read)
+
+
+class TestPurefbS3accExportQuoteInAName:
+    """state=present with a quote in the account or the server
+
+    A quote ends the quoted text of a filter and the array has no escape
+    for it, so the name is left out of the filter of the lookup and compared
+    in the module only. No export has such a name: the create is sent and
+    the array decides.
+    """
+
+    HELD = [
+        ("acme", "fb-01"),
+        ("acme", "fb-02"),
+        ("beta", "fb-01"),
+    ]
+
+    def _array(self):
+        blade = _blade()
+        blade.get_object_store_account_exports = _filtered_exports(
+            [_export(account, server, "acme-export") for account, server in self.HELD]
+        )
+        return blade
+
+    def test_what_the_stand_in_does_with_a_quote(self):
+        blade = self._array()
+        read = blade.get_object_store_account_exports
+
+        assert read(filter="member.name='acme''").errors[0].message == (
+            "Syntax error in query."
+        )
+        assert len(read(filter="member.name='ACME'").items) == 2
+        assert len(read(filter="member.name='acme' and server.name='fb-02'").items) == 1
+        assert len(read().items) == 3
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "names, sent",
+        [
+            (dict(account="acme'"), dict(filter="server.name='fb-01'")),
+            (dict(account="o'brien"), dict(filter="server.name='fb-01'")),
+            (dict(server="fb-01'"), dict(filter="member.name='acme'")),
+            (dict(account="'acme", server="fb'01"), dict()),
+            (dict(account='("acme")'), dict(filter="server.name='fb-01'")),
+            (dict(account="(acme)"), dict(filter="server.name='fb-01'")),
+            (dict(server="(fb-01)"), dict(filter="member.name='acme'")),
+        ],
+    )
+    def test_lookup_is_answered_and_finds_no_export(self, names, sent, check_mode):
+        module = _module(check_mode=check_mode, policy="acme-export", **names)
+        blade = self._array()
+
+        _run(module, blade)
+
+        blade.get_object_store_account_exports.assert_called_once_with(**sent)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.patch_object_store_account_exports.assert_not_called()
+        blade.delete_object_store_account_exports.assert_not_called()
+        if check_mode:
+            blade.post_object_store_account_exports.assert_not_called()
+        else:
+            create = blade.post_object_store_account_exports.call_args[1]
+            assert create["member_names"] == [module.params["account"]]
+            assert create["object_store_account_export"]["server"] == {
+                "name": module.params["server"]
+            }
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("account", ['("acme")', "(acme)"])
+    def test_absent_with_a_name_in_parentheses_removes_nothing(
+        self, account, check_mode
+    ):
+        module = _module(check_mode=check_mode, account=account, state="absent")
+        blade = self._array()
+
+        _run(module, blade)
+
+        blade.get_object_store_account_exports.assert_called_once_with(
+            filter="server.name='fb-01'"
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        blade.delete_object_store_account_exports.assert_not_called()
+
+    def test_refusal_of_the_create_is_reported(self):
+        module = _module(account="acme'", policy="acme-export")
+        blade = self._array()
+        blade.post_object_store_account_exports.return_value = _refused(NO_ACCOUNT)
+
+        _run(module, blade)
+
+        module.fail_json.assert_called_once_with(
+            msg=CREATE_FAILED.format("acme'", "fb-01", NO_ACCOUNT)
+        )
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize(
+        "account, server", [("acme", "fb-01"), ("ACME", "FB-01"), ("beta", "fb-01")]
+    )
+    def test_names_without_a_quote_are_looked_up_with_the_same_filter(
+        self, account, server, state
+    ):
+        module = _module(account=account, server=server, state=state)
+        blade = self._array()
+
+        found = _get_export(module, blade)
+
+        assert found.name == "{0}::{1}".format(server, account).lower()
+        blade.get_object_store_account_exports.assert_called_once_with(
+            filter="member.name='{0}' and server.name='{1}'".format(account, server)
+        )
+
+    def test_context_goes_with_a_lookup_without_a_filter(self):
+        module = _module(account="'acme", server="fb'01", context="array2")
+        blade = self._array()
+
+        assert _get_export(module, blade) is None
+        blade.get_object_store_account_exports.assert_called_once_with(
+            context_names=["array2"]
         )

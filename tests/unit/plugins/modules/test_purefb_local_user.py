@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import importlib
+import re
 import sys
 import multiprocessing
 import ctypes
@@ -339,6 +340,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         response = Mock()
         response.status_code = 200
         response.items = [existing]
@@ -718,6 +720,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = "old@example.com"
         existing.enabled = True
@@ -772,6 +775,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = "alice@example.com"
         existing.enabled = True
@@ -817,6 +821,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = True
@@ -873,6 +878,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = True
@@ -881,6 +887,7 @@ class TestPurefbLocalUser:
 
         clash = Mock()
         clash.name = "alice2"
+        clash.local_directory_service.name = "myserver_local"
         first_response = Mock()
         first_response.status_code = 200
         first_response.items = [existing]
@@ -928,6 +935,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "Administrator"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = True
         existing.email = None
         existing.enabled = True
@@ -974,6 +982,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = True
@@ -1023,6 +1032,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = False
@@ -1069,6 +1079,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = True
@@ -1118,6 +1129,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
         existing.email = None
         existing.enabled = True
@@ -1163,6 +1175,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
 
         get_response = Mock()
@@ -1210,6 +1223,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "alice"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = False
 
         get_response = Mock()
@@ -1252,6 +1266,7 @@ class TestPurefbLocalUser:
 
         existing = Mock()
         existing.name = "Administrator"
+        existing.local_directory_service.name = "myserver_local"
         existing.built_in = True
 
         get_response = Mock()
@@ -3667,3 +3682,320 @@ class TestSecrets:
         said += module.warn.call_args_list
         assert said
         assert "p4ss-of-alice" not in repr(said)
+
+
+# ---------------------------------------------------------------------------
+# The user is read with a filter on the LDS before the LDS is known to
+# exist, so the text of that filter is any value of the task. As measured on
+# Purity//FB 4.8.8 and 4.8.9, a filter quotes the name and has no escape for
+# a quote, reads a * in it as a pattern and a name in parentheses as a list
+# of names, and compares whatever the letter case.
+# ---------------------------------------------------------------------------
+
+SYNTAX_ERROR = "Syntax error in query."
+INVALID_VALUE = "{0} is an invalid value for the specified attribute."
+LDS_TERM = r"local_directory_service\.name='([^']*)'"
+LDS_FILTER = re.compile("^{0}( or {0})*$".format(LDS_TERM))
+VALUE_LIST = re.compile(r'^\(\s*"[^"]*"(\s*,\s*"[^"]*")*\s*\)$')
+OTHER_LDS = "myserver_local2"
+ALICE_TWICE = [("myserver_local", "alice"), (OTHER_LDS, "alice")]
+NOT_MANAGED = (
+    "Local directory service {0} does not exist or cannot be managed by this "
+    "user. A local directory service in a realm is addressed as realm::name."
+)
+
+
+def _lds_matches(held, value):
+    """An LDS name against the value of a filter term, as the array reads it"""
+    if VALUE_LIST.match(value):
+        return held.lower() in [
+            entry.lower() for entry in re.findall(r'"([^"]*)"', value)
+        ]
+    pattern = ".*".join(re.escape(part) for part in value.lower().split("*"))
+    return re.fullmatch(pattern, held.lower()) is not None
+
+
+def _filtering_array(users=None, everything=False, **kwargs):
+    """_keeping_array() whose read of the users takes a filter as the array does
+
+    Without a filter it answers with the users of that name in every LDS.
+    ``everything`` makes it answer so whatever the filter says.
+    """
+    users = ALICE_TWICE + [("myserver_local", "bob")] if users is None else users
+    kwargs.setdefault("lds", ["myserver_local", OTHER_LDS])
+    blade = _keeping_array(users=users, **kwargs)
+
+    def get_users(names, **kwargs):
+        wanted = _names(names)
+        found = [user for user in blade.users.values() if user.name.lower() in wanted]
+        if "filter" in kwargs and not everything:
+            if not LDS_FILTER.match(kwargs["filter"]):
+                return _error(SYNTAX_ERROR)
+            values = re.findall(LDS_TERM, kwargs["filter"])
+            for value in values:
+                if value.startswith("(") and not VALUE_LIST.match(value):
+                    return _error(INVALID_VALUE.format(value))
+            found = [
+                user
+                for user in found
+                if any(
+                    _lds_matches(user.local_directory_service.name, value)
+                    for value in values
+                )
+            ]
+        return _ok(found) if found else _error("Local user was not found.")
+
+    blade.get_directory_services_local_users.side_effect = get_users
+    return blade
+
+
+class TestLdsNameTheFilterReadsDifferently:
+    """The filter on the LDS narrows the answer, it does not decide it"""
+
+    # an LDS name with a quote: the array does not read the filter, or reads
+    # what follows the quote as more of it
+    WITH_A_QUOTE = [
+        "myserver_local'",
+        "my'lds",
+        "nolds' or local_directory_service.name='myserver_local",
+    ]
+    # an LDS name the filter reads as a list of names, or refuses
+    IN_PARENTHESES = ['("myserver_local")', "(myserver_local)", '("MYSERVER_LOCAL2")']
+
+    def test_module_compares_names_with_the_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].same_object_name is real_common.same_object_name
+
+    def test_what_the_stand_in_does_with_a_filter(self):
+        blade = _filtering_array()
+
+        def owners(**kwargs):
+            answer = blade.get_directory_services_local_users(names=["alice"], **kwargs)
+            if answer.status_code != 200:
+                return _message(answer)
+            return sorted(user.local_directory_service.name for user in answer.items)
+
+        term = "local_directory_service.name='{0}'"
+        assert owners() == ["myserver_local", OTHER_LDS]
+        assert owners(filter=term.format("MYSERVER_LOCAL")) == ["myserver_local"]
+        assert owners(filter=term.format("myserver*")) == ["myserver_local", OTHER_LDS]
+        assert owners(filter=term.format('("nolds","myserver_local2")')) == [OTHER_LDS]
+        assert owners(filter=term.format("(myserver_local)")) == (
+            INVALID_VALUE.format("(myserver_local)")
+        )
+        assert owners(filter=term.format(" myserver_local ")) == (
+            "Local user was not found."
+        )
+        assert owners(filter=term.format("my'lds")) == SYNTAX_ERROR
+        assert owners(filter=term.format("my\\'lds")) == SYNTAX_ERROR
+        assert owners(filter=term.format(self.WITH_A_QUOTE[2])) == ["myserver_local"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", WITH_A_QUOTE + IN_PARENTHESES)
+    def test_absent_is_unchanged_for_an_lds_name_no_filter_holds(self, lds, check_mode):
+        blade = _filtering_array()
+        module = _run(
+            _absent(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is False
+        assert "{0} does not exist or cannot be managed".format(lds) in result["msg"]
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"]
+        )
+        assert _warnings(module) == []
+        assert _writes(blade) == []
+        assert _left(blade) == sorted(ALICE_TWICE + [("myserver_local", "bob")])
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", WITH_A_QUOTE + IN_PARENTHESES)
+    def test_present_fails_for_the_lds_and_not_for_the_filter(self, lds, check_mode):
+        blade = _filtering_array(groups={"myserver_local": ["staff"]})
+        module = _run(
+            _base_params(local_directory_service=lds, primary_group="staff"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == NOT_MANAGED.format(lds)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["alice", "bob"])
+    @pytest.mark.parametrize("lds", ["myserver*", "*", "my*local"])
+    def test_present_does_not_take_a_user_of_an_lds_a_pattern_matches(
+        self, lds, name, check_mode
+    ):
+        """alice is in two LDSes and bob in one: neither is the user of an
+        LDS the task names, so the task fails for the LDS."""
+        blade = _filtering_array(groups={"myserver_local": ["staff"]})
+        module = _run(
+            _base_params(name=name, local_directory_service=lds, primary_group="staff"),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.exit_json.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == NOT_MANAGED.format(lds)
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("lds", ["myserver_local", "MyServer_Local", OTHER_LDS])
+    def test_user_of_the_named_lds_is_found_with_the_same_filter(self, lds):
+        blade = _filtering_array()
+        module = Mock()
+        module.params = {"name": "alice", "context": ""}
+
+        found = _get_user(module, blade, lds)
+
+        assert found.local_directory_service.name.lower() == lds.lower()
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], filter="local_directory_service.name='{0}'".format(lds)
+        )
+
+    @pytest.mark.parametrize("lds", ["myserver_local", OTHER_LDS])
+    def test_context_goes_with_a_read_without_a_filter(self, lds):
+        blade = _filtering_array()
+        module = Mock()
+        module.params = {"name": "alice", "context": "array2"}
+
+        assert _get_user(module, blade, lds + "'") is None
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], context_names=["array2"]
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", ["myserver_local", OTHER_LDS])
+    def test_only_the_user_of_the_named_lds_is_deleted_whatever_is_answered(
+        self, lds, check_mode
+    ):
+        """An array that answers with the users of every LDS"""
+        blade = _filtering_array(everything=True)
+        module = _run(
+            _absent(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            blade.delete_directory_services_local_users.assert_called_once_with(
+                names=["alice"], local_directory_service_names=[lds]
+            )
+            assert (lds, "alice") not in _left(blade)
+            assert len(_left(blade)) == 2
+
+    def test_a_user_without_an_lds_in_the_answer_is_not_taken(self):
+        stray = Mock()
+        stray.name = "alice"
+        stray.local_directory_service = None
+        blade = Mock()
+        blade.get_directory_services_local_users.return_value = _ok([stray])
+        module = Mock()
+        module.params = {"name": "alice", "context": ""}
+
+        assert _get_user(module, blade, "myserver_local") is None
+
+
+class TestBlanksAroundTheLocalDirectoryService:
+    """A task that creates or changes gives the LDS with blanks around it
+
+    The array reads the name of an LDS without the blanks around it, and a
+    filter compares the whole value. The user and its groups are looked up,
+    and every request is sent, under the name without them, so that the task
+    finds the user and the groups of the LDS it names.
+    """
+
+    SPELLINGS = [" myserver_local ", "myserver_local ", " MYSERVER_LOCAL"]
+    FILTER = "local_directory_service.name='{0}'"
+
+    def _task(self, **overrides):
+        return _base_params(
+            primary_group="staff", enabled=False, password=None, **overrides
+        )
+
+    def _held(self, users=(("myserver_local", "alice"),)):
+        return _keeping_array(users=list(users), groups={"myserver_local": ["staff"]})
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", SPELLINGS)
+    def test_existing_user_is_found_and_unchanged(self, lds, check_mode):
+        blade = self._held()
+        module = _run(
+            self._task(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=[lds.strip()]
+        )
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], filter=self.FILTER.format(lds.strip())
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_is_sent_to_the_lds_without_the_blanks(self, check_mode):
+        blade = self._held()
+        module = _run(
+            self._task(local_directory_service=" myserver_local ", uid=4242),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            sent = blade.patch_directory_services_local_users.call_args[1]
+            assert sent["names"] == ["alice"]
+            assert sent["local_directory_service_names"] == ["myserver_local"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_user_is_created_in_the_lds_without_the_blanks(self, check_mode):
+        blade = self._held(users=())
+        module = _run(
+            self._task(local_directory_service=" myserver_local "),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_directory_services_local_groups.assert_called_once_with(
+            names=["staff"], filter=self.FILTER.format("myserver_local")
+        )
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            created = blade.post_directory_services_local_users.call_args[1]
+            assert created["names"] == ["alice"]
+            assert created["local_directory_service_names"] == ["myserver_local"]
+
+    def test_name_of_blanks_only_is_left_to_the_array(self):
+        blade = self._held()
+        module = _run(self._task(local_directory_service="   "), blade)
+
+        module.exit_json.assert_not_called()
+        assert "does not exist" in module.fail_json.call_args[1]["msg"]
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=["   "]
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("lds", ["myserver_local", "MYSERVER_LOCAL"])
+    def test_name_without_blanks_is_sent_as_given(self, lds):
+        blade = self._held()
+        module = _run(self._task(local_directory_service=lds, uid=4242), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], filter=self.FILTER.format(lds)
+        )
+        sent = blade.patch_directory_services_local_users.call_args[1]
+        assert sent["local_directory_service_names"] == [lds]

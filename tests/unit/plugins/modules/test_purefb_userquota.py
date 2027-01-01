@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 import multiprocessing
 import ctypes
@@ -164,20 +165,27 @@ def _quota(file_system, user, quota):
     return item
 
 
-def _filter_user(text):
-    """The user a filter of the module selects: a uid or a user name.
+def _filter_users(text):
+    """The users a filter of the module selects: a uid or user names.
 
-    The array takes a name in single or in double quotes. None for a value
-    it cannot read: the quote that encloses the name is inside it as well.
+    The array takes a name in single or in double quotes and ends it at the
+    next quote of that kind; terms can be joined with or. None for a filter
+    it cannot read, as when the quote that encloses a name is inside it as
+    well and what follows is no further term.
     """
     key, _sep, value = text.partition("=")
     if key == "user.id":
-        return int(value)
+        return [int(value)]
     assert key == "user.name" and len(value) > 1 and value[0] in "'\""
-    assert value[-1] == value[0]
-    if value[0] in value[1:-1]:
+    if not re.match("^{0}( or {0})*$".format(_USER_TERM), text):
         return None
-    return value[1:-1]
+    return [single or double for single, double in re.findall(_USER_TERM, text)]
+
+
+_USER_TERM = r"""user\.name=(?:'([^']*)'|"([^"]*)")"""
+# ("name1","name2"): a value the array reads as a list of values
+_VALUE_LIST = re.compile(r'^\(\s*"[^"]*"(\s*,\s*"[^"]*")*\s*\)$')
+INVALID_VALUE = "{0} is an invalid value for the specified attribute."
 
 
 def _write_user(kwargs):
@@ -242,6 +250,9 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         if isinstance(user, int):
             return [who for who in users if who == user]
         named = [who for who in users if isinstance(who, str)]
+        if _VALUE_LIST.match(user):
+            listed = [entry.lower() for entry in re.findall(r'"([^"]*)"', user)]
+            return [who for who in named if who.lower() in listed]
         if "*" in user:
             return [who for who in named if fnmatchcase(who.lower(), user.lower())]
         return [who for who in named if who.lower() == user.lower()]
@@ -271,10 +282,19 @@ def _blade(file_systems=(FS,), quotas=None, fleet=None, hidden=()):
         if "filter" not in kwargs:
             users = [who for (fsys, who) in blade.quotas if fsys == name]
         else:
-            user = _filter_user(kwargs["filter"])
-            if user is None:
+            wanted = _filter_users(kwargs["filter"])
+            if wanted is None:
                 return _error(SYNTAX)
-            users = _users(name, user)
+            users = []
+            for user in wanted:
+                if (
+                    isinstance(user, str)
+                    and user.startswith("(")
+                    and user.endswith(")")
+                    and not _VALUE_LIST.match(user)
+                ):
+                    return _error(INVALID_VALUE.format(user))
+                users.extend(who for who in _users(name, user) if who not in users)
         return _response(
             [_quota(name, who, blade.quotas[(name, who)]) for who in users]
         )
@@ -1326,13 +1346,22 @@ class TestAbsentUser:
         _no_writes(blade)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    def test_state_present_still_selects_such_a_user_with_a_filter(self, check_mode):
+    def test_state_present_selects_such_a_user_in_double_quotes_too(self, check_mode):
         blade = _blade(quotas={(FS, "o'brien"): GIB})
         module = _module(check_mode=check_mode, uname="o'brien", quota="2G")
         _run(module, blade)
-        assert _failure(module).endswith("Error: " + SYNTAX)
-        assert _kwargs(blade.get_quotas_users)["filter"] == "user.name='o'brien'"
-        _no_writes(blade)
+        assert _changed(module) is True
+        assert blade.get_quotas_users.call_args_list[0][1]["filter"] == (
+            'user.name="o\'brien"'
+        )
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.patch_quotas_users) == {
+                "file_system_names": [FS],
+                "user_names": ["o'brien"],
+                "quota": {"quota": 2 * GIB},
+            }
 
     def test_quota_spelled_as_given_is_preferred_among_the_listed(self):
         """What the filter does for a name it can hold: any letter case."""
@@ -1828,3 +1857,234 @@ class TestContextOnAnArrayWithoutFleets:
             "There the option is ignored and the task is carried out on the "
             "array that receives the request." in text
         )
+
+
+class TestUserNameTheFilterReadsDifferently:
+    """The filter that selects a user narrows the answer and does not decide it
+
+    It reads a * in the name as a pattern, a name in parentheses as a list
+    of names and the text after a quote as more of the filter. The quota of
+    a user the task does not name is never taken for the quota of the task.
+    """
+
+    QUOTAS = {(FS, "alice"): GIB, (FS, "alina"): GIB, (FS, 1234): 3 * GIB}
+    # each of these selects the quota of alice or of alina in a filter that
+    # holds it in single quotes
+    OTHER_USERS = [
+        "ali*",
+        "*",
+        "al*a",
+        '("alice")',
+        '("nosuch","alina")',
+        "nosuch' or user.name='alina",
+    ]
+
+    def test_what_the_stand_in_does_with_such_a_name(self):
+        blade = _blade(quotas=self.QUOTAS)
+
+        def users(text):
+            answer = blade.get_quotas_users(file_system_names=[FS], filter=text)
+            if answer.status_code != 200:
+                return answer.errors[0].message
+            return sorted(item.user.name for item in answer.items)
+
+        assert users("user.name='ALICE'") == ["alice"]
+        assert users("user.name='ali*'") == ["alice", "alina"]
+        assert users('user.name=\'("nosuch","alina")\'') == ["alina"]
+        assert users("user.name='nosuch' or user.name='alina'") == ["alina"]
+        assert users("user.name=' alice '") == []
+        assert users("user.name='(alice)'") == INVALID_VALUE.format("(alice)")
+        assert users("user.name='o'brien'") == SYNTAX
+        assert users('user.name="o\'brien"') == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("uname", OTHER_USERS)
+    def test_present_does_not_take_the_quota_of_another_user(self, uname, check_mode):
+        """The quota of alice or alina is the size asked for: taken for the
+        quota of the task, it would end the task without a change."""
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname=uname, quota="1G")
+        _run(module, blade)
+
+        assert _changed(module) is True
+        blade.patch_quotas_users.assert_not_called()
+        blade.delete_quotas_users.assert_not_called()
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.post_quotas_users) == {
+                "file_system_names": [FS],
+                "user_names": [uname],
+                "quota": {"quota": GIB},
+            }
+        for key, size in self.QUOTAS.items():
+            assert blade.quotas[key] == size
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("uname", ['("alice")', '("nosuch","alina")'])
+    def test_absent_does_not_find_the_quota_of_another_user(self, uname, check_mode):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname=uname, state="absent")
+        _run(module, blade)
+
+        assert _changed(module) is False
+        _no_writes(blade)
+        assert blade.quotas == self.QUOTAS
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("uname", ['("alice")', "(alice)", '("a","b")'])
+    def test_name_in_parentheses_is_looked_for_in_the_quotas(self, uname, state):
+        """No filter holds such a name as it is: the array reads it as a list
+        of names or refuses it."""
+        quotas = dict(self.QUOTAS)
+        quotas[(FS, uname)] = 4 * GIB
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=True, uname=uname, state=state, quota="4G")
+        found = _lookup(module, blade)
+
+        assert found.user.name == uname
+        assert _kwargs(blade.get_quotas_users) == {"file_system_names": [FS]}
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("state, changed", [("present", True), ("absent", False)])
+    def test_name_in_parentheses_is_no_refused_read(self, state, changed, check_mode):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(
+            check_mode=check_mode, uname="(alice)", state=state, quota="1G"
+        )
+        _run(module, blade)
+
+        assert _changed(module) is changed
+        assert blade.quotas[(FS, "alice")] == GIB
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_with_a_quote_in_the_name_is_left_to_the_create(self, check_mode):
+        """A user of that name has no quota: the create is sent and the array
+        decides, where the read used to be refused."""
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname="o'brien", quota="2G")
+        _run(module, blade)
+
+        assert _changed(module) is True
+        assert _kwargs(blade.get_quotas_users)["filter"] == 'user.name="o\'brien"'
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.post_quotas_users)["user_names"] == ["o'brien"]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_with_both_kinds_of_quote_reads_the_quotas(self, check_mode):
+        uname = "o'bri\"en"
+        quotas = dict(self.QUOTAS)
+        quotas[(FS, uname)] = GIB
+        blade = _blade(quotas=quotas)
+        module = _module(check_mode=check_mode, uname=uname, quota="1G")
+        _run(module, blade)
+
+        assert _changed(module) is False
+        assert blade.get_quotas_users.call_args_list[0][1] == {
+            "file_system_names": [FS]
+        }
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("uname", ["alice", "ALICE", "Alice"])
+    def test_user_in_any_letter_case_is_still_found_with_the_same_filter(
+        self, uname, state
+    ):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=True, uname=uname, state=state, quota="1G")
+        found = _lookup(module, blade)
+
+        assert found.user.name == "alice"
+        assert _kwargs(blade.get_quotas_users) == {
+            "file_system_names": [FS],
+            "filter": "user.name='{0}'".format(uname),
+        }
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_still_updates_the_quota_of_the_user_it_names(self, check_mode):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=check_mode, uname="alice", quota="2G")
+        _run(module, blade)
+
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            assert _kwargs(blade.patch_quotas_users)["user_names"] == ["alice"]
+            assert blade.quotas[(FS, "alice")] == 2 * GIB
+            assert blade.quotas[(FS, "alina")] == GIB
+
+    def test_a_quota_by_uid_is_read_as_before(self):
+        blade = _blade(quotas=self.QUOTAS)
+        module = _module(check_mode=True, uid=1234, quota="3G")
+        found = _lookup(module, blade)
+
+        assert found.quota == 3 * GIB
+        assert _kwargs(blade.get_quotas_users) == {
+            "file_system_names": [FS],
+            "filter": "user.id=1234",
+        }
+
+
+class TestUserNamesThatDifferInLetterCaseOnly:
+    """A directory can hold two user names that differ in letter case only
+
+    The filter compares without regard to letter case and answers with the
+    quotas of both users, in the order of the array. The quota of the user
+    spelled as the task gives it is the quota of the task.
+    """
+
+    SIZES = {"Alice": 2 * GIB, "alice": GIB}
+    ORDERS = [("Alice", "alice"), ("alice", "Alice")]
+
+    def _quotas(self, order):
+        return dict(((FS, user), self.SIZES[user]) for user in order)
+
+    @pytest.mark.parametrize("order", ORDERS)
+    @pytest.mark.parametrize("uname", ["alice", "Alice"])
+    def test_quota_of_the_user_spelled_as_given_is_taken(self, uname, order):
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=True, uname=uname, quota="1G")
+        found = _lookup(module, blade)
+
+        assert found.user.name == uname
+        assert found.quota == self.SIZES[uname]
+        assert _kwargs(blade.get_quotas_users) == {
+            "file_system_names": [FS],
+            "filter": "user.name='{0}'".format(uname),
+        }
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("order", ORDERS)
+    @pytest.mark.parametrize("uname, quota", [("alice", "1G"), ("Alice", "2G")])
+    def test_present_is_unchanged_when_that_quota_has_the_size(
+        self, uname, quota, order, check_mode
+    ):
+        """The quota of the other user has another size: compared with it,
+        the task would report a change on every run."""
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=check_mode, uname=uname, quota=quota)
+        _run(module, blade)
+
+        assert _changed(module) is False
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("order", ORDERS)
+    def test_another_spelling_takes_the_first_quota_the_array_answers_with(self, order):
+        """No user is spelled as the task gives it: as before, the first."""
+        blade = _blade(quotas=self._quotas(order))
+        module = _module(check_mode=True, uname="ALICE", quota="1G")
+
+        assert _lookup(module, blade).user.name == order[0]
+
+    def test_name_given_with_blanks_is_sent_to_the_array_as_given(self):
+        """The filter compares the whole value and answers with nothing, so
+        the create is sent under the name of the task, as before."""
+        blade = _blade(quotas=self._quotas(self.ORDERS[0]))
+        module = _module(uname=" alice ", quota="1G")
+        _run(module, blade)
+
+        assert _kwargs(blade.get_quotas_users)["filter"] == "user.name=' alice '"
+        assert _kwargs(blade.post_quotas_users)["user_names"] == [" alice "]

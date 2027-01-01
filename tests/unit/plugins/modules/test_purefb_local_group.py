@@ -2875,3 +2875,135 @@ class TestFleetContext:
             "Failed to read local directory service myserver_local. "
             "Error: Operation not permitted."
         )
+
+
+class TestBlanksAroundTheLocalDirectoryService:
+    """A task that creates or changes gives the LDS with blanks around it
+
+    The array reads the name of an LDS without the blanks around it, and a
+    filter compares the whole value. The group is looked up, and every
+    request is sent, under the name without them, so that the group the
+    task names is found instead of being created beside itself.
+    """
+
+    SPELLINGS = [" myserver_local ", "myserver_local ", " MYSERVER_LOCAL"]
+    FILTER = "local_directory_service.name='{0}'"
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", SPELLINGS)
+    def test_existing_group_is_found_and_unchanged(self, lds, check_mode):
+        blade = _keeping_array(groups=[("myserver_local", "developers")])
+        module = _run(blade, check_mode=check_mode, local_directory_service=lds)
+
+        assert _changed(module) is False
+        _no_write(blade)
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=[lds.strip()]
+        )
+        blade.get_directory_services_local_groups.assert_called_once_with(
+            names=["developers"], filter=self.FILTER.format(lds.strip())
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", SPELLINGS)
+    def test_rename_renames_the_group_and_creates_none(self, lds, check_mode):
+        blade = _keeping_array(groups=[("myserver_local", "developers")])
+        module = _run(
+            blade, check_mode=check_mode, new_name="devs", local_directory_service=lds
+        )
+
+        assert _changed(module) is True
+        blade.post_directory_services_local_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_directory_services_local_groups.assert_called_once_with(
+                names=["developers"],
+                local_directory_service_names=[lds.strip()],
+                local_group={"name": "devs"},
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_is_sent_to_the_lds_without_the_blanks(self, check_mode):
+        blade = _keeping_array(groups=[("myserver_local", "developers")])
+        module = _run(
+            blade,
+            check_mode=check_mode,
+            gid=7001,
+            local_directory_service=" myserver_local ",
+        )
+
+        assert _changed(module) is True
+        blade.post_directory_services_local_groups.assert_not_called()
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.patch_directory_services_local_groups.assert_called_once_with(
+                names=["developers"],
+                local_directory_service_names=["myserver_local"],
+                local_group={"gid": 7001},
+            )
+
+    def test_members_are_read_and_added_under_the_name_without_the_blanks(self):
+        blade = _keeping_array(
+            groups=[("myserver_local", "developers")],
+            members={("myserver_local", "developers"): ["alice"]},
+        )
+        module = _run(
+            blade,
+            local_directory_service=" myserver_local ",
+            local_users=["alice", "bob"],
+        )
+
+        assert _changed(module) is True
+        blade.get_directory_services_local_groups_members.assert_called_once_with(
+            group_names=["developers"],
+            filter=self.FILTER.format("myserver_local"),
+            member_types=["User"],
+        )
+        added = blade.post_directory_services_local_groups_members.call_args[1]
+        assert added["group_names"] == ["developers"]
+        assert added["local_directory_service_names"] == ["myserver_local"]
+        blade.delete_directory_services_local_groups_members.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_group_is_created_in_the_lds_without_the_blanks(self, check_mode):
+        blade = _keeping_array()
+        module = _run(
+            blade, check_mode=check_mode, local_directory_service=" myserver_local "
+        )
+
+        assert _changed(module) is True
+        if check_mode:
+            _no_write(blade)
+        else:
+            blade.post_directory_services_local_groups.assert_called_once_with(
+                names=["developers"],
+                local_directory_service_names=["myserver_local"],
+                local_group={},
+            )
+
+    def test_name_of_blanks_only_is_left_to_the_array(self):
+        blade = _keeping_array()
+        module = _run(blade, local_directory_service="   ")
+
+        assert "does not exist" in _failed(module)
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=["   "]
+        )
+        _no_write(blade)
+
+    @pytest.mark.parametrize("lds", ["myserver_local", "MYSERVER_LOCAL"])
+    def test_name_without_blanks_is_sent_as_given(self, lds):
+        blade = _keeping_array(groups=[("myserver_local", "developers")])
+        module = _run(blade, gid=7001, local_directory_service=lds)
+
+        assert _changed(module) is True
+        blade.get_directory_services_local_groups.assert_called_once_with(
+            names=["developers"], filter=self.FILTER.format(lds)
+        )
+        blade.patch_directory_services_local_groups.assert_called_once_with(
+            names=["developers"],
+            local_directory_service_names=[lds],
+            local_group={"gid": 7001},
+        )

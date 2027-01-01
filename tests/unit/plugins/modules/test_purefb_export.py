@@ -49,6 +49,7 @@ from plugins.modules.purefb_export import (
     _warn_fs_policy_collision,
     _warn_type_transition,
     create_export,
+    get_export,
     main,
 )
 
@@ -168,7 +169,8 @@ class TestPurefbExport:
         blade = Mock()
         res = Mock()
         res.status_code = 200
-        res.total_item_count = 1
+        res.total_item_count = 0
+        res.items = []
         blade.get_file_system_exports.return_value = res
 
         _warn_type_transition(self._mk_module(type="NFS"), blade)
@@ -2667,14 +2669,15 @@ class TestAbsentOfAnExportThatIsNotThere:
         else:
             blade.delete_file_system_exports.assert_called_once_with(names=[mine.name])
 
-    def test_quote_in_the_name_of_a_task_that_creates_fails_as_before(self):
+    def test_quote_in_the_name_of_a_task_that_creates_is_left_to_the_create(self):
         blade = _blade()
         module, body, login = _run(blade, name="exp'1", export_policy="nfs1")
-        assert _failed(module) == (
-            "Failed to read export exp'1 of file system fs1. Error: "
-            "Syntax error in query."
-        )
-        assert _writes(blade) == []
+        assert _changed(module) is True
+        assert blade.get_file_system_exports.call_args_list[0][1] == {
+            "filter": "policy_type='NFS' and member.name='fs1' and "
+            "server.name='_array_server'"
+        }
+        assert _writes(blade) == ["post_file_system_exports"]
 
     def test_read_refused_for_another_reason_still_fails(self):
         """Only an export that is not there is absent."""
@@ -3194,3 +3197,263 @@ class TestContextOnAnArrayWithoutFleets:
             "There the option is ignored and the task is carried out on the "
             "array that receives the request." in text
         )
+
+
+OTHER_PROTOCOL = (
+    "A {0} export named {1} already exists on filesystem fs1 server "
+    "_array_server. Creating a {2} export in addition rather than modifying "
+    "the existing one. One FileSystemExport per protocol per filesystem is "
+    "permitted. If this was not intentional, check the `type:` parameter."
+)
+
+
+class TestAQuoteInANameOfATaskThatCreates:
+    """state=present with a quote in the export name or the file system
+
+    A quote ends the quoted text of a filter, and a name in parentheses is
+    read as a list of names or refused, so such a name is left out of the
+    filter of every lookup and compared in the module. The export of that
+    name is missing and the task goes on to the create.
+    """
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "name",
+        ["exp'1", "'", "it's", "x' or export_name='exp1", '("exp1")', "(exp1)"],
+    )
+    def test_export_name_with_a_quote_is_created(self, name, check_mode):
+        blade = _blade([_export("exp1", filesystem="tenant1::fs1")])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name=name, export_policy="nfs1"
+        )
+
+        assert _changed(module) is True
+        for read in blade.get_file_system_exports.call_args_list:
+            assert "export_name" not in read[1]["filter"]
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            assert _writes(blade) == ["post_file_system_exports"]
+            create = blade.post_file_system_exports.call_args[1]
+            assert create["file_system_export"]["export_name"] == name
+            assert create["member_names"] == ["fs1"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_file_system_with_a_quote_fails_for_the_file_system(self, check_mode):
+        blade = _blade()
+        module, body, login = _run(
+            blade, check_mode=check_mode, filesystem="fs'1", export_policy="nfs1"
+        )
+
+        msg = _failed(module)
+        assert "Syntax error" not in msg
+        assert "does not exist" in msg.lower()
+        assert blade.get_file_system_exports.call_args_list[0][1] == {
+            "filter": "export_name='exp1' and policy_type='NFS' and "
+            "server.name='_array_server'"
+        }
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_export_of_the_task_is_not_taken_for_one_with_a_quote(self, check_mode):
+        """The lookup without the name answers with the export of the file
+        system: it is not the export of the task, and the file system has
+        one export of the protocol on the server."""
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="exp'1", export_policy="nfs2"
+        )
+
+        assert _failed(module).startswith(
+            "Cannot create NFS export exp'1: file system fs1 already has NFS "
+            "export exp1 on server _array_server"
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_name_with_a_quote_of_a_missing_export(self, check_mode):
+        blade = _blade()
+        module, body, login = _run(blade, check_mode=check_mode, rename="new'name")
+
+        assert _failed(module).startswith(
+            "Cannot rename export exp1 to new'name: file system fs1 has no NFS "
+            "export exp1 on server _array_server"
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ['("exp1")', "(exp1)", '("x","exp1")'])
+    def test_absent_with_a_name_in_parentheses_removes_nothing(self, name, check_mode):
+        blade = _blade([_export()])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name=name, state="absent"
+        )
+
+        if "," in name:
+            # a comma makes a list of names: settled before the array is asked
+            module.warn.assert_called_once()
+            assert blade.method_calls == []
+        else:
+            blade.get_file_system_exports.assert_called_once_with(
+                filter="policy_type='NFS' and member.name='fs1' and "
+                "server.name='_array_server'"
+            )
+        assert _changed(module) is False
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("state", ["present", "absent"])
+    @pytest.mark.parametrize("name", ["exp1", "EXP1"])
+    def test_name_without_a_quote_is_looked_up_with_the_same_filter(self, name, state):
+        blade = _blade([_export()])
+        module = Mock()
+        module.params = {
+            "name": name,
+            "type": "NFS",
+            "filesystem": "fs1",
+            "server": "_array_server",
+            "state": state,
+            "context": "",
+        }
+
+        assert get_export(module, blade).export_name == "exp1"
+        blade.get_file_system_exports.assert_called_once_with(
+            filter="export_name='{0}' and policy_type='NFS' and member.name='fs1'"
+            " and server.name='_array_server'".format(name)
+        )
+
+
+class TestTheWarningAboutTheOtherProtocol:
+    """The warning is given for an export of the other protocol that has the
+    name, the file system and the server of the task, and for no other"""
+
+    def _module(self, **overrides):
+        module = Mock()
+        module.params = {
+            "name": "exp1",
+            "type": "NFS",
+            "filesystem": "fs1",
+            "server": "_array_server",
+            "context": "",
+        }
+        module.params.update(overrides)
+        return module
+
+    @pytest.mark.parametrize("name", ["exp1", "EXP1"])
+    @pytest.mark.parametrize("protocol, other", [("NFS", "SMB"), ("SMB", "NFS")])
+    def test_export_of_the_other_protocol_is_warned_about(self, protocol, other, name):
+        blade = _blade([_export(protocol=other)])
+        module = self._module(type=protocol, name=name)
+
+        _warn_type_transition(module, blade)
+
+        module.warn.assert_called_once_with(
+            OTHER_PROTOCOL.format(other, name, protocol)
+        )
+        blade.get_file_system_exports.assert_called_once_with(
+            filter="export_name='{0}' and policy_type='{1}' and member.name='fs1'"
+            " and server.name='_array_server'".format(name, other)
+        )
+
+    @pytest.mark.parametrize("name", ["exp*", "*", "e*1"])
+    def test_pattern_as_name_does_not_warn_about_another_export(self, name):
+        blade = _blade([_export(protocol="SMB")])
+        module = self._module(name=name)
+
+        _warn_type_transition(module, blade)
+
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "names",
+        [dict(name="exp'1"), dict(filesystem="fs'1"), dict(name="'", filesystem="'")],
+    )
+    def test_name_with_a_quote_is_left_out_of_the_filter(self, names):
+        blade = _blade([_export(protocol="SMB")])
+        module = self._module(**names)
+
+        _warn_type_transition(module, blade)
+
+        module.warn.assert_not_called()
+        sent = blade.get_file_system_exports.call_args[1]["filter"]
+        assert ("export_name" in sent) is ("name" not in names)
+        assert ("member.name" in sent) is ("filesystem" not in names)
+        assert "policy_type='SMB'" in sent and "server.name='_array_server'" in sent
+
+    def test_refused_read_gives_no_warning(self):
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _error("Operation not permitted.")
+        module = self._module()
+
+        _warn_type_transition(module, blade)
+
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_create_under_a_pattern_does_not_warn_about_another_export(
+        self, check_mode
+    ):
+        blade = _blade([_export(protocol="SMB")])
+        module, body, login = _run(
+            blade, check_mode=check_mode, name="exp*", export_policy="nfs1"
+        )
+
+        assert _changed(module) is True
+        module.warn.assert_not_called()
+
+
+class TestTheProtocolOfAnExportIsCompared:
+    """The export of the task has its protocol as well as its names
+
+    The filter of the lookup names the protocol, and it only narrows the
+    answer: an export of the other protocol that an answer holds is not the
+    export of the task, although it has its name, file system and server.
+    """
+
+    PROTOCOLS = [("NFS", "SMB"), ("SMB", "NFS")]
+
+    def _module(self, **overrides):
+        module = Mock()
+        module.params = {
+            "name": "exp1",
+            "type": "NFS",
+            "filesystem": "fs1",
+            "server": "_array_server",
+            "state": "present",
+            "context": "",
+        }
+        module.params.update(overrides)
+        return module
+
+    def _answering(self, *exports):
+        """An array that answers with these exports whatever the filter says"""
+        blade = _blade()
+        blade.get_file_system_exports.side_effect = None
+        blade.get_file_system_exports.return_value = _response(list(exports))
+        return blade
+
+    @pytest.mark.parametrize("protocol, other", PROTOCOLS)
+    def test_export_of_the_other_protocol_is_not_the_export_of_the_task(
+        self, protocol, other
+    ):
+        blade = self._answering(_export(protocol=other))
+
+        assert get_export(self._module(type=protocol), blade) is None
+
+    @pytest.mark.parametrize("protocol, other", PROTOCOLS)
+    def test_export_of_the_protocol_is_found_behind_one_of_the_other(
+        self, protocol, other
+    ):
+        mine = _export(protocol=protocol)
+        blade = self._answering(_export(protocol=other), mine)
+
+        assert get_export(self._module(type=protocol), blade) is mine
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_absent_does_not_remove_the_export_of_the_other_protocol(self, check_mode):
+        blade = self._answering(_export(protocol="SMB"))
+        module, body, login = _run(blade, check_mode=check_mode, state="absent")
+
+        assert _changed(module) is False
+        assert _writes(blade) == []

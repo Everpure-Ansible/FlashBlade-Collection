@@ -637,19 +637,33 @@ def _warn_fs_policy_collision(module, blade):
             )
 
 
+def _filter_of(wanted):
+    """Return the filter for pairs of a field and the value it has to have.
+
+    A filter quotes each value and has no escape for a quote, so a quote
+    ends the quoted text, and it reads a value in parentheses as a list of
+    values. Such a value is left out of the filter and is compared in the
+    module only, as every value is.
+    """
+    return " and ".join(
+        "{0}='{1}'".format(field, value)
+        for field, value in wanted
+        if "'" not in value and not (value.startswith("(") and value.endswith(")"))
+    )
+
+
 def get_export(module, blade, name=None):
     """Return the export called I(name), the export of the task by default,
     of the file system, server and protocol of the task, or None
 
     The filter of the lookup matches an asterisk as a pattern, and a quote
     in a name ends the quoted text of the filter, so the answer can hold
-    another export. Only the export that has the name, the file system and
-    the server asked for is returned.
+    another export. Only the export that has the name, the protocol, the
+    file system and the server asked for is returned.
 
-    The array does not read a filter with a quote left over. For
-    state=absent a name that holds a quote is left out of the filter, as in
-    _exports_on_server, and compared here only, so the export of that name
-    is found if there is one and reported absent if there is none.
+    A name that cannot stand in the filter is left out of it, see
+    _filter_of(), and compared here only, so the export of that name is
+    found if there is one and is missing if there is none.
 
     An array that is not in the fleet, named in context, fails the task
     for every state.
@@ -661,10 +675,9 @@ def get_export(module, blade, name=None):
         ("member.name", module.params["filesystem"]),
         ("server.name", module.params["server"]),
     )
-    if module.params["state"] == "absent":
-        wanted = [pair for pair in wanted if "'" not in pair[1]]
-    filter_string = " and ".join("{0}='{1}'".format(*pair) for pair in wanted)
-    res = blade.get_file_system_exports(filter=filter_string, **_context_kwargs(module))
+    res = blade.get_file_system_exports(
+        filter=_filter_of(wanted), **_context_kwargs(module)
+    )
     if res.status_code != 200:
         not_in_fleet = context_not_in_fleet(res, module.params["context"])
         if not_in_fleet:
@@ -677,14 +690,8 @@ def get_export(module, blade, name=None):
                 get_error_message(res),
             )
         )
-    asked = [name, module.params["filesystem"], module.params["server"]]
     for item in list(res.items):
-        found = [
-            getattr(item, "export_name", None),
-            getattr(getattr(item, "member", None), "name", None),
-            getattr(getattr(item, "server", None), "name", None),
-        ]
-        if all(_same_name(*pair) for pair in zip(found, asked)):
+        if all(_same_name(_attribute(item, path), want) for path, want in wanted):
             return item
     return None
 
@@ -702,8 +709,8 @@ def _exports_on_server(module, blade, field, value):
 
     As in get_export, the answer to the filter can hold other exports, so
     only the exports that have the value, the protocol and the server asked
-    for are returned. A quote ends the quoted text of a filter, so a value
-    that holds one is left out of the filter and compared here only.
+    for are returned. A value that cannot stand in the filter is left out
+    of it, see _filter_of(), and compared here only.
     """
     wanted = (
         (field, value),
@@ -711,10 +718,7 @@ def _exports_on_server(module, blade, field, value):
         ("server.name", module.params["server"]),
     )
     res = blade.get_file_system_exports(
-        filter=" and ".join(
-            "{0}='{1}'".format(*pair) for pair in wanted if "'" not in pair[1]
-        ),
-        **_context_kwargs(module),
+        filter=_filter_of(wanted), **_context_kwargs(module)
     )
     if res.status_code != 200:
         module.fail_json(
@@ -851,21 +855,27 @@ def _warn_type_transition(module, blade):
     One export per protocol per filesystem is permitted, so
     both can legitimately coexist, but this almost always indicates a
     mistyped ``type:`` parameter.
+
+    As in get_export, the answer to the filter can hold other exports, and
+    a name that cannot stand in the filter is left out of it: the warning
+    is given only for an export that has the name, the file system and the
+    server of the task.
     """
     other_type = "SMB" if module.params["type"] == "NFS" else "NFS"
-    filter_string = (
-        "export_name='"
-        + module.params["name"]
-        + "' and policy_type='"
-        + other_type
-        + "' and member.name='"
-        + module.params["filesystem"]
-        + "' and server.name='"
-        + module.params["server"]
-        + "'"
+    wanted = (
+        ("export_name", module.params["name"]),
+        ("policy_type", other_type),
+        ("member.name", module.params["filesystem"]),
+        ("server.name", module.params["server"]),
     )
-    res = blade.get_file_system_exports(filter=filter_string, **_context_kwargs(module))
-    if res.status_code == 200 and res.total_item_count != 0:
+    res = blade.get_file_system_exports(
+        filter=_filter_of(wanted), **_context_kwargs(module)
+    )
+    if res.status_code == 200 and [
+        item
+        for item in list(res.items)
+        if all(_same_name(_attribute(item, path), want) for path, want in wanted)
+    ]:
         module.warn(
             "A {0} export named {1} already exists on filesystem {2} "
             "server {3}. Creating a {4} export in addition rather than "

@@ -255,9 +255,37 @@ def _to_timestamp(module, name, timezone):
     return int(aware.timestamp() * 1000)
 
 
+def _quoted(value):
+    """Return a value as the quoted text of a filter.
+
+    The array takes the value of a filter in single or in double quotes and
+    reads a quote of the enclosing kind inside the value as its end. A value
+    that holds a single quote is therefore written in double quotes.
+    """
+    if "'" in value:
+        return '"{0}"'.format(value)
+    return "'{0}'".format(value)
+
+
+def _check_filter_values(module):
+    """Refuse a value that no filter can express, before the array is contacted.
+
+    A value that holds both a single and a double quote cannot be written
+    as the quoted text of a filter in either way.
+    """
+    given = [("user", module.params["user"])]
+    given.extend(("event", event) for event in module.params["event"] or [])
+    for option, value in given:
+        if value and "'" in value and '"' in value:
+            module.fail_json(
+                msg="{0} value {1} must not contain both a single and a "
+                "double quote".format(option, value)
+            )
+
+
 def _or_clause(field, values):
     """Return ``field='a'`` or ``(field='a' or field='b')`` for ``values``."""
-    clauses = ["{0}='{1}'".format(field, value) for value in values]
+    clauses = ["{0}={1}".format(field, _quoted(value)) for value in values]
     if len(clauses) == 1:
         return clauses[0]
     return "(" + " or ".join(clauses) + ")"
@@ -277,7 +305,7 @@ def _get_filter_string(module, timezone):
     if module.params["end"]:
         clauses.append("end_time<={0}".format(_to_timestamp(module, "end", timezone)))
     if module.params["user"]:
-        clauses.append("user='{0}'".format(module.params["user"]))
+        clauses.append("user={0}".format(_quoted(module.params["user"])))
     for field in ("event", "user_interface", "method"):
         if module.params[field]:
             clauses.append(_or_clause(field, module.params[field]))
@@ -367,6 +395,7 @@ def main():
         module.fail_json(msg="pytz is required for this module")
     if module.params["limit"] is not None and module.params["limit"] < 1:
         module.fail_json(msg="limit must be a positive integer")
+    _check_filter_values(module)
 
     blade = get_system(module)
     api_version = get_rest_api_version(blade)

@@ -175,6 +175,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    same_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -452,18 +453,31 @@ def update_connection(module, blade):
     api_version = get_rest_api_version(blade)
     remote_name = _remote_array_name(module, _remote_client(module))
     # Read the connection on the array that the lookup read and that the
-    # change is sent to
+    # change is sent to. The name is the one the array at target_url gives
+    # itself. A filter quotes it and has no escape for a quote, reads a * in
+    # it as a pattern and a name in parentheses as a list of names, so the
+    # filter only narrows the answer: a name with a quote or a parenthesis
+    # is left out of it, and only a connection to an array of that name,
+    # letter case aside, is taken.
+    kwargs = {}
+    if not any(char in remote_name for char in "'()"):
+        kwargs["filter"] = "remote.name='" + remote_name + "'"
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
     ):
-        res = blade.get_array_connections(
-            context_names=[module.params["context"]],
-            filter="remote.name='" + remote_name + "'",
+        kwargs["context_names"] = [module.params["context"]]
+    res = blade.get_array_connections(**kwargs)
+    connections = [
+        connection
+        for connection in list(_checked(module, res, "the array connections").items)
+        if same_object_name(
+            getattr(getattr(connection, "remote", None), "name", None), remote_name
         )
-    else:
-        res = blade.get_array_connections(filter="remote.name='" + remote_name + "'")
-    connections = list(_checked(module, res, "the array connections").items)
+    ]
+    # Two connected arrays can have names that differ in letter case only:
+    # the connection to the array spelled as that array names itself is first
+    connections.sort(key=lambda connection: connection.remote.name != remote_name)
     if not connections:
         module.fail_json(
             msg="No connection to remote array {0} found".format(remote_name)

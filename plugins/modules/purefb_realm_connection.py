@@ -352,42 +352,42 @@ def _realm_not_there(status_code, reason):
     )
 
 
-def _connection_filter(module):
-    return "local_realm.name='{0}' and remote_realm.name='{1}'".format(
-        module.params["realm"], module.params["remote_realm"]
-    )
-
-
 def get_connection(module, blade):
-    """Return the realm connection for the local/remote pair, or None."""
-    res = blade.get_realm_connections(filter=_connection_filter(module))
-    if res.status_code != 200:
-        module.fail_json(
-            msg="Failed to read realm connections. Error: {0}".format(
-                get_error_message(res)
-            )
-        )
-    items = list(res.items)
-    if items:
-        return items[0]
-    return None
+    """Return the realm connection for the local/remote pair, or None.
+
+    The names go into the look-up as the task gives them.
+    """
+    return _connection_of(
+        module, blade, module.params["realm"], module.params["remote_realm"]
+    )
 
 
 def get_connection_to_remove(module, blade):
     """Return the realm connection a removing task names, or None.
 
+    The names go into the look-up without the white space around them.
+    """
+    return _connection_of(
+        module,
+        blade,
+        one_object_name(module.params["realm"]),
+        one_object_name(module.params["remote_realm"]),
+    )
+
+
+def _connection_of(module, blade, realm, remote_realm):
+    """Return the realm connection of a local and a remote realm, or None.
+
     The filter narrows the answer, it does not decide it. Only a connection
     whose local and remote realm are the two realms of the task is
     returned, letter case and white space around the names aside, so
-    nothing else can be disconnected. The filter quotes each name and has
-    no escape for a quote, and it reads a name in parentheses as a list of
-    values: a name with a quote or a parenthesis is left out of the filter
-    and compared here only.
+    no other connection is reported as the one of the task and nothing
+    else can be disconnected. The filter quotes each name and has no escape
+    for a quote, it reads a * as a pattern and a name in parentheses as a
+    list of values: a name with a quote or a parenthesis is left out of the
+    filter and compared here only.
     """
-    wanted = (
-        ("local_realm", one_object_name(module.params["realm"])),
-        ("remote_realm", one_object_name(module.params["remote_realm"])),
-    )
+    wanted = (("local_realm", realm), ("remote_realm", remote_realm))
     terms = [
         "{0}.name='{1}'".format(attribute, name)
         for attribute, name in wanted

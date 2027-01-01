@@ -250,6 +250,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -396,17 +397,38 @@ def _get_local_ds(module, blade, local_ds_name):
     )
 
 
+def _in_filter(value):
+    """Tell whether a name can stand as the quoted text of a filter.
+
+    A filter has no escape for a quote, so a quote ends the quoted text,
+    and it reads a name in parentheses as a list of names.
+    """
+    return "'" not in value and not (value.startswith("(") and value.endswith(")"))
+
+
 def _get_user(module, blade, local_ds_name, name=None):
-    """Return the user ``name`` (default: the task's name) of this LDS, or None."""
+    """Return the user ``name`` (default: the task's name) of this LDS, or None.
+
+    The user is read before the LDS is known to exist, so the name of the
+    LDS is any text of the task. The filter narrows the answer, it does not
+    decide it: it reads a ``*`` as a pattern, and a name that cannot stand
+    in it is left out. Only a user whose LDS is the one the task names is
+    returned, letter case and white space around the name aside.
+    """
     name = name or module.params["name"]
-    ctx = _context_kwargs(module)
-    res = blade.get_directory_services_local_users(
-        names=[name],
-        filter=_lds_filter(local_ds_name),
-        **ctx,
-    )
+    kwargs = _context_kwargs(module)
+    if _in_filter(local_ds_name):
+        kwargs["filter"] = _lds_filter(local_ds_name)
+    res = blade.get_directory_services_local_users(names=[name], **kwargs)
     if res.status_code == 200:
-        items = list(res.items)
+        items = [
+            item
+            for item in list(res.items)
+            if same_object_name(
+                getattr(getattr(item, "local_directory_service", None), "name", None),
+                local_ds_name,
+            )
+        ]
         if len(items) > 1:
             # The task works on one user; never pick one of several.
             module.fail_json(
@@ -870,6 +892,11 @@ def main():
         # The users are read with a filter on the LDS, and a filter matches
         # a name only without blanks around it.
         local_ds_name = one_object_name(local_ds_name)
+    else:
+        # The array reads the name of the LDS without the blanks around it.
+        # With them the filters would find neither the user nor its groups
+        # in an LDS that exists. A name of blanks only is left to the array.
+        local_ds_name = local_ds_name.strip() or local_ds_name
     _check_names(module)
     _strip_group_names(module)
     local_ds = _get_local_ds(module, blade, local_ds_name)

@@ -3678,14 +3678,15 @@ class TestDeleteBeforeAttachedServers:
 
     @BOTH_MODES
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
+    @pytest.mark.parametrize("context", ["peer1", ARRAY])
     @pytest.mark.parametrize("options", OPTIONS)
     def test_delete_with_a_context_the_array_cannot_take_stays_refused(
-        self, check_mode, api_version, options
+        self, check_mode, api_version, context, options
     ):
-        """Before REST 2.17 no context is sent. A delete with the name of the
-        array itself as context keeps its refusal for these options"""
+        """Before REST 2.17 no context is sent. A delete with a context keeps
+        its refusal for these options, whatever array the context names"""
         module = _module(
-            check_mode=check_mode, state="absent", context=ARRAY, **options
+            check_mode=check_mode, state="absent", context=context, **options
         )
         blade = _blade({"acme-s3": _vhost("acme-s3")})
         _run(module, blade, api_version=api_version)
@@ -3693,7 +3694,7 @@ class TestDeleteBeforeAttachedServers:
             "hostname, servers and rename require FlashBlade REST 2.20 "
             "(Purity//FB 4.6.3) or higher"
         )
-        assert [call for call in blade.mock_calls if call[0] != "get_arrays"] == []
+        assert blade.mock_calls == []
         assert sorted(blade.hosts) == ["acme-s3"]
 
     @BOTH_MODES
@@ -3764,12 +3765,13 @@ class TestContextNotInFleet:
             "Error: Operation not permitted."
         )
 
-    def test_array_before_fleets_sends_no_context(self):
-        """Before REST 2.17 no context is sent: a task whose context is the
-        name of the array itself is carried out on that array"""
-        module = _module(state="absent", context=ARRAY)
+    @pytest.mark.parametrize("context", ["nofleet", ARRAY])
+    def test_array_before_fleets_sends_no_context(self, context):
+        """Before REST 2.17 no context is sent: a task with a context is
+        carried out on the array that receives it"""
+        module = _module(state="absent", context=context)
         blade = _blade(_namesakes())
-        _not_in_fleet(blade, ARRAY)
+        _not_in_fleet(blade, context)
         _run(module, blade, api_version="2.16")
         assert _changed(module) is True
         blade.delete_object_store_virtual_hosts.assert_called_once_with(
@@ -3833,11 +3835,6 @@ class TestContextOnEveryRequest:
                 assert "context_names" not in call[2], call
 
 
-WITHOUT_FLEETS = (
-    "Array {0} named in context is not in the fleet. Error: Purity//FB on array "
-    "array1 (REST API version {1}) has no fleets, which start with REST API "
-    "version 2.17."
-)
 # Tasks of every state that an array before REST 2.20 can carry out, and one
 # that it refuses for its options.
 OLD_ARRAY_TASKS = [
@@ -3851,34 +3848,14 @@ OLD_ARRAY_TASKS = [
 
 
 class TestContextOnAnArrayWithoutFleets:
-    """Before REST 2.17 no request carries the context, so a context that
-    names another array fails the task instead of being ignored"""
-
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MOD].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
+    """Before REST 2.17 no request carries the context, and the context is
+    ignored: the task is carried out on the array that receives it"""
 
     @BOTH_MODES
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1", " "])
-    @pytest.mark.parametrize("task", OLD_ARRAY_TASKS)
-    def test_another_array_fails_before_anything_else_is_sent(
-        self, task, context, api_version, check_mode
-    ):
-        module = _module(check_mode=check_mode, context=context, **task)
-        blade = _blade({"acme-s3": _vhost("acme-s3")})
-        _run(module, blade, api_version=api_version)
-        assert _failure(module) == WITHOUT_FLEETS.format(context, api_version)
-        assert [call[0] for call in blade.mock_calls] == ["get_arrays"]
-        blade.get_arrays.assert_called_once_with()
-        assert sorted(blade.hosts) == ["acme-s3"]
-
-    @BOTH_MODES
-    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
+    @pytest.mark.parametrize(
+        "context", ["array2", "array1,array2", "fleet1", " ", "array1", " ARRAY1 "]
+    )
     @pytest.mark.parametrize(
         "task",
         [
@@ -3887,7 +3864,7 @@ class TestContextOnAnArrayWithoutFleets:
             if not (task["state"] == "absent" and "hostname" in task)
         ],
     )
-    def test_the_array_itself_is_the_task_without_a_context(
+    def test_context_is_the_task_without_a_context(
         self, task, context, api_version, check_mode
     ):
         """One delete differs, as before: with a context it stays refused for
@@ -3901,10 +3878,9 @@ class TestContextOnAnArrayWithoutFleets:
         (module, blade), (plain, plain_blade) = runs
         assert module.exit_json.call_args_list == plain.exit_json.call_args_list
         assert module.fail_json.call_args_list == plain.fail_json.call_args_list
-        assert blade.mock_calls[0][0] == "get_arrays"
-        assert blade.mock_calls[1:] == plain_blade.mock_calls
+        assert blade.mock_calls == plain_blade.mock_calls
         assert sorted(blade.hosts) == sorted(plain_blade.hosts)
-        plain_blade.get_arrays.assert_not_called()
+        blade.get_arrays.assert_not_called()
         for call in blade.mock_calls:
             assert "context_names" not in call[2], call
 
@@ -3932,31 +3908,6 @@ class TestContextOnAnArrayWithoutFleets:
         module.fail_json.assert_not_called()
         assert _changed(module) is (state == "absent")
         blade.get_arrays.assert_not_called()
-
-    @BOTH_MODES
-    @pytest.mark.parametrize("state", ["absent", "present"])
-    @pytest.mark.parametrize(
-        "answer, detail",
-        [
-            (
-                _response(403, error="Operation not permitted."),
-                "Operation not permitted.",
-            ),
-            (_response(200, items=[]), "The array returned no name."),
-        ],
-    )
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, answer, detail, state, check_mode
-    ):
-        module = _module(check_mode=check_mode, state=state, context="array2")
-        blade = _blade({"acme-s3": _vhost("acme-s3")})
-        blade.get_arrays.return_value = answer
-        _run(module, blade, api_version="2.16")
-        assert _failure(module) == (
-            "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: {0}".format(detail)
-        )
-        assert [call[0] for call in blade.mock_calls] == ["get_arrays"]
 
     @BOTH_MODES
     def test_delete_of_a_name_that_is_no_host_ends_before_the_check(self, check_mode):

@@ -1,8 +1,5 @@
 bugfixes:
   - purefb_bucket - check mode fails for a new bucket whose ``default_retention`` is not a number of days, as a real run does.
-  - purefb_bucket_access - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
-  - purefb_bucket_replica - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
-  - purefb_lifecycle - a ``context`` that names another array fails the task on an array whose Purity//FB version has no fleets (REST API below 2.17), instead of being ignored.
   - purefb_eviction_policy - a task with ``file_systems`` fails when ``name`` or ``rename`` is a list of names or a pattern, instead of attaching and detaching file systems under that name.
   - purefb_eviction_policy - a file system listed in ``file_systems`` with blanks around its name, or in an entry with commas, is found among the attached file systems instead of being attached again and then detached.
   - purefb_eviction_policy - an entry of ``file_systems`` that is empty or holds a ``*`` fails the task before the array is contacted.

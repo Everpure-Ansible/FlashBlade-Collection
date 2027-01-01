@@ -7010,11 +7010,6 @@ CLIENT_KINDS = ["nfs", "smb_client"]
 NOT_ONE_POLICY = (
     "name {0!r} is not the name of one policy: the array reads * as a pattern."
 )
-NO_FLEETS = (
-    "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-    "array array1 (REST API version {1}) has no fleets, which start with REST "
-    "API version 2.17."
-)
 NEW_RULE_NEEDS = (
     "Parameters `actions` and `object_resources` are required to create a new rule"
 )
@@ -7591,51 +7586,34 @@ FLEETLESS_TASKS = [
 
 class TestContextOnAnArrayWithoutFleets:
     """Below the REST API version of fleets no request carries a context: a
-    context that names another array fails the task, for every state."""
-
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            _fn("fail_if_context_without_fleet")
-            is real_common.fail_if_context_without_fleet
-        )
+    context is ignored there, whatever array it names, for every state, in
+    check mode and for every type of policy, network access policies
+    included."""
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize(
+        "context", ["array2", "array1,array2", "fleet1", "array1", " ARRAY1 "]
+    )
     @pytest.mark.parametrize("task", FLEETLESS_TASKS, ids=_task_id)
-    def test_context_that_names_another_array_fails(
-        self, task, context, version, check_mode
-    ):
+    def test_context_is_ignored(self, task, context, version, check_mode):
+        """The requests and the result of the task without a context: the
+        name of the array is not read."""
+        without = _array_for_context()
+        expected = _present(without, version=version, check_mode=check_mode, **task)
         array = _array_for_context()
 
         module = _present(
             array, version=version, check_mode=check_mode, context=context, **task
         )
 
-        _failed(module, NO_FLEETS.format(context, version))
-        assert array.calls == [("get_arrays", {})]
-
-    @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
-    @pytest.mark.parametrize("task", FLEETLESS_TASKS, ids=_task_id)
-    def test_context_that_names_the_array_itself_goes_on(
-        self, task, context, check_mode
-    ):
-        """The requests and the result of the task without a context, after
-        one read of the name of the array."""
-        without = _array_for_context()
-        expected = _present(without, version="2.16", check_mode=check_mode, **task)
-        array = _array_for_context()
-
-        module = _present(
-            array, version="2.16", check_mode=check_mode, context=context, **task
-        )
-
-        assert array.calls == [("get_arrays", {})] + without.calls
+        assert array.calls == without.calls
+        assert "get_arrays" not in [call[0] for call in array.calls]
+        assert [call for call in array.calls if "context_names" in call[1]] == []
         assert module.exit_json.call_args == expected.exit_json.call_args
         assert module.fail_json.call_args == expected.fail_json.call_args
-        module.exit_json.assert_called_once()
+        if version == "2.16":
+            module.exit_json.assert_called_once()
 
     @pytest.mark.parametrize(
         "version,context",
@@ -7651,27 +7629,6 @@ class TestContextOnAnArrayWithoutFleets:
 
         module.exit_json.assert_called_once()
         assert "get_arrays" not in [call[0] for call in array.calls]
-
-    @pytest.mark.parametrize(
-        "answer,detail",
-        [
-            (lambda: _error_response(REFUSED, 403), REFUSED),
-            (_found, "The array returned no name."),
-        ],
-    )
-    @pytest.mark.parametrize("task", FLEETLESS_TASKS[:4], ids=_task_id)
-    def test_name_of_the_array_that_cannot_be_read_fails(self, task, answer, detail):
-        array = _array_for_context()
-        array.get_arrays = Mock(return_value=answer())
-
-        module = _present(array, version="2.16", context="array2", **task)
-
-        _failed(
-            module,
-            "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: " + detail,
-        )
-        assert array.calls == []
 
 
 BAD_SNAPSHOT_RULES = [

@@ -15,8 +15,8 @@ bugfixes:
   - purefb_policy - policies, rules, users and members are removed under the name the array stores, so a name in
     another letter case no longer fails.
   - purefb_policy - a ``context`` that names an array that is not in the fleet fails with a message that says so.
-  - purefb_policy - a network access policy task whose ``context`` names another array is refused, because its
-    requests take no context.
+  - purefb_policy - a network access policy task whose ``context`` names another array is refused on an array with
+    fleets (REST API 2.17 and later), because its requests take no context.
   - purefb_policy - a refused read of the array name on a fleet member fails with the array's message instead of a
     traceback.
   - purefb_policy - ``state=copy`` fails before the target is created when the rules of the source NFS or SMB policy

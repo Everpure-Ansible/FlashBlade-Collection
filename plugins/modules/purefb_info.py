@@ -721,8 +721,8 @@ class _Pages(object):
 def _sdk_error(error):
     """What the SDK raised, as its type and its text"""
     detail = str(error)
-    if not detail.startswith(type(error).__name__):
-        detail = "{0}: {1}".format(type(error).__name__, detail)
+    if not detail.startswith(error.__class__.__name__):
+        detail = "{0}: {1}".format(error.__class__.__name__, detail)
     return detail
 
 

@@ -1,0 +1,10 @@
+---
+bugfixes:
+  - purefb_info - a read that the array fails no longer ends the module in a traceback; its entries are returned
+    empty or null, as for a refused read, and the warning of the run names the read with the message of the array.
+  - purefb_info - a EULA, support, array space, fleet or replication performance record that the array returns
+    without one of its parts no longer ends the module in a traceback.
+  - purefb_info - a read that cannot be completed, because the array gives no answer or a later page of a listing
+    cannot be fetched, fails the module with the reason instead of a traceback.
+  - purefb_info - the ``replication`` subset no longer ends in a traceback on an array with REST API 2.15 or 2.16
+    that has a file system replica link; ``link_type`` is null there.

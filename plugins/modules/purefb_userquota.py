@@ -71,8 +71,8 @@ options:
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
     - An array on a Purity//FB version without fleets (REST API below 2.17)
-      is in no fleet. There the task fails, unless the context is the name
-      of that array itself.
+      takes no context. There the option is ignored and the task is carried
+      out on the array that receives the request.
     type: str
     default: ""
     version_added: "1.22.0"
@@ -162,7 +162,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
-    fail_if_context_without_fleet,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -564,10 +563,6 @@ def main():
         module.params["uname"] = one_object_name(module.params["uname"])
     blade = get_system(module)
     versions = get_rest_api_version(blade)
-    # Below the REST version of the context no request carries it, so a
-    # context that names another array fails the task here, for every state
-    # and in check mode, before the file system or a quota is read.
-    fail_if_context_without_fleet(module, blade, versions, CONTEXT_API_VERSION)
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(versions)
         and not module.params["context"]

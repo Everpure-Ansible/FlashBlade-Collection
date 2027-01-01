@@ -12,7 +12,7 @@ import fnmatch
 import importlib
 import multiprocessing
 import ctypes
-from unittest.mock import Mock, call, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 
@@ -2244,11 +2244,6 @@ class TestPurefbBucketReplicaContext:
 
 # ---------------- a context on an array without fleets ----------------
 
-NO_FLEET = (
-    "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-    "array array1 (REST API version {1}) has no fleets, which start with "
-    "REST API version 2.17."
-)
 # Tasks that between them send every request of the module, with the
 # replica links of bucket foo before the task and the requests that change
 # the array: a new link to an array and to an S3 target, a paused link, a
@@ -2281,8 +2276,8 @@ def _write_names(blade):
 def _run_at(task, linked, context, api_version="2.16", check_mode=False):
     """Run a task on array1 at a REST version, with the versions compared
 
-    Returns the module and the blade. The name of the array is read with
-    get_arrays(), which no other request of these runs uses.
+    Returns the module and the blade. get_arrays() answers with the name of
+    the array; no request of these runs uses it.
     """
     blade = _links_array([_stored_link("foo")] if linked else [])
     target = _ref(S3_TARGET)
@@ -2313,53 +2308,31 @@ class TestPurefbBucketReplicaContextWithoutFleets:
     """Below REST 2.17 an array has no fleets and no request carries a context
 
     Every request of the task is carried out on the array that receives it.
-    A context that names that array asks for just that. A context that names
-    another array fails the task, whatever its state and in check mode,
-    before the replica link is read and before anything is written.
+    A context is ignored there, whatever array it names, for every state and
+    in check mode: the task sends what it sends without a context, and the
+    name of the array is not read.
     """
-
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MOD].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1"])
+    @pytest.mark.parametrize(
+        "context", ["array2", "array1,array2", "fleet1", "array1", " ARRAY1 "]
+    )
     @pytest.mark.parametrize(
         "task, linked, writes", VERSION_TASKS, ids=VERSION_TASK_IDS
     )
-    def test_context_that_names_another_array_fails_before_any_request(
+    def test_context_is_ignored(
         self, task, linked, writes, context, api_version, check_mode
     ):
+        """What the same task sends without a context"""
         module, blade = _run_at(task, linked, context, api_version, check_mode)
-        module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once_with(
-            msg=NO_FLEET.format(context, api_version)
-        )
-        # the replica link was not read: only the name of the array
-        assert blade.mock_calls == [call.get_arrays()]
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("context", ["array1", "ARRAY1", " array1 "])
-    @pytest.mark.parametrize(
-        "task, linked, writes", VERSION_TASKS, ids=VERSION_TASK_IDS
-    )
-    def test_context_that_names_the_array_itself_is_carried_out_on_it(
-        self, task, linked, writes, context, check_mode
-    ):
-        """What the same task sends without a context, after one read of
-        the name of the array"""
-        module, blade = _run_at(task, linked, context, check_mode=check_mode)
-        plain, twin = _run_at(task, linked, "", check_mode=check_mode)
+        plain, twin = _run_at(task, linked, "", api_version, check_mode)
         module.fail_json.assert_not_called()
         assert module.exit_json.call_args == plain.exit_json.call_args
         assert module.exit_json.call_args[1]["changed"] is bool(writes)
-        assert blade.mock_calls == [call.get_arrays()] + twin.mock_calls
+        assert blade.mock_calls == twin.mock_calls
         assert _write_names(blade) == ([] if check_mode else writes)
-        assert twin.get_arrays.call_count == 0
+        assert blade.get_arrays.call_count == 0
         assert set(_request_contexts(blade)) == {None}
 
     @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.30"])
@@ -2390,42 +2363,6 @@ class TestPurefbBucketReplicaContextWithoutFleets:
         assert _write_names(blade) == writes
         contexts = _request_contexts(blade)
         assert contexts == [["array1"]] * len(contexts)
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("state", ["present", "absent"])
-    @pytest.mark.parametrize(
-        "answer, detail",
-        [
-            (_error("Operation not permitted.", 403), "Operation not permitted."),
-            (_response([]), "The array returned no name."),
-        ],
-        ids=["refused", "empty"],
-    )
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, answer, detail, state, check_mode
-    ):
-        blade = _links_array([_stored_link("foo")])
-        blade.get_arrays.return_value = answer
-        module = _module(
-            _base_params(context="array2", state=state), check_mode=check_mode
-        )
-        with patch(MOD + ".HAS_PYPURECLIENT", True), patch(
-            MOD + ".AnsibleModule", return_value=module
-        ), patch(MOD + ".get_system", return_value=blade), patch(
-            MOD + ".LooseVersion", RealLooseVersion
-        ), patch(
-            MOD + ".get_rest_api_version", return_value="2.16"
-        ):
-            try:
-                main()
-            except SystemExit:
-                pass
-        module.exit_json.assert_not_called()
-        module.fail_json.assert_called_once_with(
-            msg="Failed to read the name of the array, which context array2 is "
-            "compared with. Error: " + detail
-        )
-        assert blade.mock_calls == [call.get_arrays()]
 
     @pytest.mark.parametrize("state", ["present", "absent"])
     def test_name_that_is_no_bucket_is_settled_before_the_context(self, state):

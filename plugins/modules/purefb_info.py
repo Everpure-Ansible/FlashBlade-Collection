@@ -235,12 +235,16 @@ options:
         that hold such entries. The same warning names, with the message
         of the array, the keytabs, which the array fails to list for an
         administrator limited to a realm, and every other read that the
-        array fails and whose entries are returned empty instead of
-        failing the module, such as the link aggregation groups, the
-        network connectors, the file locks, the support and software
-        reads, the fleet reads and the performance reads; their data is
-        empty or, for the samples of file systems and buckets,
-        incomplete. The read of a feature that is not set up is not
+        array fails. The entries built from a failed read are returned
+        empty or null instead of failing the module, so the data of its
+        section is empty or, where other reads add to it, incomplete. A
+        failed read of the local directory services or of the user and
+        group quotas of a file system is the exception and fails the
+        module with the message of the array. An answer that carries no
+        list of items is reported as a failed read. A read that cannot
+        be completed, because the array gives no answer or a later page
+        of a listing cannot be fetched, fails the module with the reason.
+        The read of a feature that is not set up is not
         named. That holds for the RoCE congestion control settings, and
         for the link aggregation groups when the array answers their
         read with a client error, as an array in Layer 3 (BGP) mode
@@ -250,6 +254,13 @@ options:
     type: list
     elements: str
     default: minimum
+notes:
+  - A read that the array refuses or fails does not fail the module. The
+    entries built from it are returned empty or C(null) and one warning
+    names the sections or the reads concerned, so an empty entry shows
+    that nothing is configured only when the task gave no such warning.
+    The description of C(gather_subset) names the reads whose failure
+    fails the module.
 extends_documentation_fragment:
   - everpure.flashblade.everpure.fb
 """
@@ -325,7 +336,11 @@ EXAMPLES = r"""
 
 RETURN = r"""
 purefb_info:
-  description: Returns the information collected from the FlashBlade
+  description:
+    - Returns the information collected from the FlashBlade.
+    - The entries built from a read that the array refused or failed are
+      empty or C(null), and the warning of the task names the sections or
+      the reads concerned. See the description of C(gather_subset).
   returned: always
   type: dict
   contains:
@@ -621,6 +636,96 @@ class _RefusedRead(object):
         self.total_item_count = None
 
 
+class _NoItems(object):
+    """Stand-in for an answer of the array that holds no listing
+
+    The answer to a read the array failed carries no items and no item
+    count at all, so a caller that reads them without looking at the status
+    code first would end in a traceback. It reads as a listing without
+    items and with an unknown item count, as a refused read does, and the
+    entry built from it comes back empty or null. The status code and the
+    errors of the real response are kept for the callers that check them.
+    An answer of status 200 that carries no list of items is the
+    exception: it reports no status code, so that a caller that goes by
+    the status code does not take it for a listing that holds nothing.
+    ``on_read`` is called when the items or their count are read.
+    """
+
+    def __init__(self, response, on_read=None):
+        self.status_code = getattr(response, "status_code", None)
+        if self.status_code == 200:
+            self.status_code = None
+        self.errors = getattr(response, "errors", None)
+        self.headers = getattr(response, "headers", None)
+        self._on_read = on_read
+
+    def _read(self, value):
+        if self._on_read is not None:
+            self._on_read()
+        return value
+
+    @property
+    def items(self):
+        return self._read([])
+
+    @property
+    def total_item_count(self):
+        return self._read(None)
+
+
+# What the warning of the run, or the failure of the module, says of an
+# answer of status 200 that carries no list of items
+NO_ITEMS_MESSAGE = "the answer holds no list of items"
+# Reads made through a shared helper that reports their failure itself
+READS_REPORTED_BY_THEIR_CALLER = ("get_versions",)
+
+
+class _Pages(object):
+    """The items of a served listing that the SDK reads page by page
+
+    The first page comes with the answer. The SDK asks the array for the
+    next one while the items are read, and raises when that request fails.
+    What was read until then is part of a listing, which is neither an
+    answer of the array nor a listing to report: ``failure`` makes the
+    error that ends the gather from the one the SDK raised.
+    """
+
+    def __init__(self, items, failure):
+        self._items = items
+        self._failure = failure
+        self._iterator = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._iterator is None:
+            self._iterator = iter(self._items)
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            raise
+        except Exception as error:
+            raise self._failure(error)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __bool__(self):
+        try:
+            return len(self._items) > 0
+        except TypeError:
+            return True
+
+
+def _sdk_error(error):
+    """What the SDK raised, as its type and its text"""
+    detail = str(error)
+    if not detail.startswith(type(error).__name__):
+        detail = "{0}: {1}".format(type(error).__name__, detail)
+    return detail
+
+
 def _error_messages(response):
     """The error messages of a failed response as a list of strings"""
     errors = getattr(response, "errors", None)
@@ -646,6 +751,22 @@ def _read_refused(response):
     messages = _error_messages(response)
     return bool(messages) and all(
         READ_REFUSED_MESSAGE in message.lower() for message in messages
+    )
+
+
+def _served_without_items(response):
+    """True for an answer of status 200 whose list of items is missing"""
+    return (
+        getattr(response, "status_code", None) == 200
+        and getattr(response, "items", None) is None
+    )
+
+
+def _read_in_pages(response):
+    """True for a served answer whose items the SDK reads as they are
+    asked for, and not for one that holds them as a list"""
+    return getattr(response, "status_code", None) == 200 and not isinstance(
+        getattr(response, "items", None), (list, tuple)
     )
 
 
@@ -719,9 +840,19 @@ def _guard_reads(blade):
     array-wide reads. A refused response carries no items, so the subset
     that reads it would end in a traceback. Every GET of the client is
     wrapped: a refused read answers as an empty listing, and so does a
-    read the array is known to fail for such an identity. Any other
-    response is passed on untouched, so an administrator of the whole
-    array gets the results, and the failures, of the unguarded client.
+    read the array is known to fail for such an identity. A read the
+    array fails for another reason holds no listing either: it answers as
+    one without items and with an unknown item count that keeps the status
+    code and the errors of the array, so the callers that check them act
+    on the failure as before and no other caller ends in a traceback. So
+    does an answer of status 200 without a list of items, which is
+    recorded as a failed read. Any other response is passed on, with its
+    items guarded where the SDK reads them page by page.
+
+    A read the SDK cannot make, or a later page it cannot fetch, is no
+    answer of the array: the SDK raises, and the gather ends with the
+    reason (``_ReadFailure``) instead of a traceback. The read of the REST
+    versions is left to the shared helper that reports it.
 
     Returns the record of what was not served: the refused reads, the
     read failed for such an identity and every other read the array
@@ -729,6 +860,8 @@ def _guard_reads(blade):
     of such a read empty, or has left them out. A query the array finds
     too wide, or that names what was removed or destroyed since it was
     listed, is not one of them: it is read again or left out on purpose.
+    A query found too wide is recorded all the same once its items are
+    read, which a caller that reads it again in parts does not do.
     Neither is the read of a feature that is not set up, except for a
     performance read, nor a client error for the link aggregation groups,
     which an array in Layer 3 (BGP) mode does not have. Every guarded read
@@ -739,11 +872,26 @@ def _guard_reads(blade):
     restricted = []
     unserved = _Unserved()
 
+    def not_made(name):
+        # the failure of the gather for a read the SDK could not make
+        def failure(error):
+            return _ReadFailure(
+                "Failed to read {0}. Error: {1}".format(
+                    name[4:].replace("_", " "), _sdk_error(error)
+                )
+            )
+
+        return failure
+
     def is_restricted():
         # asked once, and only after a read that fails for a restricted
         # identity has failed
         if not restricted:
-            restricted.append(callable(probe) and _read_refused(probe()))
+            try:
+                answer = probe() if callable(probe) else None
+            except Exception as error:
+                raise not_made("get_hardware")(error)
+            restricted.append(_read_refused(answer))
         return restricted[0]
 
     def failed(name, response):
@@ -752,21 +900,37 @@ def _guard_reads(blade):
         )
 
     def guarded(name, method):
+        reported_here = name not in READS_REPORTED_BY_THEIR_CALLER
+
         def read(*args, **kwargs):
-            response = method(*args, **kwargs)
+            try:
+                response = method(*args, **kwargs)
+            except Exception as error:
+                if not reported_here:
+                    raise
+                raise not_made(name)(error)
             if _read_refused(response):
                 unserved.refused = True
                 return _RefusedRead(response)
             if not _read_failed(response):
+                if not reported_here:
+                    return response
+                if _served_without_items(response):
+                    unserved.failed.setdefault(name, NO_ITEMS_MESSAGE)
+                    return _NoItems(response)
+                if _read_in_pages(response):
+                    response.items = _Pages(response.items, not_made(name))
                 return response
             if name in READS_FAILING_WHEN_RESTRICTED and is_restricted():
                 failed(name, response)
                 return _RefusedRead(response)
-            if _query_too_wide(response) or _named_object_gone(response, "destroyed"):
-                return response
-            if "performance" in name or not _feature_not_set_up(name, response):
+            if _query_too_wide(response):
+                return _NoItems(response, lambda: failed(name, response))
+            if not _named_object_gone(response, "destroyed") and (
+                "performance" in name or not _feature_not_set_up(name, response)
+            ):
                 failed(name, response)
-            return response
+            return _NoItems(response)
 
         def note_failed(response):
             # for the caller left without the data of this read by the
@@ -868,9 +1032,12 @@ def _first_item(response):
 
 
 def _listed(response):
-    """Number of items a listing holds; None when the array refused the read"""
+    """Number of items a listing holds; None when the array refused or
+    failed the read"""
     if isinstance(response, _RefusedRead):
         return None
+    if isinstance(response, _NoItems):
+        return response.total_item_count
     return len(response.items)
 
 
@@ -886,9 +1053,14 @@ def _served_items(response, what):
 
     A read the array refused the identity in use holds none. Any other
     failed read is reported with the message of the array; it is never
-    taken for an empty listing.
+    taken for an empty listing, and neither is an answer that carries no
+    list of items.
     """
     if not _read_failed(response):
+        if isinstance(response, _NoItems):
+            raise _ReadFailure(
+                "Failed to read {0}. Error: {1}".format(what, NO_ITEMS_MESSAGE)
+            )
         return list(response.items)
     if isinstance(response, _RefusedRead) or _read_refused(response):
         return []
@@ -1014,6 +1186,15 @@ POLICY_COUNTERS = (
 )
 
 
+def _support_time(support, field):
+    """A time of the support record as a string; None when the array
+    reports none"""
+    stamp = getattr(support, field, None)
+    if stamp is None:
+        return None
+    return datetime.fromtimestamp(int(stamp) / 1000).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def generate_default_dict(blade):
     default_info = {}
     # NOTE(latent bug): this previously read list(blade.get_versions().items)[0]
@@ -1068,11 +1249,12 @@ def generate_default_dict(blade):
         int(idle_timeout / 60000) if idle_timeout is not None else None
     )
     # The EULA, the admin settings and the support settings are array-wide:
-    # an identity the array refuses them to gets null or empty entries.
+    # an identity the array refuses them to gets null or empty entries, and
+    # so does a read of them that the array fails.
     eula = _first_item(blade.get_arrays_eula())
     if eula is None:
         default_info["EULA"] = None
-    elif eula.signature.accepted:
+    elif getattr(getattr(eula, "signature", None), "accepted", None):
         default_info["EULA"] = "Signed"
     else:
         default_info["EULA"] = "Not Signed"
@@ -1114,27 +1296,24 @@ def generate_default_dict(blade):
     ra_info = _first_item(blade.get_support())
     default_info["remote_assist"] = {}
     if ra_info is not None:
-        if ra_info.remote_assist_active:
-            ra_expires = datetime.fromtimestamp(
-                int(ra_info.remote_assist_expires) / 1000
-            ).strftime("%Y-%m-%d %H:%M:%S")
-            ra_opened = datetime.fromtimestamp(
-                int(ra_info.remote_assist_opened) / 1000
-            ).strftime("%Y-%m-%d %H:%M:%S")
-        else:
-            ra_expires = ra_opened = None
+        # a setting the array left out of the record reads as null
+        ra_active = getattr(ra_info, "remote_assist_active", None)
+        ra_expires = ra_opened = None
+        if ra_active:
+            ra_expires = _support_time(ra_info, "remote_assist_expires")
+            ra_opened = _support_time(ra_info, "remote_assist_opened")
         default_info["remote_assist"] = {
-            "phonehome_enabled": ra_info.phonehome_enabled,
-            "proxy": ra_info.proxy,
-            "ra_active": ra_info.remote_assist_active,
+            "phonehome_enabled": getattr(ra_info, "phonehome_enabled", None),
+            "proxy": getattr(ra_info, "proxy", None),
+            "ra_active": ra_active,
             "ra_expires": ra_expires,
             "ra_opened": ra_opened,
-            "ra_status": ra_info.remote_assist_status,
+            "ra_status": getattr(ra_info, "remote_assist_status", None),
         }
         if LooseVersion(RA_DURATION_API_VERSION) <= LooseVersion(api_version):
-            default_info["remote_assist"][
-                "ra_duration"
-            ] = ra_info.remote_assist_duration
+            default_info["remote_assist"]["ra_duration"] = getattr(
+                ra_info, "remote_assist_duration", None
+            )
     if LooseVersion(MAINTENANCE_API_VERSION) <= LooseVersion(api_version):
         default_info["maintenance_window"] = _maintenance_window_list(blade)
     if ra_info is not None and LooseVersion(EDGE_API_VERSION) <= LooseVersion(
@@ -1440,30 +1619,36 @@ def generate_perf_dict(blade):
     if (
         blade.get_array_connections_performance_replication().total_item_count or 0
     ) > 0:
-        file_repl_perf = list(
-            blade.get_array_connections_performance_replication(
-                type="file-system"
-            ).items
-        )[0]
-        obj_repl_perf = list(
-            blade.get_array_connections_performance_replication(
-                type="object-store"
-            ).items
-        )[0]
+        # a sample the array does not give, or gives without its periodic
+        # part, reports null figures
+        file_repl_perf = getattr(
+            _first_item(
+                blade.get_array_connections_performance_replication(type="file-system")
+            ),
+            "periodic",
+            None,
+        )
+        obj_repl_perf = getattr(
+            _first_item(
+                blade.get_array_connections_performance_replication(type="object-store")
+            ),
+            "periodic",
+            None,
+        )
         perf_info["file_replication"] = {
             "received_bytes_per_sec": getattr(
-                file_repl_perf.periodic, "received_bytes_per_sec", None
+                file_repl_perf, "received_bytes_per_sec", None
             ),
             "transmitted_bytes_per_sec": getattr(
-                file_repl_perf.periodic, "transmitted_bytes_per_sec", None
+                file_repl_perf, "transmitted_bytes_per_sec", None
             ),
         }
         perf_info["object_replication"] = {
             "received_bytes_per_sec": getattr(
-                obj_repl_perf.periodic, "received_bytes_per_sec", None
+                obj_repl_perf, "received_bytes_per_sec", None
             ),
             "transmitted_bytes_per_sec": getattr(
-                obj_repl_perf.periodic, "transmitted_bytes_per_sec", None
+                obj_repl_perf, "transmitted_bytes_per_sec", None
             ),
         }
     perf_info.update(generate_perf_breakdown_dict(blade))
@@ -2013,7 +2198,8 @@ def generate_file_repl_dict(blade):
         fs_name = file_link.local_file_system.name
         file_repl_info[fs_name] = {
             "direction": file_link.direction,
-            "link_type": file_link.link_type,
+            # the array reports the link type from REST 2.17
+            "link_type": getattr(file_link, "link_type", None),
             "lag": file_link.lag,
             "status": file_link.status,
             # the SDK model calls this status_details; the key is kept for
@@ -2362,13 +2548,21 @@ def generate_capacity_dict(blade, api_version):
     file_cap = _first_item(blade.get_arrays_space(type="file-system"))
     object_cap = _first_item(blade.get_arrays_space(type="object-store"))
     if total_cap is None or file_cap is None or object_cap is None:
-        # array space is refused to an identity scoped to a realm
+        # array space is refused to an identity scoped to a realm; a read
+        # of it that the array fails is named in the warning of the run
         return capacity_info
-    capacity_info["total"] = total_cap.capacity
-    # each block reports the figures of its own read
-    capacity_info["aggregate"] = _capacity_space(total_cap.space, api_version)
-    capacity_info["file-system"] = _capacity_space(file_cap.space, api_version)
-    capacity_info["object-store"] = _capacity_space(object_cap.space, api_version)
+    capacity_info["total"] = getattr(total_cap, "capacity", None)
+    # each block reports the figures of its own read, null for a record
+    # the array gives without its space
+    capacity_info["aggregate"] = _capacity_space(
+        getattr(total_cap, "space", None), api_version
+    )
+    capacity_info["file-system"] = _capacity_space(
+        getattr(file_cap, "space", None), api_version
+    )
+    capacity_info["object-store"] = _capacity_space(
+        getattr(object_cap, "space", None), api_version
+    )
 
     return capacity_info
 
@@ -3907,7 +4101,9 @@ def generate_fleet_dict(blade):
     if not fleet_items:
         return fleet_info
 
-    fleet_name = fleet_items[0].name
+    fleet_name = getattr(fleet_items[0], "name", None)
+    if not fleet_name:
+        return fleet_info
     fleet_info[fleet_name] = {"members": {}}
     res = blade.get_fleets_members()
     if res.status_code != 200:

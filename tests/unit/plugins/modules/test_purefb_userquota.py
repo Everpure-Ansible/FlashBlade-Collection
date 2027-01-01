@@ -11,7 +11,7 @@ import sys
 import multiprocessing
 import ctypes
 from fnmatch import fnmatchcase
-from unittest.mock import Mock, call, patch, MagicMock
+from unittest.mock import Mock, patch, MagicMock
 
 import pytest
 import yaml
@@ -1723,16 +1723,11 @@ class TestContextOnAnArrayWithoutFleets:
     """Below REST 2.17 an array has no fleets and no request carries a context.
 
     Every request of the task is carried out on the array that receives it.
-    A context that names that array asks for just that. A context that names
-    another array fails the task, whatever its state and in check mode,
-    before the file system or a quota is read and before anything is written.
+    A context is ignored there, whatever array it names, for every state and
+    in check mode: the task sends what it sends without a context, and the
+    name of the array is not read.
     """
 
-    NO_FLEET = (
-        "Array {0} named in context is not in the fleet. Error: Purity//FB on "
-        "array array1 (REST API version {1}) has no fleets, which start with "
-        "REST API version 2.17."
-    )
     # the task, the quotas the file system has, the request that changes them
     TASKS = [
         ({"uid": 1234, "quota": "1G"}, {}, "post_quotas_users"),
@@ -1764,41 +1759,24 @@ class TestContextOnAnArrayWithoutFleets:
             if request[0].startswith(self.WRITES)
         ]
 
-    def test_module_runs_with_the_check_of_the_collection(self):
-        real_common = sys.modules["plugins.module_utils.common"]
-        assert (
-            sys.modules[MOD].fail_if_context_without_fleet
-            is real_common.fail_if_context_without_fleet
-        )
-
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", ["array2", "array1,array2", "fleet1", " "])
+    @pytest.mark.parametrize(
+        "context",
+        ["array2", "array1,array2", "fleet1", " ", ARRAY, " ARRAY1 "],
+    )
     @pytest.mark.parametrize("task,quotas,write", TASKS)
-    def test_context_that_names_another_array_fails_before_any_request(
+    def test_context_is_ignored(
         self, task, quotas, write, context, api_version, check_mode
     ):
-        module, blade = self._run(task, quotas, context, api_version, check_mode)
-        assert _failure(module) == self.NO_FLEET.format(context, api_version)
-        # neither the file system nor a quota was read: only the name of the array
-        assert blade.mock_calls == [call.get_arrays()]
-        assert blade.quotas == quotas
-
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("api_version", ["2.15", "2.16"])
-    @pytest.mark.parametrize("context", [ARRAY, "ARRAY1", " array1 "])
-    @pytest.mark.parametrize("task,quotas,write", TASKS)
-    def test_context_that_names_the_array_itself_is_carried_out_on_it(
-        self, task, quotas, write, context, api_version, check_mode
-    ):
-        """What the same task sends without a context, after one read of
-        the name of the array."""
+        """What the same task sends without a context."""
         module, blade = self._run(task, quotas, context, api_version, check_mode)
         plain, twin = self._run(task, quotas, "", api_version, check_mode)
         assert module.exit_json.call_args == plain.exit_json.call_args
+        assert module.fail_json.call_args == plain.fail_json.call_args
         assert _changed(module) is bool(write)
-        assert blade.mock_calls == [call.get_arrays()] + twin.mock_calls
-        assert twin.get_arrays.call_count == 0
+        assert blade.mock_calls == twin.mock_calls
+        assert blade.get_arrays.call_count == 0
         assert [request[0] for request in self._written(blade)] == (
             [write] if write and not check_mode else []
         )
@@ -1832,28 +1810,6 @@ class TestContextOnAnArrayWithoutFleets:
         for request in sent:
             assert request[-1]["context_names"] == ["array2"]
 
-    @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("answer", ["refused", "empty", "no name"])
-    @pytest.mark.parametrize("task,quotas,write", TASKS)
-    def test_name_of_the_array_that_cannot_be_read_fails_the_task(
-        self, task, quotas, write, answer, check_mode
-    ):
-        blade = _blade(quotas=quotas)
-        blade.get_arrays.return_value = {
-            "refused": _error(NOT_PERMITTED),
-            "empty": _response([]),
-            "no name": _response([_named(None)]),
-        }[answer]
-        module = _module(check_mode=check_mode, context="array2", **task)
-        _run(module, blade, api_version="2.16")
-        assert _failure(module) == (
-            "Failed to read the name of the array, which context array2 is "
-            "compared with. Error: "
-            + (NOT_PERMITTED if answer == "refused" else "The array returned no name.")
-        )
-        assert blade.mock_calls == [call.get_arrays()]
-        assert blade.quotas == quotas
-
     @pytest.mark.parametrize("name", ["fo*", "foo,other", ""])
     def test_removal_of_what_no_name_names_is_settled_before_the_context(self, name):
         """Unchanged: what the names of the task alone decide comes before
@@ -1867,5 +1823,8 @@ class TestContextOnAnArrayWithoutFleets:
     def test_context_option_says_what_an_array_without_fleets_does(self):
         context = yaml.safe_load(DOCUMENTATION)["options"]["context"]
         text = " ".join(context["description"])
-        assert "REST API below 2.17" in text
-        assert "unless the context is the name of that array itself" in text
+        assert "(REST API below 2.17) takes no context" in text
+        assert (
+            "There the option is ignored and the task is carried out on the "
+            "array that receives the request." in text
+        )

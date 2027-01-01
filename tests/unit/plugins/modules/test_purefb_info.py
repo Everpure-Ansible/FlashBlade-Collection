@@ -8125,8 +8125,8 @@ class TestPurefbInfoRealmReadBack:
 
     def test_keytab_failure_is_not_hidden_from_an_array_admin(self):
         """The same server error on an identity the array serves its
-        hardware to is left as the failure it is today: the answer is
-        passed on, the gather ends on it and nothing is warned about."""
+        hardware to is a failed read like any other: it is not taken for a
+        refusal, the keytabs are reported empty and the read is named."""
         failure = _SdkError(500, "Unexpected error.")
         client = _fake_client(
             {
@@ -8135,26 +8135,22 @@ class TestPurefbInfoRealmReadBack:
             }
         )
         unserved = purefb_info_module._guard_reads(client)
-        assert client.get_keytabs() is failure
+        answer = client.get_keytabs()
+        assert not isinstance(answer, purefb_info_module._RefusedRead)
+        assert answer.status_code == 500
+        assert answer.errors is failure.errors
         assert unserved.sections == set()
-        with pytest.raises(AttributeError):
-            purefb_info_module.generate_kerb_dict(client)
+        assert unserved.refused is False
+        assert purefb_info_module.generate_kerb_dict(client) == {}
 
-        module = Mock()
-        module.params = {"gather_subset": ["kerberos"]}
-        with patch.multiple(
-            purefb_info_module,
-            AnsibleModule=Mock(return_value=module),
-            get_system=Mock(return_value=_array_admin_client(get_keytabs=failure)),
-            get_rest_api_version=Mock(return_value="2.30"),
-            LooseVersion=_Version,
-        ):
-            with pytest.raises(AttributeError):
-                main()
-        module.warn.assert_not_called()
-        module.exit_json.assert_not_called()
+        module, info = _run_main(_array_admin_client(get_keytabs=failure), "kerberos")
+        assert info == {"kerberos": {}}
+        module.warn.assert_called_once_with(
+            "The array failed these reads, so their data is empty or "
+            "incomplete: keytabs (Unexpected error.)."
+        )
 
-    def test_guard_only_replaces_refused_reads(self):
+    def test_guard_only_replaces_reads_that_are_not_served(self):
         served = _listing([_Row(name="dns1")])
         not_enabled = _SdkError(400, "Congestion control is not enabled.")
         missing = _SdkError(400, "File system does not exist.")
@@ -8169,8 +8165,16 @@ class TestPurefbInfoRealmReadBack:
         )
         unserved = purefb_info_module._guard_reads(client)
         assert client.get_dns() is served
-        assert client.get_network_interfaces_connectors_settings() is not_enabled
-        assert client.get_file_systems(names=["fs1"]) is missing
+        # an answer that is not a listing keeps its status code and errors
+        # and holds no items
+        settings = client.get_network_interfaces_connectors_settings()
+        assert settings.status_code == 400
+        assert settings.errors is not_enabled.errors
+        assert settings.items == []
+        gone = client.get_file_systems(names=["fs1"])
+        assert gone.status_code == 400
+        assert gone.errors is missing.errors
+        assert gone.items == []
         assert client.get_access_token() == "not-a-response"
         # a read the array serves, or fails for want of a feature or of the
         # object it names, is nothing to warn about
@@ -10846,14 +10850,15 @@ class TestPurefbInfoUnservedWarning:
 
         unserved = purefb_info_module._guard_reads(client)
 
-        # passed on untouched; recorded once, unless the answer is one the
-        # gather reads again or leaves out on purpose
-        assert client.get_arrays_performance() is failure
-        assert client.get_arrays_performance(protocol="nfs") is failure
-        assert client.get_file_systems_performance() is too_wide
+        # answered with the status code and the errors of the array;
+        # recorded once, unless the answer is one the gather reads again
+        # or leaves out on purpose
+        assert client.get_arrays_performance().errors is failure.errors
+        assert client.get_arrays_performance(protocol="nfs").status_code == 500
+        assert client.get_file_systems_performance().errors is too_wide.errors
         assert client.get_buckets_performance(names=["bkt1"]).status_code == 400
         assert unserved.failed == {"get_arrays_performance": "Unexpected error."}
-        assert client.get_dns() is failure
+        assert client.get_dns().errors is failure.errors
         assert unserved.failed == {
             "get_arrays_performance": "Unexpected error.",
             "get_dns": "Unexpected error.",
@@ -11433,7 +11438,13 @@ class TestPurefbInfoDrives:
 
         assert info == {"drives": {}}
         assert client.calls == [("get_arrays", {})]
-        module.warn.assert_not_called()
+        if answer.items is None:
+            # an answer without a list of items is named as a failed read
+            module.warn.assert_called_once_with(
+                _warning(failed=["arrays (the answer holds no list of items)"])
+            )
+        else:
+            module.warn.assert_not_called()
 
     @pytest.mark.parametrize(
         "failure, named",
@@ -11620,9 +11631,11 @@ class TestPurefbInfoFailedReads:
 
         unserved = purefb_info_module._guard_reads(client)
 
-        assert client.get_network_interfaces_connectors_settings() is not_enabled
+        settings = client.get_network_interfaces_connectors_settings()
+        assert settings.errors is not_enabled.errors
         assert unserved.failed == {}
-        assert client.get_network_interfaces_connectors_performance() is not_enabled
+        performance = client.get_network_interfaces_connectors_performance()
+        assert performance.errors is not_enabled.errors
         assert unserved.failed == {
             "get_network_interfaces_connectors_performance": (
                 "Congestion control is not enabled."
@@ -11930,3 +11943,2361 @@ class TestPurefbInfoRealmQosPolicy:
 
         assert realms["realm1"]["qos_policy"] == "qos1"
         assert realms["realm1"]["default_object_server"] is None
+
+
+# ---------------------------------------------------------------------------
+# An array in use: every read of the module is served with at least one row,
+# so a gather of everything makes every read and builds an entry from each.
+# The tests below then give one read at a time an answer that is not a
+# listing: a failure, an error without a message, an answer without items.
+# ---------------------------------------------------------------------------
+
+EVERYTHING = ["all", "clients", "connections"]
+STAMP = 1735689600000
+# Reads the gather cannot do without: a failure of theirs fails the module
+# with the message of the array
+READS_THE_GATHER_NEEDS = (
+    "get_directory_services_local_directory_services",
+    "get_directory_services_local_groups",
+    "get_directory_services_local_groups_members",
+    "get_directory_services_local_users",
+    "get_quotas_groups",
+    "get_quotas_users",
+)
+# get_versions is only named in a comment of the module: the REST version is
+# read through module_utils
+READS_OF_A_GATHER = [read for read in _module_reads() if read != "get_versions"]
+# Sections that take data from a read made for the section before them
+SECTIONS_FED_BY_ANOTHER = {
+    # the exports are listed once and repeated in the entry of each file system
+    "get_file_system_exports": ["filesystems"],
+    # the members of a snapshot policy are those of its entry among all policies
+    "get_policies_all": ["snapshot_policies"],
+    "get_policies_all_members": ["snapshot_policies"],
+    # the connection keys are read for the realms of the realms section
+    "get_realms": ["realm_connection_keys"],
+}
+
+
+def _perf_row(**fields):
+    return _Row(reads_per_sec=1.0, writes_per_sec=2.0, time=4, **fields)
+
+
+def _space():
+    return _space_row(1000, 30).space
+
+
+def _array_in_use_reads():
+    """What an array in use answers to every read of the module"""
+    lds = _lds_ref("local", LDS_ARRAY_ID)
+    file_system = _file_system_with_id("fs1", FS_ARRAY_ID)
+    file_system.nfs = _Row(
+        rules="*(rw)",
+        v3_enabled=True,
+        v4_1_enabled=True,
+        export_policy=_ref("export1"),
+    )
+    file_system.smb = _Row(
+        acl_mode="native",
+        client_policy=_ref("client1"),
+        share_policy=_ref("share1"),
+        continuous_availability_enabled=True,
+    )
+    file_system.multi_protocol = _Row(safeguard_acls=True, access_control_style="nfs")
+    file_system.source = _Row(
+        is_local=True,
+        name=None,
+        resource_type=None,
+        display_name=None,
+        location=_ref("fb1"),
+    )
+    file_system.space = _space()
+    file_system.storage_class = _ref("S500X-S")
+    file_system.eradication_config = _Row(eradication_mode="permission-based")
+    file_system.realms = []
+    return dict(
+        get_active_directory=_listing(
+            [
+                _Row(
+                    name="ad1",
+                    computer_name="fb1",
+                    domain="example.com",
+                    directory_servers=["dc1.example.com"],
+                    kerberos_servers=["dc1.example.com"],
+                    service_principal_names=["nfs/fb1.example.com"],
+                    join_ou="CN=Computers",
+                    encryption_types=["aes256-cts-hmac-sha1-96"],
+                    global_catalog_servers=[],
+                    server=_ref("server1"),
+                    realms=[],
+                )
+            ]
+        ),
+        get_admins=_listing(
+            [
+                _Row(
+                    name="admin1",
+                    public_key=None,
+                    is_local=True,
+                    role=_ref("array_admin"),
+                    locked=False,
+                    lockout_remaining=None,
+                    management_access_policies=[_ref("pure:policy/array_admin")],
+                    admin_type="local",
+                    authorization_model="rbac",
+                    api_token=_Row(expires_at=None, created_at=STAMP),
+                )
+            ]
+        ),
+        get_admins_cache=_listing(
+            [
+                _Row(
+                    name="user1",
+                    authorization_model="rbac",
+                    management_access_policies=[_ref("pure:policy/readonly")],
+                    role=_ref("readonly"),
+                    time=STAMP,
+                )
+            ]
+        ),
+        get_admins_settings=_listing(
+            [
+                _Row(
+                    max_login_attempts=5,
+                    min_password_length=8,
+                    lockout_duration=600000,
+                )
+            ]
+        ),
+        get_alert_watchers=_listing(
+            [
+                _Row(
+                    name="watcher1@example.com",
+                    enabled=True,
+                    minimum_notification_severity="warning",
+                )
+            ]
+        ),
+        get_api_clients=_listing([_Row(name="client1")]),
+        get_array_connections=_listing(
+            [
+                _Row(
+                    remote=_ref("fb2"),
+                    encrypted=False,
+                    replication_addresses=["192.0.2.20"],
+                    management_address="192.0.2.21",
+                    status="connected",
+                    version="4.8.9",
+                    ca_certificate_group=None,
+                    throttle=_Row(
+                        default_limit=1048576,
+                        window_limit=None,
+                        window=_Row(start=None, end=None),
+                    ),
+                )
+            ]
+        ),
+        get_array_connections_path=_listing(
+            [
+                _Row(
+                    remote=_ref("fb2"),
+                    source="192.0.2.10",
+                    destination="192.0.2.20:8117",
+                    status="connected",
+                    status_details="",
+                    type="replication",
+                )
+            ]
+        ),
+        get_array_connections_performance_replication=_listing(
+            [_repl_row(remote=_ref("fb2"), id=OTHER_ID)]
+        ),
+        get_arrays=_listing(
+            [
+                _Row(
+                    name="fb1",
+                    version="4.8.8",
+                    os="Purity//FB",
+                    banner="",
+                    idle_timeout=1800000,
+                    time_zone="UTC",
+                    product_type="FlashBlade//S200",
+                    encryption=_Row(
+                        data_at_rest=_Row(
+                            enabled=True,
+                            algorithms=["AES-256-CTR"],
+                            entropy_source="rdseed",
+                        )
+                    ),
+                    network_access_policy=_ref("default-network-access-policy"),
+                    ntp_servers=["time.example.com"],
+                    smb_mode="native",
+                    security_update=None,
+                )
+            ]
+        ),
+        get_arrays_clients_performance=_listing([_perf_row(name="192.0.2.30:1000")]),
+        get_arrays_clients_s3_specific_performance=_listing(
+            [_Row(name="192.0.2.30:1001", read_objects_per_sec=1.0, time=4)]
+        ),
+        get_arrays_eula=_listing([_Row(signature=_Row(accepted=True))]),
+        get_arrays_http_specific_performance=_listing(
+            [_Row(read_files_per_sec=1.0, time=4)]
+        ),
+        get_arrays_nfs_specific_performance=_listing(
+            [_Row(accesses_per_sec=1.0, time=4)]
+        ),
+        get_arrays_performance=_listing([_perf_row(name="fb1")]),
+        get_arrays_performance_replication=_listing([_repl_row()]),
+        get_arrays_s3_specific_performance=_listing(
+            [_Row(read_objects_per_sec=1.0, time=4)]
+        ),
+        get_arrays_space=_listing([_space_row(1000, 30)]),
+        get_blades=_listing([_Row(name="CH1.FB1")]),
+        get_bucket_replica_links=_listing(
+            [
+                _Row(
+                    local_bucket=_ref("bkt1"),
+                    direction="outbound",
+                    lag=0,
+                    paused=False,
+                    status="replicating",
+                    status_details=None,
+                    remote_bucket=_ref("bkt1"),
+                    remote=_ref("fb2"),
+                    remote_credentials=_ref("fb2/cred1"),
+                    recovery_point=STAMP,
+                    object_backlog=_Row(
+                        bytes_count=0,
+                        delete_ops_count=0,
+                        other_ops_count=0,
+                        put_ops_count=0,
+                    ),
+                    cascading_enabled=False,
+                )
+            ]
+        ),
+        get_buckets=_listing(
+            [
+                _Row(
+                    name="bkt1",
+                    id=OTHER_ID,
+                    versioning="enabled",
+                    bucket_type="classic",
+                    object_count=1,
+                    account=_ref("acct1"),
+                    space=_space(),
+                    created=STAMP,
+                    destroyed=False,
+                    time_remaining=None,
+                    retention_lock="unlocked",
+                    quota_limit=None,
+                    object_lock_config=_Row(
+                        enabled=False,
+                        freeze_locked_objects=False,
+                        default_retention=None,
+                        default_retention_mode=None,
+                    ),
+                    eradication_config=_Row(
+                        eradication_delay=86400000,
+                        eradication_mode="permission-based",
+                        manual_eradication="enabled",
+                    ),
+                    public_status="not-public",
+                    public_access_config=_Row(
+                        block_new_public_policies=True, block_public_access=True
+                    ),
+                )
+            ]
+        ),
+        get_buckets_bucket_access_policies=_listing(
+            [
+                _Row(
+                    name="bkt1/access-policy",
+                    enabled=True,
+                    is_local=True,
+                    realms=[],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            actions=["s3:GetObject"],
+                            resources=["bkt1/*"],
+                            principals=_Row(all=True),
+                            effect="allow",
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_buckets_cross_origin_resource_sharing_policies=_listing(
+            [_Row(name="bkt1/cors-policy", enabled=True, is_local=True, realms=[])]
+        ),
+        get_buckets_cross_origin_resource_sharing_policies_rules=_listing(
+            [
+                _Row(
+                    name="rule1",
+                    allowed_headers=["*"],
+                    allowed_methods=["GET"],
+                    allowed_origins=["*"],
+                )
+            ]
+        ),
+        get_buckets_performance=_listing([_perf_row(name="bkt1")]),
+        get_buckets_s3_specific_performance=_listing(
+            [_Row(name="bkt1", read_objects_per_sec=1.0, time=4)]
+        ),
+        get_certificate_groups=_listing([_Row(name="certgroup1")]),
+        get_certificates=_listing(
+            [
+                _Row(
+                    name="cert1",
+                    certificate_type="appliance",
+                    common_name="fb1.example.com",
+                    key_size=2048,
+                    realms=[],
+                    status="self-signed",
+                    valid_from=STAMP,
+                    valid_to=STAMP + 86400000,
+                )
+            ]
+        ),
+        get_certificates_uses=_listing(
+            [_Row(name="cert1", use=_ref("tls1", None, "tls-policies"), group=None)]
+        ),
+        get_data_eviction_policies=_listing(
+            [
+                _Row(
+                    name="evict1",
+                    id=OTHER_ID,
+                    is_local=True,
+                    enabled=True,
+                    keep_size=1048576,
+                    realms=[],
+                )
+            ]
+        ),
+        get_data_eviction_policies_file_systems=_listing(
+            [_Row(policy=_ref("evict1", OTHER_ID), member=_ref("fs1", FS_ARRAY_ID))]
+        ),
+        get_directory_services=_listing(
+            [
+                _directory_service_row(
+                    "management", base_dn="DC=example,DC=com", bind_user="bind"
+                ),
+                _directory_service_row("nfs"),
+                _directory_service_row("smb"),
+            ]
+        ),
+        get_directory_services_local_directory_services=_listing(
+            [_lds_row("local", LDS_ARRAY_ID, "_array_server")]
+        ),
+        get_directory_services_local_groups=_listing(
+            [_local_group_row(lds, "group1", 2000)]
+        ),
+        get_directory_services_local_groups_members=_listing(
+            [_local_member_row(lds, "group1", "user1")]
+        ),
+        get_directory_services_local_users=_listing(
+            [_local_user_row(lds, "user1", 1000, "group1")]
+        ),
+        get_directory_services_roles=_listing(
+            [
+                _Row(
+                    name="array_admin",
+                    group="admins",
+                    group_base="OU=groups",
+                    role=_ref("array_admin"),
+                    management_access_policies=[_ref("pure:policy/array_admin")],
+                )
+            ]
+        ),
+        get_dns=_listing(
+            [
+                _Row(
+                    name="management",
+                    nameservers=["192.0.2.53"],
+                    domain="example.com",
+                    services=["management"],
+                    realms=[],
+                    sources=[],
+                )
+            ]
+        ),
+        get_drives=_listing(
+            [
+                _Row(
+                    name="CH1.FB1.BAY1",
+                    progress=None,
+                    raw_capacity=1000,
+                    status="healthy",
+                    details=None,
+                    type="DFM",
+                )
+            ]
+        ),
+        get_file_system_exports=_listing(
+            [
+                _Row(
+                    export_name="fs1",
+                    policy_type="NFS",
+                    member=_ref("fs1"),
+                    server=_ref("_array_server"),
+                    policy=_ref("export1"),
+                    share_policy=None,
+                )
+            ]
+        ),
+        get_file_system_junctions=_listing(
+            [
+                _Row(
+                    name="fs1:/j1",
+                    origin_file_system=_ref("fs1"),
+                    destination_file_system=_ref("fs2"),
+                    junction_origin_path="/j1",
+                    status="valid",
+                )
+            ]
+        ),
+        get_file_system_replica_links=_listing(
+            [
+                _Row(
+                    local_file_system=_ref("fs1"),
+                    direction="outbound",
+                    link_type="promoted",
+                    lag=0,
+                    status="replicating",
+                    status_details=None,
+                    remote=_ref("fb2"),
+                    remote_file_system=_ref("fs1"),
+                    recovery_point=STAMP,
+                    policies=[_Row(display_name="daily")],
+                )
+            ]
+        ),
+        get_file_system_replica_links_transfer=_listing(
+            [
+                _Row(
+                    name="fs1.snap1",
+                    completed=STAMP,
+                    data_transferred=1024,
+                    progress=1.0,
+                    direction="outbound",
+                    local_snapshot=_ref("fs1.snap1"),
+                    remote=_ref("fb2"),
+                    remote_snapshot=_ref("fb1:fs1.snap1"),
+                    started=STAMP,
+                    status="completed",
+                )
+            ]
+        ),
+        get_file_system_snapshots=_listing(
+            [
+                _Row(
+                    name="fs1.snap1",
+                    destroyed=False,
+                    source=_Row(
+                        location=_ref("fb1"), display_name="fs1", is_local=True
+                    ),
+                    suffix="snap1",
+                    created=STAMP,
+                    time_remaining=None,
+                    policy=_ref("daily"),
+                    owner=_ref("fs1"),
+                    owner_destroyed=False,
+                    policies=[_Row(name="daily", location=_ref("fb1"))],
+                )
+            ]
+        ),
+        get_file_system_snapshots_transfer=_listing(
+            [
+                _Row(
+                    name="fs1.snap1",
+                    completed=STAMP,
+                    data_transferred=1024,
+                    progress=1.0,
+                    direction="outbound",
+                    remote=_ref("fb2"),
+                    remote_snapshot=_ref("fb1:fs1.snap1"),
+                    started=STAMP,
+                    status="completed",
+                )
+            ]
+        ),
+        get_file_systems=_listing([file_system]),
+        get_file_systems_groups=_listing(
+            [
+                _Row(
+                    group=_Row(id=2000, name="group1", sid=None),
+                    quota_limit=1073741824,
+                    usage=1024,
+                    percentage_used=0.1,
+                    limited_by=_Row(policy=_ref("quota1"), rule_name="rule1"),
+                )
+            ]
+        ),
+        get_file_systems_locks=_listing(
+            [
+                _Row(
+                    name="lock1",
+                    access_type="exclusive",
+                    client=_ref("192.0.2.30"),
+                    created_at=STAMP,
+                    source=_ref("fs1"),
+                    inode=1,
+                    path="/file1",
+                    protocol="NFS",
+                    range=_Row(length=1, offset=0),
+                )
+            ]
+        ),
+        get_file_systems_locks_clients=_listing([_ref("192.0.2.30")]),
+        get_file_systems_open_files=_listing(
+            [
+                _Row(
+                    id="open1",
+                    client=_ref("192.0.2.30"),
+                    source=_ref("fs1"),
+                    lock_count=1,
+                    mode="rw",
+                    path="/file1",
+                    session=_ref("session1"),
+                    user=_ref("user1"),
+                )
+            ]
+        ),
+        get_file_systems_performance=_listing([_perf_row(name="fs1")]),
+        get_file_systems_sessions=_listing(
+            [
+                _Row(
+                    name="session1",
+                    authentication="kerberos",
+                    client=_ref("192.0.2.30"),
+                    connection_time=STAMP,
+                    idle_time=0,
+                    opens=1,
+                    port=445,
+                    protocol="SMB",
+                    user=_ref("user1"),
+                )
+            ]
+        ),
+        get_file_systems_user_group_quota_policies=_listing(
+            [_Row(policy=_ref("quota1", OTHER_ID), member=_ref("fs1", FS_ARRAY_ID))]
+        ),
+        get_file_systems_users=_listing(
+            [
+                _Row(
+                    user=_Row(id=1000, name="user1", sid=None),
+                    quota_limit=1073741824,
+                    usage=1024,
+                    percentage_used=0.1,
+                    limited_by=_Row(policy=_ref("quota1"), rule_name="rule1"),
+                )
+            ]
+        ),
+        get_file_systems_worm_data_policies=_listing(
+            [_Row(policy=_ref("keep", ARRAY_ID), member=_ref("fs1", FS_ARRAY_ID))]
+        ),
+        get_fleets=_listing([_Row(name="fleet1")]),
+        get_fleets_members=_listing(
+            [_Row(member=_ref("fb1"), status="joined", status_details=None)]
+        ),
+        get_keytabs=_listing(
+            [
+                _Row(
+                    prefix="keytab1",
+                    suffix=1,
+                    fqdn="fb1.example.com",
+                    kvno=2,
+                    principal="nfs/fb1.example.com@EXAMPLE.COM",
+                    realm="EXAMPLE.COM",
+                    encryption_type="aes256-cts-hmac-sha1-96",
+                    server=_ref("server1"),
+                    source=None,
+                )
+            ]
+        ),
+        get_kmip=_listing([_Row(name="kmip1", uris=["kmip.example.com:5696"])]),
+        get_legal_holds=_listing([_Row(name="hold1", description="", realms=[])]),
+        get_legal_holds_held_entities=_listing(
+            [
+                _Row(
+                    legal_hold=_ref("hold1"),
+                    file_system=_ref("fs1"),
+                    path="/dir1",
+                    status="applied",
+                )
+            ]
+        ),
+        get_lifecycle_rules=_listing(
+            [
+                _Row(
+                    bucket=_ref("bkt1"),
+                    rule_id="rule1",
+                    keep_previous_version_for=86400000,
+                    keep_current_version_for=None,
+                    abort_incomplete_multipart_uploads_after=None,
+                    keep_current_version_until=None,
+                    prefix="",
+                    enabled=True,
+                    cleanup_expired_object_delete_marker=False,
+                    keep_previous_versions_count=None,
+                    tags=[],
+                )
+            ]
+        ),
+        get_link_aggregation_groups=_listing(
+            [
+                _Row(
+                    name="uplink",
+                    lag_speed=40000000000,
+                    port_speed=10000000000,
+                    mac_address="00:00:5e:00:53:01",
+                    status="healthy",
+                    ports=[_ref("CH1.FM1.ETH1")],
+                )
+            ]
+        ),
+        get_maintenance_windows=_listing(
+            [_Row(name="array", created=STAMP, expires=STAMP + 3600000)]
+        ),
+        get_management_access_policies=_listing(
+            [
+                _Row(
+                    name="pure:policy/array_admin",
+                    enabled=True,
+                    is_local=True,
+                    location=_ref("fb1"),
+                    aggregation_strategy="all-permissions",
+                    realms=[],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            index=1,
+                            role=_ref("array_admin"),
+                            scope=_ref("fb1", None, "arrays"),
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_management_access_policies_members=_listing(
+            [
+                _Row(
+                    policy=_ref("pure:policy/array_admin"),
+                    member=_ref("admin1", None, "admins"),
+                )
+            ]
+        ),
+        get_management_access_policies_roles=_listing(
+            [_Row(name="array_admin", description="", pure_defined=True)]
+        ),
+        get_management_authentication_policies=_listing(
+            [
+                _Row(
+                    name="auth1",
+                    enabled=True,
+                    is_local=True,
+                    location=_ref("fb1"),
+                    realms=[],
+                    ssh=_Row(allowed_methods=["password"], required_methods=[]),
+                )
+            ]
+        ),
+        get_management_authentication_policies_members=_listing(
+            [_Row(policy=_ref("auth1"), member=_ref("fb1", None, "arrays"))]
+        ),
+        get_network_access_policies=_listing(
+            [
+                _Row(
+                    name="default-network-access-policy",
+                    is_local=True,
+                    enabled=True,
+                    version="1",
+                    realms=[],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            client="*",
+                            effect="allow",
+                            interfaces=["management-ssh"],
+                            index=1,
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_network_interfaces=_listing(
+            [
+                _Row(
+                    name="vip1",
+                    type="vip",
+                    mtu=1500,
+                    vlan=0,
+                    address="192.0.2.11",
+                    services=["data"],
+                    gateway="192.0.2.1",
+                    netmask="255.255.255.0",
+                    attached_servers=[_ref("_array_server")],
+                    subnet=_ref("subnet1"),
+                    enabled=True,
+                    rdma_enabled=False,
+                    realms=[],
+                )
+            ]
+        ),
+        get_network_interfaces_connectors=_listing(
+            [
+                _Row(
+                    name="CH1.FM1.ETH1",
+                    connector_type="QSFP",
+                    lane_speed=10000000000,
+                    lanes_per_port=4,
+                    port_count=1,
+                    port_speed=40000000000,
+                    transceiver_type="40GBASE-SR4",
+                )
+            ]
+        ),
+        get_network_interfaces_connectors_performance=_listing(
+            [
+                _Row(
+                    name="CH1.FM1.ETH1",
+                    link_aggregation_group=_ref("uplink"),
+                    received_bytes_per_sec=1,
+                    time=4,
+                )
+            ]
+        ),
+        get_network_interfaces_connectors_settings=_listing(
+            [_Row(name="default", roce=_Row(enabled=True, trust_mode="pcp"))]
+        ),
+        get_network_interfaces_neighbors=_listing(
+            [
+                _Row(
+                    local_port=_ref("CH1.FM1.ETH1"),
+                    initial_ttl_in_sec=120,
+                    neighbor_chassis=_Row(
+                        id=_Row(type="mac", value="00:00:5e:00:53:02"),
+                        name="switch1",
+                        description="",
+                        addresses=["192.0.2.2"],
+                    ),
+                    neighbor_port=_Row(
+                        id=_Row(type="interface", value="Eth1/1"), description=""
+                    ),
+                )
+            ]
+        ),
+        get_network_interfaces_network_connection_statistics=_listing(
+            [
+                _Row(
+                    current_state="established",
+                    local=_Row(address="192.0.2.11", port=2049),
+                    remote=_Row(address="192.0.2.30", port=1000),
+                    time=4,
+                )
+            ]
+        ),
+        get_nfs_export_policies=_listing(
+            [
+                _Row(
+                    name="export1",
+                    is_local=True,
+                    enabled=True,
+                    realms=[],
+                    rules=[
+                        _Row(
+                            access="root-squash",
+                            anongid=None,
+                            anonuid=None,
+                            atime=True,
+                            client="*",
+                            fileid_32bit=False,
+                            permission="rw",
+                            secure=False,
+                            security=["sys"],
+                            index=1,
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_object_store_access_keys=_listing(
+            [_access_key_row(KEY_ID, "acct1/user1", KEY_ID)]
+        ),
+        get_object_store_access_policies=_listing(
+            [
+                _Row(
+                    name="acct1/policy1",
+                    arn="arn:aws:iam::1:policy/policy1",
+                    description="",
+                    enabled=True,
+                    is_local=True,
+                    realms=[],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            actions=["s3:*"],
+                            conditions=_Row(
+                                source_ips=[], s3_delimiters=[], s3_prefixes=[]
+                            ),
+                            effect="allow",
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_object_store_access_policies_object_store_users=_listing(
+            [_Row(policy=_ref("acct1/policy1"), member=_ref("acct1/user1"))]
+        ),
+        get_object_store_account_exports=_listing(
+            [
+                _Row(
+                    name="_array_server::acct1",
+                    enabled=True,
+                    member=_ref("acct1"),
+                    policy=_ref("s3export1"),
+                    server=_ref("_array_server"),
+                    realms=[],
+                )
+            ]
+        ),
+        get_object_store_accounts=_listing(
+            [
+                _Row(
+                    name="acct1",
+                    object_count=1,
+                    space=_space(),
+                    quota_limit=None,
+                    hard_limit_enabled=False,
+                    realms=[],
+                    bucket_defaults=_Row(hard_limit_enabled=False, quota_limit=None),
+                    public_access_config=_Row(
+                        block_new_public_policies=True, block_public_access=True
+                    ),
+                )
+            ]
+        ),
+        get_object_store_remote_credentials=_listing(
+            [
+                _Row(
+                    name="fb2/cred1",
+                    access_key_id=KEY_ID,
+                    remote=_ref("fb2"),
+                    secret_access_key="****",
+                    realms=[],
+                )
+            ]
+        ),
+        get_object_store_roles=_listing(
+            [
+                _Row(
+                    name="acct1/role1",
+                    account=_ref("acct1"),
+                    created=STAMP,
+                    max_session_duration=3600000,
+                    prn="prn::iam:array-id/local::role/acct1/role1",
+                    trusted_entities=[_ref("oidc1")],
+                )
+            ]
+        ),
+        get_object_store_roles_object_store_access_policies=_listing(
+            [_Row(member=_ref("acct1/role1"), policy=_ref("acct1/policy1"))]
+        ),
+        get_object_store_users=_listing([_Row(name="acct1/user1")]),
+        get_object_store_virtual_hosts=_listing(
+            [
+                _Row(
+                    name="s3.example.com",
+                    hostname="s3.example.com",
+                    attached_servers=[_ref("_array_server")],
+                    realms=[],
+                )
+            ]
+        ),
+        get_password_policies=_listing(
+            [
+                _Row(
+                    name="management",
+                    enabled=True,
+                    min_password_length=8,
+                    max_login_attempts=5,
+                    lockout_duration=600000,
+                    password_history=0,
+                    min_password_age=0,
+                    max_password_age=None,
+                    realms=[],
+                )
+            ]
+        ),
+        get_policies=_listing(
+            [
+                _Row(
+                    name="daily",
+                    enabled=True,
+                    retention_lock="unlocked",
+                    policy_type="snapshot",
+                    realms=[],
+                    rules=[
+                        _Row(
+                            at=3600000,
+                            every=86400000,
+                            keep_for=604800000,
+                            time_zone="UTC",
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_policies_all=_listing(
+            [
+                _Row(
+                    name=name,
+                    id=_policy_id(index),
+                    enabled=True,
+                    is_local=True,
+                    location=_ref("fb1"),
+                    policy_type=policy_type,
+                    realms=[],
+                )
+                for index, (name, policy_type) in enumerate(
+                    [
+                        ("daily", "snapshot"),
+                        ("acct1/policy1", "object-store-access"),
+                        ("export1", "nfs-export"),
+                        ("share1", "smb-share"),
+                        ("client1", "smb-client"),
+                        ("default-network-access-policy", "network-access"),
+                        ("keep", "worm-data"),
+                        ("metrics1", "telemetry-metrics"),
+                    ],
+                    1,
+                )
+            ]
+        ),
+        get_policies_all_members=_listing(
+            [
+                _Row(
+                    policy=_ref("daily", _policy_id(1)),
+                    member=_ref("fs1", FS_ARRAY_ID, "file-systems"),
+                ),
+                _Row(
+                    policy=_ref("daily", _policy_id(1)),
+                    member=_ref(None, None, "file-system-replica-links"),
+                    link=_Row(
+                        local_file_system=_ref("fs1"),
+                        remote=_ref("fb2"),
+                        remote_file_system=_ref("fs1"),
+                    ),
+                ),
+            ]
+        ),
+        get_presets_workload=_listing(
+            [
+                _Row(
+                    name="preset1",
+                    description="",
+                    workload_type="custom",
+                    revision=1,
+                    context=_ref("fb1"),
+                    platform_features=[],
+                    parameters=[],
+                )
+            ]
+        ),
+        get_public_keys=_listing(
+            [
+                _Row(
+                    name="key1",
+                    algorithm="rsa",
+                    key_size=2048,
+                    public_key="ssh-rsa AAAA",
+                )
+            ]
+        ),
+        get_public_keys_uses=_listing(
+            [
+                _Row(
+                    name="key1",
+                    use=_ref("sshca1", None, "ssh-certificate-authority-policies"),
+                )
+            ]
+        ),
+        get_qos_policies_members=_listing([_qos_membership("realm1", "qos1")]),
+        get_quotas_groups=_listing(
+            [
+                _Row(
+                    name="fs1/2000",
+                    group=_Row(id=2000, name="group1"),
+                    quota=1073741824,
+                    usage=1024,
+                )
+            ]
+        ),
+        get_quotas_settings=_listing(
+            [
+                _Row(
+                    name="management",
+                    contact="admin@example.com",
+                    direct_notifications_enabled=False,
+                )
+            ]
+        ),
+        get_quotas_users=_listing(
+            [
+                _Row(
+                    name="fs1/1000",
+                    user=_Row(id=1000, name="user1"),
+                    quota=1073741824,
+                    usage=1024,
+                )
+            ]
+        ),
+        get_rapid_data_locking=_listing(
+            [_Row(enabled=False, kmip_server=_ref("kmip1"))]
+        ),
+        get_realm_connections=_listing(
+            [
+                _Row(
+                    local_realm=_ref("realm1"),
+                    remote_realm=_ref("realm2"),
+                    status="connected",
+                )
+            ]
+        ),
+        get_realm_connections_connection_key=_listing(
+            [_Row(created=STAMP, expires=STAMP + 3600000)]
+        ),
+        get_realms=_listing([_realm_row("realm1")]),
+        get_realms_defaults=_listing(
+            [
+                _Row(
+                    realm=_ref("realm1"),
+                    object_store=[_Row(server=_ref("realm1::server1"))],
+                )
+            ]
+        ),
+        get_remote_arrays=_listing(
+            [
+                _Row(
+                    name="fb1",
+                    os="Purity//FB",
+                    version="4.8.8",
+                    model="FlashBlade//S200",
+                    api_versions=["2.30"],
+                    is_local=True,
+                    topology_group=None,
+                )
+            ]
+        ),
+        get_remote_realms=_listing([_Row(name="realm2", arrays=[_ref("fb2")])]),
+        get_resource_accesses=_listing(
+            [
+                _Row(
+                    id=OTHER_ID,
+                    resource=_ref("realm1::fs1", None, "file-systems"),
+                    scope=_ref("realm2", None, "realms"),
+                )
+            ]
+        ),
+        get_s3_export_policies=_listing(
+            [
+                _Row(
+                    name="s3export1",
+                    is_local=True,
+                    enabled=True,
+                    realms=[],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            actions=["pure:S3Access"],
+                            effect="allow",
+                            resources=["*"],
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_servers=_listing(
+            [
+                _Row(
+                    name="server1",
+                    created=STAMP,
+                    dns=[_ref("dns1")],
+                    directory_services=[_ref("server1_nfs")],
+                    realms=[],
+                )
+            ]
+        ),
+        get_smb_client_policies=_listing(
+            [
+                _Row(
+                    name="client1",
+                    is_local=True,
+                    enabled=True,
+                    version="1",
+                    realms=[],
+                    rules=[_Row(name="rule1", client="*", permission="rw", index=1)],
+                )
+            ]
+        ),
+        get_smb_share_policies=_listing(
+            [
+                _Row(
+                    name="share1",
+                    is_local=True,
+                    enabled=True,
+                    realms=[],
+                    rules=[_Row(name="rule1", principal="Everyone", read="allow")],
+                )
+            ]
+        ),
+        get_smtp_servers=_listing(
+            [
+                _Row(
+                    name="management",
+                    relay_host="smtp.example.com",
+                    sender_domain="example.com",
+                    encryption_mode="tls",
+                )
+            ]
+        ),
+        get_snmp_agents=_listing(
+            [
+                _Row(
+                    name="localhost",
+                    version="v3",
+                    engine_id="80009e2205d0a7f2",
+                    v3=_Row(auth_protocol="SHA", privacy_protocol="AES", user="user1"),
+                )
+            ]
+        ),
+        get_snmp_managers=_listing(
+            [
+                _Row(
+                    name="manager1",
+                    version="v2c",
+                    host="192.0.2.40",
+                    notification="trap",
+                )
+            ]
+        ),
+        get_software=_listing(
+            [_Row(id="software1", name="Purity//FB", version="4.8.9", status="ready")]
+        ),
+        get_software_bundle=_listing(
+            [_Row(id="bundle1", source="https://example.com/b", status="ready")]
+        ),
+        get_software_check=_listing(
+            [_Row(id="check1", name="Purity//FB", status="passed", checks=[])]
+        ),
+        get_software_installation_steps=_listing(
+            [
+                _Row(
+                    id="step1",
+                    name="step",
+                    status="installed",
+                    installation=_Row(id="install1"),
+                    checks=[],
+                )
+            ]
+        ),
+        get_software_installations=_listing(
+            [
+                _Row(
+                    id="install1",
+                    name="Purity//FB",
+                    status="installed",
+                    software=_Row(id="software1"),
+                )
+            ]
+        ),
+        get_software_patches=_listing(
+            [_Row(name="patch1", status="installed", progress=1.0)]
+        ),
+        get_software_versions=_listing(
+            [_Row(version="4.8.9", name="Purity//FB", upgrade_hops=["4.8.9"])]
+        ),
+        get_ssh_certificate_authority_policies=_listing(
+            [
+                _Row(
+                    name="sshca1",
+                    is_local=True,
+                    enabled=True,
+                    signing_authority=_ref("key1", None, "public-keys"),
+                    static_authorized_principals=[],
+                    realms=[],
+                )
+            ]
+        ),
+        get_ssh_certificate_authority_policies_members=_listing(
+            [_Row(policy=_ref("sshca1"), member=_ref("admin1", None, "admins"))]
+        ),
+        get_sso_oidc_idps=_listing(
+            [
+                _Row(
+                    name="oidc1",
+                    enabled=True,
+                    prn="prn::iam:array-id/local::oidc-provider/oidc1",
+                    services=["object"],
+                    idp=_Row(provider_url="https://idp.example.com"),
+                )
+            ]
+        ),
+        get_sso_saml2_idps=_listing(
+            [
+                _saml2_provider(
+                    "saml1", ["management"], url="https://idp.example.com/sso"
+                )
+            ]
+        ),
+        get_storage_classes_members=_listing(
+            [_Row(member=_ref("fb1"), storage_class=_ref("S500X-S"))]
+        ),
+        get_subnets=_listing(
+            [
+                _Row(
+                    name="subnet1",
+                    enabled=True,
+                    gateway="192.0.2.1",
+                    mtu=1500,
+                    vlan=0,
+                    prefix="192.0.2.0/24",
+                    services=["data"],
+                    link_aggregation_group=_ref("uplink"),
+                    interfaces=[_ref("vip1")],
+                )
+            ]
+        ),
+        get_support=_listing(
+            [
+                _Row(
+                    remote_assist_active=True,
+                    remote_assist_expires=STAMP + 86400000,
+                    remote_assist_opened=STAMP,
+                    remote_assist_status="connected",
+                    remote_assist_duration=86400000,
+                    phonehome_enabled=True,
+                    proxy="",
+                    edge_management_enabled=False,
+                    edge_agent_update_enabled=False,
+                )
+            ]
+        ),
+        get_support_diagnostics=_listing(
+            [
+                _Row(
+                    index=1,
+                    task_id="task1",
+                    status="completed",
+                    version="1.0",
+                    start_time=STAMP,
+                    analysis_period=_Row(start_time=STAMP, end_time=STAMP),
+                    severity_count=[_Row(severity="info", count=2)],
+                )
+            ]
+        ),
+        get_support_diagnostics_settings=_listing(
+            [_Row(version="1.0", last_updated=STAMP)]
+        ),
+        get_support_system_manifest=_listing(
+            [
+                _Row(
+                    system_manifest='{"manifest_version": "1", "array_name": "fb1", '
+                    '"components": [1, 2]}'
+                )
+            ]
+        ),
+        get_support_verification_keys=_listing(
+            [_Row(name="access", verification_key="ssh-rsa AAAA")]
+        ),
+        get_syslog_servers=_listing(
+            [_Row(name="syslog1", uri="tcp://192.0.2.50:514", services=["management"])]
+        ),
+        get_syslog_servers_settings=_listing([_Row(name="management")]),
+        get_targets=_listing(
+            [
+                _Row(
+                    name="target1",
+                    address="s3.example.com",
+                    status="connected",
+                    status_details=None,
+                    ca_certificate_group=None,
+                )
+            ]
+        ),
+        get_targets_performance_replication=_listing([_repl_row(name="target1")]),
+        get_telemetry_metrics_collections=_listing(
+            [
+                _Row(
+                    name="collection1",
+                    default_resolution=60000,
+                    supported_resolutions=[60000],
+                )
+            ]
+        ),
+        get_telemetry_metrics_collections_metrics=_listing(
+            [_Row(group=_ref("collection1"), member=_ref("metric1"))]
+        ),
+        get_telemetry_metrics_policies=_listing(
+            [
+                _Row(
+                    name="metrics1",
+                    enabled=True,
+                    is_local=True,
+                    location=_ref("fb1"),
+                    realms=[],
+                    version="1",
+                    targets=[_ref("telemetry1")],
+                    rules=[
+                        _Row(
+                            name="rule1",
+                            collection=_ref("collection1"),
+                            resolution=60000,
+                            index=1,
+                        )
+                    ],
+                )
+            ]
+        ),
+        get_telemetry_metrics_policies_arrays=_listing(
+            [_Row(policy=_ref("metrics1"), member=_ref("fb1"))]
+        ),
+        get_telemetry_targets=_listing(
+            [
+                _Row(
+                    name="telemetry1",
+                    enabled=True,
+                    endpoint="https://otel.example.com",
+                    transport="http",
+                    vendor="generic",
+                    api_token="***",
+                    resource_attributes=[_Row(key="site", value="one")],
+                )
+            ]
+        ),
+        get_tls_policies=_listing(
+            [
+                _Row(
+                    name="tls1",
+                    is_local=True,
+                    enabled=True,
+                    appliance_certificate=_ref("cert1"),
+                    min_tls_version="TLSv1.2",
+                    enabled_tls_ciphers=["default"],
+                    disabled_tls_ciphers=[],
+                    client_certificates_required=False,
+                    verify_client_certificate_trust=False,
+                    realms=[],
+                )
+            ]
+        ),
+        get_tls_policies_members=_listing(
+            [_Row(policy=_ref("tls1"), member=_ref("fb1", None, "arrays"))]
+        ),
+        get_tls_policies_network_interfaces=_listing(
+            [_Row(policy=_ref("tls1"), member=_ref("vip1"))]
+        ),
+        get_topology_groups=_listing([_Row(name="tgroup1", context=_ref("fb1"))]),
+        get_topology_groups_members=_listing(
+            [
+                _Row(
+                    topology_group=_ref("tgroup1"),
+                    member=_ref("fb1", None, "remote-arrays"),
+                    status="healthy",
+                    status_details=None,
+                )
+            ]
+        ),
+        get_user_group_quota_policies=_listing(
+            [
+                _Row(
+                    name="quota1",
+                    id=OTHER_ID,
+                    is_local=True,
+                    enabled=True,
+                    location=_ref("fb1"),
+                    realms=[],
+                )
+            ]
+        ),
+        get_user_group_quota_policies_members=_listing(
+            [_Row(policy=_ref("quota1", OTHER_ID), member=_ref("fs1", FS_ARRAY_ID))]
+        ),
+        get_user_group_quota_policies_rules=_listing(
+            [_quota_rule("rule1", _ref("quota1", OTHER_ID), 1000)]
+        ),
+        get_workloads=_listing(
+            [
+                _Row(
+                    name="workload1",
+                    context=_ref("fb1"),
+                    preset=_Row(name="preset1", revision=1),
+                    status="ready",
+                    status_details=[],
+                    created=STAMP,
+                    destroyed=False,
+                    time_remaining=None,
+                )
+            ]
+        ),
+        get_workloads_performance=_listing([_perf_row(name="workload1")]),
+        get_workloads_tags=_listing(
+            [
+                _Row(
+                    resource=_ref("workload1"),
+                    key="owner",
+                    value="team1",
+                    namespace="default",
+                    copyable=True,
+                )
+            ]
+        ),
+        get_worm_data_policies=_listing([_worm_policy_row("keep", ARRAY_ID)]),
+        get_worm_data_policies_members=_listing(
+            [_Row(policy=_ref("keep", ARRAY_ID), member=_ref("fs1", FS_ARRAY_ID))]
+        ),
+    )
+
+
+def _array_in_use(**overrides):
+    """A client of an array in use, with ``overrides`` for single reads"""
+    reads = _array_in_use_reads()
+    reads["get_hardware"] = _listing([_Row(name="CH1")])
+    reads.update(overrides)
+    return _fake_client(reads)
+
+
+def _gather_everything(client, version="2.31"):
+    """Run main() for every subset at once; returns the module"""
+    module = Mock()
+    module.params = {"gather_subset": list(EVERYTHING)}
+    module.check_mode = False
+    with patch.multiple(
+        purefb_info_module,
+        AnsibleModule=Mock(return_value=module),
+        get_system=Mock(return_value=client),
+        get_rest_api_version=Mock(return_value=version),
+        LooseVersion=_Version,
+    ):
+        main()
+    return module
+
+
+def _gathered(module):
+    """The information of a run that ended without a failure"""
+    module.fail_json.assert_not_called()
+    module.exit_json.assert_called_once()
+    return module.exit_json.call_args[1]["purefb_info"]
+
+
+def _sections_refused(module):
+    """The sections the warning of a run names as refused"""
+    warning = module.warn.call_args[0][0]
+    assert warning.startswith(REFUSED_SECTIONS), warning
+    return warning[len(REFUSED_SECTIONS) : -1].split(", ")
+
+
+def _without_items():
+    """An answer of status 200 that carries no list of items"""
+    return _Row(status_code=200, items=None, total_item_count=None, headers=None)
+
+
+class TestPurefbInfoUncheckedReads:
+    """No read of the module ends in a traceback on an answer that holds no
+    listing: its entries are reported as for a refused read, the other
+    sections are unchanged, and a failed read is named in the one warning
+    of the run with the message of the array"""
+
+    # (a) the array in use
+
+    def test_gather_of_an_array_in_use_makes_every_read(self):
+        """Regression, and the guard of the tests below: every read of the
+        module is made, is served and builds an entry."""
+        client = _array_in_use()
+
+        module = _gather_everything(client)
+
+        info = _gathered(module)
+        module.warn.assert_not_called()
+        assert sorted(set(name for name, _kwargs in client.calls)) == READS_OF_A_GATHER
+        assert all(info[section] for section in info), [
+            section for section in info if not info[section]
+        ]
+
+    # (b) every read in turn
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    @pytest.mark.parametrize(
+        "failure, message",
+        [
+            (_SdkError(500, "Unexpected error."), "Unexpected error."),
+            (_SdkError(503, None), "503"),
+        ],
+        ids=["server_error", "no_message"],
+    )
+    def test_failed_read_is_reported_as_a_refused_one_and_named(
+        self, failure, message, read
+    ):
+        """The run ends without a failure and returns what it returns when
+        the array refuses that read; the sections built from other reads
+        are those of a run in which the array serves every read; and one
+        warning names the read with the message of the array, or with the
+        status code of an answer that carries none."""
+        module = _gather_everything(_array_in_use(**{read: failure}))
+
+        if read in READS_THE_GATHER_NEEDS:
+            # unchanged: the module fails with the message of the array
+            module.exit_json.assert_not_called()
+            module.warn.assert_not_called()
+            assert module.fail_json.call_args[1]["msg"].startswith("Failed to read ")
+            assert module.fail_json.call_args[1]["msg"].endswith(
+                "Error: {0}".format(message)
+            )
+            return
+        info = _gathered(module)
+        module.warn.assert_called_once_with(
+            _warning(failed=["{0} ({1})".format(read[4:].replace("_", " "), message)])
+        )
+        refused = _gather_everything(_array_in_use(**{read: _refused()}))
+        assert info == _gathered(refused)
+        served = _gathered(_gather_everything(_array_in_use()))
+        assert list(info) == list(served)
+        built_from_the_read = _sections_refused(refused) + SECTIONS_FED_BY_ANOTHER.get(
+            read, []
+        )
+        for section in served:
+            if section not in built_from_the_read:
+                assert info[section] == served[section], section
+        assert any(info[section] != served[section] for section in built_from_the_read)
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    def test_answer_without_items_is_reported_as_a_failed_read(self, read):
+        """An answer of status 200 without a list of items is not a listing
+        that holds nothing: its entries are those of a refused read, a
+        count taken from it is unknown, and the warning names the read. A
+        read the gather cannot do without fails the module."""
+        module = _gather_everything(_array_in_use(**{read: _without_items()}))
+
+        if read in READS_THE_GATHER_NEEDS:
+            module.exit_json.assert_not_called()
+            module.warn.assert_not_called()
+            assert module.fail_json.call_args[1]["msg"].startswith("Failed to read ")
+            assert module.fail_json.call_args[1]["msg"].endswith(
+                "Error: the answer holds no list of items"
+            )
+            return
+        info = _gathered(module)
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=[
+                    "{0} (the answer holds no list of items)".format(
+                        read[4:].replace("_", " ")
+                    )
+                ]
+            )
+        )
+        refused = _gather_everything(_array_in_use(**{read: _refused()}))
+        assert info == _gathered(refused)
+
+    def test_array_that_fails_every_read_is_reported_as_one_that_refuses_them(self):
+        """Every read fails at once, but for the ones the gather cannot do
+        without: the run returns what it returns when they are all
+        refused, and one warning names every read in turn."""
+        failing = [
+            read for read in READS_OF_A_GATHER if read not in READS_THE_GATHER_NEEDS
+        ]
+        client = _array_in_use(**{read: _server_error() for read in failing})
+
+        module = _gather_everything(client)
+
+        info = _gathered(module)
+        # the reads of what a failed listing would have named are not made
+        made = set(name for name, _kwargs in client.calls)
+        assert len(made) > 100
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=[
+                    read[4:].replace("_", " ") + " (Unexpected error.)"
+                    for read in failing
+                    if read in made
+                ]
+            )
+        )
+        refused = _gather_everything(
+            _array_in_use(**{read: _refused() for read in failing})
+        )
+        assert info == _gathered(refused)
+        assert info["default"]["flashblade_name"] is None
+        assert info["default"]["filesystems"] is None
+        assert info["filesystems"] == {}
+        assert info["capacity"] == {}
+
+    def test_empty_listing_of_any_read_is_no_failure(self):
+        """Regression: an array that lists nothing for a read is not warned
+        about and the run does not fail."""
+        for read in READS_OF_A_GATHER:
+            module = _gather_everything(_array_in_use(**{read: _listing()}))
+
+            assert isinstance(_gathered(module), dict), read
+            module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("version", ["2.15", "2.19", "2.24", "2.30"])
+    def test_failed_reads_of_every_rest_version_end_without_a_traceback(self, version):
+        """Every read the gather of that REST version makes, failed in
+        turn: the run ends with the warning or, for a read the gather
+        cannot do without, with the failure of the module."""
+        served = _array_in_use()
+        _gathered(_gather_everything(served, version))
+        reads = sorted(set(name for name, _kwargs in served.calls))
+        assert reads
+
+        for read in reads:
+            module = _gather_everything(
+                _array_in_use(**{read: _server_error()}), version
+            )
+
+            if read in READS_THE_GATHER_NEEDS:
+                module.fail_json.assert_called_once()
+                continue
+            assert isinstance(_gathered(module), dict), read
+            module.warn.assert_called_once_with(
+                _warning(failed=[read[4:].replace("_", " ") + " (Unexpected error.)"])
+            )
+
+    # (c) the entries of the minimum subset
+
+    def test_failed_read_of_the_array_leaves_its_entries_null(self):
+        client = _array_in_use(get_arrays=_server_error())
+
+        module, info = _run_main(client, "minimum")
+
+        default = info["default"]
+        for key in (
+            "flashblade_name",
+            "purity_version",
+            "banner",
+            "idle_timeout",
+            "smb_mode",
+            "timezone",
+            "security_update",
+        ):
+            assert default[key] is None, key
+        assert default["product_type"] == "Unknown"
+        assert default["network_access_policy"] == "None"
+        # the entries of the other reads are those of the array
+        assert default["filesystems"] == 1
+        assert default["total_capacity"] == 1000
+        assert default["EULA"] == "Signed"
+        assert default["remote_assist"]["ra_active"] is True
+        module.warn.assert_called_once_with(
+            _warning(failed=["arrays (Unexpected error.)"])
+        )
+
+    @pytest.mark.parametrize(
+        "read, key",
+        [
+            ("get_file_systems", "filesystems"),
+            ("get_file_system_snapshots", "snapshots"),
+            ("get_buckets", "buckets"),
+            ("get_object_store_users", "object_store_users"),
+            ("get_object_store_accounts", "object_store_accounts"),
+            ("get_blades", "blades"),
+            ("get_certificates", "certificates"),
+            ("get_policies_all", "policies"),
+            ("get_certificate_groups", "certificate_groups"),
+            ("get_file_system_replica_links", "fs_replicas"),
+            ("get_object_store_remote_credentials", "remote_credentials"),
+            ("get_bucket_replica_links", "bucket_replicas"),
+            ("get_array_connections", "connected_arrays"),
+            ("get_targets", "targets"),
+            ("get_keytabs", "kerberos_keytabs"),
+            ("get_syslog_servers", "syslog_servers"),
+            ("get_object_store_virtual_hosts", "object_store_virtual_hosts"),
+            ("get_api_clients", "api_clients"),
+            ("get_arrays_space", "total_capacity"),
+        ],
+    )
+    def test_count_of_a_failed_read_is_null_not_zero(self, read, key):
+        """A count the array did not give is unknown: it is not reported
+        as none of them."""
+        client = _array_in_use(**{read: _server_error()})
+
+        module, info = _run_main(client, "minimum")
+
+        assert info["default"][key] is None
+        assert info["default"]["flashblade_name"] == "fb1"
+        module.warn.assert_called_once_with(
+            _warning(failed=[read[4:].replace("_", " ") + " (Unexpected error.)"])
+        )
+
+    def test_failed_policy_listing_leaves_the_counters_by_type_at_zero(self):
+        client = _array_in_use(get_policies_all=_server_error())
+
+        info = _run_main(client, "minimum")[1]
+
+        assert info["default"]["policies"] is None
+        assert info["default"]["snapshot_policies"] == 0
+
+    @pytest.mark.parametrize(
+        "record, reported",
+        [
+            (_Row(signature=_Row(accepted=True)), "Signed"),
+            (_Row(signature=_Row(accepted=False)), "Not Signed"),
+            (_Row(signature=_Row()), "Not Signed"),
+            (_Row(signature=None), "Not Signed"),
+            (_Row(), "Not Signed"),
+        ],
+        ids=["signed", "not_signed", "no_accepted", "signature_none", "no_signature"],
+    )
+    def test_eula_record_without_a_signature_is_not_signed(self, record, reported):
+        client = _array_in_use(get_arrays_eula=_listing([record]))
+
+        module, info = _run_main(client, "minimum")
+
+        assert info["default"]["EULA"] == reported
+        module.warn.assert_not_called()
+
+    def test_failed_and_empty_eula_reads_report_no_eula(self):
+        failed = _run_main(_array_in_use(get_arrays_eula=_server_error()), "minimum")
+        empty = _run_main(_array_in_use(get_arrays_eula=_listing()), "minimum")
+
+        assert failed[1]["default"]["EULA"] is None
+        failed[0].warn.assert_called_once_with(
+            _warning(failed=["arrays eula (Unexpected error.)"])
+        )
+        assert empty[1]["default"]["EULA"] is None
+        empty[0].warn.assert_not_called()
+
+    def test_support_record_without_its_settings_reports_them_null(self):
+        """A setting the array left out of the support record is null."""
+        client = _array_in_use(get_support=_listing([_Row()]))
+
+        module, info = _run_main(client, "minimum")
+
+        assert info["default"]["remote_assist"] == {
+            "phonehome_enabled": None,
+            "proxy": None,
+            "ra_active": None,
+            "ra_expires": None,
+            "ra_opened": None,
+            "ra_status": None,
+            "ra_duration": None,
+            "edge_management_enabled": None,
+            "edge_agent_update_enabled": None,
+        }
+        module.warn.assert_not_called()
+
+    def test_open_remote_assist_session_without_its_times(self):
+        client = _array_in_use(
+            get_support=_listing(
+                [
+                    _Row(
+                        remote_assist_active=True,
+                        remote_assist_expires=None,
+                        remote_assist_status="connected",
+                        phonehome_enabled=True,
+                        proxy="",
+                    )
+                ]
+            )
+        )
+
+        remote_assist = _run_main(client, "minimum")[1]["default"]["remote_assist"]
+
+        assert remote_assist["ra_active"] is True
+        assert remote_assist["ra_expires"] is None
+        assert remote_assist["ra_opened"] is None
+        assert remote_assist["ra_status"] == "connected"
+
+    def test_support_record_of_an_array_in_use_is_unchanged(self):
+        """Regression: the times of an open session are formatted."""
+        remote_assist = _run_main(_array_in_use(), "minimum")[1]["default"][
+            "remote_assist"
+        ]
+
+        assert remote_assist == {
+            "phonehome_enabled": True,
+            "proxy": "",
+            "ra_active": True,
+            "ra_expires": datetime.fromtimestamp((STAMP + 86400000) / 1000).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
+            "ra_opened": datetime.fromtimestamp(STAMP / 1000).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
+            "ra_status": "connected",
+            "ra_duration": 86400000,
+            "edge_management_enabled": False,
+            "edge_agent_update_enabled": False,
+        }
+
+    # (d) performance
+
+    @staticmethod
+    def _replication_samples(**by_type):
+        """GET array-connections/performance/replication, whose answer for
+        a type of replication is given in ``by_type``"""
+
+        def read(**kwargs):
+            if kwargs.get("type") in by_type:
+                return by_type[kwargs["type"]]
+            return _listing([_repl_row(remote=_ref("fb2"), id=OTHER_ID)])
+
+        return read
+
+    @pytest.mark.parametrize(
+        "sample",
+        [_listing(), _listing([_Row(remote=_ref("fb2"))]), _without_items()],
+        ids=["no_sample", "no_periodic_part", "no_items"],
+    )
+    def test_replication_sample_the_array_does_not_give_is_null(self, sample):
+        """The array lists connections but gives no file system sample, or
+        one without its periodic part: the figures are null, the object
+        figures and the other rows are those of the array."""
+        client = _array_in_use(
+            get_array_connections_performance_replication=self._replication_samples(
+                **{"file-system": sample}
+            )
+        )
+
+        module, info = _run_main(client, "performance")
+
+        performance = info["performance"]
+        assert performance["file_replication"] == {
+            "received_bytes_per_sec": None,
+            "transmitted_bytes_per_sec": None,
+        }
+        assert performance["object_replication"] == {
+            "received_bytes_per_sec": 10.0,
+            "transmitted_bytes_per_sec": 20.0,
+        }
+        assert performance["aggregate"]["reads_per_sec"] == 1.0
+        if getattr(sample, "items", None) is None:
+            # an answer without a list of items is named as a failed read
+            module.warn.assert_called_once_with(
+                _warning(
+                    failed=[
+                        "array connections performance replication "
+                        "(the answer holds no list of items)"
+                    ]
+                )
+            )
+        else:
+            module.warn.assert_not_called()
+
+    def test_failed_replication_sample_is_null_and_named(self):
+        client = _array_in_use(
+            get_array_connections_performance_replication=self._replication_samples(
+                **{"object-store": _server_error()}
+            )
+        )
+
+        module, info = _run_main(client, "performance")
+
+        assert info["performance"]["object_replication"] == {
+            "received_bytes_per_sec": None,
+            "transmitted_bytes_per_sec": None,
+        }
+        assert info["performance"]["file_replication"] == {
+            "received_bytes_per_sec": 10.0,
+            "transmitted_bytes_per_sec": 20.0,
+        }
+        module.warn.assert_called_once_with(
+            _warning(
+                failed=["array connections performance replication (Unexpected error.)"]
+            )
+        )
+
+    def test_failed_array_performance_read_leaves_its_rows_empty(self):
+        """One protocol fails: its row is empty, the others are reported."""
+
+        def read(protocol=None, **kwargs):
+            if protocol == "nfs":
+                return _server_error()
+            return _listing([_perf_row(name="fb1")])
+
+        module, info = _run_main(
+            _array_in_use(get_arrays_performance=read), "performance"
+        )
+
+        assert info["performance"]["nfs"] == {}
+        assert info["performance"]["aggregate"]["reads_per_sec"] == 1.0
+        assert info["performance"]["s3"]["reads_per_sec"] == 1.0
+        module.warn.assert_called_once_with(
+            _warning(failed=["arrays performance (Unexpected error.)"])
+        )
+
+    # (e) capacity
+
+    def test_failed_array_space_read_reports_no_capacity(self):
+        """One of the three reads fails: the section is empty, as for a
+        refused read, and the read is named."""
+
+        def read(**kwargs):
+            if kwargs.get("type") == "object-store":
+                return _server_error()
+            return _listing([_space_row(1000, 30)])
+
+        module, info = _run_main(_array_in_use(get_arrays_space=read), "capacity")
+
+        assert info["capacity"] == {}
+        module.warn.assert_called_once_with(
+            _warning(failed=["arrays space (Unexpected error.)"])
+        )
+
+    def test_array_space_record_without_its_figures_reports_them_null(self):
+        client = _array_in_use(get_arrays_space=_listing([_Row()]))
+
+        module, info = _run_main(client, "capacity")
+
+        capacity = info["capacity"]
+        assert capacity["total"] is None
+        assert sorted(capacity) == ["aggregate", "file-system", "object-store", "total"]
+        assert set(capacity["aggregate"].values()) == {None}
+        assert capacity["aggregate"] == capacity["object-store"]
+        module.warn.assert_not_called()
+
+    # (f) sections built from several reads
+
+    def test_failed_read_of_one_bucket_keeps_the_other_entries(self):
+        """The lifecycle rules of one bucket fail: the bucket is reported
+        without rules, the other bucket with its own."""
+        buckets = _array_in_use_reads()["get_buckets"].items
+        second = _Row(**dict(vars(buckets[0]), name="bkt2", id=ARRAY_ID))
+
+        def rules(bucket_ids=None, **kwargs):
+            if bucket_ids == [ARRAY_ID]:
+                return _server_error()
+            return _array_in_use_reads()["get_lifecycle_rules"]
+
+        client = _array_in_use(
+            get_buckets=_listing([buckets[0], second]), get_lifecycle_rules=rules
+        )
+
+        module, info = _run_main(client, "buckets")
+
+        assert list(info["buckets"]) == ["bkt1", "bkt2"]
+        assert list(info["buckets"]["bkt1"]["lifecycle_rules"]) == ["rule1"]
+        assert info["buckets"]["bkt2"]["lifecycle_rules"] == {}
+        assert info["buckets"]["bkt2"]["versioning"] == "enabled"
+        module.warn.assert_called_once_with(
+            _warning(failed=["lifecycle rules (Unexpected error.)"])
+        )
+
+    def test_bucket_removed_before_its_rules_are_read_is_not_named(self):
+        """A bucket removed since it was listed has no rules to read: it
+        keeps the entry of its listing and the array is not said to have
+        failed a read."""
+        client = _array_in_use(
+            get_lifecycle_rules=_SdkError(400, "Bucket does not exist.")
+        )
+
+        module, info = _run_main(client, "buckets")
+
+        assert info["buckets"]["bkt1"]["lifecycle_rules"] == {}
+        assert info["buckets"]["bkt1"]["object_count"] == 1
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "read, entry",
+        [
+            ("get_object_store_access_keys", "keys"),
+            ("get_object_store_access_policies_object_store_users", "policies"),
+        ],
+    )
+    def test_failed_read_of_a_user_keeps_the_account(self, read, entry):
+        client = _array_in_use(**{read: _server_error()})
+
+        module, info = _run_main(client, "accounts")
+
+        user = info["accounts"]["acct1"]["users"]["user1"]
+        assert user[entry] == []
+        assert user["keys" if entry == "policies" else "policies"]
+        assert info["accounts"]["acct1"]["object_count"] == 1
+        module.warn.assert_called_once_with(
+            _warning(failed=[read[4:].replace("_", " ") + " (Unexpected error.)"])
+        )
+
+    def test_failed_user_listing_reports_the_account_without_users(self):
+        client = _array_in_use(get_object_store_users=_server_error())
+
+        module, info = _run_main(client, "accounts")
+
+        assert info["accounts"]["acct1"]["users"] == {}
+        assert info["accounts"]["acct1"]["object_count"] == 1
+        module.warn.assert_called_once_with(
+            _warning(failed=["object store users (Unexpected error.)"])
+        )
+
+    def test_failed_path_read_keeps_the_array_connections(self):
+        client = _array_in_use(get_array_connections_path=_server_error())
+
+        module, info = _run_main(client, "arrays")
+
+        assert info["arrays"]["fb2"]["status"] == "connected"
+        assert info["arrays"]["fb2"]["connection_paths"] == []
+        module.warn.assert_called_once_with(
+            _warning(failed=["array connections path (Unexpected error.)"])
+        )
+
+    def test_failed_members_of_one_policy_keep_those_of_the_others(self):
+        """Above ten object store users the members are read for ten
+        policies at a time: the policy whose query the array fails is
+        reported without members and the read is named."""
+        policies = [_listed_policy(index) for index in range(1, 24)]
+        client = _array_admin_client(
+            get_policies_all=_listing(policies),
+            get_policies_all_members=_members_served_ten_at_a_time(
+                broken=(_policy_id(5),)
+            ),
+        )
+
+        module, info = _run_main(client, "policies")
+
+        assert info["policies"]["policy5"]["members"] == []
+        assert [
+            member["name"] for member in info["policies"]["policy6"]["members"]
+        ] == ["acc/user6"]
+        module.warn.assert_called_once_with(
+            _warning(failed=["policies all members (Unexpected error.)"])
+        )
+
+    def test_fleet_the_array_lists_without_a_name_is_no_fleet(self):
+        client = _array_in_use(get_fleets=_listing([_Row()]))
+
+        module, info = _run_main(client, "fleet")
+
+        assert info["fleet"] == {}
+        module.warn.assert_not_called()
+
+    # (g) answers that are no failure of the array
+
+    def test_query_found_too_wide_by_a_read_made_once_is_named(self):
+        """The array finds a query too wide that the gather does not read
+        again in parts: its entries are empty, which is said. The answer
+        is the one of the policy members; the array was not seen to give
+        it to the read of the DNS configurations."""
+        client = _array_in_use(get_dns=_SdkError(400, MEMBERS_QUERY_REFUSED))
+
+        module, info = _run_main(client, "config")
+
+        assert info["config"]["dns"] == {}
+        assert info["config"]["smtp"]
+        module.warn.assert_called_once_with(
+            _warning(failed=["dns ({0})".format(MEMBERS_QUERY_REFUSED)])
+        )
+
+    def test_feature_that_is_not_set_up_is_empty_and_not_named(self):
+        """Regression for a read whose answer is checked, and the same
+        answer to one that is not: what the array does not run is empty.
+        The answer is the one of the congestion control settings; the
+        array was not seen to give it to the read of the subnets."""
+        not_enabled = _SdkError(400, "Congestion control is not enabled.")
+        client = _array_in_use(
+            get_network_interfaces_connectors_settings=not_enabled,
+            get_subnets=not_enabled,
+        )
+
+        module = _gather_everything(client)
+
+        info = _gathered(module)
+        assert info["network_connector_settings"] == {}
+        assert info["subnet"] == {}
+        module.warn.assert_not_called()
+
+    # (h) the guard
+
+    def test_failed_answer_keeps_what_the_array_said(self):
+        failure = _SdkError(503, "Services are restarting.")
+        failure.headers = {"Retry-After": "5"}
+        client = _fake_client({"get_dns": failure})
+
+        unserved = purefb_info_module._guard_reads(client)
+        answer = client.get_dns()
+
+        assert answer.status_code == 503
+        assert answer.errors is failure.errors
+        assert answer.headers == {"Retry-After": "5"}
+        assert answer.items == []
+        assert answer.total_item_count is None
+        assert purefb_info_module._listed(answer) is None
+        assert unserved.failed == {"get_dns": "Services are restarting."}
+        assert unserved.refused is False
+        # still a failure for the reads the gather cannot do without
+        with pytest.raises(purefb_info_module._ReadFailure) as raised:
+            purefb_info_module._served_items(answer, "the DNS configurations")
+        assert str(raised.value) == (
+            "Failed to read the DNS configurations. Error: Services are restarting."
+        )
+
+    def test_query_found_too_wide_is_recorded_when_its_items_are_read(self):
+        too_wide = _SdkError(400, FS_QUERY_REFUSED)
+        client = _fake_client(
+            {
+                "get_file_systems_performance": too_wide,
+                "get_buckets_performance": too_wide,
+                "get_syslog_servers": too_wide,
+            }
+        )
+
+        unserved = purefb_info_module._guard_reads(client)
+        checked = client.get_file_systems_performance()
+        unchecked = client.get_buckets_performance()
+
+        # the caller that reads again in parts looks at the answer only
+        assert purefb_info_module._query_too_wide(checked)
+        assert purefb_info_module._read_failed(checked)
+        assert unserved.failed == {}
+        assert unchecked.items == []
+        assert unchecked.total_item_count is None
+        assert unserved.failed == {"get_buckets_performance": FS_QUERY_REFUSED}
+        # and so is one whose items are only counted
+        assert purefb_info_module._listed(client.get_syslog_servers()) is None
+        assert sorted(unserved.failed) == [
+            "get_buckets_performance",
+            "get_syslog_servers",
+        ]
+
+    def test_answer_for_a_removed_object_holds_no_items_and_is_not_recorded(self):
+        client = _fake_client(
+            {"get_lifecycle_rules": _SdkError(400, "Bucket does not exist.")}
+        )
+
+        unserved = purefb_info_module._guard_reads(client)
+        answer = client.get_lifecycle_rules(bucket_ids=["1"])
+
+        assert answer.status_code == 400
+        assert answer.items == []
+        assert unserved.warning() is None
+
+    def test_served_answer_is_passed_on_untouched(self):
+        """Regression: the answer of a read the array serves is the one of
+        the client, and so is what a read returns that is no response."""
+        served = _listing([_Row(name="dns1")])
+        empty = _listing()
+        client = _fake_client(
+            {"get_dns": served, "get_subnets": empty, "get_access_token": "token"}
+        )
+
+        unserved = purefb_info_module._guard_reads(client)
+
+        assert client.get_dns() is served
+        assert client.get_subnets() is empty
+        assert client.get_access_token() == "token"
+        assert unserved.warning() is None
+
+
+# ---------------------------------------------------------------------------
+# A read the SDK cannot complete is no answer of the array. The SDK raises
+# when it cannot make a request, and while the items of a listing are read
+# when it cannot fetch a later page of them.
+# ---------------------------------------------------------------------------
+
+
+class PureError(Exception):
+    """Stand-in for the error the SDK raises for a request it cannot complete"""
+
+
+NOT_ANSWERED = "HTTPSConnectionPool(host='fb1', port=443): Read timed out."
+PAGE_NOT_FETCHED = "Failed to collect more items: (503) Service Unavailable"
+# Reads of which a gather of everything only takes the number of items
+READS_ONLY_COUNTED = ("get_api_clients", "get_blades")
+
+
+def _not_answered(**_kwargs):
+    raise PureError(NOT_ANSWERED)
+
+
+class _SdkItems(object):
+    """The items of a listing as the SDK holds them: they have a length and
+    are read as they are asked for; with ``fails`` the page after the ones
+    given cannot be fetched"""
+
+    def __init__(self, rows, fails=False):
+        self._rows = list(rows)
+        self._fails = fails
+        self._given = 0
+
+    def __iter__(self):
+        return self
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __next__(self):
+        if self._given < len(self._rows):
+            self._given += 1
+            return self._rows[self._given - 1]
+        if self._fails:
+            raise PureError(PAGE_NOT_FETCHED)
+        raise StopIteration
+
+
+def _in_pages(answer, fails=False):
+    """The read that gives ``answer`` with its items held as the SDK holds
+    them, anew for every call"""
+
+    def read(**kwargs):
+        listing = answer(**kwargs) if callable(answer) else answer
+        if getattr(listing, "status_code", None) != 200:
+            return listing
+        return _Row(
+            status_code=200,
+            items=_SdkItems(listing.items, fails),
+            total_item_count=listing.total_item_count,
+            headers=None,
+        )
+
+    return read
+
+
+class TestPurefbInfoReadsNotCompleted:
+    """A read the SDK cannot complete fails the module with the reason; it
+    is not reported empty, and it does not end in a traceback"""
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    def test_read_the_sdk_cannot_make_fails_the_module_with_the_reason(self, read):
+        module = _gather_everything(_array_in_use(**{read: _not_answered}))
+
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read {0}. Error: PureError: {1}".format(
+                read[4:].replace("_", " "), NOT_ANSWERED
+            )
+        )
+
+    @pytest.mark.parametrize("read", READS_OF_A_GATHER)
+    def test_later_page_the_sdk_cannot_fetch_fails_the_module_with_the_reason(
+        self, read
+    ):
+        """The rows of the first page are no listing to report: the module
+        fails, unless the gather only takes the number of items."""
+        answer = _array_in_use_reads()[read]
+        client = _array_in_use(**{read: _in_pages(answer, fails=True)})
+
+        module = _gather_everything(client)
+
+        if read in READS_ONLY_COUNTED:
+            served = _gathered(_gather_everything(_array_in_use()))
+            assert _gathered(module) == served
+            module.warn.assert_not_called()
+            return
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read {0}. Error: PureError: {1}".format(
+                read[4:].replace("_", " "), PAGE_NOT_FETCHED
+            )
+        )
+
+    def test_listings_read_in_pages_give_the_facts_of_plain_ones(self):
+        """Regression: every listing held as the SDK holds it is read
+        through the guard and the gather returns what it returns for plain
+        lists, without a warning."""
+        reads = _array_in_use_reads()
+        client = _array_in_use(
+            **{read: _in_pages(answer) for read, answer in reads.items()}
+        )
+
+        module = _gather_everything(client)
+
+        assert _gathered(module) == _gathered(_gather_everything(_array_in_use()))
+        module.warn.assert_not_called()
+        assert sorted(set(name for name, _kwargs in client.calls)) == READS_OF_A_GATHER
+
+    def test_guard_keeps_the_answer_and_guards_its_pages(self):
+        rows = [_Row(name="dns1"), _Row(name="dns2")]
+        served = _in_pages(_listing(rows))()
+        partial = _in_pages(_listing(rows[:1]), fails=True)()
+        client = _fake_client({"get_dns": served, "get_subnets": partial})
+
+        unserved = purefb_info_module._guard_reads(client)
+        answer = client.get_dns()
+
+        assert answer is served
+        assert len(answer.items) == 2
+        assert bool(answer.items) is True
+        assert purefb_info_module._listed(answer) == 2
+        assert list(answer.items) == rows
+        with pytest.raises(purefb_info_module._ReadFailure) as raised:
+            list(client.get_subnets().items)
+        assert str(raised.value) == (
+            "Failed to read subnets. Error: PureError: " + PAGE_NOT_FETCHED
+        )
+        assert unserved.warning() is None
+
+    def test_items_without_a_length_are_read_as_before(self):
+        """Regression: items that are a plain iterator keep their truth
+        value and are read to their end."""
+        served = _Row(
+            status_code=200,
+            items=iter([_Row(name="dns1")]),
+            total_item_count=1,
+            headers=None,
+        )
+        client = _fake_client({"get_dns": served})
+        purefb_info_module._guard_reads(client)
+
+        items = client.get_dns().items
+
+        assert bool(items) is True
+        assert [row.name for row in items] == ["dns1"]
+
+    def test_read_of_the_rest_versions_is_left_to_the_helper_that_reports_it(self):
+        """Regression: what the SDK raises for the REST versions reaches the
+        shared helper, which fails the task with its own message."""
+        client = _fake_client({"get_versions": _not_answered})
+        purefb_info_module._guard_reads(client)
+
+        with pytest.raises(PureError):
+            client.get_versions()
+
+    def test_probe_the_sdk_cannot_make_fails_the_module_with_the_reason(self):
+        """The keytabs fail, and the read that tells whether the identity
+        is limited to a realm cannot be made."""
+        client = _array_in_use(get_keytabs=_server_error(), get_hardware=_not_answered)
+
+        module = _gather_everything(client)
+
+        module.exit_json.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Failed to read hardware. Error: PureError: " + NOT_ANSWERED
+        )
+
+    def test_needed_read_without_items_is_never_an_empty_listing(self):
+        answer = purefb_info_module._NoItems(_without_items())
+
+        with pytest.raises(purefb_info_module._ReadFailure) as raised:
+            purefb_info_module._served_items(answer, "the local users")
+
+        assert str(raised.value) == (
+            "Failed to read the local users. Error: the answer holds no list of items"
+        )
+        # a listing that holds nothing is one
+        assert purefb_info_module._served_items(_listing(), "the local users") == []
+
+
+class TestPurefbInfoReplicaLinkType:
+    """The link type of a file system replica link is reported from REST
+    2.17; an array before it lists its links without one"""
+
+    def test_replica_link_without_a_link_type_reports_it_null(self):
+        link = _array_in_use_reads()["get_file_system_replica_links"].items[0]
+        del link.link_type
+        client = _array_in_use(get_file_system_replica_links=_listing([link]))
+
+        module, info = _run_main(client, "replication", version="2.15")
+
+        assert info["file_replication"]["fs1"]["link_type"] is None
+        assert info["file_replication"]["fs1"]["direction"] == "outbound"
+        assert info["file_replication"]["fs1"]["policies"] == ["daily"]
+        module.warn.assert_not_called()
+
+    def test_replica_link_with_a_link_type_reports_it(self):
+        """Regression: the link type the array reports is returned."""
+        info = _run_main(_array_in_use(), "replication")[1]
+
+        assert info["file_replication"]["fs1"]["link_type"] == "promoted"

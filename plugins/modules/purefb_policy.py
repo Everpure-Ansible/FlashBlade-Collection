@@ -1420,15 +1420,17 @@ def _refuse_principal_pattern(module):
         return
     principal = module.params["principal"]
     if principal and "*" in principal:
+        # the principal as the task gives it: a backslash is part of a name
         module.fail_json(
-            msg="principal {0!r} is not the name of one user or group: the "
+            msg="principal '{0}' is not the name of one user or group: the "
             "array accepts no * in the principal of an SMB share "
             "rule.".format(principal)
         )
 
 
-def _nothing_to_be_before(module, getter, ctx):
-    """Return True when I(before_rule) has no rule to place before another:
+def _nothing_to_be_before(module, res, getter, ctx):
+    """Return True when the policy has no rule at the index of
+    I(before_rule) and I(before_rule) has no rule to place before another:
     the task names no client, or the rule of its client is the only rule
     of the policy.
 
@@ -1437,8 +1439,14 @@ def _nothing_to_be_before(module, getter, ctx):
     task is repeated the policy holds no rule at that index, which is no
     failure as long as there is nothing to be before: the task reports no
     change. With any other rule in the policy the index must exist.
-    I(getter) reads the rules of the policy.
+
+    I(res) is the answer to the read of the rule at the index. Only the
+    array's "does not exist" says that the policy has no such rule: a read
+    the array refused for any other reason keeps the failure, it is never
+    taken for a missing rule. I(getter) reads the rules of the policy.
     """
+    if "does not exist" not in str(get_error_message(res)).lower():
+        return False
     if not module.params["client"]:
         return True
     res = getter(policy_names=[module.params["name"]], **ctx)
@@ -5099,7 +5107,7 @@ def main():
                     )
                 if res.status_code != 200:
                     if not _nothing_to_be_before(
-                        module, blade.get_nfs_export_policies_rules, ctx
+                        module, res, blade.get_nfs_export_policies_rules, ctx
                     ):
                         module.fail_json(
                             msg="Rule index {0} does not exist.".format(
@@ -5158,7 +5166,7 @@ def main():
                     )
                 if res.status_code != 200:
                     if not _nothing_to_be_before(
-                        module, blade.get_smb_client_policies_rules, ctx
+                        module, res, blade.get_smb_client_policies_rules, ctx
                     ):
                         module.fail_json(
                             msg="Rule index {0} does not exist.".format(

@@ -5125,6 +5125,35 @@ def _named(asked, stored):
     return [name for name in stored if name.lower() == asked.lower()]
 
 
+def _rules_of_filter(rules, text):
+    """The rules a filter selects, as the array reads it: terms field='value'
+    joined by or and and, * in a value for any run of characters, letter
+    case ignored. A quote inside a value ends the value, so what follows it
+    is read as part of the query: a syntax error unless it makes a term. A
+    value wholly in parentheses is refused."""
+    selected = []
+    for group in re.split(r" or (?=\w+=)", text):
+        hits = None
+        for term in re.split(r" and (?=\w+=)", group):
+            found = re.fullmatch(r"(\w+)='([^']*)'", term)
+            if not found:
+                return _error_response("Syntax error in query.")
+            field, value = found.groups()
+            if value.startswith("(") and value.endswith(")"):
+                return _error_response(
+                    "{0} is an invalid value for the specified attribute.".format(value)
+                )
+            term_hits = [
+                rule for rule in rules if _named(value, [getattr(rule, field)])
+            ]
+            if hits is None:
+                hits = term_hits
+            else:
+                hits = [rule for rule in hits if rule in term_hits]
+        selected.extend(rule for rule in hits if rule not in selected)
+    return selected
+
+
 class _Array:
     """A stand-in for the array that records every request."""
 
@@ -5313,12 +5342,9 @@ class _Array:
                 return _error_response("{0} does not exist.".format(self.WHAT[kind]))
             rules = [rule for name in policies for rule in self.rules[(kind, name)]]
             if "filter" in kwargs:
-                field, value = re.fullmatch(r"(\w+)='(.*)'", kwargs["filter"]).groups()
-                if "'" in value:
-                    return _error_response("Syntax error in query.")
-                rules = [
-                    rule for rule in rules if _named(value, [getattr(rule, field)])
-                ]
+                rules = _rules_of_filter(rules, kwargs["filter"])
+                if not isinstance(rules, list):
+                    return rules
             if "names" in kwargs:
                 return self._read(
                     dict((rule.name, rule) for rule in rules), kwargs["names"], "Rule"
@@ -6992,6 +7018,10 @@ NO_FLEETS = (
 NEW_RULE_NEEDS = (
     "Parameters `actions` and `object_resources` are required to create a new rule"
 )
+NOT_ONE_PRINCIPAL = (
+    "principal {0!r} is not the name of one user or group: the array accepts "
+    "no * in the principal of an SMB share rule."
+)
 
 
 def _present(array, version="2.30", get_system=None, **params):
@@ -7228,6 +7258,8 @@ class TestRuleOfThePrincipal:
 
     @pytest.mark.parametrize("principal", ["E*", "*", "Eng*"])
     def test_pattern_changes_no_rule_of_another_principal(self, principal):
+        """The array accepts no * in a principal: the task fails before
+        anything is read, in check mode as in a real run."""
         for check_mode in (True, False):
             array = _share_array()
 
@@ -7240,20 +7272,8 @@ class TestRuleOfThePrincipal:
                 read="deny",
             )
 
-            _changed(module)
-            if check_mode:
-                assert array.writes == []
-                continue
-            # the array is left to say that this is the principal of nobody
-            assert array.writes == [
-                (
-                    "post_smb_share_policies_rules",
-                    {
-                        "policy_names": ["pol1"],
-                        "rule": {"principal": principal, "read": "deny"},
-                    },
-                )
-            ]
+            _failed(module, NOT_ONE_PRINCIPAL.format(principal))
+            assert array.calls == []
 
     @pytest.mark.parametrize("principal", ["Engineers", "engineers", "ENGINEERS"])
     def test_rule_of_the_principal_is_changed_by_its_id(self, principal):
@@ -8274,3 +8294,712 @@ class TestNetworkPolicyContextBeforeArraysTakeOne:
             "Error: Cannot find array in fleet",
         )
         assert array.calls == [("get_arrays", {"context_names": ["array9"]})]
+
+
+# ---------------------------------------------------------------------------
+# A task that created a policy with before_rule can be run again; a * in the
+# principal of a share rule fails in check mode as in a real run; a removing
+# task removes one rule of a principal that a policy holds in several letter
+# cases; and a value with a quote is kept out of the filter of a read.
+# ---------------------------------------------------------------------------
+
+NO_RULE_INDEX = "Rule index {0} does not exist."
+SEVERAL_CASES = (
+    "SMB share policy pol1 has {0} rules for principal {1} in other letter "
+    "cases ({2}): principal must be written as the rule to {3} has it."
+)
+SHARE_RULES = ("smb_share_policies", "pol1")
+
+
+def _rule_reads(array, policy_type):
+    """The reads of the rules of a policy type, each as (names, filter)."""
+    method = "get_{0}_rules".format(POLICY_KINDS[policy_type])
+    return [
+        (call[1].get("names"), call[1].get("filter"))
+        for call in array.calls
+        if call[0] == method
+    ]
+
+
+class TestNewPolicyWithBeforeRuleRunAgain:
+    """A new policy is created with its first rule wherever before_rule
+    points, and without a client it is created without a rule. The same
+    task again finds no rule at that index, and nothing to be before."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("before_rule", [2, 3, 9])
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_only_rule_of_the_policy_is_in_place(
+        self, policy_type, before_rule, check_mode
+    ):
+        array = _client_array(policy_type, clients=("192.0.2.10",))
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type=policy_type,
+            name="pol1",
+            client="192.0.2.10",
+            permission="ro",
+            before_rule=before_rule,
+        )
+
+        _unchanged(module)
+        assert array.writes == []
+
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_only_rule_of_the_policy_is_changed_and_not_moved(self, policy_type):
+        kind = POLICY_KINDS[policy_type]
+        array = _client_array(policy_type, clients=("192.0.2.10",))
+        task = {
+            "policy_type": policy_type,
+            "name": "pol1",
+            "client": "192.0.2.10",
+            "permission": "rw",
+            "before_rule": 4,
+        }
+
+        _changed(_present(array, check_mode=True, **task))
+        assert array.writes == []
+
+        _changed(_present(array, **task))
+        assert _rule_requests(array) == [("patch_{0}_rules".format(kind), ["pol1.1"])]
+
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_only_rule_in_another_letter_case_is_the_rule_of_the_task(
+        self, policy_type
+    ):
+        """The rule takes the spelling of the task and is not moved."""
+        kind = POLICY_KINDS[policy_type]
+        array = _client_array(policy_type, clients=("host1.example.com",))
+
+        module = _present(
+            array,
+            policy_type=policy_type,
+            name="pol1",
+            client="HOST1.example.com",
+            before_rule=2,
+        )
+
+        _changed(module)
+        assert _rule_requests(array) == [("patch_{0}_rules".format(kind), ["pol1.1"])]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "clients", [(), ("192.0.2.10",), ("192.0.2.10", "192.0.2.11")]
+    )
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_task_without_a_client_has_no_rule_to_place(
+        self, policy_type, clients, check_mode
+    ):
+        array = _client_array(policy_type, clients=clients)
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type=policy_type,
+            name="pol1",
+            before_rule=5,
+        )
+
+        _unchanged(module)
+        assert array.writes == []
+        # only the rule at the index was asked for
+        assert _rule_reads(array, policy_type) == [(["pol1.5"], None)]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "client,clients",
+        [
+            # another rule in the policy
+            ("192.0.2.10", ("192.0.2.10", "192.0.2.11")),
+            # the only rule is the rule of another client
+            ("192.0.2.11", ("192.0.2.10",)),
+            # no rule at all
+            ("192.0.2.10", ()),
+        ],
+    )
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_missing_index_fails_when_there_is_a_rule_to_be_before(
+        self, policy_type, client, clients, check_mode
+    ):
+        """As before."""
+        array = _client_array(policy_type, clients=clients)
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type=policy_type,
+            name="pol1",
+            client=client,
+            before_rule=7,
+        )
+
+        _failed(module, NO_RULE_INDEX.format(7))
+        assert array.writes == []
+
+    def test_only_rule_of_another_netgroup_is_not_the_rule_of_the_task(self):
+        """As before: the array keeps netgroups that differ in letter case
+        apart."""
+        array = _client_array("nfs", clients=("@group1",))
+
+        module = _present(
+            array, policy_type="nfs", name="pol1", client="@GROUP1", before_rule=2
+        )
+
+        _failed(module, NO_RULE_INDEX.format(2))
+        assert array.writes == []
+
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_refused_read_of_the_rules_keeps_the_failure(self, policy_type):
+        array = _client_array(policy_type, clients=("192.0.2.10",))
+        method = "get_{0}_rules".format(POLICY_KINDS[policy_type])
+        read = getattr(array, method)
+
+        def get_rules(**kwargs):
+            if "names" in kwargs:
+                return read(**kwargs)
+            return _error_response(REFUSED, 403)
+
+        setattr(array, method, get_rules)
+
+        module = _present(
+            array,
+            policy_type=policy_type,
+            name="pol1",
+            client="192.0.2.10",
+            before_rule=2,
+        )
+
+        _failed(module, NO_RULE_INDEX.format(2))
+        assert array.writes == []
+
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_read_of_the_rules_carries_the_context(self, policy_type):
+        array = _client_array(policy_type, clients=("192.0.2.10",))
+
+        module = _present(
+            array,
+            policy_type=policy_type,
+            name="pol1",
+            client="192.0.2.10",
+            before_rule=2,
+            context="array2",
+        )
+
+        _unchanged(module)
+        assert len(_rule_reads(array, policy_type)) == 3
+        assert [call for call in array.calls if "context_names" not in call[1]] == []
+
+    @pytest.mark.parametrize("policy_type", RULE_KINDS)
+    def test_index_that_exists_is_honoured_without_another_read(self, policy_type):
+        """As before."""
+        kind = POLICY_KINDS[policy_type]
+        array = _three_rules(policy_type)
+
+        module = _present(
+            array,
+            policy_type=policy_type,
+            name="pol1",
+            client="192.0.2.12",
+            interfaces=["snmp"],
+            before_rule=1,
+        )
+
+        _changed(module)
+        assert _rule_reads(array, policy_type) == [
+            (["pol1.1"], None),
+            (None, "client='192.0.2.12'"),
+        ]
+        assert _rule_requests(array) == [
+            ("patch_{0}_rules".format(kind), ["pol1.3"], "pol1.1")
+        ]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_network_access_policy_keeps_the_failure(self, check_mode):
+        """As before: a network access policy is never created."""
+        array = _Array()
+        array.policy("network", "pol1")
+        array.rule(
+            "network", "pol1", client="192.0.2.10", effect="allow", interfaces=["snmp"]
+        )
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type="network",
+            name="pol1",
+            client="192.0.2.10",
+            interfaces=["snmp"],
+            before_rule=3,
+        )
+
+        _failed(module, NO_RULE_INDEX.format(3))
+        assert array.writes == []
+
+
+class TestPrincipalWithAStar:
+    """The array accepts no * in the principal of a share rule and holds no
+    rule of such a principal, so a task that creates or changes that rule
+    can only be refused. It fails before the array is contacted."""
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize(
+        "principal", ["*", "E*", "*e", "Every*one", "**", "domain1\\*", "*\\user1"]
+    )
+    @pytest.mark.parametrize("name", ["pol1", "pol9"])
+    def test_task_fails_before_the_array_is_contacted(
+        self, name, principal, check_mode
+    ):
+        """For the rule of an existing policy and for a new policy, which is
+        not created and left without its rule."""
+        array = _share_array()
+        get_system = Mock(return_value=array)
+
+        module = _present(
+            array,
+            get_system=get_system,
+            check_mode=check_mode,
+            policy_type="smb_share",
+            name=name,
+            principal=principal,
+            read="allow",
+        )
+
+        _failed(module, NOT_ONE_PRINCIPAL.format(principal))
+        get_system.assert_not_called()
+        assert array.calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_task_without_a_permission_fails_for_the_principal(self, check_mode):
+        array = _share_array()
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type="smb_share",
+            name="pol1",
+            principal="E*",
+        )
+
+        _failed(module, NOT_ONE_PRINCIPAL.format("E*"))
+        assert array.calls == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("principal", ["E*", "*"])
+    def test_removing_task_finds_no_rule_of_such_a_principal(
+        self, principal, check_mode
+    ):
+        """As before."""
+        array = _share_array()
+
+        module = _remove(
+            array, check_mode, policy_type="smb_share", name="pol1", principal=principal
+        )
+
+        _unchanged(module)
+        assert array.writes == []
+
+    def test_rename_does_not_look_at_the_principal(self):
+        """As before."""
+        array = _share_array()
+
+        module = _present(
+            array, policy_type="smb_share", name="pol1", rename="pol2", principal="E*"
+        )
+
+        _changed(module)
+        assert [call[0] for call in array.writes] == ["patch_smb_share_policies"]
+
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_other_policy_types_do_not_look_at_the_principal(self, policy_type):
+        """As before."""
+        array = _client_array(policy_type)
+
+        module = _present(array, policy_type=policy_type, name="pol1", principal="E*")
+
+        _unchanged(module)
+
+    @pytest.mark.parametrize(
+        "principal", ["Everyone", "domain1\\user1", "user1@example.com", "S-1-1-0"]
+    )
+    def test_principal_without_a_star_is_left_to_the_array(self, principal):
+        """As before."""
+        array = _share_array()
+
+        module = _present(
+            array,
+            policy_type="smb_share",
+            name="pol9",
+            principal=principal,
+            read="allow",
+        )
+
+        _changed(module)
+        assert [call[0] for call in array.writes] == [
+            "post_smb_share_policies",
+            "post_smb_share_policies_rules",
+        ]
+
+
+class TestRemovalOfAShareRuleInSeveralLetterCases:
+    """An SMB share policy can hold a rule for Everyone and one for
+    EVERYONE. A removing task removes the rule a changing task would
+    change, and never more than one."""
+
+    def _principals(self, array):
+        return sorted(rule.principal for rule in array.rules[SHARE_RULES])
+
+    @pytest.mark.parametrize(
+        "principal,left", [("EVERYONE", ["Everyone"]), ("Everyone", ["EVERYONE"])]
+    )
+    def test_rule_as_the_task_writes_the_principal_is_the_one_removed(
+        self, principal, left
+    ):
+        """Whatever the order in which the array returns the rules."""
+        task = {"policy_type": "smb_share", "name": "pol1", "principal": principal}
+        for reverse in (False, True):
+            array = _share_cases_array()
+            if reverse:
+                array.rules[SHARE_RULES].reverse()
+            rule_id = [
+                rule.id
+                for rule in array.rules[SHARE_RULES]
+                if rule.principal == principal
+            ]
+
+            _changed(_remove(array, check_mode=True, **task))
+            assert array.writes == []
+
+            _changed(_remove(array, **task))
+            assert [call[1] for call in array.removals] == [{"ids": rule_id}]
+            assert self._principals(array) == left
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("principal", ["everyone", "eVeRyOnE", " everyone "])
+    def test_principal_that_names_none_of_several_rules_removes_none(
+        self, principal, check_mode
+    ):
+        array = _share_cases_array()
+
+        module = _remove(
+            array, check_mode, policy_type="smb_share", name="pol1", principal=principal
+        )
+
+        _failed(
+            module, SEVERAL_CASES.format(2, principal, "EVERYONE, Everyone", "remove")
+        )
+        assert array.writes == []
+        assert self._principals(array) == ["EVERYONE", "Everyone"]
+
+    def test_only_rule_left_in_another_letter_case_is_the_rule_of_the_task(self):
+        """As for a task that changes a rule: once the rule as written is
+        gone, the only other rule for the principal is the rule of the
+        task."""
+        array = _share_cases_array()
+        task = {"policy_type": "smb_share", "name": "pol1", "principal": "Everyone"}
+
+        _changed(_remove(array, **task))
+        assert self._principals(array) == ["EVERYONE"]
+
+        _changed(_remove(array, **task))
+        assert self._principals(array) == []
+        assert len(array.removals) == 2
+
+        _unchanged(_remove(array, **task))
+
+    def test_rule_as_written_is_removed_from_three_and_the_rest_is_kept(self):
+        array = _share_cases_array(("EVERYONE", "Everyone", "everyone"))
+        task = {"policy_type": "smb_share", "name": "pol1", "principal": "Everyone"}
+
+        _changed(_remove(array, **task))
+        assert self._principals(array) == ["EVERYONE", "everyone"]
+
+        # what is left does not say which rule the task is about
+        module = _remove(array, **task)
+        _failed(
+            module, SEVERAL_CASES.format(2, "Everyone", "EVERYONE, everyone", "remove")
+        )
+        assert self._principals(array) == ["EVERYONE", "everyone"]
+        assert len(array.removals) == 1
+
+    @pytest.mark.parametrize("principal", ["everyone", "EVERYONE", " Everyone "])
+    def test_only_rule_of_the_principal_is_removed_in_any_letter_case(self, principal):
+        """As before."""
+        array = _share_cases_array(("Everyone",))
+        task = {"policy_type": "smb_share", "name": "pol1", "principal": principal}
+
+        _changed(_remove(array, check_mode=True, **task))
+        assert array.writes == []
+
+        _changed(_remove(array, **task))
+        assert self._principals(array) == []
+
+        _unchanged(_remove(array, **task))
+
+    def test_failure_says_what_the_task_was_to_do(self):
+        rules = [Mock(principal=name) for name in ("EVERYONE", "Everyone", "users")]
+        module = _main_module(name="pol1", principal="everyone")
+
+        for doing, args in (("change", ()), ("remove", ("remove",))):
+            module.fail_json.reset_mock()
+            with pytest.raises(SystemExit):
+                _fn("_rule_of_principal")(module, rules, *args)
+            module.fail_json.assert_called_once_with(
+                msg=SEVERAL_CASES.format(2, "everyone", "EVERYONE, Everyone", doing)
+            )
+        module.params["principal"] = "Everyone"
+        assert _fn("_rule_of_principal")(module, rules, "remove") is rules[1]
+        module.params["principal"] = "USERS"
+        assert _fn("_rule_of_principal")(module, rules, "remove") is rules[2]
+        module.params["principal"] = "nobody"
+        assert _fn("_rule_of_principal")(module, rules, "remove") is None
+
+
+QUOTED = ["host'1", "'", "192.0.2.10'", "x' or client='*", "*' and client='192.0.2.10"]
+# values that hold what a filter is written with, but no quote
+FILTER_WORDS = [
+    "192.0.2.10 or *",
+    "192.0.2.10 and *",
+    "host1.example.com or 192.0.2.10",
+    "host(1)",
+    "*",
+    "19*",
+]
+
+
+def _quote_share_array():
+    """Policy pol1 with a rule for Everyone and one for a principal whose
+    name holds a quote."""
+    array = _Array()
+    array.policy("smb_share", "pol1")
+    for principal in ("Everyone", "domain1\\o'brien"):
+        array.rule(
+            "smb_share",
+            "pol1",
+            name=principal,
+            principal=principal,
+            read="allow",
+            change=None,
+            full_control=None,
+        )
+    return array
+
+
+class TestValueOfATaskInAFilter:
+    """The read of the rules of one client or principal quotes the value in
+    its filter. A value with a quote is left out of the filter, and the
+    rule of the task is picked from the answer by its client or principal,
+    so no value selects the rule of another client or principal."""
+
+    @pytest.mark.parametrize(
+        "value", ["192.0.2.10", "*", "*.example.com", "a or b", "a and b", "(a)"]
+    )
+    @pytest.mark.parametrize("attribute", ["client", "principal"])
+    def test_filter_of_a_value_without_a_quote(self, attribute, value):
+        """As before."""
+        assert _fn("_rule_filter")(attribute, value) == {
+            "filter": attribute + "='" + value + "'"
+        }
+
+    @pytest.mark.parametrize("value", QUOTED + ["domain1\\o'brien", "''", "a'b'c"])
+    @pytest.mark.parametrize("attribute", ["client", "principal"])
+    def test_value_with_a_quote_has_no_filter(self, attribute, value):
+        assert _fn("_rule_filter")(attribute, value) == {}
+
+    @pytest.mark.parametrize("client", QUOTED)
+    @pytest.mark.parametrize("policy_type", RULE_KINDS)
+    def test_client_with_a_quote_is_looked_up_without_a_filter(
+        self, policy_type, client
+    ):
+        """The read is answered, no rule has this client, and the array is
+        left to say what it makes of the new rule."""
+        kind = POLICY_KINDS[policy_type]
+        task = {
+            "policy_type": policy_type,
+            "name": "pol1",
+            "client": client,
+            "interfaces": ["snmp"],
+        }
+        array = _three_rules(policy_type)
+
+        _changed(_present(array, check_mode=True, **task))
+        assert array.writes == []
+        assert _rule_reads(array, policy_type) == [(None, None)]
+
+        _changed(_present(array, **task))
+        assert _rule_requests(array) == [("post_{0}_rules".format(kind), None)]
+        assert array.writes[0][1]["policy_names"] == ["pol1"]
+        assert array.writes[0][1]["rule"]["client"] == client
+        assert [call for call in array.calls if "filter" in call[1]] == []
+
+    @pytest.mark.parametrize("client", FILTER_WORDS)
+    @pytest.mark.parametrize("policy_type", CLIENT_KINDS)
+    def test_client_without_a_quote_keeps_its_filter_and_selects_no_other_rule(
+        self, policy_type, client
+    ):
+        """As before: the value goes into the filter as it is, and only a
+        rule of exactly this client is the rule of the task."""
+        kind = POLICY_KINDS[policy_type]
+        array = _client_array(policy_type)
+
+        module = _present(
+            array, policy_type=policy_type, name="pol1", client=client, permission="rw"
+        )
+
+        _changed(module)
+        assert _rule_reads(array, policy_type) == [(None, "client='" + client + "'")]
+        if client == "*":
+            assert _rule_requests(array) == [
+                ("patch_{0}_rules".format(kind), ["pol1.3"])
+            ]
+        else:
+            assert _rule_requests(array) == [("post_{0}_rules".format(kind), None)]
+            assert array.writes[0][1]["rule"]["client"] == client
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("policy_type", RULE_KINDS + ["smb_share"])
+    def test_value_wholly_in_parentheses_is_refused_by_the_read(
+        self, policy_type, check_mode
+    ):
+        """As before: the array refuses such a value in a filter, and the
+        task fails with its message."""
+        array = _three_rules(policy_type) if policy_type != "smb_share" else None
+        if array is None:
+            array = _quote_share_array()
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type=policy_type,
+            name="pol1",
+            client="(192.0.2.10)",
+            principal="(Everyone)",
+            interfaces=["snmp"],
+            read="allow",
+        )
+
+        assert module.fail_json.call_args[1]["msg"].endswith(
+            "is an invalid value for the specified attribute."
+        )
+        module.exit_json.assert_not_called()
+        assert array.writes == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("principal", ["domain1\\o'brien", "DOMAIN1\\O'Brien"])
+    def test_rule_of_a_principal_with_a_quote_that_is_in_place(
+        self, principal, check_mode
+    ):
+        array = _quote_share_array()
+
+        module = _present(
+            array,
+            check_mode=check_mode,
+            policy_type="smb_share",
+            name="pol1",
+            principal=principal,
+            read="allow",
+        )
+
+        _unchanged(module)
+        assert array.writes == []
+        assert _rule_reads(array, "smb_share") == [(None, None)]
+
+    @pytest.mark.parametrize("principal", ["domain1\\o'brien", "DOMAIN1\\O'Brien"])
+    def test_rule_of_a_principal_with_a_quote_is_changed_by_its_id(self, principal):
+        array = _quote_share_array()
+        rule_id = array.rules[SHARE_RULES][1].id
+        task = {
+            "policy_type": "smb_share",
+            "name": "pol1",
+            "principal": principal,
+            "change": "allow",
+        }
+
+        _changed(_present(array, check_mode=True, **task))
+        assert array.writes == []
+
+        _changed(_present(array, **task))
+        assert array.writes == [
+            (
+                "patch_smb_share_policies_rules",
+                {"ids": [rule_id], "rule": {"change": "allow"}},
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        "principal",
+        ["o'neil", "x' or principal='Everyone", "nobody' or read='allow"],
+    )
+    def test_principal_with_a_quote_and_no_rule_gets_one(self, principal):
+        """No rule of another principal is compared or changed, whatever
+        the value would make of a filter."""
+        array = _quote_share_array()
+        task = {
+            "policy_type": "smb_share",
+            "name": "pol1",
+            "principal": principal,
+            "read": "deny",
+        }
+
+        _changed(_present(array, check_mode=True, **task))
+        assert array.writes == []
+
+        _changed(_present(array, **task))
+        assert array.writes == [
+            (
+                "post_smb_share_policies_rules",
+                {
+                    "policy_names": ["pol1"],
+                    "rule": {"principal": principal, "read": "deny"},
+                },
+            )
+        ]
+        assert [call for call in array.calls if "filter" in call[1]] == []
+
+    @pytest.mark.parametrize(
+        "principal", ["Everyone or x", "Everyone and x", "Every(one)", "Every*"]
+    )
+    def test_principal_without_a_quote_selects_no_other_rule(self, principal):
+        """As before for the words of a filter; a * is refused from the
+        task alone."""
+        array = _quote_share_array()
+
+        module = _present(
+            array,
+            policy_type="smb_share",
+            name="pol1",
+            principal=principal,
+            read="deny",
+        )
+
+        if "*" in principal:
+            _failed(module, NOT_ONE_PRINCIPAL.format(principal))
+            assert array.calls == []
+            return
+        _changed(module)
+        assert _rule_reads(array, "smb_share") == [
+            (None, "principal='" + principal + "'")
+        ]
+        assert [call[0] for call in array.writes] == ["post_smb_share_policies_rules"]
+        assert array.writes[0][1]["rule"]["principal"] == principal
+
+    @pytest.mark.parametrize("client", ["192.0.2.10", "192.0.2.10 or *", "host(1)"])
+    @pytest.mark.parametrize("policy_type", RULE_KINDS)
+    def test_removing_task_reads_with_the_filter_it_always_sent(
+        self, policy_type, client
+    ):
+        """As before: a removing task whose client holds a quote ends before
+        the array is contacted, so its filter never holds one."""
+        array = _three_rules(policy_type)
+        task = dict(_task(policy_type, "pol1"), client=client)
+
+        module = _remove(array, **task)
+
+        assert _rule_reads(array, policy_type) == [(None, "client='" + client + "'")]
+        if client == "192.0.2.10":
+            _changed(module)
+            assert [call[1]["names"] for call in array.removals] == [["pol1.1"]]
+        else:
+            _unchanged(module)
+            assert array.writes == []

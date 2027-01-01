@@ -320,6 +320,10 @@ options:
     description:
     - The index of the client rule to insert or move a client rule before.
     - A rule that is at this index, or directly before it, is in place.
+    - A new NFS or SMB client policy is created with its first rule, which
+      has no other rule to be before. As long as that rule is the only rule
+      of the policy, or the task names no I(client), an index that does not
+      exist is not looked at, so the task can be repeated.
     - Not supported for SMB share policies, whose rules are unordered.
     type: int
     version_added: "1.9.0"
@@ -355,8 +359,15 @@ options:
      - With I(state=present) the rule of exactly this principal is created
        or updated. A rule for the principal in another letter case is
        updated when it is the only one.
-     - With I(state=absent) the rule of exactly this principal, letter case
-       aside, is removed.
+     - With I(state=absent) the rule of exactly this principal is removed.
+       A rule for the principal in another letter case is removed when it
+       is the only one.
+     - A policy can hold rules whose principals differ only in letter case.
+       When it holds several and none is written as I(principal), the task
+       fails for either state, because it does not say which rule it is
+       about.
+     - A principal is the name of one user or group. The array accepts no
+       C(*) in it, so with I(state=present) such a principal fails the task.
     type: str
     version_added: '1.12.0'
   change:
@@ -1179,6 +1190,26 @@ def _answered(module, res, what):
     _read_refused(module, res, what, error)
 
 
+def _rule_filter(attribute, value):
+    """Return the ``filter`` keyword of a read of the rules of a policy that
+    looks for the rule whose I(attribute) is I(value), or no keyword at all.
+
+    The filter quotes the value, and the array has no escape for a quote
+    inside one: the value would end the quoted text there and the rest of it
+    would be read as part of the query. A value with a quote is left out, so
+    the rules of the policy are read without a filter.
+
+    The filter narrows the answer, it never decides it: the array takes
+    ``*`` in the value for a pattern and ignores letter case, so the answer
+    can hold rules of other clients or principals. Every caller picks the
+    rule of the task from the answer by comparing its client or principal
+    with the value of the task.
+    """
+    if "'" in value:
+        return {}
+    return {"filter": "{0}='{1}'".format(attribute, value)}
+
+
 def _client_filter_matches(client, wanted):
     """Return True when the REST filter client='I(wanted)' selects a rule
     whose client is I(client).
@@ -1263,18 +1294,20 @@ def _rule_in_place(rule, before_rule):
     return before_rule == index or (isinstance(index, int) and before_rule == index + 1)
 
 
-def _rule_of_principal(module, rules):
+def _rule_of_principal(module, rules, doing="change"):
     """Return the rule of I(rules) whose principal is the principal of the
     task, or None when the policy has no rule for that principal.
 
-    I(rules) is what a read filtered by principal returned. In the filter
-    the array takes ``*`` for a pattern and ignores letter case, so the
-    read can return rules of other principals. The array keeps a rule by
-    its principal as written and so can hold rules for ``Everyone`` and
-    ``everyone`` side by side: the rule with the principal as the task
-    writes it comes first, and the only rule of that principal in another
-    letter case second. Several rules in other letter cases and none as
-    the task writes the principal: the task names none of them and fails.
+    I(rules) is what a read of the rules of the policy returned, filtered
+    by principal or not. In the filter the array takes ``*`` for a pattern
+    and ignores letter case, so the read can return rules of other
+    principals. The array keeps a rule by its principal as written and so
+    can hold rules for ``Everyone`` and ``everyone`` side by side: the rule
+    with the principal as the task writes it comes first, and the only rule
+    of that principal in another letter case second. Several rules in other
+    letter cases and none as the task writes the principal: the task names
+    none of them and fails, whether it is to change the rule or, with
+    I(doing) set to ``remove``, to remove it.
     """
     principal = module.params["principal"]
     rules = list(rules)
@@ -1286,11 +1319,12 @@ def _rule_of_principal(module, rules):
         module.fail_json(
             msg="SMB share policy {0} has {1} rules for principal {2} in "
             "other letter cases ({3}): principal must be written as the rule "
-            "to change has it.".format(
+            "to {4} has it.".format(
                 module.params["name"],
                 len(alike),
                 principal,
                 ", ".join(sorted(str(rule.principal) for rule in alike)),
+                doing,
             )
         )
     return alike[0] if alike else None
@@ -1364,6 +1398,54 @@ def _refuse_name_pattern(module):
                 msg="{0} {1!r} is not the name of one {2}: the array reads "
                 "* as a pattern.".format(option, value, what)
             )
+
+
+def _refuse_principal_pattern(module):
+    """Fail a task that creates or changes the rule of an SMB share policy
+    for a principal that holds a ``*``.
+
+    A principal is the name of one user or group, which the array resolves.
+    It takes no ``*`` there: it refuses the rule of such a principal, and it
+    never holds one, so the task can only end with that refusal. Settled
+    from the task alone, before the array is contacted, so check mode fails
+    as a real run does and a new policy is not created and left without its
+    rule. A rename does not look at the principal, and a removing task finds
+    no rule of such a principal and reports no change.
+    """
+    if (
+        module.params["policy_type"] != "smb_share"
+        or module.params["state"] != "present"
+        or module.params["rename"]
+    ):
+        return
+    principal = module.params["principal"]
+    if principal and "*" in principal:
+        module.fail_json(
+            msg="principal {0!r} is not the name of one user or group: the "
+            "array accepts no * in the principal of an SMB share "
+            "rule.".format(principal)
+        )
+
+
+def _nothing_to_be_before(module, getter, ctx):
+    """Return True when I(before_rule) has no rule to place before another:
+    the task names no client, or the rule of its client is the only rule
+    of the policy.
+
+    A new policy is created with its first rule wherever I(before_rule)
+    points, and without a client it is created without a rule. When that
+    task is repeated the policy holds no rule at that index, which is no
+    failure as long as there is nothing to be before: the task reports no
+    change. With any other rule in the policy the index must exist.
+    I(getter) reads the rules of the policy.
+    """
+    if not module.params["client"]:
+        return True
+    res = getter(policy_names=[module.params["name"]], **ctx)
+    if res.status_code != 200:
+        return False
+    rules = list(res.items)
+    return len(rules) == 1 and _rule_of_client(module, rules) is not None
 
 
 def _check_new_os_rule(module):
@@ -1884,19 +1966,20 @@ def delete_smb_share_policy(module, blade, policy=None):
             policy_names=[module.params["name"]],
             **_context_kwargs(module, versions),
         )
-        rules = []
+        rule = None
         if _answered(
             module,
             res,
             "the rules of SMB share policy {0}".format(module.params["name"]),
         ):
-            # the array matches a principal without regard to case
-            rules = [
-                rule
-                for rule in list(res.items)
-                if same_object_name(rule.principal, module.params["principal"])
-            ]
-        for rule in rules:
+            # The array keeps rules whose principals differ only in letter
+            # case apart. The rule to remove is the one a task that changes
+            # a rule would change: the rule with the principal as written,
+            # or else the only rule for it in another letter case. Several
+            # such rules and none as written fails, in check mode too: the
+            # task does not say which of them to remove, and removes none.
+            rule = _rule_of_principal(module, res.items, "remove")
+        if rule is not None:
             changed = True
             if not module.check_mode:
                 # Share rule names are the principal, unique only within the
@@ -2068,13 +2151,13 @@ def update_smb_share_policy(module, blade):
         ):
             current_policy_rule = blade.get_smb_share_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="principal='" + module.params["principal"] + "'",
                 context_names=[module.params["context"]],
+                **_rule_filter("principal", module.params["principal"]),
             )
         else:
             current_policy_rule = blade.get_smb_share_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="principal='" + module.params["principal"] + "'",
+                **_rule_filter("principal", module.params["principal"]),
             )
         if current_policy_rule.status_code != 200:
             module.fail_json(
@@ -2204,13 +2287,13 @@ def delete_smb_client_policy(module, blade, policy=None):
         ):
             res = blade.get_smb_client_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
                 context_names=[module.params["context"]],
+                **_rule_filter("client", module.params["client"]),
             )
         else:
             res = blade.get_smb_client_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
+                **_rule_filter("client", module.params["client"]),
             )
         rules = []
         if _client_rules_answered(
@@ -2441,13 +2524,13 @@ def update_smb_client_policy(module, blade):
         ):
             current_policy_rule = blade.get_smb_client_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
                 context_names=[module.params["context"]],
+                **_rule_filter("client", module.params["client"]),
             )
         else:
             current_policy_rule = blade.get_smb_client_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
+                **_rule_filter("client", module.params["client"]),
             )
         # The rule of the client is picked from the rules the read returned,
         # by its client: in the filter the array takes * for a pattern, so
@@ -2716,13 +2799,13 @@ def delete_nfs_policy(module, blade, policy=None):
         ):
             res = blade.get_nfs_export_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
                 context_names=[module.params["context"]],
+                **_rule_filter("client", module.params["client"]),
             )
         else:
             res = blade.get_nfs_export_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
+                **_rule_filter("client", module.params["client"]),
             )
         rules = []
         if _client_rules_answered(
@@ -2773,7 +2856,7 @@ def _network_rules_for_client(blade, module):
     """
     res = blade.get_network_access_policies_rules(
         policy_names=[module.params["name"]],
-        filter="client='" + module.params["client"] + "'",
+        **_rule_filter("client", module.params["client"]),
     )
     if not _client_rules_answered(
         module,
@@ -3100,13 +3183,13 @@ def update_nfs_policy(module, blade):
         ):
             current_policy_rule = blade.get_nfs_export_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
                 context_names=[module.params["context"]],
+                **_rule_filter("client", module.params["client"]),
             )
         else:
             current_policy_rule = blade.get_nfs_export_policies_rules(
                 policy_names=[module.params["name"]],
-                filter="client='" + module.params["client"] + "'",
+                **_rule_filter("client", module.params["client"]),
             )
         # The rule of the client is picked from the rules the read returned,
         # by its client: in the filter the array takes * for a pattern, so
@@ -4863,6 +4946,7 @@ def main():
         _settle_removal(module)
     else:
         _refuse_name_pattern(module)
+        _refuse_principal_pattern(module)
     blade = get_system(module)
     versions = get_rest_api_version(blade)
     fail_if_context_without_fleet(module, blade, versions, CONTEXT_API_VERSION)
@@ -5014,11 +5098,16 @@ def main():
                         ],
                     )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Rule index {0} does not exist.".format(
-                            module.params["before_rule"]
+                    if not _nothing_to_be_before(
+                        module, blade.get_nfs_export_policies_rules, ctx
+                    ):
+                        module.fail_json(
+                            msg="Rule index {0} does not exist.".format(
+                                module.params["before_rule"]
+                            )
                         )
-                    )
+                    # there is no other rule to place the rule before
+                    module.params["before_rule"] = None
             update_nfs_policy(module, blade)
         elif state == "present":
             create_nfs_policy(module, blade)
@@ -5068,11 +5157,16 @@ def main():
                         ],
                     )
                 if res.status_code != 200:
-                    module.fail_json(
-                        msg="Rule index {0} does not exist.".format(
-                            module.params["before_rule"]
+                    if not _nothing_to_be_before(
+                        module, blade.get_smb_client_policies_rules, ctx
+                    ):
+                        module.fail_json(
+                            msg="Rule index {0} does not exist.".format(
+                                module.params["before_rule"]
+                            )
                         )
-                    )
+                    # there is no other rule to place the rule before
+                    module.params["before_rule"] = None
             update_smb_client_policy(module, blade)
         elif state == "present":
             create_smb_client_policy(module, blade)

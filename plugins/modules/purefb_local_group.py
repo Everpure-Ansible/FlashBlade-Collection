@@ -808,6 +808,12 @@ def main():
         # The groups are read with a filter on the LDS, and a filter matches
         # a name only without blanks around it.
         local_ds_name = one_object_name(local_ds_name)
+    else:
+        # The array reads the name of the LDS without the blanks around it.
+        # With them the filter would find no group of an LDS that exists,
+        # and the group of the task would be created beside the one it
+        # names. A name of blanks only is left to the array.
+        local_ds_name = local_ds_name.strip() or local_ds_name
     _check_names(module)
 
     if _get_lds(module, blade, local_ds_name) is None:

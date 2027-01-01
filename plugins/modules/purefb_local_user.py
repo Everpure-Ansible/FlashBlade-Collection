@@ -892,6 +892,11 @@ def main():
         # The users are read with a filter on the LDS, and a filter matches
         # a name only without blanks around it.
         local_ds_name = one_object_name(local_ds_name)
+    else:
+        # The array reads the name of the LDS without the blanks around it.
+        # With them the filters would find neither the user nor its groups
+        # in an LDS that exists. A name of blanks only is left to the array.
+        local_ds_name = local_ds_name.strip() or local_ds_name
     _check_names(module)
     _strip_group_names(module)
     local_ds = _get_local_ds(module, blade, local_ds_name)

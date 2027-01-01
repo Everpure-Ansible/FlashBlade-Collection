@@ -3898,3 +3898,104 @@ class TestLdsNameTheFilterReadsDifferently:
         module.params = {"name": "alice", "context": ""}
 
         assert _get_user(module, blade, "myserver_local") is None
+
+
+class TestBlanksAroundTheLocalDirectoryService:
+    """A task that creates or changes gives the LDS with blanks around it
+
+    The array reads the name of an LDS without the blanks around it, and a
+    filter compares the whole value. The user and its groups are looked up,
+    and every request is sent, under the name without them, so that the task
+    finds the user and the groups of the LDS it names.
+    """
+
+    SPELLINGS = [" myserver_local ", "myserver_local ", " MYSERVER_LOCAL"]
+    FILTER = "local_directory_service.name='{0}'"
+
+    def _task(self, **overrides):
+        return _base_params(
+            primary_group="staff", enabled=False, password=None, **overrides
+        )
+
+    def _held(self, users=(("myserver_local", "alice"),)):
+        return _keeping_array(users=list(users), groups={"myserver_local": ["staff"]})
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("lds", SPELLINGS)
+    def test_existing_user_is_found_and_unchanged(self, lds, check_mode):
+        blade = self._held()
+        module = _run(
+            self._task(local_directory_service=lds), blade, check_mode=check_mode
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=[lds.strip()]
+        )
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], filter=self.FILTER.format(lds.strip())
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_change_is_sent_to_the_lds_without_the_blanks(self, check_mode):
+        blade = self._held()
+        module = _run(
+            self._task(local_directory_service=" myserver_local ", uid=4242),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            sent = blade.patch_directory_services_local_users.call_args[1]
+            assert sent["names"] == ["alice"]
+            assert sent["local_directory_service_names"] == ["myserver_local"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_new_user_is_created_in_the_lds_without_the_blanks(self, check_mode):
+        blade = self._held(users=())
+        module = _run(
+            self._task(local_directory_service=" myserver_local "),
+            blade,
+            check_mode=check_mode,
+        )
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_directory_services_local_groups.assert_called_once_with(
+            names=["staff"], filter=self.FILTER.format("myserver_local")
+        )
+        if check_mode:
+            assert _writes(blade) == []
+        else:
+            created = blade.post_directory_services_local_users.call_args[1]
+            assert created["names"] == ["alice"]
+            assert created["local_directory_service_names"] == ["myserver_local"]
+
+    def test_name_of_blanks_only_is_left_to_the_array(self):
+        blade = self._held()
+        module = _run(self._task(local_directory_service="   "), blade)
+
+        module.exit_json.assert_not_called()
+        assert "does not exist" in module.fail_json.call_args[1]["msg"]
+        blade.get_directory_services_local_directory_services.assert_called_once_with(
+            names=["   "]
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("lds", ["myserver_local", "MYSERVER_LOCAL"])
+    def test_name_without_blanks_is_sent_as_given(self, lds):
+        blade = self._held()
+        module = _run(self._task(local_directory_service=lds, uid=4242), blade)
+
+        module.exit_json.assert_called_once_with(changed=True)
+        blade.get_directory_services_local_users.assert_called_once_with(
+            names=["alice"], filter=self.FILTER.format(lds)
+        )
+        sent = blade.patch_directory_services_local_users.call_args[1]
+        assert sent["local_directory_service_names"] == [lds]

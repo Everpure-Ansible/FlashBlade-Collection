@@ -1,0 +1,5 @@
+bugfixes:
+  - purefb_resource_access - ``state=absent`` with a ``scope_name`` or ``resource_name`` that is empty or holds a
+    comma, ``*`` or a control character reports no change with a warning and revokes nothing.
+  - purefb_fs_replica - ``state=present`` with ``link_type`` and no ``target_array`` fails for a file system with
+    replica links to several arrays, unless every link has that type, instead of comparing the first link.

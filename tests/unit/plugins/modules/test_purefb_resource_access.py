@@ -1268,15 +1268,55 @@ def _not_contacted(blade, connect):
     _nothing_sent(blade)
 
 
+# The warnings the collection gives for a removal under a value that cannot
+# be the name of one object
+NO_NAME = (
+    "{0} {1!r} is not the name of one object: the array reads a comma as a "
+    "separator of names and * as a pattern. Nothing was removed."
+)
+EMPTY_NAME = (
+    "{0} {1!r} is not the name of one object: it is empty. Nothing was removed."
+)
+CONTROL_NAME = (
+    "{0} {1!r} is not the name of one object: it holds a control character. "
+    "Nothing was removed."
+)
+
+
+def _no_name_warning(params):
+    """The warning of a revoke for the first name of the task that no object
+    has, or None: the scope name before the resource name, types never"""
+    for option in ("scope_name", "resource_name"):
+        value = params[option]
+        if not value.strip():
+            return EMPTY_NAME.format(option, value)
+        if "," in value or "*" in value:
+            return NO_NAME.format(option, value)
+        if re.search(r"[\x00-\x1f\x7f]", value.strip()):
+            return CONTROL_NAME.format(option, value)
+    return None
+
+
+def _warned(module, params):
+    """One warning for a name no object has, none for any other name"""
+    warning = _no_name_warning(params)
+    if warning is None:
+        module.warn.assert_not_called()
+    else:
+        module.warn.assert_called_once_with(warning)
+
+
 def _only_looked_up(blade, module, sent):
-    """A revoke that found no resource access: one look-up, no change"""
+    """A revoke that found no resource access: one look-up, no change, and
+    the warning for a name that is not the name of one object"""
     blade.get_resource_accesses.assert_called_once_with(filter=sent)
     for method, _missing in NAME_READS.values():
         getattr(blade, method).assert_not_called()
     _nothing_sent(blade)
     module.exit_json.assert_called_once_with(changed=False)
     module.fail_json.assert_not_called()
-    module.warn.assert_not_called()
+    _warned(module, module.params)
+    assert module.warn.call_count == 1
 
 
 class TestResourceAccessOneName:
@@ -2246,7 +2286,9 @@ class TestResourceAccessOnlyTheOneOfTheTask:
             **_as_sent_to_revoke(params)
         )
         module.fail_json.assert_not_called()
-        module.warn.assert_not_called()
+        # a scope name or resource name that also holds a comma, a * or a
+        # control character is warned about; parentheses alone are not
+        _warned(module, params)
         module.exit_json.assert_called_once_with(changed=False)
         blade.delete_resource_accesses.assert_not_called()
 
@@ -2302,6 +2344,7 @@ class TestResourceAccessOnlyTheOneOfTheTask:
         module = _run(params, blade, check_mode=check_mode, api_version="2.18")
 
         module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
         assert blade.mock_calls == []
 
@@ -2335,3 +2378,283 @@ class TestResourceAccessOnlyTheOneOfTheTask:
             True,
             "10314f42-020d-7080-8013-000000000004",
         )
+
+
+# Values that cannot be the name of one object, as the collection counts them
+NOT_A_NAME = [
+    "name1,name2",
+    "name1,",
+    ",name1",
+    " name1 , ",
+    "name*",
+    "*",
+    "na*1",
+    "",
+    "   ",
+    "name1\nname2",
+    "name1\x00",
+]
+
+
+class TestResourceAccessRevokeUnderNoName:
+    """A revoke under a name that no object has says so with one warning
+
+    A scope name or a resource name that is empty or holds a comma, a * or
+    a control character is not the name of one object. The look-up is made
+    as for any other name and returns a resource access only under the
+    names and types of the task, so the task finds none, reports no change
+    and revokes nothing, in check mode and in a real run alike. It ends
+    with the one warning the collection gives for such a name.
+    """
+
+    def test_module_runs_with_the_name_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert (
+            resource_access.absent_unless_one_object_name
+            is real_common.absent_unless_one_object_name
+        )
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", ["scope_name", "resource_name"])
+    @pytest.mark.parametrize("value", NOT_A_NAME)
+    def test_name_of_no_object_is_unchanged_with_one_warning(
+        self, value, option, check_mode
+    ):
+        # the array holds the shares of dns1 with realm1 and realm2
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **{option: value})
+        connect = Mock()
+        module = _run(params, blade, check_mode=check_mode, connect=connect)
+
+        # the look-up is the one of any other revoke
+        connect.assert_called_once()
+        blade.get_resource_accesses.assert_called_once_with(
+            **_as_sent_to_revoke(params)
+        )
+        for method, _missing in NAME_READS.values():
+            getattr(blade, method).assert_not_called()
+        _nothing_sent(blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _no_name_warning(params) is not None
+        module.warn.assert_called_once_with(_no_name_warning(params))
+
+    @pytest.mark.parametrize(
+        "option, value, warning",
+        [
+            ("scope_name", "realm1,realm2", NO_NAME),
+            ("resource_name", "dns*", NO_NAME),
+            ("scope_name", "  ", EMPTY_NAME),
+            ("resource_name", "dns1\ndns2", CONTROL_NAME),
+        ],
+    )
+    def test_the_warning_names_the_option_and_shows_the_value(
+        self, option, value, warning
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **{option: value})
+        module = _run(params, blade)
+
+        module.warn.assert_called_once_with(warning.format(option, value))
+        assert repr(value) in module.warn.call_args[0][0]
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_one_warning_for_two_such_names(self, check_mode):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(
+            state="absent", scope_name="realm*", resource_name="dns1,dns2"
+        )
+        module = _run(params, blade, check_mode=check_mode)
+
+        module.warn.assert_called_once_with(NO_NAME.format("scope_name", "realm*"))
+        module.exit_json.assert_called_once_with(changed=False)
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_type": "other-scope", "scope_name": "scope*"},
+            {"scope_type": "Realms", "scope_name": "realm1,realm2"},
+            {"resource_type": "telemetry-targets", "resource_name": "tt1,tt2"},
+            {"resource_type": "telemetry-targets", "resource_name": "tt*"},
+        ],
+    )
+    def test_warning_whatever_the_type_of_scope_and_resource(self, values, check_mode):
+        # the types are defined by the array; a name is a name under each
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            filter=_as_sent_before(params)
+        )
+        _nothing_sent(blade)
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name_warning(params))
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"resource_type": "d*"},
+            {"resource_type": "subnets,dns"},
+            {"resource_type": ""},
+            {"scope_type": "realm*"},
+            {"scope_type": "other-scope,realms"},
+            {"scope_type": " "},
+        ],
+    )
+    def test_a_type_is_not_a_name(self, values, check_mode):
+        # unchanged: a type selects nothing unless it is the type of the
+        # resource access, and only names are warned about
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        _nothing_sent(blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_name": "realm9"},
+            {"scope_name": " realm1 "},
+            {"resource_name": "dns9"},
+            {"resource_name": " dns1 "},
+            {"resource_name": "realm1::dns1"},
+            {"resource_name": "dns1\n"},
+            {"scope_name": "it's"},
+            {"scope_name": "(realm1)"},
+            {"scope_name": '("realm1")'},
+            {"scope_name": "realm?"},
+        ],
+    )
+    def test_a_name_of_one_object_is_unchanged_without_a_warning(
+        self, values, check_mode
+    ):
+        # unchanged: a name that is held by no resource access, and a name
+        # with blanks around it, which the look-up compares as it is given
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        blade.get_resource_accesses.assert_called_once_with(
+            **_as_sent_to_revoke(params)
+        )
+        _nothing_sent(blade)
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("held_name", ["scope1,scope2", "scope*"])
+    def test_access_the_array_holds_under_such_a_name_is_still_revoked(
+        self, held_name, check_mode
+    ):
+        # unchanged: the comparison decides. Whatever the array holds under
+        # exactly the names of the task is revoked by its id, and the other
+        # resource accesses the look-up returns are left alone
+        held = _access(ACCESS_ID_2, "okta")
+        held.scope = _reference(held_name, "other-scope", REALM_ID)
+        other = _access(ACCESS_ID, "okta")
+        other.scope = _reference("scope1", "other-scope", REALM_ID)
+        blade = _dns_blade(accesses=[other, held])
+        params = _params(scope_type="other-scope", scope_name=held_name, state="absent")
+        module = _run(params, blade, check_mode=check_mode)
+
+        if check_mode:
+            blade.delete_resource_accesses.assert_not_called()
+        else:
+            blade.delete_resource_accesses.assert_called_once_with(ids=[ACCESS_ID_2])
+        module.exit_json.assert_called_once_with(changed=True)
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values", [{"scope_name": "realm*"}, {"resource_name": "dns1,dns2"}]
+    )
+    def test_a_refused_look_up_still_fails_the_revoke(self, values, check_mode):
+        # unchanged: what the array holds is not known, so the task fails
+        blade = _blade_refusing_the_read(_error(ERR_NOT_PERMITTED))
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        module.fail_json.assert_called_once_with(
+            msg="Get resource access between {0} failed. Error: {1}".format(
+                resource_access._access_text(module), ERR_NOT_PERMITTED
+            )
+        )
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+        _nothing_sent(blade)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values", [{"scope_name": "realm*"}, {"resource_name": "dns1,"}]
+    )
+    def test_array_without_resource_accesses_gets_the_warning_too(
+        self, values, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        params = _dns_params(state="absent", **values)
+        module = _run(params, blade, check_mode=check_mode, api_version="2.18")
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once_with(_no_name_warning(params))
+        assert blade.mock_calls == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            {"scope_type": "Realms", "scope_name": "realm1,realm2"},
+            {"scope_type": "other-scope", "scope_name": "scope*"},
+            {"resource_type": "telemetry-targets", "resource_name": "tt1,tt2"},
+            {"resource_name": "dns*"},
+        ],
+    )
+    def test_only_a_revoke_is_settled_by_its_names(self, values, check_mode):
+        # unchanged: a resource access that is to exist is left to the array
+        # or refused by the module, and never gets the warning of a removal
+        blade = _dns_blade(accesses=_both_shares(), post=_error(ERR_NO_REALM))
+        params = _dns_params(**values)
+        module = _run(params, blade, check_mode=check_mode)
+
+        for call in module.warn.call_args_list:
+            assert "is not the name of one object" not in call[0][0]
+        for call in module.exit_json.call_args_list:
+            assert call[1] == {"changed": True}
+        if check_mode:
+            _nothing_sent(blade)
+        else:
+            blade.post_resource_accesses_batch.assert_called_once()
+
+    @pytest.mark.parametrize("state, check_mode", EVERY_MODE)
+    def test_existing_access_under_plain_names_is_handled_as_before(
+        self, state, check_mode
+    ):
+        blade = _dns_blade(accesses=_both_shares())
+        module = _run(_dns_params(state=state), blade, check_mode=check_mode)
+
+        if state == "absent" and not check_mode:
+            blade.delete_resource_accesses.assert_called_once_with(ids=[ACCESS_ID])
+        else:
+            blade.delete_resource_accesses.assert_not_called()
+        blade.post_resource_accesses_batch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=state == "absent")
+        module.warn.assert_not_called()
+
+    def test_the_warning_is_documented(self):
+        text = " ".join(resource_access.DOCUMENTATION.split())
+        assert (
+            "With I(state=absent) a I(resource_name) or I(scope_name) that is "
+            "empty or holds a comma, a C(*) or a control character is not the "
+            "name of one object. The task reports no change, with a warning, "
+            "and revokes nothing." in text
+        )
+        assert "revokes nothing. It gives a warning, see I(resource_name)." in text

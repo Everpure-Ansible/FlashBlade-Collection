@@ -7,6 +7,7 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import re
 import sys
 import multiprocessing
 import ctypes
@@ -2106,3 +2107,173 @@ class TestContextOnAnArrayWithoutFleets:
         module.exit_json.assert_called_once_with(changed=False)
         login.assert_not_called()
         assert blade.mock_calls == []
+
+
+SYNTAX_ERROR = "Syntax error in query."
+INVALID_VALUE = "{0} is an invalid value for the specified attribute."
+VALUE_LIST = re.compile(r'^\(\s*"[^"]*"(\s*,\s*"[^"]*")*\s*\)$')
+
+
+def _connection_to(name):
+    """An array connection that this array formed to the array called name"""
+    target = _target()
+    target.remote.name = name
+    return target
+
+
+def _filtered_by_remote_name(connections, everything=False):
+    """A read of the array connections that takes a filter as the array does
+
+    The value is quoted and ends at the next quote, it is compared whatever
+    the letter case, a * stands for any text, a value in parentheses is a
+    list of double-quoted values and any other value in parentheses is
+    refused. ``everything`` answers with every connection whatever the
+    filter says.
+    """
+
+    def read(**kwargs):
+        found = list(connections)
+        text = kwargs.get("filter")
+        if text and not everything:
+            term = re.match(r"^remote\.name='([^']*)'$", text)
+            if not term:
+                return _refused(SYNTAX_ERROR)
+            value = term.group(1)
+            if VALUE_LIST.match(value):
+                listed = [entry.lower() for entry in re.findall('"([^"]*)"', value)]
+                found = [item for item in found if item.remote.name.lower() in listed]
+            elif value.startswith("(") and value.endswith(")"):
+                return _refused(INVALID_VALUE.format(value))
+            else:
+                pattern = ".*".join(
+                    re.escape(part) for part in value.lower().split("*")
+                )
+                found = [
+                    item
+                    for item in found
+                    if re.fullmatch(pattern, item.remote.name.lower())
+                ]
+        return _ok(found)
+
+    return read
+
+
+def _remote_called(name):
+    """The array at target_url, which gives itself the name"""
+    remote = _remote()
+    array = Mock(spec=["name"])
+    array.name = name
+    remote.get_arrays.side_effect = lambda **kwargs: _ok([array])
+    return remote
+
+
+class TestUpdateTakesTheConnectionToTheRemoteArrayOnly:
+    """The connection that is compared and updated is the one to the array
+    at target_url, whatever the filter on its name makes of that name"""
+
+    def _held(self):
+        return [_connection_to("peer-b"), _connection_to(REMOTE_NAME)]
+
+    def test_module_compares_names_with_the_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MOD].same_object_name is real_common.same_object_name
+
+    def test_what_the_stand_in_does_with_a_filter(self):
+        read = _filtered_by_remote_name(self._held())
+
+        def names(text):
+            answer = read(filter=text)
+            if answer.status_code != 200:
+                return answer.errors[0].message
+            return [item.remote.name for item in answer.items]
+
+        assert names("remote.name='PEER-ARRAY'") == [REMOTE_NAME]
+        assert names("remote.name='peer*'") == ["peer-b", REMOTE_NAME]
+        assert names('remote.name=\'("x","peer-b")\'') == ["peer-b"]
+        assert names("remote.name='(peer-b)'") == INVALID_VALUE.format("(peer-b)")
+        assert names("remote.name='peer'b'") == SYNTAX_ERROR
+        assert names("remote.name=' peer-b '") == []
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("name", ["peer*", "*", '("peer-b")', '("x","peer-array")'])
+    def test_connection_to_another_array_is_not_taken(self, client, name, check_mode):
+        module = _module(check_mode=check_mode, target_repl=["10.0.1.3"])
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(self._held())
+        client.return_value = _remote_called(name)
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _failure(module) == (
+            "No connection to remote array {0} found".format(name)
+        )
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("name", ["peer'array", "(peer-array)", '("peer-array")'])
+    def test_name_a_filter_cannot_hold_is_left_out_of_it(self, client, name):
+        module = _module()
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(self._held())
+        client.return_value = _remote_called(name)
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.get_array_connections.assert_called_once_with()
+        assert _failure(module) == (
+            "No connection to remote array {0} found".format(name)
+        )
+
+    def test_context_goes_with_a_read_without_a_filter(self, client):
+        module = _module(context="fleet-member")
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(self._held())
+        client.return_value = _remote_called("peer'array")
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.get_array_connections.assert_called_once_with(
+            context_names=["fleet-member"]
+        )
+
+    @pytest.mark.parametrize("name", [REMOTE_NAME, "PEER-ARRAY", "Peer-Array"])
+    def test_connection_is_found_in_any_letter_case_with_the_same_filter(
+        self, client, name
+    ):
+        module = _module(target_repl=["10.0.1.3"])
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(self._held())
+        client.return_value = _remote_called(name)
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.get_array_connections.assert_called_once_with(
+            filter="remote.name='{0}'".format(name)
+        )
+        blade.patch_array_connections.assert_called_once()
+        assert blade.patch_array_connections.call_args[1]["remote_names"] == [name]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_only_the_named_connection_is_compared_whatever_is_answered(
+        self, client, check_mode
+    ):
+        """An array that answers with every connection: the first of them has
+        other replication addresses than the connection of the task."""
+        other = _connection_to("peer-b")
+        other.replication_addresses = ["10.0.9.9"]
+        module = _module(check_mode=check_mode, target_repl=["10.0.1.2"])
+        blade = _blade()
+        blade.get_array_connections.side_effect = _filtered_by_remote_name(
+            [other, _connection_to(REMOTE_NAME)], everything=True
+        )
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        module.exit_json.assert_called_once_with(changed=False)
+        assert _writes(blade) == []

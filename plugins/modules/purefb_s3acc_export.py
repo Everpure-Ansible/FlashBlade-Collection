@@ -407,6 +407,15 @@ def _check_references(module, blade, action, options):
         )
 
 
+def _in_filter(value):
+    """Tell whether a name can stand as the quoted text of a filter.
+
+    A filter has no escape for a quote, so a quote ends the quoted text,
+    and it reads a name in parentheses as a list of names.
+    """
+    return "'" not in value and not (value.startswith("(") and value.endswith(")"))
+
+
 def _get_export(module, blade):
     """Return the existing account export object, or None when there is none.
 
@@ -417,16 +426,21 @@ def _get_export(module, blade):
     The filter of the lookup matches an asterisk as a pattern, and a quote in
     a name ends the quoted text of the filter, so the answer can hold the
     export of another account or server. Only the export of the account and
-    the server the task names is returned.
+    the server the task names is returned. The array does not read a filter
+    with a quote left over and reads a name in parentheses as a list of
+    names, so such a name is left out of the filter and compared here only.
 
     A context that names no array of the fleet is reported as that.
     """
-    filter_string = "member.name='{0}' and server.name='{1}'".format(
-        module.params["account"], module.params["server"]
-    )
-    res = blade.get_object_store_account_exports(
-        filter=filter_string, **_context_kwargs(module)
-    )
+    kwargs = _context_kwargs(module)
+    terms = [
+        "{0}.name='{1}'".format(attribute, module.params[option])
+        for attribute, option in (("member", "account"), ("server", "server"))
+        if _in_filter(module.params[option])
+    ]
+    if terms:
+        kwargs["filter"] = " and ".join(terms)
+    res = blade.get_object_store_account_exports(**kwargs)
     if res.status_code != 200:
         not_in_fleet = context_not_in_fleet(res, module.params["context"])
         if not_in_fleet:

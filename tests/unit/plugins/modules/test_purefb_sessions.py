@@ -643,3 +643,78 @@ class TestMain:
         assert second[1]["changed"] is False
         assert first[1]["purefb_sessions"] == second[1]["purefb_sessions"]
         module.fail_json.assert_not_called()
+
+
+class TestAQuoteInAFilterValue:
+    """A user or an event with a quote is a value of the filter, not its end
+
+    The array takes a value in single or in double quotes and ends it at the
+    next quote of that kind, so a value with a single quote is written in
+    double quotes. A value that holds both kinds cannot be written.
+    """
+
+    def test_user_with_a_single_quote_is_written_in_double_quotes(self):
+        module = _module(_base_params(user="o'brien"))
+        assert _get_filter_string(module, "UTC") == 'user="o\'brien"'
+
+    def test_event_with_a_single_quote_is_written_in_double_quotes(self):
+        module = _module(_base_params(event=["it's", "login"]))
+        assert _get_filter_string(module, "UTC") == (
+            "(event=\"it's\" or event='login')"
+        )
+        assert _or_clause("event", ["it's"]) == 'event="it\'s"'
+
+    @pytest.mark.parametrize("user", ["pureuser", 'o"brien', "domain\\user", "a b"])
+    def test_user_without_a_single_quote_keeps_the_single_quotes(self, user):
+        module = _module(_base_params(user=user))
+        assert _get_filter_string(module, "UTC") == "user='{0}'".format(user)
+
+    def test_text_after_a_quote_stays_inside_the_value(self):
+        """In single quotes it would add a term that lists another user and
+        takes the entries out of the time range of the task."""
+        user = "x' or user='pureuser"
+        module = _module(_base_params(start="2024-01-01 00:00:00", user=user))
+        assert _get_filter_string(module, "UTC") == (
+            START_CLAUSE.format(DAY_START_MS) + ' and user="' + user + '"'
+        )
+
+    def test_main_sends_the_value_in_double_quotes(self):
+        module = _module(_base_params(user="o'brien", timezone="UTC", limit=5))
+        blade = _run_main(module, _blade())
+
+        blade.get_sessions.assert_called_once_with(
+            sort=SORT, filter='user="o\'brien"', limit=5
+        )
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, purefb_sessions=[])
+
+    @pytest.mark.parametrize(
+        "option, params",
+        [
+            ("user", dict(user="o'bri\"en")),
+            ("event", dict(event=["login", "o'bri\"en"])),
+        ],
+    )
+    def test_value_with_both_kinds_of_quote_fails_before_connecting(
+        self, option, params
+    ):
+        module = _module(_base_params(**params))
+        with patch(MODULE + ".get_system") as mock_get_system:
+            with patch(MODULE + ".AnsibleModule") as mock_ansible_module:
+                mock_ansible_module.return_value = module
+                with pytest.raises(SystemExit):
+                    main()
+            mock_get_system.assert_not_called()
+        assert module.fail_json.call_args[1]["msg"] == (
+            "{0} value o'bri\"en must not contain both a single and a double "
+            "quote".format(option)
+        )
+
+    def test_values_with_one_kind_of_quote_each_are_not_refused(self):
+        module = _module(_base_params(user='say "hi"', event=["it's"], timezone="UTC"))
+        blade = _run_main(module, _blade())
+
+        module.fail_json.assert_not_called()
+        blade.get_sessions.assert_called_once_with(
+            sort=SORT, filter='user=\'say "hi"\' and event="it\'s"'
+        )

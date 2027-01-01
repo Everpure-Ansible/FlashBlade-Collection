@@ -250,19 +250,36 @@ def _quota_of_user(quotas, uname):
     return other_case
 
 
+def _first_quota_of_user(quotas, uname):
+    """Return the first quota whose user is called uname, None when none is.
+
+    The name is compared without regard to letter case and to white space
+    around it, the way the array compares names. A filter reads a * in its
+    value as a pattern and a value in parentheses as a list of names, so its
+    answer can hold the quota of a user the task does not name: such a quota
+    is never returned.
+    """
+    for quota in quotas:
+        if same_object_name(getattr(getattr(quota, "user", None), "name", None), uname):
+            return quota
+    return None
+
+
 def _user_name_filter(module):
     """Return the filter that selects the quota of the user called uname.
 
     The array takes the value of a filter in single or in double quotes and
     reads a quote of the enclosing kind inside the value as its end, so it
     refuses a name with a single quote that is written in single quotes.
-    That says nothing about the quota. For state absent such a name is
-    written in double quotes, so that the task can report whether the quota
-    is there. None for a name that holds both kinds of quote, which no
-    filter can express. Any other state keeps the single quotes.
+    That says nothing about the quota, so such a name is written in double
+    quotes. None for a name that no filter can express as it is: one that
+    holds both kinds of quote, and one in parentheses, which a filter reads
+    as a list of names or refuses.
     """
     uname = module.params["uname"]
-    if module.params["state"] == "absent" and "'" in uname:
+    if uname.startswith("(") and uname.endswith(")"):
+        return None
+    if "'" in uname:
         if '"' in uname:
             return None
         return 'user.name="{0}"'.format(uname)
@@ -274,7 +291,8 @@ def get_quota(module, blade):
 
     A user is selected with a filter, see _user_name_filter(). A name that
     no filter can express is looked for in the user quotas of the file
-    system instead.
+    system instead. The filter narrows the answer, it does not decide it:
+    only a quota whose user is called uname is returned.
     """
     versions = get_rest_api_version(blade)
     uname = module.params["uname"]
@@ -341,6 +359,8 @@ def get_quota(module, blade):
             )
     if listed:
         return _quota_of_user(res.items, uname)
+    if module.params["uid"] is None:
+        return _first_quota_of_user(res.items, uname)
     if res.total_item_count != 0:
         return list(res.items)[0]
     return None

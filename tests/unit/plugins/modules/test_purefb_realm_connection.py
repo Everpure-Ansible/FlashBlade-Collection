@@ -1392,6 +1392,8 @@ ERR_SYNTAX = "Syntax error in query."
 ERR_INVALID_VALUE = "{0} is an invalid value for the specified attribute."
 PAIR_TERM = r"(local_realm|remote_realm)\.name='([^']*)'"
 PAIR_FILTER = re.compile("^{0}( and {0})*$".format(PAIR_TERM))
+# ("name1","name2"): a value the FlashBlade reads as a list of values
+VALUE_LIST = re.compile(r'^\(\s*"[^"]*"(\s*,\s*"[^"]*")*\s*\)$')
 NOT_ONE_NAME = (
     "{0} {1!r} is not the name of one object: the array reads a comma as a "
     "separator of names and * as a pattern. Nothing was removed."
@@ -1436,8 +1438,10 @@ class _Realms:
     Reads answer as Purity//FB 4.8 does: a name is found whatever its
     letter case, a comma separates names and * is a pattern; the filter of
     the realm connections compares a quoted value whatever its case, reads
-    * as a pattern, has no escape for a quote and refuses a value in
-    parentheses. How a removing request reads a pattern or a list was not
+    * as a pattern, has no escape for a quote, reads a value in parentheses
+    as a list of double-quoted values and refuses any other value in
+    parentheses. A connection that is created is recorded in created and
+    held from then on. How a removing request reads a pattern or a list was not
     seen on an array, so the stand-in removes everything they match: the
     widest removal a request could cause. removed and invalidated record
     what the removing requests took away.
@@ -1450,13 +1454,28 @@ class _Realms:
         self.keys = dict(keys or {})
         self.removed = []
         self.invalidated = []
+        self.created = []
         self.refuse = {}
+
+    def post_realm_connections(
+        self, local_realm_names=None, remote_realm_names=None, **kwargs
+    ):
+        if "post_realm_connections" in self.refuse:
+            return _response(400, error=self.refuse["post_realm_connections"])
+        pair = (local_realm_names[0], remote_realm_names[0])
+        self.created.append(pair)
+        self.pairs.append(pair)
+        connection = _connection()
+        connection.local_realm.name, connection.remote_realm.name = pair
+        return _response(items=[connection])
 
     def blade(self):
         blade = Mock()
+        blade.get_remote_realms.return_value = _response(items=[Mock()])
         for method in (
             "get_realms",
             "get_realm_connections",
+            "post_realm_connections",
             "delete_realm_connections",
             "get_realm_connections_connection_key",
             "delete_realm_connections_connection_key",
@@ -1506,9 +1525,13 @@ class _Realms:
             if not PAIR_FILTER.match(kwargs["filter"]):
                 return _response(400, error=ERR_SYNTAX)
             for side, value in re.findall(PAIR_TERM, kwargs["filter"]):
+                index = 0 if side == "local_realm" else 1
+                if VALUE_LIST.match(value):
+                    listed = [entry.lower() for entry in re.findall('"([^"]*)"', value)]
+                    pairs = [pair for pair in pairs if pair[index].lower() in listed]
+                    continue
                 if re.match(r"^\(.*\)$", value):
                     return _response(400, error=ERR_INVALID_VALUE.format(value))
-                index = 0 if side == "local_realm" else 1
                 pairs = [pair for pair in pairs if _matches(pair[index], value)]
         items = []
         for local, remote in pairs:
@@ -1815,17 +1838,23 @@ class TestRealmConnectionRemovalsAreIdempotent:
             array,
             check_mode=check_mode,
             realm="FINANCE",
-            remote_realm="(finance-dr)",
+            remote_realm="Finance-DR",
             connection_key="key",
         )
 
         blade.get_realm_connections.assert_called_once_with(
-            filter="local_realm.name='FINANCE' and remote_realm.name='(finance-dr)'"
+            filter="local_realm.name='FINANCE' and remote_realm.name='Finance-DR'"
         )
-        msg = module.fail_json.call_args[1]["msg"]
-        assert msg == "Failed to read realm connections. Error: " + (
-            ERR_INVALID_VALUE.format("(finance-dr)")
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False,
+            connection={
+                "local_realm": "finance",
+                "remote_realm": "finance-dr",
+                "status": "CONNECTED",
+            },
         )
+        assert array.created == [] and array.removed == []
 
     # ---------------- connection keys ----------------
 
@@ -1938,3 +1967,157 @@ class TestRealmConnectionRemovalsAreIdempotent:
         module.exit_json.assert_not_called()
         assert "Purity//FB 4.8.0" in module.fail_json.call_args[1]["msg"]
         assert blade.mock_calls == []
+
+
+class TestRealmConnectionOfTheTaskOnly:
+    """state=present takes only the connection of the two realms it names
+
+    The filter of the look-up reads a * in a name as a pattern, a name in
+    parentheses as a list of names and the text after a quote as more of
+    the filter, so its answer can hold the connection of another pair.
+    """
+
+    # remote realm names under which the filter answers with the connection
+    # of finance to finance-dr or to sales-dr
+    OTHER_PAIRS = ["finance-*", "*", "*-dr", '("finance-dr")', '("x","sales-dr")']
+    # remote realm names the filter cannot hold
+    NOT_READ = ["it's", "finance-dr'", "(finance-dr)", "x' or remote_realm.name='*"]
+
+    def test_what_the_stand_in_does_with_a_list_of_values(self):
+        array = _Realms(realms=("finance", "sales"), pairs=PAIRS)
+        blade = array.blade()
+        answer = blade.get_realm_connections(
+            filter="local_realm.name='finance' and "
+            'remote_realm.name=\'("x","SALES-DR")\''
+        )
+
+        assert [
+            (item.local_realm.name, item.remote_realm.name) for item in answer.items
+        ] == [("finance", "sales-dr")]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("remote_realm", OTHER_PAIRS)
+    def test_connection_of_another_pair_is_not_reported_as_the_one_asked_for(
+        self, remote_realm, check_mode
+    ):
+        array = _Realms(realms=("finance", "sales"), pairs=PAIRS)
+        module, blade = _remove(
+            array,
+            check_mode=check_mode,
+            remote_realm=remote_realm,
+            connection_key="key",
+        )
+
+        module.fail_json.assert_not_called()
+        result = module.exit_json.call_args[1]
+        assert result["changed"] is True
+        assert array.removed == []
+        if check_mode:
+            assert result["connection"] is None
+            assert array.created == []
+        else:
+            # the create is sent under the names of the task: the array decides
+            assert array.created == [("finance", remote_realm)]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("remote_realm", NOT_READ)
+    def test_name_the_filter_cannot_hold_is_left_out_of_it(
+        self, remote_realm, check_mode
+    ):
+        array = _Realms(realms=("finance", "sales"), pairs=PAIRS)
+        array.refuse["post_realm_connections"] = REMOTE_REALM_MISSING
+        module, blade = _remove(
+            array,
+            check_mode=check_mode,
+            remote_realm=remote_realm,
+            connection_key="key",
+        )
+
+        blade.get_realm_connections.assert_called_once_with(
+            filter="local_realm.name='finance'"
+        )
+        assert array.created == [] and array.removed == []
+        if check_mode:
+            module.fail_json.assert_not_called()
+            assert module.exit_json.call_args[1]["changed"] is True
+        else:
+            msg = module.fail_json.call_args[1]["msg"]
+            assert msg.startswith(
+                "Failed to connect realm finance to remote realm {0}. Error: "
+                "{1}".format(remote_realm, REMOTE_REALM_MISSING)
+            )
+
+    def test_no_filter_when_neither_name_can_stand_in_one(self):
+        blade = Mock()
+        blade.get_realm_connections.return_value = _response(items=[_connection()])
+        module = _module(realm="fin'ance", remote_realm="(finance-dr)")
+
+        assert get_connection(module, blade) is None
+        blade.get_realm_connections.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "realm, remote_realm",
+        [
+            ("finance", "finance-dr"),
+            ("FINANCE", "Finance-DR"),
+            ("Finance", "FINANCE-dr"),
+        ],
+    )
+    def test_pair_is_found_in_any_letter_case_with_the_same_filter(
+        self, realm, remote_realm
+    ):
+        array = _Realms(realms=("finance", "sales"), pairs=PAIRS)
+        blade = array.blade()
+        module = _module(realm=realm, remote_realm=remote_realm)
+
+        found = get_connection(module, blade)
+
+        assert (found.local_realm.name, found.remote_realm.name) == (
+            "finance",
+            "finance-dr",
+        )
+        blade.get_realm_connections.assert_called_once_with(
+            filter="local_realm.name='{0}' and remote_realm.name='{1}'".format(
+                realm, remote_realm
+            )
+        )
+
+    def test_names_with_blanks_around_them_go_into_the_filter_as_given(self):
+        """state=present sends the names as the task gives them."""
+        array = _Realms(realms=("finance", "sales"), pairs=PAIRS)
+        blade = array.blade()
+        module = _module(realm=" finance ", remote_realm="finance-dr ")
+
+        assert get_connection(module, blade) is None
+        blade.get_realm_connections.assert_called_once_with(
+            filter="local_realm.name=' finance ' and remote_realm.name='finance-dr '"
+        )
+
+    def test_connection_of_another_pair_in_the_answer_is_not_taken(self):
+        """An array that answers with every connection, whatever the filter"""
+        blade = Mock()
+        other = _connection()
+        other.remote_realm.name = "sales-dr"
+        mine = _connection()
+        blade.get_realm_connections.return_value = _response(items=[other, mine])
+
+        assert get_connection(_module(), blade) is mine
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_wait_looks_for_the_pair_of_the_task_only(self, check_mode):
+        """A connection of another pair that is connected does not end the wait
+        of a connection that is still connecting."""
+        blade = Mock()
+        other = _connection("CONNECTED")
+        other.remote_realm.name = "sales-dr"
+        blade.get_realms.return_value = _response(items=[Mock()])
+        blade.get_realm_connections.return_value = _response(
+            items=[other, _connection("CONNECTING")]
+        )
+        module = _module(check_mode=check_mode, wait=True, wait_timeout=0)
+        with _patched_main(module, blade):
+            _run()
+
+        msg = module.fail_json.call_args[1]["msg"]
+        assert "did not reach CONNECTED within 0 seconds" in msg
+        assert "Last status: CONNECTING" in msg

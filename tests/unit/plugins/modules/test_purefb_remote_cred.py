@@ -90,6 +90,7 @@ ONE_NAME = "Cannot process more than one name at a time."
 NOT_PERMITTED = "Operation not permitted."
 NO_TARGET = "Target does not exist."
 NO_CONNECTION = "Array connection does not exist."
+NO_REALM = "Realm does not exist."
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
@@ -175,7 +176,10 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
     pattern; a write takes one name. Asked for an array connection or a
     target by name, the array answers "does not exist" when it has none of
     that name. With realm_admin the array answers an administrator whose
-    management access is limited to that realm.
+    management access is limited to that realm: what lies outside of that
+    realm is answered as if it did not exist, except that a realm outside of
+    it is read as an empty list. A realm that does not exist is "does not
+    exist" for every identity.
     """
     blade = Mock()
     blade.creds = dict((name.lower(), (name, key)) for name, key in creds)
@@ -254,10 +258,22 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
             return _error(NO_TARGET)
         return _valid([_target(*target) for target in found])
 
+    def get_realms(names=None, **kwargs):
+        realm = names[0].strip().lower()
+        if realm not in REALMS:
+            return _error(NO_REALM)
+        if realm_admin and realm != realm_admin:
+            # 200 and no item for a realm outside of the scope of the identity
+            return _valid()
+        stored = Mock()
+        stored.name = realm
+        return _valid([stored])
+
     local = Mock()
     local.name = LOCAL
     blade.connections = list(connections)
     blade.targets = list(targets)
+    blade.get_realms.side_effect = get_realms
     blade.get_arrays.side_effect = lambda **kw: _valid([local])
     blade.get_array_connections.side_effect = get_connections
     blade.get_targets.side_effect = get_targets
@@ -276,7 +292,8 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
 def _run(module, blade, api_version="2.30", has_sdk=True):
     """Run main() with the module and blade mocks; return the AnsibleModule mock.
 
-    The stand-in for the login to the array is kept as module.login.
+    The stand-in for the login to the array is kept as module.login, the one
+    for the read of the REST version as module.versions.
     """
     with patch(MOD + ".AnsibleModule", return_value=module) as ansible_module, patch(
         MOD + ".get_system", return_value=blade
@@ -284,7 +301,7 @@ def _run(module, blade, api_version="2.30", has_sdk=True):
         MOD + ".HAS_PYPURECLIENT", has_sdk
     ), patch(
         MOD + ".get_rest_api_version", return_value=api_version
-    ), patch(
+    ) as module.versions, patch(
         MOD + ".LooseVersion", RealLooseVersion
     ), patch(
         MOD + ".context_not_in_fleet", real_context_not_in_fleet, create=True
@@ -350,6 +367,7 @@ def _not_asked(blade):
     blade.get_fleets.assert_not_called()
     blade.get_array_connections.assert_not_called()
     blade.get_targets.assert_not_called()
+    blade.get_realms.assert_not_called()
     blade.get_object_store_remote_credentials.assert_not_called()
     _no_writes(blade)
 
@@ -1006,7 +1024,11 @@ class TestOneName:
 
     def test_module_runs_with_the_name_helpers_of_the_collection(self):
         real_common = sys.modules["plugins.module_utils.common"]
-        for helper in ("absent_unless_one_object_name", "one_object_name"):
+        for helper in (
+            "absent_unless_one_object_name",
+            "one_object_name",
+            "fail_if_realm_is_not_shown",
+        ):
             assert getattr(sys.modules[MOD], helper) is getattr(real_common, helper)
 
     def test_list_of_names_deletes_nothing(self):
@@ -1386,6 +1408,280 @@ class TestRealmScopedAdministrator:
         _no_writes(blade)
 
 
+def _hidden(target, name="realm2::cred1", realm="realm2"):
+    return (
+        "Remote credential {0}/{1} cannot be looked up: realm {2} is not shown "
+        "to the identity of this task.".format(target, name, realm)
+    )
+
+
+class TestAbsentInARealmThatIsNotShown:
+    """state=absent for a credential the array reports as not existing
+
+    The array gives that answer for a credential that is missing and for one
+    of a realm outside the scope of the identity of the task. When the name
+    carries a realm, that realm is read: listed as nothing it is not shown
+    and the task fails, shown or not existing it has no such credential.
+    """
+
+    # target1 is shared with realm1 and shown to its administrator, target2
+    # is not shared with it, target9 does not exist
+    TARGETS = ("target1", "target2", "target9")
+    CREDS = (
+        ("target1/realm2::cred1", KEY),
+        ("target2/realm2::cred1", KEY),
+        ("target1/cred1", KEY),
+    )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    def test_credential_of_a_realm_that_is_not_shown_fails(self, target, check_mode):
+        """The credential may exist, and it does for two of the targets."""
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        module = _apply(
+            blade,
+            name="realm2::cred1",
+            target=target,
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _failure(module) == _hidden(target)
+        blade.get_realms.assert_called_once_with(names=["realm2"])
+        _no_writes(blade)
+        assert _stored(blade) == dict(self.CREDS)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    def test_credential_that_does_not_exist_there_fails_as_well(
+        self, target, check_mode
+    ):
+        """The array gives the same two answers: the module cannot know."""
+        blade = _blade(realm_admin="realm1")
+        module = _apply(
+            blade,
+            name="realm2::cred9",
+            target=target,
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _failure(module) == _hidden(target, "realm2::cred9")
+        _no_writes(blade)
+
+    def test_the_realm_is_read_after_the_credential(self):
+        """One more read, and only once the credential is "does not exist"."""
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        _apply(blade, name="realm2::cred1", state="absent")
+        assert [request[0] for request in blade.method_calls] == [
+            "get_fleets",
+            "get_array_connections",
+            "get_targets",
+            "get_object_store_remote_credentials",
+            "get_realms",
+        ]
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        _apply(blade, name="realm2::cred1", target="target9", state="absent")
+        assert [request[0] for request in blade.method_calls] == [
+            "get_fleets",
+            "get_array_connections",
+            "get_targets",
+            "get_array_connections",
+            "get_targets",
+            "get_object_store_remote_credentials",
+            "get_realms",
+        ]
+
+    @pytest.mark.parametrize("target", TARGETS)
+    def test_the_realm_is_the_one_read_that_is_added(self, target):
+        """The REST version is not read again for it: a task that names a
+        realm sends what the same task without one sends, and the read."""
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        plain = _apply(blade, name="cred9", target=target, state="absent")
+        sent = list(blade.method_calls)
+        blade.reset_mock()
+        named = _apply(blade, name="realm1::cred9", target=target, state="absent")
+        assert named.versions.call_count == plain.versions.call_count
+        assert [request[0] for request in blade.method_calls] == [
+            request[0] for request in sent
+        ] + ["get_realms"]
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    @pytest.mark.parametrize("realm_admin", [None, "realm1"])
+    def test_realm_that_is_shown_has_no_such_credential(
+        self, realm_admin, target, check_mode
+    ):
+        blade = _blade(creds=self.CREDS, realm_admin=realm_admin)
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target=target,
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _changed(module) is False
+        blade.get_realms.assert_called_once_with(names=["realm1"])
+        _no_writes(blade)
+        assert _stored(blade) == dict(self.CREDS)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    @pytest.mark.parametrize("realm_admin", [None, "realm1"])
+    def test_realm_that_does_not_exist_has_no_credential(
+        self, realm_admin, target, check_mode
+    ):
+        blade = _blade(creds=self.CREDS, realm_admin=realm_admin)
+        module = _apply(
+            blade,
+            name="norealm::cred1",
+            target=target,
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _changed(module) is False
+        blade.get_realms.assert_called_once_with(names=["norealm"])
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    def test_name_without_a_realm_reads_no_realm(self, target, check_mode):
+        """A bare name is not resolved to the realm of the identity: the
+        array-level credential that is not shown stays "no change"."""
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        module = _apply(blade, target=target, state="absent", check_mode=check_mode)
+        assert _changed(module) is False
+        blade.get_realms.assert_not_called()
+        _no_writes(blade)
+        assert _stored(blade) == dict(self.CREDS)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_credential_that_is_shown_reads_no_realm(self, check_mode):
+        """A task for a credential the array shows sends what it sent before."""
+        blade = _blade(creds=[("target1/realm1::cred1", OTHER_KEY)])
+        for task in (
+            dict(name="realm1::cred1"),
+            dict(name="realm1::cred1", force=True),
+            dict(name="realm1::cred2"),
+            dict(name="realm1::cred1", state="absent"),
+        ):
+            module = _apply(blade, check_mode=check_mode, **task)
+            assert _changed(module) is True
+        blade.get_realms.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_state_present_reads_no_realm(self, check_mode):
+        """Also where the realm is not shown or does not exist: the array
+        answers the create."""
+        blade = _blade(realm_admin="realm1")
+        for name in ("realm2::cred1", "norealm::cred1"):
+            _apply(blade, name=name, check_mode=check_mode)
+        blade.get_realms.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", TARGETS)
+    def test_refused_read_of_the_realm_fails(self, target, check_mode):
+        """Only "does not exist" says that there is no realm."""
+        blade = _blade()
+        blade.get_realms.side_effect = lambda **kw: _error(NOT_PERMITTED, 403)
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target=target,
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _failure(module) == (
+            "Failed to get realm realm1. Error: Operation not permitted."
+        )
+        _no_writes(blade)
+
+    def test_realm_is_read_as_the_task_names_it(self):
+        """Without the blanks around it; the array matches it in any case."""
+        blade = _blade(creds=self.CREDS, realm_admin="realm1")
+        module = _apply(blade, name=" Realm2 :: cred1 ", state="absent")
+        assert _failure(module) == _hidden("target1", "Realm2::cred1", "Realm2")
+        blade.get_realms.assert_called_once_with(names=["Realm2"])
+
+    def test_first_part_of_the_name_is_the_realm(self):
+        blade = _blade(realm_admin="realm1")
+        module = _apply(blade, name="realm2::part::cred1", state="absent")
+        assert _failure(module) == _hidden("target1", "realm2::part::cred1")
+        blade.get_realms.assert_called_once_with(names=["realm2"])
+
+    def test_answer_without_the_credential_is_checked_as_well(self):
+        """Not seen on an array: 200 and no item for a credential asked for
+        by name. The module takes that for a credential that does not
+        exist, so the realm is read for it too."""
+        for realm_admin, failed in (("realm1", True), (None, False)):
+            blade = _blade(realm_admin=realm_admin)
+            blade.get_object_store_remote_credentials.side_effect = lambda **kw: (
+                _valid()
+            )
+            module = _apply(blade, name="realm2::cred1", state="absent")
+            if failed:
+                assert _failure(module) == _hidden("target1")
+            else:
+                assert _changed(module) is False
+            blade.get_realms.assert_called_once_with(names=["realm2"])
+
+    @pytest.mark.parametrize("target", TARGETS)
+    @pytest.mark.parametrize(
+        "api_version,context,read",
+        [
+            ("2.15", "", None),
+            ("2.18", "", None),
+            ("2.18", "fb-east", None),
+            ("2.19", "", call(names=["realm2"])),
+            ("2.23", "", call(names=["realm2"])),
+            ("2.19", "fb-east", None),
+            ("2.23", "fb-east", None),
+            ("2.24", "fb-east", call(names=["realm2"], context_names=["fb-east"])),
+            ("2.30", "fb-east", call(names=["realm2"], context_names=["fb-east"])),
+            ("2.30", "", call(names=["realm2"])),
+        ],
+    )
+    def test_realm_read_and_rest_version(self, api_version, context, read, target):
+        """An array without realms is not asked for one, and the read of a
+        realm takes a fleet context from REST 2.24. Where the realm cannot
+        be read the task reports no change, as it did before."""
+        for check_mode in (True, False):
+            blade = _blade(creds=self.CREDS, realm_admin="realm1")
+            module = _apply(
+                blade,
+                name="realm2::cred1",
+                target=target,
+                state="absent",
+                context=context,
+                api_version=api_version,
+                check_mode=check_mode,
+            )
+            if read is None:
+                assert _changed(module) is False
+                blade.get_realms.assert_not_called()
+            else:
+                assert _failure(module) == _hidden(target)
+                assert blade.get_realms.call_args_list == [read]
+            _no_writes(blade)
+            assert _stored(blade) == dict(self.CREDS)
+
+    def test_fleet_member_reads_the_realm_with_its_own_name(self):
+        blade = _blade(creds=self.CREDS)
+        blade.get_fleets.side_effect = lambda **kw: _valid([Mock()])
+        module = _apply(blade, name="norealm::cred1", state="absent")
+        assert _changed(module) is False
+        blade.get_realms.assert_called_once_with(
+            names=["norealm"], context_names=[LOCAL]
+        )
+
+    def test_state_documents_the_realm_that_is_not_shown(self):
+        documentation = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)
+        state = " ".join(documentation["options"]["state"]["description"])
+        assert "in a realm that the identity of the task is not shown" in state
+        assert "C(absent) reads that realm before it reports no change" in state
+        assert "The task fails when the realm is not shown" in state
+        assert "A realm that does not exist has no credential" in state
+        assert "For a I(name) without a realm the module cannot tell" in state
+
+
 class TestRefusedReads:
     """A read the array refuses fails the task with the array's message"""
 
@@ -1515,6 +1811,7 @@ def _requests(blade):
     for method in (
         blade.get_array_connections,
         blade.get_targets,
+        blade.get_realms,
         blade.get_object_store_remote_credentials,
         blade.post_object_store_remote_credentials,
         blade.patch_object_store_remote_credentials,

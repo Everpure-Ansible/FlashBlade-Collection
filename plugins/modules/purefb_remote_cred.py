@@ -51,6 +51,15 @@ options:
       that is given by its management address. The module cannot tell these
       from a target that does not exist, so it reports no change for them as
       well. Nothing is deleted.
+    - The array also answers that a credential does not exist when the
+      credential is in a realm that the identity of the task is not shown.
+      When I(name) names a realm, C(absent) reads that realm before it
+      reports no change. The task fails when the realm is not shown to the
+      identity of the task, because the credential may then exist. A realm
+      that does not exist has no credential, which is no change.
+    - For a I(name) without a realm the module cannot tell a credential
+      that a realm-scoped administrator is not shown from one that does
+      not exist, so the task reports no change.
     - With C(present) a I(target) that exists but is not connected fails the
       task. With C(absent) the credential of such a target is deleted when
       the array shows it, and the task reports no change when it does not.
@@ -173,6 +182,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_realm_is_not_shown,
     get_error_message,
     get_rest_api_version,
     local_array_name,
@@ -268,10 +278,15 @@ def _items(module, res, what, absent_ok=False):
     return []
 
 
-def _context_kwargs(module, blade):
-    """Return the fleet context of the task as keyword arguments of a read"""
+def _context_kwargs(module, blade, api_version=None):
+    """Return the fleet context of the task as keyword arguments of a read
+
+    The REST version is read from the array unless the caller has it.
+    """
+    if api_version is None:
+        api_version = get_rest_api_version(blade)
     if (
-        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(get_rest_api_version(blade))
+        LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
         and module.params["context"]
     ):
         return {"context_names": [module.params["context"]]}
@@ -294,7 +309,33 @@ def _does_not_exist(module, res, what):
     return True
 
 
-def _exit_when_target_is_missing(module, blade):
+def _check_realm_is_shown(module, blade, api_version):
+    """Fail when the realm of the credential is not shown to the identity of
+    the task
+
+    Called for state absent once the array has answered that the credential
+    does not exist. The array gives that answer for every credential of a
+    realm outside the scope of the identity as well, and lists such a realm
+    as nothing: the credential may then exist, so the task cannot report
+    that there is nothing to delete. A realm that is shown, or that does not
+    exist, has no such credential. A name without a realm has no realm to
+    read, and the task is not failed here.
+
+    The read of the realm is the one request this adds: the REST version
+    is the one main() has read.
+    """
+    name = module.params["name"]
+    fail_if_realm_is_not_shown(
+        module,
+        blade,
+        name.partition("::")[0].strip() if "::" in name else "",
+        "Remote credential {0}/{1}".format(module.params["target"], name),
+        api_version,
+        _context_kwargs(module, blade, api_version),
+    )
+
+
+def _exit_when_target_is_missing(module, blade, api_version):
     """End state absent with no change when the array has no such target
 
     The array is asked for the target by name, as an array connection and as
@@ -310,7 +351,9 @@ def _exit_when_target_is_missing(module, blade):
     The array gives a realm-scoped administrator the same three answers for
     a target that is not shared with its realm, and for a connected array
     given by its management address, as for a target that does not exist.
-    The module cannot tell these apart; the state option says so.
+    The module cannot tell these apart; the state option says so. It gives
+    the answer for the credential also for one in a realm the identity of
+    the task is not shown, which _check_realm_is_shown() rules out.
     """
     target = module.params["target"]
     kwargs = _context_kwargs(module, blade)
@@ -328,6 +371,7 @@ def _exit_when_target_is_missing(module, blade):
         return
     if get_remote_cred(module, blade):
         return
+    _check_realm_is_shown(module, blade, api_version)
     msg = "Target {0} does not exist, so it has no remote credential {1}.".format(
         target, module.params["name"]
     )
@@ -574,7 +618,7 @@ def main():
         if state == "present":
             _fail_not_connected(module)
         if not target:
-            _exit_when_target_is_missing(module, blade)
+            _exit_when_target_is_missing(module, blade, api_version)
             _fail_not_connected(module)
         # state absent goes on for a target that exists in another state:
         # a credential the array shows for it is deleted, none is no change
@@ -589,6 +633,11 @@ def main():
         update_credential(module, blade, remote_cred)
     elif state == "absent" and remote_cred:
         delete_credential(module, blade, remote_cred)
+    elif state == "absent":
+        # The array answers "does not exist" also for a credential of a
+        # realm the identity of the task is not shown, so that is ruled out
+        # before the credential is taken as absent.
+        _check_realm_is_shown(module, blade, api_version)
 
     module.exit_json(changed=False)
 

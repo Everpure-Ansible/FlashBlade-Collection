@@ -1,0 +1,6 @@
+minor_changes:
+  - purefb_fs - add ``discard_detailed_permissions`` to confirm a change of ``access_control`` from ``nfs``, ``smb`` or
+    ``shared`` to ``independent`` or ``mode-bits``.
+bugfixes:
+  - purefb_fs - a change of ``access_control`` from ``nfs``, ``smb`` or ``shared`` to ``independent`` or ``mode-bits``
+    without ``discard_detailed_permissions`` fails before anything is changed, in check mode too.

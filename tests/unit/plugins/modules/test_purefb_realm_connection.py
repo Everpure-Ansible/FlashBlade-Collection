@@ -2121,3 +2121,216 @@ class TestRealmConnectionOfTheTaskOnly:
         msg = module.fail_json.call_args[1]["msg"]
         assert "did not reach CONNECTED within 0 seconds" in msg
         assert "Last status: CONNECTING" in msg
+
+
+# The status of a working realm connection: the FlashBlade reports it in lower
+# case (Purity//FB 4.8.8 and 4.8.9), the REST API reference names it in upper
+# case.
+CONNECTED_AS_REPORTED = ["connected", "CONNECTED", "Connected"]
+# A status that is not the one of a working connection, in both spellings.
+# disconnected ends in the word connected and must not be taken for it.
+NOT_CONNECTED = [
+    "connecting",
+    "CONNECTING",
+    "disconnected",
+    "DISCONNECTED",
+    "unreachable",
+    "UNREACHABLE",
+    None,
+]
+
+
+def _pair(status):
+    return {"local_realm": "finance", "remote_realm": "finance-dr", "status": status}
+
+
+class TestWaitReadsTheStatusInAnyLetterCase:
+    """wait ends on a connection that is reported as connected, whatever the
+    letter case of the status, and the status is returned as it is reported"""
+
+    @pytest.mark.parametrize("status", CONNECTED_AS_REPORTED)
+    def test_new_connection_that_is_connected_ends_the_wait(self, status):
+        module = _module(connection_key="oob-key", wait=True, wait_timeout=60)
+        blade = _blade()
+        blade.get_realm_connections.side_effect = [
+            _response(items=[]),
+            _response(items=[_connection(status)]),
+        ]
+        blade.post_realm_connections.return_value = _response(
+            items=[_connection(status)]
+        )
+        with _patched_main(module, blade) as stack:
+            stack.enter_context(patch(MODULE + ".RealmConnectionPost"))
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            # the clock is past the timeout at the first look after the read
+            mock_time.time.side_effect = [0, 1000]
+            _run()
+
+        module.fail_json.assert_not_called()
+        mock_time.sleep.assert_not_called()
+        assert blade.get_realm_connections.call_count == 2
+        blade.post_realm_connections.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True, connection=_pair(status))
+
+    @pytest.mark.parametrize("status", CONNECTED_AS_REPORTED)
+    @pytest.mark.parametrize("first", ["connecting", "CONNECTING"])
+    def test_new_connection_is_polled_until_it_is_connected(self, first, status):
+        module = _module(connection_key="oob-key", wait=True, wait_timeout=60)
+        blade = _blade()
+        blade.get_realm_connections.side_effect = [
+            _response(items=[]),
+            _response(items=[_connection(first)]),
+            _response(items=[_connection(status)]),
+        ]
+        blade.post_realm_connections.return_value = _response(
+            items=[_connection(first)]
+        )
+        with _patched_main(module, blade) as stack:
+            stack.enter_context(patch(MODULE + ".RealmConnectionPost"))
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            mock_time.time.side_effect = [0, 1, 1000]
+            _run()
+
+        module.fail_json.assert_not_called()
+        mock_time.sleep.assert_called_once_with(5)
+        assert blade.get_realm_connections.call_count == 3
+        module.exit_json.assert_called_once_with(changed=True, connection=_pair(status))
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("status", CONNECTED_AS_REPORTED)
+    def test_existing_connection_that_is_connected_is_not_waited_for(
+        self, status, check_mode
+    ):
+        module = _module(check_mode=check_mode, wait=True, wait_timeout=60)
+        blade = _blade(connections=[_connection(status)])
+        with _patched_main(module, blade) as stack:
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            mock_time.time.side_effect = [0, 1000]
+            _run()
+
+        module.fail_json.assert_not_called()
+        blade.get_realm_connections.assert_called_once()
+        mock_time.time.assert_not_called()
+        mock_time.sleep.assert_not_called()
+        blade.post_realm_connections.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, connection=_pair(status)
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("status", CONNECTED_AS_REPORTED)
+    @pytest.mark.parametrize("first", ["connecting", "CONNECTING"])
+    def test_existing_connection_is_polled_until_it_is_connected(
+        self, first, status, check_mode
+    ):
+        module = _module(check_mode=check_mode, wait=True, wait_timeout=60)
+        blade = _blade()
+        blade.get_realm_connections.side_effect = [
+            _response(items=[_connection(first)]),
+            _response(items=[_connection(first)]),
+            _response(items=[_connection(status)]),
+        ]
+        with _patched_main(module, blade) as stack:
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            mock_time.time.side_effect = [0, 1, 1000]
+            _run()
+
+        module.fail_json.assert_not_called()
+        mock_time.sleep.assert_called_once_with(5)
+        blade.post_realm_connections.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, connection=_pair(status)
+        )
+
+    def test_check_mode_create_with_wait_sends_nothing_and_does_not_wait(self):
+        module = _module(check_mode=True, connection_key="oob-key", wait=True)
+        blade = _blade()
+        with _patched_main(module, blade) as stack:
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            _run()
+
+        module.fail_json.assert_not_called()
+        blade.get_realm_connections.assert_called_once()
+        blade.post_realm_connections.assert_not_called()
+        mock_time.time.assert_not_called()
+        mock_time.sleep.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True, connection=None)
+
+    @pytest.mark.parametrize("status", NOT_CONNECTED)
+    def test_new_connection_in_another_status_times_out(self, status):
+        module = _module(connection_key="oob-key", wait=True, wait_timeout=30)
+        blade = _blade()
+        blade.get_realm_connections.side_effect = [
+            _response(items=[]),
+            _response(items=[_connection(status)]),
+            _response(items=[_connection(status)]),
+        ]
+        blade.post_realm_connections.return_value = _response(
+            items=[_connection(status)]
+        )
+        with _patched_main(module, blade) as stack:
+            stack.enter_context(patch(MODULE + ".RealmConnectionPost"))
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            mock_time.time.side_effect = [0, 29, 30]
+            _run()
+
+        module.exit_json.assert_not_called()
+        mock_time.sleep.assert_called_once_with(5)
+        assert blade.get_realm_connections.call_count == 3
+        module.fail_json.assert_called_once_with(
+            msg="Realm connection finance to finance-dr did not reach CONNECTED "
+            "within 30 seconds. Last status: {0}".format(status),
+            changed=True,
+            connection=_pair(status),
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("status", NOT_CONNECTED)
+    def test_existing_connection_in_another_status_times_out(self, status, check_mode):
+        module = _module(check_mode=check_mode, wait=True, wait_timeout=30)
+        blade = _blade(connections=[_connection(status)])
+        with _patched_main(module, blade) as stack:
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            mock_time.time.side_effect = [0, 30]
+            _run()
+
+        module.exit_json.assert_not_called()
+        mock_time.sleep.assert_not_called()
+        blade.post_realm_connections.assert_not_called()
+        module.fail_json.assert_called_once_with(
+            msg="Realm connection finance to finance-dr did not reach CONNECTED "
+            "within 30 seconds. Last status: {0}".format(status),
+            changed=False,
+            connection=_pair(status),
+        )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("status", CONNECTED_AS_REPORTED + NOT_CONNECTED)
+    def test_without_wait_the_status_is_returned_as_reported(self, status, check_mode):
+        """Regression: the status decides nothing without wait."""
+        module = _module(check_mode=check_mode, connection_key="oob-key")
+        blade = _blade(connections=[_connection(status)])
+        with _patched_main(module, blade) as stack:
+            mock_time = stack.enter_context(patch(MODULE + ".time"))
+            _run()
+
+        mock_time.time.assert_not_called()
+        blade.post_realm_connections.assert_not_called()
+        module.exit_json.assert_called_once_with(
+            changed=False, connection=_pair(status)
+        )
+
+    def test_documentation_names_the_status_as_it_is_reported(self):
+        text = " ".join(sys.modules[MODULE].DOCUMENTATION.split())
+        assert "to report the status C(connected) before returning" in text
+        assert "compared without regard to letter case" in text
+        assert "Seconds to wait for the status C(connected)" in text
+        assert "report C(CONNECTED)" not in text
+        returned = " ".join(sys.modules[MODULE].RETURN.split())
+        assert "sample: connected" in returned
+        assert "sample: CONNECTED" not in returned
+        assert "A working connection is reported as C(connected)" in returned
+        for value in ("CONNECTING", "CONNECTED", "DISCONNECTED", "UNREACHABLE"):
+            assert "C({0})".format(value) in returned
+        # the first example waits for the connection
+        assert "wait: true" in sys.modules[MODULE].EXAMPLES

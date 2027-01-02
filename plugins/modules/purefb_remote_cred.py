@@ -100,8 +100,14 @@ options:
       I(resource_type=targets) and I(scope_type=realms). The array refuses
       the credential until the target is shared, which check mode cannot
       foresee.
-    - A realm-scoped administrator sees only the targets that are shared
-      with its realm.
+    - The array does not create a remote credential in a realm for a
+      connected array. With I(state=present) a credential named
+      C(realm::name) that does not exist yet, with a connected array as
+      I(target), given by name or by management address, fails before
+      anything is sent, in check mode as well.
+    - A realm-scoped administrator sees only the S3 targets that are shared
+      with its realm. An administrator whose realm has a realm connection is
+      shown the connected array as well, without its addresses.
     - A remote realm cannot be given as the target.
     required: true
     type: str
@@ -403,8 +409,27 @@ def _fail_not_connected(module):
     module.fail_json(msg=msg)
 
 
+def _fail_realm_on_array_connection(module):
+    """Fail for a new credential in a realm whose target is a connected array
+
+    The array creates a remote credential in a realm for an S3 target that
+    is shared with the realm and refuses one for an array connection. The
+    names of the task decide that once the target is resolved, so the task
+    fails before the check-mode exit and before anything is sent.
+    """
+    module.fail_json(
+        msg="Remote credential {0} is in a realm and target {1} is a connected "
+        "array: the array does not create a remote credential in a realm for "
+        "an array connection. A remote credential in a realm needs an S3 "
+        "target that is shared with the realm.".format(
+            module.params["name"], module.params["target"]
+        )
+    )
+
+
 def get_connected(module, blade):
-    """Return the name of the array or target, and whether it is connected
+    """Return the name of the array or target, whether it is connected, and
+    whether it is a connected array
 
     The name the array stores is returned, so that a target given in another
     letter case, or a connected array given by its management address, is
@@ -412,7 +437,9 @@ def get_connected(module, blade):
     value is False and the name is that of the array connection or target
     that matches in another state, or None when none does. A credential is
     created and changed for a connected target only; a credential that the
-    array holds for one in another state can still be deleted.
+    array holds for one in another state can still be deleted. The third
+    value is True when the connected match is an array connection, and
+    False for an S3 target and when nothing connected matches.
     """
     found = None
     api_version = get_rest_api_version(blade)
@@ -432,7 +459,7 @@ def get_connected(module, blade):
             or target.management_address == module.params["target"]
         ):
             if target.status in CONNECTED:
-                return remote, True
+                return remote, True, True
             found = found or remote
     if (
         LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
@@ -444,9 +471,9 @@ def get_connected(module, blade):
     for target in _items(module, connected_targets, "targets"):
         if _same_name(target.name, module.params["target"]):
             if target.status in CONNECTED:
-                return target.name, True
+                return target.name, True, False
             found = found or target.name
-    return found, False
+    return found, False, False
 
 
 def get_remote_cred(module, blade):
@@ -612,7 +639,7 @@ def main():
         fleet_res = blade.get_fleets()
         if fleet_res.status_code == 200 and list(fleet_res.items):
             module.params["context"] = local_array_name(module, blade)
-    target, connected = get_connected(module, blade)
+    target, connected, array_connection = get_connected(module, blade)
 
     if not connected:
         if state == "present":
@@ -628,6 +655,8 @@ def main():
     remote_cred = get_remote_cred(module, blade)
 
     if state == "present" and not remote_cred:
+        if array_connection and _realm_of(module.params["name"]):
+            _fail_realm_on_array_connection(module)
         create_credential(module, blade)
     elif state == "present":
         update_credential(module, blade, remote_cred)

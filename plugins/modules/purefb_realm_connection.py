@@ -131,15 +131,16 @@ options:
     default: false
   wait:
     description:
-    - Wait for the realm connection to report C(CONNECTED) before returning.
+    - Wait for the realm connection to report the status C(connected) before
+      returning. The status is compared without regard to letter case.
     - Applies after a connection is created and to an existing connection
-      that is not yet C(CONNECTED).
+      that is not yet C(connected).
     - Not used when I(generate_key) or I(invalidate_keys) is set.
     type: bool
     default: false
   wait_timeout:
     description:
-    - Seconds to wait for C(CONNECTED) when I(wait) is true.
+    - Seconds to wait for the status C(connected) when I(wait) is true.
     type: int
     default: 300
 extends_documentation_fragment:
@@ -220,10 +221,13 @@ connection:
       sample: finance-dr
     status:
       description:
-      - Connection status, one of C(CONNECTING), C(CONNECTED),
-        C(DISCONNECTED) or C(UNREACHABLE).
+      - Connection status, as the FlashBlade reports it. A working
+        connection is reported as C(connected).
+      - The REST API reference names the values C(CONNECTING),
+        C(CONNECTED), C(DISCONNECTED) and C(UNREACHABLE) in upper case, so
+        compare the status without regard to letter case.
       type: str
-      sample: CONNECTED
+      sample: connected
 key:
   description:
   - The connection key generated for the local I(realm).
@@ -503,13 +507,23 @@ def _remote_connection_key(module, remote_system):
     return list(res.items)[0].connection_key
 
 
+def _is_connected(connection):
+    """Whether the FlashBlade reports the realm connection as connected.
+
+    The status is compared without regard to letter case: the FlashBlade
+    reports connected, the REST API reference names the value CONNECTED.
+    """
+    status = getattr(connection, "status", None)
+    return isinstance(status, str) and status.lower() == "connected"
+
+
 def wait_for_connected(module, blade, changed):
-    """Poll the connection until it reports CONNECTED or the timeout expires."""
+    """Poll the connection until it reports connected or the timeout expires."""
     deadline = time.time() + module.params["wait_timeout"]
     while True:
         connection = get_connection(module, blade)
         status = getattr(connection, "status", None) if connection else None
-        if status == "CONNECTED":
+        if _is_connected(connection):
             return connection
         if time.time() >= deadline:
             module.fail_json(
@@ -760,9 +774,7 @@ def main():
     if state == "present":
         connection = get_connection(module, blade)
         if connection:
-            if module.params["wait"] and getattr(connection, "status", None) != (
-                "CONNECTED"
-            ):
+            if module.params["wait"] and not _is_connected(connection):
                 connection = wait_for_connected(module, blade, False)
             module.exit_json(changed=False, connection=connection_to_dict(connection))
         create_connection(module, blade)

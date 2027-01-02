@@ -31,8 +31,10 @@ description:
       C(realm::name). A realm-scoped administrator must use the
       realm-qualified name; a bare name is not resolved to the
       administrator's realm.
-    - Array connections are not visible to a realm-scoped administrator, so
-      the module cannot create a replica link for such an administrator.
+    - A realm-scoped administrator whose realm has a realm connection is
+      shown the array connection with its remote name, status, type and
+      version and without its addresses, so for such an administrator
+      I(target_array) finds the array by its name only.
 author: Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
   name:
@@ -111,6 +113,8 @@ options:
     description:
      - Confirmation that you wish to delete a filesystem replica link
      - This may cancel any in-progress replication transfers)
+     - The array can refuse to delete a replica link that has replicated
+       unless this is set, also when no transfer is shown as in progress.
     type: bool
     default: false
   link_type:
@@ -564,16 +568,14 @@ def _check_destroyed(module, file_system):
 def _not_connected_message(module, connections):
     """Say why target_array is not a connected array.
 
-    The array shows no array connection to a realm-scoped administrator, and
-    the module resolves target_array against the array connections only, so
-    a remote realm is never found.
+    The array may show no array connection to the identity of the task; a
+    realm-scoped administrator whose realm has a realm connection is shown
+    the array connection. The module resolves target_array against the
+    array connections only, so a remote realm is never found.
     """
     msg = "Target array {0} is not connected".format(module.params["target_array"])
     if not connections:
-        msg += (
-            ": no array connection is visible to this identity (array "
-            "connections are not visible to a realm-scoped administrator)"
-        )
+        msg += ": no array connection is visible to this identity"
     if _realm_of(module.params["name"]):
         msg += (
             ". File system {0} is in a realm; target_array takes a connected "

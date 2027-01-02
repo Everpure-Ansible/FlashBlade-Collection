@@ -2602,11 +2602,31 @@ def generate_snap_dict(blade):
     return snap_info
 
 
+def _transfer_key(transfer, position):
+    """Key of a snapshot transfer record: the name of its snapshot.
+
+    The array keeps the transfer records of an eradicated snapshot and
+    returns them without a name. Such a record is keyed by its own id, which
+    every record carries and no other record shares, so each record keeps
+    its entry and no key is null. A record that carries neither is keyed by
+    its position in the answer.
+    """
+    return (
+        getattr(transfer, "name", None)
+        or getattr(transfer, "id", None)
+        or "transfer-{0}".format(position)
+    )
+
+
 def generate_snap_transfer_dict(blade):
+    """Transfer status of file system snapshots, keyed by snapshot name.
+
+    The record of an eradicated snapshot has no name and is keyed by its id.
+    """
     snap_transfer_info = {}
     snap_transfers = list(blade.get_file_system_snapshots_transfer().items)
-    for snap_transfer in snap_transfers:
-        transfer = snap_transfer.name
+    for position, snap_transfer in enumerate(snap_transfers, 1):
+        transfer = _transfer_key(snap_transfer, position)
         snap_transfer_info[transfer] = {
             "completed": snap_transfer.completed,
             "data_transferred": snap_transfer.data_transferred,
@@ -2625,14 +2645,22 @@ def generate_fs_repl_transfer_dict(blade):
 
     Keyed by snapshot name and then by remote array, so a snapshot that
     replicates to several arrays (fan-out) keeps one entry per transfer.
+    The record of an eradicated snapshot has no name: it is keyed by its id,
+    see _transfer_key(), and then by the name of its remote or, as the array
+    returns such a record without that name, by the id of its remote.
     """
     fs_transfer_info = {}
     res = blade.get_file_system_replica_links_transfer()
     if res.status_code != 200:
         return fs_transfer_info
-    for transfer in list(res.items):
+    for position, transfer in enumerate(list(res.items), 1):
         remote = getattr(getattr(transfer, "remote", None), "name", None)
-        fs_transfer_info.setdefault(transfer.name, {})[remote] = {
+        key = _transfer_key(transfer, position)
+        remote_key = remote
+        if not transfer.name:
+            remote_id = getattr(getattr(transfer, "remote", None), "id", None)
+            remote_key = remote or remote_id or key
+        fs_transfer_info.setdefault(key, {})[remote_key] = {
             "completed": transfer.completed,
             "data_transferred": transfer.data_transferred,
             "progress": transfer.progress,

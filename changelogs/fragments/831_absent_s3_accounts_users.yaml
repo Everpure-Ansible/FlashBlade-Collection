@@ -1,19 +1,19 @@
 bugfixes:
-  - purefb_s3acc - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a
+  - purefb_s3acc - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no change, with a
     warning, and deletes no account.
   - purefb_s3acc - ``state=absent`` does not check ``account_exports``.
   - purefb_s3acc - ``state=absent`` looks up the users and buckets of the account, and deletes it, under the name the
     array returned.
   - purefb_s3acc - a ``context`` that names no array of the fleet fails with a message that says so.
   - purefb_s3acc_export - ``state=absent`` reports no change, with a warning, for an ``account`` or ``server`` that is
-    empty or holds a comma, ``*`` or a quote.
+    empty or holds a list of names, ``*`` or a quote.
   - purefb_s3acc_export - ``state=absent`` reports no change, with a warning, for an account and a server that are
     not in the same realm.
   - purefb_s3acc_export - ``state=absent`` without a ``context`` reports no change on an array that is older than
     account exports.
   - purefb_s3acc_export - a ``context`` that names no array of the fleet fails with a message that says so.
   - purefb_s3user - ``state=absent`` and ``state=remove_key`` report no change, with a warning, for a ``name``, an
-    ``account`` or a ``key_name`` that is empty or holds a comma or ``*``.
+    ``account`` or a ``key_name`` that is empty or holds a list of names or ``*``.
   - purefb_s3user - ``state=remove_key`` reports no change, with a warning, for an access key of another realm or of
     another user.
   - purefb_s3user - ``state=absent`` deletes a user that is named in another letter case or with blanks around the

@@ -1,5 +1,5 @@
 bugfixes:
-  - purefb_keytabs - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control character
+  - purefb_keytabs - ``state=absent`` with a ``name`` that is empty or holds a list of names, ``*`` or a control character
     reports no change, with a warning, and deletes no keytab.
   - purefb_keytabs - ``state=absent`` reads ``name`` without the blanks around it.
 trivial:

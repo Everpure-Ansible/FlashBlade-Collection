@@ -1,0 +1,4 @@
+bugfixes:
+  - all modules - a task that only removes, such as ``state=absent``, reads one name with a comma before or
+    after it, such as ``name,``, as that name, as the array does, and removes the object of that name; most
+    modules refused such a name or found no object under it.

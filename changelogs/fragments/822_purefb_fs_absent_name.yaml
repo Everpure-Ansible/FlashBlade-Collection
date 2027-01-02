@@ -1,5 +1,5 @@
 bugfixes:
-  - purefb_fs - ``state=absent`` with a ``name`` that holds a comma or ``*`` reports no change, with a warning,
+  - purefb_fs - ``state=absent`` with a ``name`` that holds a list of names or ``*`` reports no change, with a warning,
     and removes no filesystem.
   - purefb_fs - ``state=absent`` no longer fails on a value of ``quiesce``, ``abort_quiesce``, ``worm_policy``,
     ``eradication_mode`` or ``smb_aclmode``, which a removal does not use.

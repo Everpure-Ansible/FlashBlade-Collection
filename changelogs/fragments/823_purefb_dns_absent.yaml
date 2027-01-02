@@ -1,5 +1,5 @@
 bugfixes:
-  - purefb_dns - ``state=absent`` with a ``name`` that holds a comma reports no change, with a warning,
+  - purefb_dns - ``state=absent`` with a ``name`` that holds a list of names reports no change, with a warning,
     instead of failing.
   - purefb_dns - ``state=absent`` no longer checks or reads ``source``, ``ca_certificate`` and
     ``ca_certificate_group``, so the named configuration is deleted whatever they hold.

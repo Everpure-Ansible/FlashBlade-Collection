@@ -1,6 +1,6 @@
 bugfixes:
   - purefb_policy - ``state=absent`` removes nothing and warns for a ``name``, ``account``, ``rule`` or ``user`` that
-    is empty or holds a comma or ``*``.
+    is empty or holds a list of names or ``*``.
   - purefb_policy - ``state=absent`` removes nothing and warns for an empty ``rule``, ``user``, ``client``,
     ``principal``, ``at``, ``timezone``, ``every``, ``keep_for``, ``filesystem`` or ``replica_link``, instead of
     removing the whole policy.

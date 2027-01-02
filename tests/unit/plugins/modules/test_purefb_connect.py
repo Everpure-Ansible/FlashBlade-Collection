@@ -849,15 +849,7 @@ class TestUpdateConnection:
 
         blade.patch_array_connections.assert_called_once_with(
             remote_names=["peer-array"],
-            array_connection={
-                "replication_addresses": ["10.0.1.3"],
-                "encrypted": False,
-                "throttle": {
-                    "default_limit": None,
-                    "window_limit": None,
-                    "window": {"start": None, "end": None},
-                },
-            },
+            array_connection={"replication_addresses": ["10.0.1.3"]},
         )
         module.exit_json.assert_called_once_with(changed=True)
 
@@ -1028,15 +1020,7 @@ class TestUpdateConnection:
 
         blade.patch_array_connections.assert_called_once_with(
             remote_names=["peer-array"],
-            array_connection={
-                "replication_addresses": ["10.0.1.2"],
-                "encrypted": True,
-                "throttle": {
-                    "default_limit": None,
-                    "window_limit": None,
-                    "window": {"start": None, "end": None},
-                },
-            },
+            array_connection={"encrypted": True},
             context_names=["fleet-member"],
         )
 
@@ -1297,7 +1281,7 @@ class TestUpdateConnection:
         with pytest.raises(SystemExit):
             update_connection(module, blade)
 
-        assert _patched(blade)["throttle"] == {"default_limit": 5242880, "window": {}}
+        assert _patched(blade) == {"throttle": {"default_limit": 5242880}}
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_update_without_a_removal_sends_no_null(self, client):
@@ -1310,11 +1294,7 @@ class TestUpdateConnection:
         with pytest.raises(SystemExit):
             update_connection(module, blade)
 
-        assert _patched(blade) == {
-            "replication_addresses": ["10.0.1.3"],
-            "encrypted": False,
-            "throttle": {"window": {}},
-        }
+        assert _patched(blade) == {"replication_addresses": ["10.0.1.3"]}
 
     @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
     def test_limit_of_zero_without_a_stored_limit_is_no_change(self, client, option):
@@ -1416,11 +1396,7 @@ class TestUpdateConnection:
             update_connection(module, blade)
 
         blade.get_bucket_replica_links.assert_not_called()
-        assert _patched(blade) == {
-            "replication_addresses": ["10.0.1.3"],
-            "encrypted": False,
-            "throttle": {"window": {}},
-        }
+        assert _patched(blade) == {"replication_addresses": ["10.0.1.3"]}
         module.exit_json.assert_called_once_with(changed=True)
 
     def test_stored_default_limit_is_no_change(self, client):
@@ -1446,13 +1422,7 @@ class TestUpdateConnection:
         with pytest.raises(SystemExit):
             update_connection(module, blade)
 
-        assert blade.patch_array_connections.call_args[1]["array_connection"][
-            "throttle"
-        ] == {
-            "default_limit": 10485760,
-            "window_limit": None,
-            "window": {"start": None, "end": None},
-        }
+        assert _patched(blade) == {"throttle": {"default_limit": 10485760}}
         module.exit_json.assert_called_once_with(changed=True)
 
 
@@ -1604,12 +1574,11 @@ class TestMain:
         _run_main(module, blade)
 
         module.fail_json.assert_not_called()
-        assert blade.patch_array_connections.call_args[1]["array_connection"][
-            "throttle"
-        ] == {
-            "default_limit": None,
-            "window_limit": 10485760,
-            "window": {"start": 7200000, "end": 28800000},
+        assert _patched(blade) == {
+            "throttle": {
+                "window_limit": 10485760,
+                "window": {"start": 7200000, "end": 28800000},
+            }
         }
         module.exit_json.assert_called_once_with(changed=True)
 
@@ -2414,3 +2383,426 @@ class TestDisconnectBeforeTheArraysTakeAContext:
             "Failed to read the array name. Error: Operation not permitted."
         )
         assert _writes(blade) == []
+
+
+NO_SIZES = ["abc", "5X", "5Mb", "-5M", "M", "  ", "five", "9" * 400]
+NOT_A_SIZE = (
+    "{0} {1} is not a valid size. Give the bytes as a number, or a number "
+    "with a B, K, M or G unit, for example 5M or 28G"
+)
+
+
+class TestLimitThatIsNoSize:
+    """A bandwidth limit the module cannot read as a size is decided by the
+    task alone."""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    @pytest.mark.parametrize("value", NO_SIZES)
+    def test_limit_that_is_no_size_is_refused_before_any_request(
+        self, client, option, value, check_mode
+    ):
+        module = _module(check_mode=check_mode, **{option: value})
+        blade = _blade([_target()])
+
+        login = _run_main(module, blade)
+
+        assert _failure(module) == NOT_A_SIZE.format(option, value)
+        module.exit_json.assert_not_called()
+        login.assert_not_called()
+        client.assert_not_called()
+        assert blade.method_calls == []
+
+    def test_first_limit_that_is_no_size_is_named(self, client):
+        module = _module(default_limit="abc", window_limit="xyz")
+
+        login = _run_main(module, _blade([_target()]))
+
+        assert _failure(module) == NOT_A_SIZE.format("default_limit", "abc")
+        login.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "value, size",
+        [
+            ("5242880", 5242880),
+            ("5M", 5242880),
+            ("5MB", 5242880),
+            ("5.5M", 5767168),
+            ("1G", 1073741824),
+            ("28G", 30064771072),
+        ],
+    )
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_size_is_read_and_sent_as_before(self, client, option, value, size):
+        module = _module(**{option: value})
+        blade = _blade([_target()])
+        client.return_value = _remote()
+
+        login = _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        login.assert_called_once()
+        assert _patched(blade)["throttle"][option] == size
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("value", ["0", "0B", "0M", ""])
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_no_limit_is_not_refused(self, client, option, value):
+        """A 0 and an option given empty ask for no limit, as before."""
+        module = _module(**{option: value})
+        blade = _blade([_target()])
+        client.return_value = _remote()
+
+        login = _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        login.assert_called_once()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize(
+        "option, value, message",
+        [
+            ("default_limit", "1M", "Default Bandwidth must be between 5MB and 28GB"),
+            ("default_limit", "29G", "Default Bandwidth must be between 5MB and 28GB"),
+            ("window_limit", "1", "Window Bandwidth must be between 5MB and 28GB"),
+        ],
+    )
+    def test_size_out_of_range_keeps_its_message(self, client, option, value, message):
+        module = _module(**{option: value})
+        blade = _blade([_target()])
+
+        login = _run_main(module, blade)
+
+        assert _failure(module) == message
+        login.assert_called_once()
+        assert _writes(blade) == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("option", ["default_limit", "window_limit"])
+    def test_disconnect_does_not_read_the_limits(self, client, option, check_mode):
+        module = _module(
+            check_mode=check_mode, state="absent", target_api=None, **{option: "abc"}
+        )
+        blade = _blade([_target()])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+def _typed(kind, management_address=REMOTE_URL):
+    """An array connection as an array with fleets lists it: with its type."""
+    target = _target(management_address)
+    target.type = kind
+    return target
+
+
+class TestConnectionType:
+    """The connection a fleet holds to a member is listed next to the
+    replication connections. It is never the connection of the task."""
+
+    def test_fleet_management_connection_is_not_the_connection_of_the_task(
+        self, client
+    ):
+        blade = _blade([_typed("fleet-management")])
+
+        assert _check_connected(_module(), blade) is None
+        client.assert_not_called()
+
+    def test_fleet_management_connection_formed_by_the_remote_array_is_passed_over(
+        self, client
+    ):
+        """Its array is not asked for its name, so target_api is not needed."""
+        module = _module(state="absent", target_api=None)
+        blade = _blade([_typed("fleet-management", management_address=None)])
+
+        assert _check_connected(module, blade) is None
+        client.assert_not_called()
+        module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("first", ["fleet-management", "async-replication"])
+    def test_replication_connection_is_found_next_to_a_fleet_management_connection(
+        self, client, first
+    ):
+        fleet = _typed("fleet-management")
+        replication = _typed("async-replication")
+        listed = [fleet, replication]
+        if first == "async-replication":
+            listed.reverse()
+
+        assert _check_connected(_module(), _blade(listed)) is replication
+
+    @pytest.mark.parametrize("kind", ["async-replication", "another-type", None, ""])
+    def test_connection_of_any_other_type_is_found_as_before(self, client, kind):
+        target = _typed(kind)
+
+        assert _check_connected(_module(), _blade([target])) is target
+
+    def test_connection_listed_without_a_type_is_found_as_before(self, client):
+        """An array without fleets lists no type."""
+        target = _target()
+        assert not hasattr(target, "type")
+
+        assert _check_connected(_module(), _blade([target])) is target
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_absent_leaves_a_fleet_management_connection_alone(
+        self, client, check_mode
+    ):
+        module = _module(check_mode=check_mode, state="absent", target_api=None)
+        blade = _blade([_typed("fleet-management")])
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        client.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_absent_removes_the_replication_connection_next_to_it(self, client):
+        module = _module(state="absent", target_api=None)
+        blade = _blade([_typed("fleet-management"), _typed("async-replication")])
+
+        _run_main(module, blade)
+
+        assert _writes(blade) == ["delete_array_connections"]
+        blade.delete_array_connections.assert_called_once_with(
+            remote_names=["peer-array"]
+        )
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_present_connects_next_to_a_fleet_management_connection(
+        self, client, check_mode
+    ):
+        """No replication connection exists, so one is created."""
+        module = _module(check_mode=check_mode)
+        blade = _blade([_typed("fleet-management")])
+        remote = client.return_value = _remote()
+
+        _run_main(module, blade)
+
+        module.fail_json.assert_not_called()
+        blade.patch_array_connections.assert_not_called()
+        if check_mode:
+            assert _writes(blade) == []
+            assert _writes(remote) == []
+        else:
+            assert _writes(remote) == ["post_array_connections_connection_key"]
+            assert _writes(blade) == ["post_array_connections"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("first", ["fleet-management", "async-replication"])
+    def test_update_compares_the_replication_connection(self, client, first):
+        fleet = _typed("fleet-management")
+        fleet.throttle.default_limit = 10485760
+        fleet.encrypted = True
+        replication = _typed("async-replication")
+        replication.throttle.default_limit = 5242880
+        listed = [fleet, replication]
+        if first == "async-replication":
+            listed.reverse()
+        module = _module(default_limit="5M")
+        blade = _blade(listed)
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert _writes(blade) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_update_finds_no_connection_in_a_fleet_management_connection(self, client):
+        module = _module(default_limit="5M")
+        blade = _blade([_typed("fleet-management")])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _failure(module) == "No connection to remote array peer-array found"
+        assert _writes(blade) == []
+
+
+def _limited():
+    """A connection with both limits: 5M, and 10M from 1AM to 7AM."""
+    target = _target()
+    target.throttle.default_limit = 5242880
+    target.throttle.window_limit = 10485760
+    target.throttle.window.start = 3600000
+    target.throttle.window.end = 25200000
+    return target
+
+
+WINDOW = {"start": 3600000, "end": 25200000}
+
+
+class TestUpdateSendsOnlyWhatDiffers:
+    """An update holds the fields that differ and no others, so it cannot
+    write a field the task does not change."""
+
+    @pytest.mark.parametrize(
+        "task, body",
+        [
+            ({"default_limit": "10M"}, {"throttle": {"default_limit": 10485760}}),
+            (
+                {"window_limit": "5M"},
+                {"throttle": {"window_limit": 5242880, "window": WINDOW}},
+            ),
+            (
+                {"window_start": "12AM"},
+                {
+                    "throttle": {
+                        "window_limit": 10485760,
+                        "window": {"start": 0, "end": 25200000},
+                    }
+                },
+            ),
+            (
+                {"window_end": "1AM"},
+                {
+                    "throttle": {
+                        "window_limit": 10485760,
+                        "window": {"start": 3600000, "end": 3600000},
+                    }
+                },
+            ),
+            ({"encrypted": True}, {"encrypted": True}),
+            ({"target_repl": ["10.0.1.3"]}, {"replication_addresses": ["10.0.1.3"]}),
+            (
+                {
+                    "target_repl": ["10.0.1.3"],
+                    "encrypted": True,
+                    "default_limit": "10M",
+                    "window_limit": "5M",
+                },
+                {
+                    "replication_addresses": ["10.0.1.3"],
+                    "encrypted": True,
+                    "throttle": {
+                        "default_limit": 10485760,
+                        "window_limit": 5242880,
+                        "window": WINDOW,
+                    },
+                },
+            ),
+            # the limits as they are stored, next to a change
+            (
+                {
+                    "default_limit": "5M",
+                    "window_limit": "10M",
+                    "window_start": "1AM",
+                    "window_end": "7AM",
+                    "encrypted": True,
+                },
+                {"encrypted": True},
+            ),
+            # an update that removes a limit
+            ({"default_limit": "0"}, {"throttle": {"default_limit": None}}),
+            (
+                {"default_limit": "0", "encrypted": True},
+                {"encrypted": True, "throttle": {"default_limit": None}},
+            ),
+            (
+                {"window_limit": "0", "target_repl": ["10.0.1.3"]},
+                {
+                    "replication_addresses": ["10.0.1.3"],
+                    "throttle": {
+                        "window_limit": None,
+                        "window": {"start": None, "end": None},
+                    },
+                },
+            ),
+        ],
+    )
+    def test_update_sends_the_fields_that_differ(self, client, task, body):
+        module = _module(**task)
+        blade = _blade([_limited()])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        module.fail_json.assert_not_called()
+        assert _patched(blade) == body
+        assert blade.patch_array_connections.call_args[1]["remote_names"] == [
+            "peer-array"
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_first_window_limit_without_times_is_sent_with_its_window(self, client):
+        """The array takes a window limit and a window only together: the
+        window goes with the limit, as it always did."""
+        module = _module(window_limit="10M")
+        blade = _blade([_target()])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _patched(blade) == {"throttle": {"window_limit": 10485760, "window": {}}}
+
+    def test_update_that_removes_nothing_goes_through_the_models(self, client):
+        """The models leave out what is not set, where a dict sends a null."""
+        module = _module(window_limit="10M", encrypted=True)
+        blade = _blade([_target()])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        body = blade.patch_array_connections.call_args[1]["array_connection"]
+        assert isinstance(body, _Model)
+        assert isinstance(body["throttle"], _Model)
+        assert isinstance(body["throttle"]["window"], _Model)
+
+    def test_update_that_removes_a_limit_is_a_plain_body(self, client):
+        module = _module(default_limit="0", encrypted=True)
+        blade = _blade([_limited()])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        body = blade.patch_array_connections.call_args[1]["array_connection"]
+        assert not isinstance(body, _Model)
+        assert body == {"encrypted": True, "throttle": {"default_limit": None}}
+
+    @pytest.mark.parametrize(
+        "task",
+        [
+            {},
+            {"default_limit": "5M"},
+            {"window_limit": "10M", "window_start": "1AM", "window_end": "7AM"},
+            {"target_repl": ["10.0.1.2"]},
+            {"encrypted": False},
+        ],
+    )
+    def test_task_that_changes_nothing_sends_nothing(self, client, task):
+        module = _module(**task)
+        blade = _blade([_limited()])
+        remote = client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        assert _writes(blade) == []
+        assert _writes(remote) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_context_goes_with_an_update_of_one_field(self, client):
+        module = _module(context="fleet-member", default_limit="10M")
+        blade = _blade([_limited()])
+        client.return_value = _remote()
+
+        with pytest.raises(SystemExit):
+            update_connection(module, blade)
+
+        blade.patch_array_connections.assert_called_once_with(
+            remote_names=["peer-array"],
+            array_connection={"throttle": {"default_limit": 10485760}},
+            context_names=["fleet-member"],
+        )

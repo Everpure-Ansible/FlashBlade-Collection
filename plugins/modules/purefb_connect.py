@@ -21,6 +21,9 @@ version_added: '1.0.0'
 short_description: Manage replication connections between two FlashBlades
 description:
 - Manage replication connections to specified remote FlashBlade system
+- The connection a fleet holds to one of its members (type
+  C(fleet-management)) is not a replication connection and is not taken for
+  the connection to the array at I(target_url).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
 options:
@@ -181,6 +184,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 CONTEXT_API_VERSION = "2.17"
 # From REST 2.22 GET /arrays takes a fleet context.
 ARRAY_CONTEXT_API_VERSION = "2.22"
+# The type of the connection a fleet holds to each of its members
+FLEET_CONNECTION_TYPE = "fleet-management"
 FAN_IN_MAXIMUM = 5
 FAN_OUT_MAXIMUM = 5
 
@@ -247,6 +252,18 @@ def _connection_key(module, remote_system, remote_array):
     return list(res.items)[0].connection_key
 
 
+def _replication_connection(connection):
+    """Say whether a connection can be the replication connection of the task
+
+    An array lists the connection a fleet holds to a member next to the
+    replication connections, with the type fleet-management. The module
+    manages replication connections, so that one is never the connection of
+    the task. A connection of any other type, or listed without a type, is
+    taken as it always was.
+    """
+    return str(getattr(connection, "type", None)).lower() != FLEET_CONNECTION_TYPE
+
+
 def _check_connected(module, blade):
     api_version = get_rest_api_version(blade)
     if (
@@ -258,6 +275,8 @@ def _check_connected(module, blade):
         res = blade.get_array_connections()
     connected_blades = list(_checked(module, res, "the array connections").items)
     for target in connected_blades:
+        if not _replication_connection(target):
+            continue
         if target.management_address is None:
             remote_array = _remote_array_name(module, _remote_client(module))
             if target.remote.name == remote_array:
@@ -279,14 +298,16 @@ def _limit(value):
     return human_to_bytes(value) or None
 
 
-def _removal_body(current, new):
-    """Return the body of an update that removes a limit
+def _update_body(current, new):
+    """Return the body of an update: the fields that differ, and no others
+
+    A field the task does not change is left out, so the update cannot write
+    it. The array takes a window limit and its window only together, so they
+    are sent, and removed, together.
 
     The array removes a limit only for an explicit null. The SDK models leave
     a field that is None out of a request, while a plain dict is sent as it
-    is: so the body is a dict of what changes, with a null for what is
-    removed. The array takes a window limit and its window only together, so
-    they are sent, and removed, together"""
+    is: so the body is a dict, with a null for what is removed"""
     body = dict(
         (field, new[field])
         for field in ("replication_addresses", "encrypted")
@@ -302,8 +323,23 @@ def _removal_body(current, new):
     ]:
         throttle["window_limit"] = wanted["window_limit"]
         throttle["window"] = {"start": wanted["start"], "end": wanted["end"]}
-    body["throttle"] = throttle
+    if throttle:
+        body["throttle"] = throttle
     return body
+
+
+def _as_models(body):
+    """Return the body of an update as the SDK models
+
+    For an update that removes nothing: the models leave a value that is
+    not set out of the request, where a plain dict would send a null"""
+    fields = dict(body)
+    if "throttle" in fields:
+        throttle = dict(fields["throttle"])
+        if "window" in throttle:
+            throttle["window"] = TimeWindow(**throttle["window"])
+        fields["throttle"] = Throttle(**throttle)
+    return ArrayConnectionPost(**fields)
 
 
 def break_connection(module, blade, target_blade):
@@ -474,6 +510,7 @@ def update_connection(module, blade):
         if same_object_name(
             getattr(getattr(connection, "remote", None), "name", None), remote_name
         )
+        and _replication_connection(connection)
     ]
     # Two connected arrays can have names that differ in letter case only:
     # the connection to the array spelled as that array names itself is first
@@ -585,23 +622,10 @@ def update_connection(module, blade):
             for field in ("default_limit", "window_limit", "start", "end")
         )
         if not module.check_mode:
-            if removal:
-                connection_info = _removal_body(current_connection, new_connection)
-            else:
-                window = TimeWindow(
-                    start=new_connection["throttle"]["start"],
-                    end=new_connection["throttle"]["end"],
-                )
-                throttle = Throttle(
-                    default_limit=new_connection["throttle"]["default_limit"],
-                    window_limit=new_connection["throttle"]["window_limit"],
-                    window=window,
-                )
-                connection_info = ArrayConnectionPost(
-                    replication_addresses=new_connection["replication_addresses"],
-                    encrypted=new_connection["encrypted"],
-                    throttle=throttle,
-                )
+            # Only what differs is sent
+            connection_info = _update_body(current_connection, new_connection)
+            if not removal:
+                connection_info = _as_models(connection_info)
             if (
                 LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version)
                 and module.params["context"]
@@ -669,6 +693,16 @@ def main():
                         "for example 1AM or 11PM".format(
                             option, module.params[option], exc
                         )
+                    )
+        for option in ("default_limit", "window_limit"):
+            if module.params[option]:
+                try:
+                    human_to_bytes(module.params[option])
+                except (ValueError, OverflowError):
+                    module.fail_json(
+                        msg="{0} {1} is not a valid size. Give the bytes as a "
+                        "number, or a number with a B, K, M or G unit, for "
+                        "example 5M or 28G".format(option, module.params[option])
                     )
 
     blade = get_system(module)

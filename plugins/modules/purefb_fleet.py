@@ -32,6 +32,9 @@ options:
     description:
     - Name of the fleet.
     - If not provided local array will be used.
+    - A new fleet needs its name. I(state=create) without one fails when the
+      array is in no fleet, before anything is created and in check mode
+      too.
     - With I(member_url) and I(state=present) a name that is given has to be
       the fleet this array is a member of. Any other name fails the task
       before the array at I(member_url) is contacted and before a fleet key
@@ -101,6 +104,8 @@ options:
           skipped, which makes a rerun idempotent. Without it the module
           cannot tell whether the array is already a member and sends the
           target to the array again.
+        - The name is compared with the member list without regard to
+          letter case.
         type: str
       username:
         description:
@@ -345,6 +350,11 @@ JOINED_STATES = ["joined", "connected", "partially connected"]
 
 def create_fleet(module, blade):
     """Create new fleet - only ever called once per fleet"""
+    if not (module.params["name"] or "").strip():
+        # A fleet is created under the name of the task: without one no
+        # request can be sent. Decided before the check-mode branch, so
+        # check mode and the real run agree.
+        module.fail_json(msg="name is required to create a fleet.")
     changed = True
     if not module.check_mode:
         res = blade.post_fleets(names=[module.params["name"]])
@@ -656,6 +666,21 @@ def _find_member(module, members, name):
     return members[matches[0]] if matches else None
 
 
+def _listed_as(members, name):
+    """Return the fleet members that are listed under I(name).
+
+    The fleet compares names without regard to letter case and lists a
+    member in the spelling it stores. The member listed exactly as the name
+    is given is the one; without it, every member of that name in another
+    letter case is returned.
+    """
+    if name in members:
+        return [members[name]]
+    return [
+        member for listed, member in members.items() if same_object_name(listed, name)
+    ]
+
+
 def _mask(module, secret):
     """Have the module mask I(secret) in everything it reports.
 
@@ -846,7 +871,11 @@ def add_fleet_members_batch(module, blade):
     targets = []
     for member in module.params["members"]:
         name = member.get("name")
-        if name and name in existing and existing[name].status in ["joined", "joining"]:
+        # a member is found in whatever letter case the task names it
+        if name and any(
+            listed.status in ["joined", "joining"]
+            for listed in _listed_as(existing, name)
+        ):
             continue
         targets.append(member)
     if not targets:

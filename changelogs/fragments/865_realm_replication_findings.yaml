@@ -1,0 +1,7 @@
+bugfixes:
+  - purefb_realm_connection - ``wait`` ends when the realm connection reports the status ``connected`` in any letter
+    case, instead of failing after ``wait_timeout`` on a working connection.
+  - purefb_remote_cred - a new credential in a realm whose ``target`` is a connected array fails before anything is
+    sent, in check mode too, instead of reporting a change in check mode.
+  - purefb_info - ``snap_transfers`` and ``fs_replica_transfers`` list every transfer record that has no snapshot name
+    under its id, instead of one entry under the key ``null``.

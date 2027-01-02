@@ -645,10 +645,7 @@ REALM_HINT = (
     "File system realm1::fs1 is in a realm; target_array takes a connected "
     "array, a remote realm is not supported as the target"
 )
-NOT_VISIBLE = (
-    "no array connection is visible to this identity (array connections are "
-    "not visible to a realm-scoped administrator)"
-)
+NOT_VISIBLE = "no array connection is visible to this identity"
 
 
 class TestArrayConnectionsRead:
@@ -746,6 +743,67 @@ class TestNotConnectedMessage:
         _run_main(module, blade)
         assert _fail_msg(module) == "Target array arrayZ is not connected"
         blade.post_file_system_replica_links.assert_not_called()
+
+    @pytest.mark.parametrize("name", ["fs1", "realm1::fs1"])
+    def test_message_makes_no_claim_about_realm_administrators(self, name):
+        """A realm-scoped administrator whose realm has a realm connection is
+        shown the array connection, so the refusal says what was read and
+        not who can read it."""
+        module = _module(_params(name=name, target_array="arrayB"))
+        blade = _blade(connections=[])
+        _run_main(module, blade)
+        message = _fail_msg(module)
+        assert message.startswith(
+            "Target array arrayB is not connected: no array connection is "
+            "visible to this identity"
+        )
+        assert "realm-scoped administrator" not in message
+        blade.post_file_system_replica_links.assert_not_called()
+
+    def test_realm_administrator_shown_the_connection_without_addresses(self):
+        """What the array shows a realm-scoped administrator whose realm has
+        a realm connection: the array connection with its remote name and
+        status and no address. The array is found by its name only."""
+        shown = _connection("arrayB", address=None)
+        module = _module(
+            _params(name="realm1::fs1", target_array="ARRAYB"), check_mode=True
+        )
+        blade = _blade(connections=[shown])
+        _run_main(module, blade)
+        module.exit_json.assert_called_once_with(changed=True)
+
+        module = _module(
+            _params(name="realm1::fs1", target_array="10.0.0.2"), check_mode=True
+        )
+        blade = _blade(connections=[shown])
+        _run_main(module, blade)
+        assert _fail_msg(module) == (
+            "Target array 10.0.0.2 is not connected. " + REALM_HINT
+        )
+
+
+class TestDocumentedVisibilityAndInProgress:
+    """The documentation says what was seen on an array and no more"""
+
+    @staticmethod
+    def _documentation():
+        return " ".join(sys.modules[MODULE].DOCUMENTATION.split())
+
+    def test_description_does_not_say_connections_are_never_shown(self):
+        text = self._documentation()
+        assert "not visible to a realm-scoped administrator" not in text
+        assert (
+            "A realm-scoped administrator whose realm has a realm connection is "
+            "shown the array connection" in text
+        )
+        assert "without its addresses" in text
+
+    def test_in_progress_says_the_array_can_ask_for_it(self):
+        assert (
+            "The array can refuse to delete a replica link that has replicated "
+            "unless this is set, also when no transfer is shown as in progress."
+            in self._documentation()
+        )
 
 
 class TestRealmNames:

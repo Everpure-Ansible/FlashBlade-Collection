@@ -91,6 +91,14 @@ NOT_PERMITTED = "Operation not permitted."
 NO_TARGET = "Target does not exist."
 NO_CONNECTION = "Array connection does not exist."
 NO_REALM = "Realm does not exist."
+# What the array answers to a credential in a realm for an array connection
+REALM_ON_ARRAY_CONNECTION = (
+    "Remote credentials using an array connection cannot be created in a "
+    "realm scope."
+)
+# Stands for the answer of an array without realms (REST below 2.19) to a
+# name with ::, which is not known: not an array text
+OLDER_ARRAY_ANSWER = "refused by an array without realms"
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
@@ -167,7 +175,13 @@ def _cred(name, access_key):
     return cred
 
 
-def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None):
+def _blade(
+    creds=(),
+    connections=CONNECTIONS,
+    targets=TARGETS,
+    realm_admin=None,
+    realm_connected=False,
+):
     """An array that answers the way Purity//FB does.
 
     creds are (full name, access key ID) pairs. The array keeps a remote
@@ -179,7 +193,10 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
     management access is limited to that realm: what lies outside of that
     realm is answered as if it did not exist, except that a realm outside of
     it is read as an empty list. A realm that does not exist is "does not
-    exist" for every identity.
+    exist" for every identity. With realm_connected the realm of that
+    administrator has a realm connection: the array then shows it the array
+    connections, without their addresses. A credential in a realm is refused
+    for an array connection, whoever asks.
     """
     blade = Mock()
     blade.creds = dict((name.lower(), (name, key)) for name, key in creds)
@@ -210,6 +227,8 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
             return _error(NOT_PERMITTED)
         if realm and realm not in REALMS:
             return _error("Realm does not exist.")
+        if realm and remote.lower() in [held[0].lower() for held in blade.connections]:
+            return _error(REALM_ON_ARRAY_CONNECTION)
         if realm and realm not in SHARED.get(remote.lower(), ()):
             return _error(
                 "Target '{0}' is not shared into realm '{1}'.".format(remote, realm)
@@ -241,6 +260,11 @@ def _blade(creds=(), connections=CONNECTIONS, targets=TARGETS, realm_admin=None)
         ]
         if remote_names and not found:
             return _error(NO_CONNECTION)
+        if realm_admin and realm_connected:
+            # the connections without their addresses
+            return _valid(
+                [_connection(held[0], None, held[2]) for held in found],
+            )
         if realm_admin:
             # 200 and no item, also for a connection asked for by its name
             return _valid()
@@ -1406,6 +1430,275 @@ class TestRealmScopedAdministrator:
             remote_names=["arrayb"]
         )
         _no_writes(blade)
+
+
+def _realm_on_array(name="realm1::cred1", target="arrayb"):
+    return (
+        "Remote credential {0} is in a realm and target {1} is a connected "
+        "array: the array does not create a remote credential in a realm for "
+        "an array connection. A remote credential in a realm needs an S3 "
+        "target that is shared with the realm.".format(name, target)
+    )
+
+
+class TestRealmCredentialOnAConnectedArray:
+    """The array creates no credential in a realm for an array connection
+
+    It answers such a request with "Remote credentials using an array
+    connection cannot be created in a realm scope." The names of the task
+    say so once the target is resolved, so a new credential fails before
+    the check-mode exit and before anything is sent.
+    """
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("target", ["arrayb", "ARRAYB", "10.10.10.30"])
+    def test_new_credential_fails_and_sends_nothing(self, target, check_mode):
+        blade = _blade()
+        module = _apply(
+            blade, name="realm1::cred1", target=target, check_mode=check_mode
+        )
+        assert _failure(module) == _realm_on_array()
+        _no_writes(blade)
+        assert _stored(blade) == {}
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("status", ["connecting", "partially_connected"])
+    def test_every_status_that_counts_as_connected(self, status, check_mode):
+        blade = _blade(connections=[("arrayb", "10.10.10.30", status)])
+        module = _apply(
+            blade, name="realm1::cred1", target="arrayb", check_mode=check_mode
+        )
+        assert _failure(module) == _realm_on_array()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_reads_are_those_of_a_create(self, check_mode):
+        """The task fails once the credential was looked for and not found."""
+        blade = _blade()
+        module = _apply(
+            blade, name="realm1::cred1", target="arrayb", check_mode=check_mode
+        )
+        assert _failure(module) == _realm_on_array()
+        blade.get_array_connections.assert_called_once_with()
+        blade.get_targets.assert_not_called()
+        blade.get_object_store_remote_credentials.assert_called_once_with(
+            names=["arrayb/realm1::cred1"]
+        )
+        blade.get_realms.assert_not_called()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_is_not_looked_up(self, check_mode):
+        """The realm part of the name decides, whether the realm exists or not."""
+        blade = _blade()
+        module = _apply(
+            blade, name="norealm::cred1", target="arrayb", check_mode=check_mode
+        )
+        assert _failure(module) == _realm_on_array(name="norealm::cred1")
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_fleet_context(self, check_mode):
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            context="fb-other",
+            check_mode=check_mode,
+        )
+        assert _failure(module) == _realm_on_array()
+        blade.get_array_connections.assert_called_once_with(context_names=["fb-other"])
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_administrator_who_is_shown_the_array_connection(self, check_mode):
+        """The realm of the administrator has a realm connection: the array
+        shows it the array connection, without an address."""
+        blade = _blade(realm_admin="realm1", realm_connected=True)
+        module = _apply(
+            blade, name="realm1::cred1", target="arrayb", check_mode=check_mode
+        )
+        assert _failure(module) == _realm_on_array()
+        module = _apply(
+            blade, name="realm1::cred1", target="10.10.10.30", check_mode=check_mode
+        )
+        assert _failure(module) == (
+            "Selected target 10.10.10.30 is not connected, "
+            "or is not visible to this user. A remote credential in a realm "
+            "needs an S3 target that is shared with the realm."
+        )
+        _no_writes(blade)
+
+    def test_what_the_array_answers_to_such_a_request(self):
+        """The stand-in refuses the request as the array does."""
+        blade = _blade()
+        answer = blade.post_object_store_remote_credentials(
+            names=["arrayb/realm1::cred1"], remote_credentials=BODY
+        )
+        assert answer.status_code == 400
+        assert answer.errors[0].message == REALM_ON_ARRAY_CONNECTION
+        assert _stored(blade) == {}
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_array_level_credential_for_the_array_is_created(self, check_mode):
+        """Regression: a name without a realm is not refused."""
+        blade = _blade()
+        module = _apply(blade, target="arrayb", check_mode=check_mode)
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.post_object_store_remote_credentials.assert_called_once_with(
+                names=["arrayb/cred1"], remote_credentials=BODY
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_realm_credential_for_a_shared_s3_target_is_created(self, check_mode):
+        """Regression: an S3 target is not an array connection."""
+        blade = _blade()
+        module = _apply(blade, name="realm1::cred1", check_mode=check_mode)
+        assert _changed(module) is True
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.post_object_store_remote_credentials.assert_called_once_with(
+                names=["target1/realm1::cred1"], remote_credentials=BODY
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_credential_that_exists_is_left_to_the_array(self, check_mode):
+        """Not seen on an array, which refuses to create one: a credential in
+        a realm that the array shows for an array connection is compared and
+        updated as any other."""
+        blade = _blade(creds=[("arrayb/realm1::cred1", KEY)])
+        module = _apply(
+            blade, name="realm1::cred1", target="arrayb", check_mode=check_mode
+        )
+        assert _changed(module) is False
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            access_key=OTHER_KEY,
+            check_mode=check_mode,
+        )
+        assert _changed(module) is True
+        blade.post_object_store_remote_credentials.assert_not_called()
+        if check_mode:
+            _no_writes(blade)
+        else:
+            blade.patch_object_store_remote_credentials.assert_called_once_with(
+                names=["arrayb/realm1::cred1"],
+                remote_credentials={
+                    "access_key_id": OTHER_KEY,
+                    "secret_access_key": SECRET,
+                },
+            )
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_state_absent_is_not_refused(self, check_mode):
+        blade = _blade(creds=[("arrayb/realm1::cred1", KEY)])
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _changed(module) is True
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            state="absent",
+            check_mode=check_mode,
+        )
+        assert _changed(module) is False
+        _no_writes(blade)
+
+    def test_array_connection_that_is_not_connected_keeps_its_message(self):
+        blade = _blade(connections=[("arrayb", "10.10.10.30", "incompatible")])
+        module = _apply(blade, name="realm1::cred1", target="arrayb")
+        assert _failure(module) == (
+            "Selected target arrayb is not connected, "
+            "or is not visible to this user. A remote credential in a realm "
+            "needs an S3 target that is shared with the realm."
+        )
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.19", "2.24", "2.31"])
+    def test_every_rest_version_that_has_realms(self, api_version, check_mode):
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            api_version=api_version,
+            check_mode=check_mode,
+        )
+        assert _failure(module) == _realm_on_array()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("target", ["arrayb", "ARRAYB", "10.10.10.30"])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.17", "2.18"])
+    def test_array_without_realms_is_left_to_answer(self, api_version, target):
+        """An array below REST 2.19 has no realms: a name with :: is sent to
+        it as before and the answer is the array's."""
+        blade = _blade()
+        blade.post_object_store_remote_credentials.side_effect = lambda **kw: _error(
+            OLDER_ARRAY_ANSWER
+        )
+        module = _apply(
+            blade, name="realm1::cred1", target=target, api_version=api_version
+        )
+        assert _failure(module) == (
+            "Failed to create remote credential arrayb/realm1::cred1. "
+            "Error: " + OLDER_ARRAY_ANSWER
+        )
+        blade.post_object_store_remote_credentials.assert_called_once_with(
+            names=["arrayb/realm1::cred1"], remote_credentials=BODY
+        )
+        blade.get_realms.assert_not_called()
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.17", "2.18"])
+    def test_array_without_realms_in_check_mode(self, api_version):
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            api_version=api_version,
+            check_mode=True,
+        )
+        assert _changed(module) is True
+        _no_writes(blade)
+
+    def test_target_documents_the_rule(self):
+        options = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)["options"]
+        description = " ".join(options["target"]["description"])
+        assert (
+            "Purity//FB 4.8.8 and 4.8.9 do not create a remote credential in a "
+            "realm for a connected array." in description
+        )
+        assert "On an array that has realms (REST API 2.19 or later)" in description
+        assert "fails before anything is sent, in check mode as well" in description
+        # the rule is given for the versions it was seen on, not for every array
+        assert "The array does not create a remote credential" not in description
+
+    def test_target_documents_what_a_realm_administrator_is_shown(self):
+        options = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)["options"]
+        description = " ".join(options["target"]["description"])
+        assert (
+            "A realm-scoped administrator sees only the S3 targets that are "
+            "shared with its realm." in description
+        )
+        assert (
+            "An administrator whose realm has a realm connection is shown the "
+            "connected array as well, without its addresses." in description
+        )
 
 
 def _hidden(target, name="realm2::cred1", realm="realm2"):

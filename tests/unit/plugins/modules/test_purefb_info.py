@@ -14301,3 +14301,253 @@ class TestPurefbInfoReplicaLinkType:
         info = _run_main(_array_in_use(), "replication")[1]
 
         assert info["file_replication"]["fs1"]["link_type"] == "promoted"
+
+
+TRANSFER_ID_1 = "44444444-4444-4444-8444-444444444441"
+TRANSFER_ID_2 = "44444444-4444-4444-8444-444444444442"
+REMOTE_ID = "55555555-5555-4555-8555-555555555555"
+
+
+def _transfer_without_a_name(transfer_id, remote_snapshot, **fields):
+    """The transfer record of an eradicated snapshot, as the array returns it
+
+    It has an id and no name. Its local snapshot is an empty reference, its
+    remote carries an id and no name, and its remote snapshot keeps its name.
+    """
+    row = dict(
+        id=transfer_id,
+        name=None,
+        completed=STAMP,
+        data_transferred=16384,
+        progress=1.0,
+        direction="outbound",
+        local_snapshot=_Row(id=None, name=None),
+        remote=_Row(id=REMOTE_ID, name=None, resource_type=None),
+        remote_snapshot=_ref(remote_snapshot, OTHER_ID),
+        started=STAMP,
+        status="completed",
+    )
+    row.update(fields)
+    return _Row(**row)
+
+
+def _transfers_without_a_name():
+    return [
+        _transfer_without_a_name(TRANSFER_ID_1, "fs9.replica.snap1"),
+        _transfer_without_a_name(
+            TRANSFER_ID_2, "fs9.replica.snap2", data_transferred=0
+        ),
+    ]
+
+
+def _transfer_reads(rows):
+    """Both transfer reads of the replication subset answer with ``rows``"""
+    return dict(
+        get_file_system_snapshots_transfer=_listing(rows),
+        get_file_system_replica_links_transfer=_listing(rows),
+    )
+
+
+def _transfer_entry(remote_snapshot, data_transferred=16384, **extra):
+    entry = {
+        "completed": STAMP,
+        "data_transferred": data_transferred,
+        "progress": 1.0,
+        "direction": "outbound",
+        "remote": None,
+        "remote_snapshot": remote_snapshot,
+        "started": STAMP,
+        "status": "completed",
+    }
+    entry.update(extra)
+    return entry
+
+
+class TestPurefbInfoTransfersWithoutAName:
+    """The array keeps the transfer records of an eradicated snapshot and
+    returns them without a name: each record has its own entry, under its
+    id, and the entry of a record that has a name is where it was"""
+
+    # what the array in use reports for its one transfer, which has a name
+    NAMED_SNAP = {
+        "fs1.snap1": {
+            "completed": STAMP,
+            "data_transferred": 1024,
+            "progress": 1.0,
+            "direction": "outbound",
+            "remote": "fb2",
+            "remote_snapshot": "fb1:fs1.snap1",
+            "started": STAMP,
+            "status": "completed",
+        }
+    }
+    NAMED_LINK = {
+        "fs1.snap1": {
+            "fb2": {
+                "completed": STAMP,
+                "data_transferred": 1024,
+                "progress": 1.0,
+                "direction": "outbound",
+                "local_snapshot": "fs1.snap1",
+                "remote": "fb2",
+                "remote_snapshot": "fb1:fs1.snap1",
+                "started": STAMP,
+                "status": "completed",
+            }
+        }
+    }
+
+    def test_snap_transfers_keep_one_entry_for_each_record(self):
+        client = _array_in_use(**_transfer_reads(_transfers_without_a_name()))
+
+        module, info = _run_main(client, "replication")
+
+        assert info["snap_transfers"] == {
+            TRANSFER_ID_1: _transfer_entry("fs9.replica.snap1"),
+            TRANSFER_ID_2: _transfer_entry("fs9.replica.snap2", 0),
+        }
+        module.warn.assert_not_called()
+
+    def test_fs_replica_transfers_keep_one_entry_for_each_record(self):
+        client = _array_in_use(**_transfer_reads(_transfers_without_a_name()))
+
+        module, info = _run_main(client, "replication")
+
+        assert info["fs_replica_transfers"] == {
+            TRANSFER_ID_1: {
+                REMOTE_ID: _transfer_entry("fs9.replica.snap1", local_snapshot=None)
+            },
+            TRANSFER_ID_2: {
+                REMOTE_ID: _transfer_entry("fs9.replica.snap2", 0, local_snapshot=None)
+            },
+        }
+        module.warn.assert_not_called()
+
+    @pytest.mark.parametrize("section", ["snap_transfers", "fs_replica_transfers"])
+    def test_no_key_is_null(self, section):
+        client = _array_in_use(**_transfer_reads(_transfers_without_a_name()))
+
+        info = _run_main(client, "replication")[1]
+
+        assert None not in info[section]
+        assert all(isinstance(key, str) and key for key in info[section])
+        if section == "fs_replica_transfers":
+            for remotes in info[section].values():
+                assert all(isinstance(key, str) and key for key in remotes)
+
+    def test_record_with_a_name_is_reported_as_before(self):
+        """The array in use: its transfer has a name."""
+        info = _run_main(_array_in_use(), "replication")[1]
+
+        assert info["snap_transfers"] == self.NAMED_SNAP
+        assert info["fs_replica_transfers"] == self.NAMED_LINK
+
+    def test_record_with_a_name_keeps_its_entry_next_to_one_without(self):
+        named = _array_in_use_reads()
+        rows = _transfers_without_a_name()
+        client = _array_in_use(
+            get_file_system_snapshots_transfer=_listing(
+                rows[:1]
+                + list(named["get_file_system_snapshots_transfer"].items)
+                + rows[1:]
+            ),
+            get_file_system_replica_links_transfer=_listing(
+                rows[:1]
+                + list(named["get_file_system_replica_links_transfer"].items)
+                + rows[1:]
+            ),
+        )
+
+        info = _run_main(client, "replication")[1]
+
+        assert sorted(info["snap_transfers"]) == sorted(
+            [TRANSFER_ID_1, TRANSFER_ID_2, "fs1.snap1"]
+        )
+        assert info["snap_transfers"]["fs1.snap1"] == self.NAMED_SNAP["fs1.snap1"]
+        assert sorted(info["fs_replica_transfers"]) == sorted(
+            [TRANSFER_ID_1, TRANSFER_ID_2, "fs1.snap1"]
+        )
+        assert info["fs_replica_transfers"]["fs1.snap1"] == self.NAMED_LINK["fs1.snap1"]
+
+    def test_record_with_a_name_and_an_id_is_keyed_by_its_name(self):
+        """Every record of the array carries an id: it is the key only of a
+        record without a name."""
+        row = _array_in_use_reads()["get_file_system_snapshots_transfer"].items[0]
+        row.id = TRANSFER_ID_1
+        link_row = _array_in_use_reads()[
+            "get_file_system_replica_links_transfer"
+        ].items[0]
+        link_row.id = TRANSFER_ID_1
+        client = _array_in_use(
+            get_file_system_snapshots_transfer=_listing([row]),
+            get_file_system_replica_links_transfer=_listing([link_row]),
+        )
+
+        info = _run_main(client, "replication")[1]
+
+        assert info["snap_transfers"] == self.NAMED_SNAP
+        assert info["fs_replica_transfers"] == self.NAMED_LINK
+
+    def test_named_record_without_a_remote_name_is_reported_as_before(self):
+        """Regression: the second key of a record that has a name is the
+        name of its remote as the array gives it, also when it gives none."""
+        row = _array_in_use_reads()["get_file_system_replica_links_transfer"].items[0]
+        row.remote = _Row(id=REMOTE_ID, name=None)
+        client = _array_in_use(get_file_system_replica_links_transfer=_listing([row]))
+
+        info = _run_main(client, "replication")[1]
+
+        entry = dict(self.NAMED_LINK["fs1.snap1"]["fb2"], remote=None)
+        assert info["fs_replica_transfers"] == {"fs1.snap1": {None: entry}}
+
+    def test_record_without_a_name_is_keyed_by_the_name_of_its_remote(self):
+        row = _transfer_without_a_name(
+            TRANSFER_ID_1, "fs9.replica.snap1", remote=_ref("fb2", REMOTE_ID)
+        )
+        client = _array_in_use(get_file_system_replica_links_transfer=_listing([row]))
+
+        info = _run_main(client, "replication")[1]
+
+        assert info["fs_replica_transfers"] == {
+            TRANSFER_ID_1: {
+                "fb2": _transfer_entry(
+                    "fs9.replica.snap1", remote="fb2", local_snapshot=None
+                )
+            }
+        }
+
+    def test_record_without_a_name_and_without_a_remote(self):
+        row = _transfer_without_a_name(TRANSFER_ID_1, "fs9.replica.snap1", remote=None)
+        mock_blade = Mock()
+        mock_blade.get_file_system_replica_links_transfer.return_value = _listing([row])
+
+        result = generate_fs_repl_transfer_dict(mock_blade)
+
+        assert result == {
+            TRANSFER_ID_1: {
+                TRANSFER_ID_1: _transfer_entry("fs9.replica.snap1", local_snapshot=None)
+            }
+        }
+
+    @pytest.mark.parametrize("section", ["snap_transfers", "fs_replica_transfers"])
+    def test_records_that_carry_neither_a_name_nor_an_id(self, section):
+        """Not seen on an array, where every record has an id: such records
+        keep an entry each as well, under their place in the answer."""
+        rows = [
+            _transfer_without_a_name(None, "fs9.replica.snap1"),
+            _transfer_without_a_name(None, "fs9.replica.snap2"),
+        ]
+        client = _array_in_use(**_transfer_reads(rows))
+
+        info = _run_main(client, "replication")[1]
+
+        assert sorted(info[section]) == ["transfer-1", "transfer-2"]
+
+    def test_empty_name_is_no_name(self):
+        rows = [_transfer_without_a_name(TRANSFER_ID_1, "fs9.replica.snap1", name="")]
+        client = _array_in_use(**_transfer_reads(rows))
+
+        info = _run_main(client, "replication")[1]
+
+        assert list(info["snap_transfers"]) == [TRANSFER_ID_1]
+        assert list(info["fs_replica_transfers"]) == [TRANSFER_ID_1]

@@ -3429,8 +3429,6 @@ class TestDeleteOfNoHost:
         "name, label, reason",
         [
             ("acme-s3,tenant1::acme-s3", "name", LIST_OR_PATTERN),
-            ("acme-s3,", "name", LIST_OR_PATTERN),
-            (",acme-s3", "name", LIST_OR_PATTERN),
             ("acme-s3*", "name", LIST_OR_PATTERN),
             ("acme-*", "name", LIST_OR_PATTERN),
             ("*", "name", LIST_OR_PATTERN),
@@ -3470,7 +3468,7 @@ class TestDeleteOfNoHost:
         module = _module(
             check_mode=check_mode,
             state="absent",
-            name="acme-s3,",
+            name="acme-s3,other",
             hostname="s3.acme.com",
             servers=[],
             rename="acme-*",

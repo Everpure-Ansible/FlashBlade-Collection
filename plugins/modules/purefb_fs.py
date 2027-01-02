@@ -33,7 +33,8 @@ options:
         holds one. With I(state=present) such a name fails the task before
         anything is read or changed. With I(state=absent) the task reports
         no change, with a warning, and removes nothing. Use one task for
-        each filesystem.
+        each filesystem. A task that removes reads one name with a comma before
+        or after it, such as C(name,), as that name, as the array does.
       - A filesystem in a realm is named C(realm::name). Give that name, or
         give the short name together with I(realm).
       - Without I(realm) the name is sent to the array as it is given. The
@@ -655,6 +656,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_filesystem,
     get_rest_api_version,
     local_array_name,
+    use_removed_object_name,
 )
 
 EXPORT_POLICY_API_VERSION = "2.3"
@@ -2245,7 +2247,12 @@ def main():
     # Resolve the name once, before anything is read. With realm set a short
     # name means realm::name and nothing else, so a filesystem of the same
     # name outside the realm is never read, compared against or changed.
-    # Every later read and write uses module.params["name"].
+    # Every later read and write uses module.params["name"]. The array drops
+    # an empty entry of a list of names, so with state=absent a name or a
+    # realm with a stray comma is that name.
+    use_removed_object_name(module, ["name"])
+    if module.params.get("realm"):
+        use_removed_object_name(module, ["realm"])
     module.params["name"] = _resolve_name(module)
     _check_name(module)
     _check_legacy_policy_options(module)

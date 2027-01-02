@@ -51,7 +51,9 @@ options:
         or holds a comma, C(*) or a control character such as a line break,
         so for such a name the task reports no change, with a warning, and
         deletes nothing. No subnet has a name of the form C(realm::name)
-        either, so for such a name the task reports no change.
+        either, so for such a name the task reports no change. A task that
+        removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
     required: false
     default: present
     choices: [ "present", "absent" ]

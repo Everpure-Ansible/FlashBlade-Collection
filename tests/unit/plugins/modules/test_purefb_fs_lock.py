@@ -1505,13 +1505,10 @@ class TestPurefbFsLockAbsent:
         "file_system, label, shown, reason",
         [
             ("fs1,fs2", "file_system", "fs1,fs2", LIST_OR_PATTERN),
-            ("fs1,", "file_system", "fs1,", LIST_OR_PATTERN),
-            (",fs1", "file_system", ",fs1", LIST_OR_PATTERN),
             ("fs1*", "file_system", "fs1*", LIST_OR_PATTERN),
             ("*", "file_system", "*", LIST_OR_PATTERN),
             ("  ", "file_system", "  ", EMPTY),
             ("fs1\nfs2", "file_system", "fs1\nfs2", CONTROL_CHARACTER),
-            ("realm1::fs1,", "file_system", "fs1,", LIST_OR_PATTERN),
             ("realm1::fs*", "file_system", "fs*", LIST_OR_PATTERN),
             ("realm1::", "file_system", "", EMPTY),
             ("::fs1", "realm in file_system", "", EMPTY),

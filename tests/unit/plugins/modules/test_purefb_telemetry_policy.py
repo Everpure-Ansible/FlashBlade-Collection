@@ -970,8 +970,6 @@ class TestPurefbTelemetryPolicyRemovalName:
         "name",
         [
             "pol1,pol2",
-            "pol1,",
-            ",pol1",
             "pol1, pol2",
             "fs_space_metrics,device_perf_metrics",
             "pol1,fs_space_metrics",

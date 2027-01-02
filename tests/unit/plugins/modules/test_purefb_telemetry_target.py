@@ -1122,7 +1122,7 @@ class TestPurefbTelemetryTargetRemovalName:
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
         "name",
-        ["otel,otel2", "otel,otel", "otel,", ",otel", "otel, otel2", "otel*", "*"],
+        ["otel,otel2", "otel,otel", "otel, otel2", "otel*", "*"],
     )
     def test_list_or_pattern_removes_nothing(self, name, check_mode):
         blade = _array(_two_targets())

@@ -46,7 +46,8 @@ options:
       either is refused.
     - With I(state=absent) such a name, like an empty one, is the name of
       no policy. Nothing is deleted and the task reports no change, with a
-      warning.
+      warning. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     - The policy is found without regard to letter case. The module then
       uses the name as the array stores it, and creates a new policy in a
       realm with the realm prefix as the array stores it, because the array

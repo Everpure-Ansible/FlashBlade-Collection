@@ -43,7 +43,8 @@ options:
       empty or holds a comma or a C(*). C(remove_key) does the same for such
       a I(key_name), for a I(key_name) with the prefix of another realm than
       the one of I(account), and for an access key that belongs to another
-      user. Nothing is removed.
+      user. Nothing is removed. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     - The array gives the same answer for an account that the identity of the
       task is not shown. With an I(account) in a realm that the identity is
       not shown the task fails. A realm-scoped administrator is not shown the
@@ -307,6 +308,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    use_removed_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -433,6 +435,8 @@ def _absent_unless_own_key_name(module):
 
     For a name the user can hold, the blanks around it are dropped.
     """
+    # a key name with a stray comma is that name
+    use_removed_object_name(module, ["key_name"], removing=True)
     key = module.params["key_name"]
     if key is None:
         return
@@ -1355,7 +1359,9 @@ def main():
 
     # A removing task that names what cannot be there ends here, before the
     # array is contacted: no account and no user has a name that is empty
-    # or holds a comma or a *.
+    # or holds a comma or a *. The array drops an empty entry of a list of
+    # names, so a name with a stray comma is that name.
+    use_removed_object_name(module, ["name", "account"], removing=removing)
     absent_unless_one_object_name(module, _name_parts(module), removing=removing)
     if removing:
         # the array ignores blanks around a name; the name of the user is

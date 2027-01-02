@@ -78,7 +78,8 @@ options:
       - With I(state=absent) a I(resource_name) or I(scope_name) that is
         empty or holds a comma, a C(*) or a control character is not the
         name of one object. The task reports no change, with a warning,
-        and revokes nothing.
+        and revokes nothing. A task that removes reads one name with a comma
+        before or after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:
@@ -110,7 +111,8 @@ options:
       - These names are refused with I(state=present). With I(state=absent)
         no resource access is held under such a name, so the task reports
         no change and revokes nothing. It gives a warning, see
-        I(resource_name).
+        I(resource_name). A task that removes reads one name with a comma
+        before or after it, such as C(name,), as that name, as the array does.
       - You can not rename a resource access.
       - Resource access are immutable. You have to delete it and then create a new one.
     type: str
@@ -219,6 +221,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     absent_unless_one_object_name,
     get_error_message,
     get_rest_api_version,
+    use_removed_object_name,
 )
 
 MINIMUM_API_VERSION = "2.19"
@@ -587,6 +590,10 @@ def main():
 
     state = module.params["state"]
     _refuse_list_of_names(module)
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a task that revokes looks the access up
+    # under it.
+    use_removed_object_name(module, ["scope_name", "resource_name"])
     blade = get_system(module)
     api_version = get_rest_api_version(blade)
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):

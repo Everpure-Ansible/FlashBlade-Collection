@@ -44,7 +44,9 @@ options:
       with the answer of the array.
     - No LDS has a name that is empty or holds a comma, a C(*) or a control
       character such as a line break. With I(state=absent) the task reports
-      no change for such a name, with a warning, and deletes nothing.
+      no change for such a name, with a warning, and deletes nothing. A task
+      that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     type: str
     required: true
   state:

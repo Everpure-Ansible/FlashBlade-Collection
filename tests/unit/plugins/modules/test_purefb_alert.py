@@ -1065,8 +1065,6 @@ CONTROL_CHARACTER = (
 # (address of the task, address the warning shows, warning)
 NO_ADDRESSES = [
     (ADDRESS + "," + OTHER, ADDRESS + "," + OTHER, LIST_OR_PATTERN),
-    (ADDRESS + ",", ADDRESS + ",", LIST_OR_PATTERN),
-    ("," + ADDRESS, "," + ADDRESS, LIST_OR_PATTERN),
     (ADDRESS + "," + OTHER + "\n", ADDRESS + "," + OTHER, LIST_OR_PATTERN),
     ("user*@example.com", "user*@example.com", LIST_OR_PATTERN),
     ("*", "*", LIST_OR_PATTERN),

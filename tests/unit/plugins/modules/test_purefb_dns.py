@@ -2868,9 +2868,13 @@ class TestPurefbDnsCaWhiteSpace:
 # ---------------- state=absent ----------------
 
 NOTHING_REMOVED = " No DNS configuration has such a name, so nothing is removed."
+# One name with a comma before or after it: state=absent takes it for that
+# name, so it is the name of a configuration
+STRAY_COMMA_NAMES = ["dns1,", ",dns1", "dns1 , "]
 NO_CONFIGURATION = [
     (name, NAME_REFUSAL)
-    for name in NAME_LISTS + ["management,dns1", " dns1,dns2 ", "dns1 , "]
+    for name in NAME_LISTS + ["management,dns1", " dns1,dns2 "]
+    if name not in STRAY_COMMA_NAMES
 ] + [(name, NAME_BLANK_REFUSAL) for name in ONLY_BLANKS]
 # Values of the options that decide nothing for a delete: lists, patterns,
 # white space only, objects the array does not hold, and plain names.

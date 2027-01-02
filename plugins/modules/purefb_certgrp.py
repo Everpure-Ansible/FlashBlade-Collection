@@ -43,7 +43,8 @@ options:
       which the array reads as a pattern or as a list of names, is refused.
     - With I(state=absent) such a name, like an empty one, is the name of
       no certificate group. Nothing is removed and the task reports no
-      change, with a warning.
+      change, with a warning. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   certificates:
@@ -67,7 +68,9 @@ options:
     - I(state=absent) removes the certificates that are in the group and
       reports no change for one that is not, a certificate from another
       scope included. An entry that is empty or holds a comma or a C(*) is
-      the name of no certificate and is left out with a warning.
+      the name of no certificate and is left out with a warning. An entry that
+      is one name with a comma before or after it, such as C(name,), is that
+      name.
     type: list
     elements: str
 extends_documentation_fragment:

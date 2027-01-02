@@ -65,7 +65,8 @@ options:
       without a change and with a warning, before the array is contacted.
       That is a name, or one side of its C(::), that is empty or holds a
       comma or C(*), which the array reads as a list of names and as a
-      pattern.
+      pattern. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:
@@ -251,6 +252,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_rest_api_version,
     one_object_name,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -732,6 +734,9 @@ def main():
 
     # A removal of a name that no junction can have is settled by the name
     # alone, before the array is contacted and in check mode alike.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name.
+    use_removed_object_name(module, ["name"])
     absent_unless_one_object_name(module, _name_parts(module.params["name"]))
 
     blade = get_system(module)

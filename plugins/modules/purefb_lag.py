@@ -36,7 +36,9 @@ options:
     - Define whether the LAG should be added or deleted
     - C(absent) deletes one LAG. No LAG has a I(name) that is empty or holds
       a comma, C(*) or a control character such as a line break, so for such
-      a name the task reports no change, with a warning, and deletes nothing.
+      a name the task reports no change, with a warning, and deletes nothing. A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     default: present
     choices: [ absent, present ]
     type: str

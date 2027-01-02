@@ -46,7 +46,9 @@ options:
       or a control character such as a line break. With I(state=absent) the
       task reports no change for such a I(name) or
       I(local_directory_service), with a warning, and deletes nothing. The
-      same holds for a I(name) that holds C(::), which no user has either.
+      same holds for a I(name) that holds C(::), which no user has either. A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     type: str
     required: true
   state:

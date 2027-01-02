@@ -2539,8 +2539,6 @@ class TestDeleteOfNoCertificate:
         [
             ("cert,global", "name", LIST_OR_PATTERN),
             ("realm1::cert,cert", "name", LIST_OR_PATTERN),
-            ("cert,", "name", LIST_OR_PATTERN),
-            (",cert", "name", LIST_OR_PATTERN),
             ("cert*", "name", LIST_OR_PATTERN),
             ("glob*", "name", LIST_OR_PATTERN),
             ("*", "name", LIST_OR_PATTERN),

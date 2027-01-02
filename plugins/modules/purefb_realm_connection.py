@@ -83,7 +83,9 @@ options:
       comma or C(*), which the FlashBlade reads as a list of names and as a
       pattern, is the name of no realm. The task reports no change, with a
       warning, and disconnects nothing. Only the connection of exactly these
-      two realms is disconnected.
+      two realms is disconnected. A task that removes reads one name with a
+      comma before or after it, such as C(name,), as that name, as the array
+      does.
     - With C(absent), a FlashBlade whose Purity//FB version has no realm
       connections is reported as unchanged.
     - Not used when I(generate_key) or I(invalidate_keys) is set.
@@ -126,7 +128,9 @@ options:
       as unchanged, and so is a FlashBlade whose Purity//FB version has no
       realm connections and a I(realm) that is empty or holds a comma or
       C(*), which is reported with a warning. A destroyed realm keeps its
-      keys, so the task fails until the realm is recovered.
+      keys, so the task fails until the realm is recovered. A task that removes
+      reads one name with a comma before or after it, such as C(name,), as that
+      name, as the array does.
     type: bool
     default: false
   wait:

@@ -3072,8 +3072,6 @@ class TestPurefbTlsPolicyDeleteOfNoPolicy:
         "name, label, reason",
         [
             ("tls1,tls2", "name", LIST_OR_PATTERN),
-            ("tls1,", "name", LIST_OR_PATTERN),
-            (",tls1", "name", LIST_OR_PATTERN),
             ("tls1*", "name", LIST_OR_PATTERN),
             ("tls*", "name", LIST_OR_PATTERN),
             ("*", "name", LIST_OR_PATTERN),

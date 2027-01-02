@@ -1789,8 +1789,6 @@ class TestAbsentNames:
             ("realm1::*", "pattern"),
             ("zz*", "pattern"),
             ("logs,bkt", "pattern"),
-            ("logs,", "pattern"),
-            (",logs", "pattern"),
             ("", "empty"),
             ("  ", "empty"),
             ("logs\nbkt", "control"),
@@ -1812,8 +1810,6 @@ class TestAbsentNames:
         "name,why",
         [
             ("rule1,rule2", "pattern"),
-            ("rule1,", "pattern"),
-            (",rule1", "pattern"),
             ("rule*,", "pattern"),
             ("rule*,rule1", "pattern"),
             ("", "empty"),
@@ -2867,13 +2863,13 @@ class TestAbsentRuleOfADestroyedBucket:
     def test_name_of_no_rule_is_settled_first(self, check_mode):
         blade = _with_destroyed(_array(_two_buckets()), "logs")
         module = _module(
-            _base_params(bucket="logs", name="rule1,", state="absent"),
+            _base_params(bucket="logs", name="rule1,rule2", state="absent"),
             check_mode=check_mode,
         )
         _run(module, blade)
 
         module.exit_json.assert_called_once_with(changed=False)
-        module.warn.assert_called_once_with(_no_name("name", "rule1,"))
+        module.warn.assert_called_once_with(_no_name("name", "rule1,rule2"))
         module.login.assert_not_called()
 
     @pytest.mark.parametrize("check_mode", [False, True])

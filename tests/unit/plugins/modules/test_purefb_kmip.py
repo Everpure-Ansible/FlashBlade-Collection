@@ -877,8 +877,6 @@ TOO_MANY = "Cannot process more than one name at a time."
 # Values that no KMIP object can have as its name.
 NO_OBJECT_NAMES = [
     "kmip1,kmip2",
-    "kmip1,",
-    ",kmip1",
     "kmip1*",
     "kmip*",
     "*",
@@ -975,7 +973,14 @@ class TestAbsentNames:
         assert blade.stored == ["kmip1", "kmip2"]
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", ["km*", "kmip1*", "*1", "kmip1,"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "km*",
+            "kmip1*",
+            "*1",
+        ],
+    )
     def test_name_that_reads_one_object_removes_nothing(self, name, check_mode):
         module = _module(name=name, state="absent")
         module.check_mode = check_mode

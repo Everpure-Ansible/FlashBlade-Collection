@@ -993,8 +993,6 @@ class TestPurefbSshCaPolicy:
 
 NO_NAMES = [
     "ssh-ca,ssh-ca-2",
-    "ssh-ca,",
-    ",ssh-ca",
     "ssh-ca*",
     "ssh-*",
     "*",

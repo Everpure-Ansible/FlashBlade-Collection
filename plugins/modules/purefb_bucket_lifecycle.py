@@ -83,7 +83,8 @@ options:
     - No bucket has a name that is empty or holds a comma or a C(*), and no
       rule has a name that is empty or holds a comma. For such a I(bucket)
       or I(name) C(absent) reports no change, with a warning, and deletes
-      nothing.
+      nothing. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     type: str
     default: present
     choices: [ absent, present ]

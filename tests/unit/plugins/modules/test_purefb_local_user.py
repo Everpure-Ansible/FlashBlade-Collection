@@ -2722,8 +2722,6 @@ CONTROL_CHARACTER = "it holds a control character"
 # Values that no user and no LDS can have as its name, with the reason.
 NO_NAMES = [
     ("alice,bob", LIST_OR_PATTERN),
-    ("alice,", LIST_OR_PATTERN),
-    (",alice", LIST_OR_PATTERN),
     ("ali*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", EMPTY),
@@ -2732,8 +2730,6 @@ NO_NAMES = [
 ]
 NO_LDS_NAMES = [
     ("myserver_local," + REALM_LDS, LIST_OR_PATTERN),
-    ("myserver_local,", LIST_OR_PATTERN),
-    (",myserver_local", LIST_OR_PATTERN),
     ("myserver*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", EMPTY),

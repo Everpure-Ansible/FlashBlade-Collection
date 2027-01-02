@@ -1510,8 +1510,6 @@ CONTROL_CHARACTER = (
 )
 NO_NAMES = [
     ("myidp,otheridp", LIST_OR_PATTERN),
-    ("myidp,", LIST_OR_PATTERN),
-    (",myidp", LIST_OR_PATTERN),
     ("my*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("realm1::*", LIST_OR_PATTERN),

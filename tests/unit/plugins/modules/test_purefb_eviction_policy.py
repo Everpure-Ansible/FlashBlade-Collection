@@ -1645,8 +1645,6 @@ CONTROL = "it holds a control character"
 # A name that no policy can have, the option the warning names and why.
 NO_POLICY_NAMES = [
     ("edge_cache,site_b", "name", LIST_OR_PATTERN),
-    ("edge_cache,", "name", LIST_OR_PATTERN),
-    (",edge_cache", "name", LIST_OR_PATTERN),
     ("edge*", "name", LIST_OR_PATTERN),
     ("*", "name", LIST_OR_PATTERN),
     ("tenant1::edge*", "name", LIST_OR_PATTERN),
@@ -1800,7 +1798,7 @@ class TestPurefbEvictionPolicyAbsent:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["edge*", "edge_cache,", "*"])
+    @pytest.mark.parametrize("name", ["edge*", "*"])
     def test_pattern_or_list_that_matches_one_policy_deletes_nothing(
         self, name, check_mode
     ):

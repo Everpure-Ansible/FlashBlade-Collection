@@ -1479,8 +1479,6 @@ CONTROL_CHARACTER = "it holds a control character"
 # Values that no LDS can have as its name, with the reason of the warning.
 NO_NAMES = [
     ("lds1,lds2", LIST_OR_PATTERN),
-    ("lds1,", LIST_OR_PATTERN),
-    (",lds1", LIST_OR_PATTERN),
     ("lds1*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("realm1::lds1,realm1::lds2", LIST_OR_PATTERN),

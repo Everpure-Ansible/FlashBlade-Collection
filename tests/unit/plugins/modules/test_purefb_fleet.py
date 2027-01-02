@@ -2445,8 +2445,6 @@ class TestFleetKeyAnswer:
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 NO_NAMES = [
     ("fleet1,fleet2", LIST_OR_PATTERN),
-    ("fleet1,", LIST_OR_PATTERN),
-    (",fleet1", LIST_OR_PATTERN),
     ("fleet*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", "it is empty"),
@@ -2807,7 +2805,7 @@ class TestFleetAbsent:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
-        "member_name", [["*"], ["array*"], ["array2,array3"], ["array2,"], ["", " "]]
+        "member_name", [["*"], ["array*"], ["array2,array3"], ["", " "]]
     )
     def test_member_names_of_no_name_never_delete_the_fleet(
         self, member_name, check_mode

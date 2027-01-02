@@ -7843,6 +7843,8 @@ class TestPurefbFs:
         {"state": "absent", "eradicate": True},
         {"state": "absent", "eradicate": True, "delete_link": True},
     )
+    # one name with a comma before or after it: state=absent removes it
+    STRAY_COMMA_NAMES = ("fs1,", ",fs1")
     COMMA_NAMES = (
         "fs1,fs2",
         "fs1, fs2",
@@ -7946,7 +7948,8 @@ class TestPurefbFs:
         """No filesystem has a name with a comma, so there is none to
         remove, and the filesystems of the list are left alone."""
         for name in self.COMMA_NAMES:
-            self._assert_absent_is_no_change({"name": name}, name)
+            if name not in self.STRAY_COMMA_NAMES:
+                self._assert_absent_is_no_change({"name": name}, name)
 
     def test_main_absent_name_with_a_star_is_no_change(self):
         """No filesystem has a name with a *, so there is none to remove,

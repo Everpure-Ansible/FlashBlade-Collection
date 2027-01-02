@@ -2383,9 +2383,6 @@ class TestResourceAccessOnlyTheOneOfTheTask:
 # Values that cannot be the name of one object, as the collection counts them
 NOT_A_NAME = [
     "name1,name2",
-    "name1,",
-    ",name1",
-    " name1 , ",
     "name*",
     "*",
     "na*1",
@@ -2594,7 +2591,7 @@ class TestResourceAccessRevokeUnderNoName:
 
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
-        "values", [{"scope_name": "realm*"}, {"resource_name": "dns1,"}]
+        "values", [{"scope_name": "realm*"}, {"resource_name": "dns1,dns2"}]
     )
     def test_array_without_resource_accesses_gets_the_warning_too(
         self, values, check_mode

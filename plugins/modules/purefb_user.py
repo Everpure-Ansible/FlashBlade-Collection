@@ -46,7 +46,9 @@ options:
       absent. No account has a I(name) that is empty or holds a comma,
       C(*) or a control character such as a line break inside, so for such
       a name the task reports no change, with a warning, and deletes
-      nothing. The same holds for a realm-qualified name.
+      nothing. The same holds for a realm-qualified name. A task that removes
+      reads one name with a comma before or after it, such as C(name,), as that
+      name, as the array does.
     default: present
     type: str
     choices: [ absent, present ]

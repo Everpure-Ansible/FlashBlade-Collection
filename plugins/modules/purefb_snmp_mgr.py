@@ -41,7 +41,9 @@ options:
       the array holds.
     - With I(state=absent) a value that cannot be the name of one manager,
       because it is empty or holds a comma or C(*), removes nothing. The
-      task reports no change and a warning.
+      task reports no change and a warning. A task that removes reads one name
+      with a comma before or after it, such as C(name,), as that name, as the
+      array does.
     required: true
     type: str
   state:

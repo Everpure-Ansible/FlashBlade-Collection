@@ -44,7 +44,8 @@ options:
     - With I(state=absent) a name that no account can have (a comma or a
       C(*) in it, or an empty account, server or realm part) is the name of
       no account, so the task reports no change with a warning and removes
-      nothing.
+      nothing. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   existing:
@@ -419,6 +420,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     one_object_name,
     same_object_name,
+    use_removed_object_name,
 )
 
 GC_SERVERS_API_VERSION = "2.12"
@@ -1027,6 +1029,9 @@ def main():
     state = module.params["state"]
     # A removing task for a name that no account can have is settled here:
     # nothing is there to remove, and nothing is read.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name", "server"])
     absent_unless_one_object_name(module, _name_parts(module))
     if state == "absent":
         # The module builds and compares the name itself, so the blanks

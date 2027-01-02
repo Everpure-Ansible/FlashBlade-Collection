@@ -45,7 +45,8 @@ options:
       either is refused.
     - With I(state=absent) a name that is empty or holds a comma or C(*)
       names no policy. The task reports no change, with a warning, and
-      nothing is removed.
+      nothing is removed. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:

@@ -862,7 +862,7 @@ class TestPurefbSnmpMgrRemovalName:
     @pytest.mark.parametrize("check_mode", [False, True])
     @pytest.mark.parametrize(
         "name",
-        ["manager1,manager2", "manager1,", ",manager1", "manager*", "manager1*", "*"],
+        ["manager1,manager2", "manager*", "manager1*", "*"],
     )
     def test_list_or_pattern_removes_nothing(self, name, check_mode):
         module = _module(check_mode=check_mode, state="absent", name=name)

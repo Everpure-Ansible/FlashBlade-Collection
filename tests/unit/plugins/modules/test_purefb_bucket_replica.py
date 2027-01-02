@@ -1836,8 +1836,6 @@ NO_BUCKET = "Bucket does not exist."
 # A name that no bucket can have, and why.
 NO_BUCKET_NAMES = [
     ("foo,bar", LIST_OR_PATTERN),
-    ("foo,", LIST_OR_PATTERN),
-    (",foo", LIST_OR_PATTERN),
     ("fo*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("realm1::fo*", LIST_OR_PATTERN),
@@ -1967,7 +1965,6 @@ class TestPurefbBucketReplicaAbsent:
         "target, reason",
         [
             ("arrayb,s3target", LIST_OR_PATTERN),
-            ("arrayb,", LIST_OR_PATTERN),
             ("array*", LIST_OR_PATTERN),
             ("  ", EMPTY),
             ("arrayb\ns3target", CONTROL),
@@ -2002,7 +1999,7 @@ class TestPurefbBucketReplicaAbsent:
         module.exit_json.assert_called_once_with(changed=True)
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["fo*", "foo,", "*"])
+    @pytest.mark.parametrize("name", ["fo*", "*"])
     def test_pattern_or_list_that_matches_one_bucket_deletes_nothing(
         self, name, check_mode
     ):

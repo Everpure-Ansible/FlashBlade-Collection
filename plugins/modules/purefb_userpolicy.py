@@ -34,7 +34,9 @@ options:
     - A task names one user. An I(account) or I(name) with a C(*) or a comma,
       which the array reads as a pattern or as a list of names, is refused.
     - With I(state=absent) no user has such a name, or an empty one, so the
-      task reports no change with a warning and nothing is removed.
+      task reports no change with a warning and nothing is removed. A task that
+      removes reads one name with a comma before or after it, such as C(name,),
+      as that name, as the array does.
     type: str
   account:
     description:
@@ -74,7 +76,8 @@ options:
     - With I(state=absent) a policy that does not exist is not attached to the
       user, so it is left alone and the other entries are removed. An entry that
       no policy can have as its name, which is one that is empty or holds a
-      C(*) or a comma, is left out with a warning.
+      C(*) or a comma, is left out with a warning. An entry that is one name
+      with a comma before or after it, such as C(name,), is that name.
     type: list
     elements: str
   context:
@@ -173,6 +176,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    removed_object_name,
+    use_removed_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -244,6 +249,8 @@ def _one_policy_name(policy):
     """
     if policy is None or not policy.strip():
         return None, "it is empty"
+    # an entry with a stray comma is the name next to the comma
+    policy = removed_object_name(policy) or policy
     if one_object_name(policy) is None:
         if "," in policy or "*" in policy:
             return None, LIST_OR_PATTERN
@@ -535,6 +542,9 @@ def main():
     # a control character. For state=absent such a user has no policy to
     # remove, which is settled before the array is contacted. Any other
     # state is left to _single_names().
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name", "account"])
     absent_unless_one_object_name(module, _name_parts(module))
     if state == "absent":
         # the array ignores the blanks around a name; the name of the user

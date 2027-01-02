@@ -760,14 +760,12 @@ class TestPurefbSnapDetachNames:
         "option, value",
         [
             ("name", "fs,fs2"),
-            ("name", "fs,"),
             ("name", "f*"),
             ("name", "*"),
             ("name", ""),
             ("name", "  "),
             ("name", "realm1::f*"),
             ("suffix", "snap,snap2"),
-            ("suffix", "snap,"),
             ("suffix", "sna*"),
             ("suffix", "*"),
             ("suffix", ""),
@@ -828,7 +826,7 @@ class TestPurefbSnapDetachNames:
                 call(member_names=["fs.snap"], policy_names=["pol1"]),
             ]
 
-    @pytest.mark.parametrize("entries", [["p*"], ["*"], ["pol1,pol2"], ["pol1,"], [""]])
+    @pytest.mark.parametrize("entries", [["p*"], ["*"], ["pol1,pol2"], [""]])
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_only_entries_that_are_no_names_detach_nothing(self, entries, check_mode):
         """Also a pattern or a list that an attached policy would match"""

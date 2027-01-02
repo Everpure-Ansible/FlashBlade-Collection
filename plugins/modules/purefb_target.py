@@ -51,7 +51,9 @@ options:
       with I(state=present).
     - With I(state=absent) no target has such a name, an empty name or a
       realm-qualified name, so there is nothing to delete and the task
-      reports no change, with a warning unless the name is realm-qualified.
+      reports no change, with a warning unless the name is realm-qualified. A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     - The array matches the name of a target without regard to letter case.
     type: str
     required: true
@@ -296,8 +298,8 @@ def main():
     # state is refused
     absent_unless_one_object_name(module, ["name"])
     if state == "absent":
-        # The array ignores the blanks around a name
-        name = one_object_name(name)
+        # The array ignores the blanks around a name, and a stray comma
+        name = one_object_name(module.params["name"])
     else:
         _refuse_name_patterns(module)
         _refuse_realm_name(module)

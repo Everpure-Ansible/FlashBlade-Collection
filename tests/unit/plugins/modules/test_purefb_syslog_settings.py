@@ -1050,7 +1050,12 @@ class TestRemovalName:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize(
-        "name", ["*", "man*", "management,nosuch", "management,", ",management"]
+        "name",
+        [
+            "*",
+            "man*",
+            "management,nosuch",
+        ],
     )
     @pytest.mark.parametrize("task", CLEARING)
     def test_list_or_pattern_clears_nothing(self, task, name, check_mode):
@@ -1092,7 +1097,15 @@ class TestRemovalName:
             )
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["nosuch", "", " ", "*", "management,"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "nosuch",
+            "",
+            " ",
+            "*",
+        ],
+    )
     def test_refused_read_fails_only_a_task_whose_name_can_be_one(
         self, name, check_mode
     ):

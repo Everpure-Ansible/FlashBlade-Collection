@@ -1839,8 +1839,6 @@ class TestPurefbS3ExportPolicyRealms:
 # and the reason it gives
 NO_POLICY_NAMES = [
     ("pol,other", "name", "pol,other", LIST_OR_PATTERN),
-    ("pol,", "name", "pol,", LIST_OR_PATTERN),
-    (",pol", "name", ",pol", LIST_OR_PATTERN),
     ("pol,gone", "name", "pol,gone", LIST_OR_PATTERN),
     ("pol*", "name", "pol*", LIST_OR_PATTERN),
     ("po*", "name", "po*", LIST_OR_PATTERN),
@@ -1849,7 +1847,6 @@ NO_POLICY_NAMES = [
     ("  ", "name", "  ", EMPTY),
     ("pol\nother", "name", "pol\nother", CONTROL_CHARACTER),
     ("realm1::pol*", "name", "pol*", LIST_OR_PATTERN),
-    ("realm1::pol,", "name", "pol,", LIST_OR_PATTERN),
     ("realm1::pol,pol", "name", "pol,pol", LIST_OR_PATTERN),
     ("realm*::pol", "realm in name", "realm*", LIST_OR_PATTERN),
     ("realm1,realm2::pol", "realm in name", "realm1,realm2", LIST_OR_PATTERN),
@@ -1900,7 +1897,7 @@ class TestPurefbS3ExportPolicyAbsent:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["pol,", "po*", "pol*", "*", "pol,other"])
+    @pytest.mark.parametrize("name", ["po*", "pol*", "*", "pol,other"])
     def test_name_of_no_policy_on_an_older_array_or_outside_a_fleet(
         self, check_mode, name
     ):

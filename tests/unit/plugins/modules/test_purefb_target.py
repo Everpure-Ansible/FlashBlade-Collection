@@ -590,7 +590,13 @@ class TestRealmQualifiedName:
 
 
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
-NO_NAMES = [(name, LIST_OR_PATTERN) for name in PATTERN_NAMES] + [
+# without the names that hold one name and a stray comma: state=absent takes
+# them for that name
+NO_NAMES = [
+    (name, LIST_OR_PATTERN)
+    for name in PATTERN_NAMES
+    if name not in ("acme-s3,", ",acme-s3")
+] + [
     ("", "it is empty"),
     ("  ", "it is empty"),
     ("acme-s3\nother", "it holds a control character"),

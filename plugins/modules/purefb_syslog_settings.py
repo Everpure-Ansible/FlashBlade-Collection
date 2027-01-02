@@ -52,7 +52,9 @@ options:
       I(ca_certificate_group), does not fail for a name that differs. No
       settings object has that name, so nothing is cleared and the task
       reports no change, with a warning when the value cannot be a name at
-      all because it is empty or holds a comma or C(*).
+      all because it is empty or holds a comma or C(*). A task that clears
+      reads one name with a comma before or after it, such as C(name,), as that
+      name, as the array does.
     type: str
   state:
     description:

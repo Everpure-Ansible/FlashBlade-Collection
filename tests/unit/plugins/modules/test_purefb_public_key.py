@@ -680,8 +680,6 @@ class TestMain:
 
 NO_NAMES = [
     "ca-signer,ca-signer-2",
-    "ca-signer,",
-    ",ca-signer",
     "ca-signer*",
     "ca-signer-2*",
     "ca-*",

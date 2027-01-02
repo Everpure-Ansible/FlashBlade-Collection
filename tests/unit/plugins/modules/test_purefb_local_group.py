@@ -2391,8 +2391,6 @@ CONTROL_CHARACTER = "it holds a control character"
 # Values that no group and no LDS can have as its name, with the reason.
 NO_NAMES = [
     ("developers,devs", LIST_OR_PATTERN),
-    ("developers,", LIST_OR_PATTERN),
-    (",developers", LIST_OR_PATTERN),
     ("dev*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", EMPTY),
@@ -2401,8 +2399,6 @@ NO_NAMES = [
 ]
 NO_LDS_NAMES = [
     ("myserver_local,realm1::tenant_local", LIST_OR_PATTERN),
-    ("myserver_local,", LIST_OR_PATTERN),
-    (",myserver_local", LIST_OR_PATTERN),
     ("myserver*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", EMPTY),

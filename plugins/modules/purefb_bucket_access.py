@@ -57,7 +57,9 @@ options:
     - No bucket has a name that is empty or holds a comma, C(*) or a
       control character such as a line break, also as the realm or the
       bucket of C(realm::bucket). With I(state=absent) the task reports no
-      change for such a name, with a warning, and deletes nothing.
+      change for such a name, with a warning, and deletes nothing. A task that
+      removes reads one name with a comma before or after it, such as C(name,),
+      as that name, as the array does.
     - For a bucket in a realm use C(realm::bucket). A realm-scoped
       administrator must use the realm-qualified name; a bare name is not
       placed in, or resolved to, the administrator's realm.
@@ -77,7 +79,9 @@ options:
       delete the whole policy leave I(rule) out.
     - No rule has a name that holds a comma, C(*) or a control character
       such as a line break. With I(state=absent) the task reports no change
-      for such a name, with a warning, and deletes nothing.
+      for such a name, with a warning, and deletes nothing. A task that removes
+      reads one name with a comma before or after it, such as C(name,), as that
+      name, as the array does.
     - A rule that exists with different content is replaced. The REST API
       has no PATCH for policy rules, so the replacement is created under a
       temporary name (the rule name with C(tmp) appended, kept within the

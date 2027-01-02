@@ -44,7 +44,9 @@ description:
   of a legal hold and a file system that can go together. A I(name) or
   I(file_system) that is empty or holds a comma or a C(*), or a I(path) that
   is empty, ends such a task with a warning. On an array without legal holds,
-  before FlashBlade REST API version 2.17, such a task reports no change.
+  before FlashBlade REST API version 2.17, such a task reports no change. A
+  task that removes reads one name with a comma before or after it, such as
+  C(name,), as that name, as the array does.
 - Requires FlashBlade REST API version 2.17 or later (Purity//FB 4.5.6+).
 author:
 - Everpure Ansible Team (@sdodsley) <pure-ansible-team@everpuredata.com>
@@ -623,6 +625,8 @@ def main():
     # description is not used.
     removing = state == "absent" or module.params["release"]
     absent_unless_one_object_name(module, ["name", "file_system"], removing=removing)
+    # a name with a stray comma is that name from here on
+    name = module.params["name"]
     absent_unless_one_object_name(module, _name_parts("name", name), removing=removing)
     absent_unless_one_object_name(
         module,

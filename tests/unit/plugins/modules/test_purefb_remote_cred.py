@@ -693,7 +693,6 @@ class TestAbsentWithoutTarget:
         for target, reason in (
             ("target8,target9", LIST_OR_PATTERN),
             ("target1,target9", LIST_OR_PATTERN),
-            ("target1,", LIST_OR_PATTERN),
             ("target9*", LIST_OR_PATTERN),
             ("target1*", LIST_OR_PATTERN),
             ("*", LIST_OR_PATTERN),
@@ -1035,7 +1034,7 @@ class TestOneName:
         """No credential has such a name: state absent has nothing to delete
         and the array is not asked, in check mode as in a real run."""
         blade = _blade(creds=self.CREDS)
-        for name in (self.LIST, "cred1,cred2", "cred1,", ",cred1", "cred1,nope"):
+        for name in (self.LIST, "cred1,cred2", "cred1,nope", ","):
             for check_mode in (True, False):
                 module = _apply(blade, name=name, state="absent", check_mode=check_mode)
                 assert _unchanged_message(module) is None

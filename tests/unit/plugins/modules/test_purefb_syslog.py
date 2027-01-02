@@ -953,7 +953,11 @@ class TestPurefbSyslogRemovalName:
         )
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", LISTS + ["syslog*", "syslog1*", "*", "sys*,"])
+    @pytest.mark.parametrize(
+        "name",
+        [name for name in LISTS if name not in ("syslog1,", ",syslog1")]
+        + ["syslog*", "syslog1*", "*", "sys*,"],
+    )
     def test_list_or_pattern_removes_nothing(self, name, check_mode):
         module = _module(check_mode=check_mode, name=name, state="absent", **SAME)
         blade = _blade(servers=[_server(), _server("syslog2")])

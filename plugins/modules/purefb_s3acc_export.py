@@ -35,7 +35,9 @@ description:
   reports no change, with a warning, for an export that cannot be there,
   which is one whose I(account) or I(server) is empty or holds a comma, an
   asterisk or a quote, or whose I(account) and I(server) are not in the
-  same realm or not both outside of any realm.
+  same realm or not both outside of any realm. A task that removes reads one
+  name with a comma before or after it, such as C(name,), as that name, as the
+  array does.
 - A new object store account is created by the array with a default export
   on its default object store server (normally C(_array_server)) bound to
   the built-in C(_s3_export_allow_everything) policy. On that server this
@@ -181,6 +183,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_rest_api_version,
     local_array_name,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -578,7 +581,9 @@ def main():
     present = module.params["state"] == "present"
     _strip_names(module)
     # An export that cannot be there is not there: a task that removes it
-    # ends here without a change.
+    # ends here without a change. The array drops an empty entry of a list
+    # of names, so a name with a stray comma is that name.
+    use_removed_object_name(module, ["account", "server"])
     absent_unless_one_object_name(module, _name_parts(module))
     _absent_unless_filter_text(module)
     if present:

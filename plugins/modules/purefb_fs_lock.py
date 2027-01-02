@@ -81,7 +81,9 @@ options:
       a warning, before the array is contacted. That is a name, or one side
       of its C(::), that is empty or holds a comma or C(*), which the array
       reads as a list of names and as a pattern. An empty I(file_system)
-      does not stand for every file system.
+      does not stand for every file system. A task that removes reads one name
+      with a comma before or after it, such as C(name,), as that name, as the
+      array does.
     - The array can answer a lock request narrowed to a file system in a
       realm as if the file system did not exist. The task then fails with a
       message that says the file system exists and names the realm it is in.
@@ -339,6 +341,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     context_not_in_fleet,
     get_error_message,
     get_rest_api_version,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -947,7 +950,11 @@ def main():
 
     # A task that clears the locks or open files of a file system whose name
     # no file system can have is settled by the name alone, before the array
-    # is contacted and in check mode alike.
+    # is contacted and in check mode alike. The array drops an empty entry
+    # of a list of names, so a name with a stray comma is that name.
+    use_removed_object_name(
+        module, ["file_system"], removing=_clears_by_file_system(module)
+    )
     absent_unless_one_object_name(
         module, _file_system_parts(module), removing=_clears_by_file_system(module)
     )

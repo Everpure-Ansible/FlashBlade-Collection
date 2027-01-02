@@ -52,7 +52,9 @@ options:
       - No bucket has a name that is empty or holds a comma, C(*) or a
         control character such as a line break, also as the realm or the
         bucket of C(realm::bucket). With I(state=absent) the task reports no
-        change for such a name, with a warning, and deletes nothing.
+        change for such a name, with a warning, and deletes nothing. A task
+        that removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
     required: true
     type: str
   state:
@@ -76,7 +78,9 @@ options:
         the name are ignored, as the array ignores them.
       - No target has a name that holds a comma, C(*) or a control character
         such as a line break. With I(state=absent) the task reports no change
-        for such a name, with a warning, and deletes nothing.
+        for such a name, with a warning, and deletes nothing. A task that
+        removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
       - The name of a target never carries a realm prefix. For a bucket in a
         realm use an S3 target that has been shared with the realm, see
         M(everpure.flashblade.purefb_resource_access).

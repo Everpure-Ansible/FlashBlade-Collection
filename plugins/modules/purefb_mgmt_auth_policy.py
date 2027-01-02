@@ -56,7 +56,9 @@ options:
     - The array refuses a realm-qualified name (C(realm::name)).
     - No policy has a name that is empty or holds a comma or C(*), which the
       array reads as a list of names and as a pattern. With I(state=absent)
-      such a name reports no change, with a warning, and nothing is removed.
+      such a name reports no change, with a warning, and nothing is removed. A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     - A task manages one policy. With I(state=present) a name that holds a
       comma or C(*) is refused.
     type: str

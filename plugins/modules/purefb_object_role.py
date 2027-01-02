@@ -44,7 +44,8 @@ options:
     - With I(state=absent) a name that no role can have reports no change
       with a warning, and nothing is deleted. That is a I(name) or an
       I(account) that is empty or holds a comma or C(*), and a I(name) that
-      contains C(::) or C(/).
+      contains C(::) or C(/). A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   account:
@@ -100,7 +101,9 @@ options:
       for a policy that does not exist and for a policy of another account
       too, as neither can be attached to the role.
     - An entry that no policy can have as its name, which is one that is
-      empty or holds a comma or C(*), is left out with a warning.
+      empty or holds a comma or C(*), is left out with a warning. An entry that
+      is one name with a comma before or after it, such as C(name,), is that
+      name.
     type: list
     elements: str
   exclusive:
@@ -255,6 +258,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    removed_object_name,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -411,6 +416,8 @@ def _one_policy_name(policy):
     """
     if policy is None or not policy.strip():
         return None, "it is empty"
+    # an entry with a stray comma is the name next to the comma
+    policy = removed_object_name(policy) or policy
     if one_object_name(policy) is None:
         if "," in policy or "*" in policy:
             return None, LIST_OR_PATTERN
@@ -836,6 +843,9 @@ def main():
     # No account and no role has a name that is empty or holds a comma, * or
     # a control character. For state=absent such a role is absent, which is
     # settled before the array is contacted. Any other state is left alone.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name", "account"])
     absent_unless_one_object_name(module, _name_parts(module))
     _check_role_name(module)
     if state == "absent":

@@ -5104,7 +5104,7 @@ POLICY_KINDS = {
     "worm": "worm_data_policies",
     "access": "object_store_access_policies",
 }
-NOT_A_NAME = ["pol1,pol2", "pol1,", ",pol1", "pol*", "*", "", "  ", "pol1\npol2"]
+NOT_A_NAME = ["pol1,pol2", "pol*", "*", "", "  ", "pol1\npol2"]
 
 
 def _names_asked(names):
@@ -5512,7 +5512,6 @@ class TestRemovalNames:
             ("rule", "rule*"),
             ("rule", "*"),
             ("rule", "rule1,rule2"),
-            ("rule", "rule1,"),
             ("user", "user*"),
             ("user", "*"),
             ("user", "user1,user2"),

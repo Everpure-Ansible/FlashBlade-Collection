@@ -26,6 +26,8 @@ PROBE = "plugins.modules.purefb_name_helper_probe"
 # The read of the name of the array, the context of a task that gives none,
 # reaches the modules in the same way.
 ARRAY_NAME_HELPER = "local_array_name"
+# So does the read of the realm that a removing task names.
+REALM_HELPER = "fail_if_realm_is_not_shown"
 
 
 def _common():
@@ -48,7 +50,7 @@ def _name_helpers():
 def probe():
     """A module of plugins/modules whose imports from module_utils are stand-ins."""
     module = types.ModuleType(PROBE)
-    for helper in _name_helpers() + [ARRAY_NAME_HELPER]:
+    for helper in _name_helpers() + [ARRAY_NAME_HELPER, REALM_HELPER]:
         setattr(module, helper, MagicMock(name=helper))
     module.get_error_message = MagicMock(name="get_error_message")
     sys.modules[PROBE] = module
@@ -141,6 +143,45 @@ class TestNameHelpersReachTheModules:
             msg="Failed to get the name of the array. Error: Operation not permitted."
         )
 
+    def test_module_gets_the_read_of_the_realm_itself(self, probe):
+        assert inspect.isfunction(getattr(_common(), REALM_HELPER))
+        assert getattr(probe, REALM_HELPER) is getattr(_common(), REALM_HELPER)
+
+    def test_read_of_the_realm_put_back_is_replaced_before_the_next_test(self, probe):
+        assert getattr(probe, REALM_HELPER) is getattr(_common(), REALM_HELPER)
+        setattr(probe, REALM_HELPER, MagicMock(name=REALM_HELPER))
+
+    def test_read_of_the_realm_was_replaced_again(self, probe):
+        assert getattr(probe, REALM_HELPER) is getattr(_common(), REALM_HELPER)
+
+    def test_module_under_test_fails_for_a_realm_that_is_not_shown(self, probe):
+        """The read does its work: a stand-in would fail nothing."""
+        task = MagicMock()
+        task.fail_json.side_effect = SystemExit
+        client = MagicMock()
+        client.get_realms.return_value = types.SimpleNamespace(
+            status_code=200, items=[]
+        )
+        with pytest.raises(SystemExit):
+            getattr(probe, REALM_HELPER)(
+                task, client, "realm1", "Bucket realm1::bucket1", "2.30"
+            )
+        task.fail_json.assert_called_once_with(
+            msg="Bucket realm1::bucket1 cannot be looked up: realm realm1 is not "
+            "shown to the identity of this task."
+        )
+        client.get_realms.assert_called_once_with(names=["realm1"])
+
+    def test_module_under_test_compares_the_rest_version_for_the_realm(self, probe):
+        """Also in a run that starts with the test file of a module: an array
+        without realms is not asked for one."""
+        task = MagicMock()
+        client = MagicMock()
+        read = getattr(probe, REALM_HELPER)
+        assert read(task, client, "realm1", "Bucket realm1::bucket1", "2.18") is False
+        assert client.mock_calls == []
+        task.fail_json.assert_not_called()
+
     def test_common_compares_versions_with_the_version_class(self):
         """Also in a run that starts with the test file of a module, which
         replaces the module_utils of the collection with stand-ins."""
@@ -156,6 +197,6 @@ class TestNameHelpersReachTheModules:
                 continue
             if not isinstance(module, types.ModuleType):
                 continue
-            for helper in _name_helpers() + [ARRAY_NAME_HELPER]:
+            for helper in _name_helpers() + [ARRAY_NAME_HELPER, REALM_HELPER]:
                 if helper in vars(module):
                     assert vars(module)[helper] is getattr(common, helper), name

@@ -29,7 +29,11 @@ NAME_HELPERS = (
 # module takes as the context of a task without one on a member of a fleet.
 # A module under test runs with it as well.
 ARRAY_NAME_HELPERS = ("local_array_name",)
-REAL_HELPERS = NAME_HELPERS + ARRAY_NAME_HELPERS
+# The function of the same file that reads the realm a removing task names,
+# to tell an object that is missing from one the identity of the task is not
+# shown. A module under test runs with it as well.
+REALM_HELPERS = ("fail_if_realm_is_not_shown",)
+REAL_HELPERS = NAME_HELPERS + ARRAY_NAME_HELPERS + REALM_HELPERS
 
 
 @pytest.hookimpl(trylast=True)
@@ -65,9 +69,10 @@ def pytest_sessionstart(session):
     with stand-ins. Imported after one of them, common.py is built with a
     stand-in for LooseVersion and cannot compare REST versions: its
     get_rest_api_version() then fails in the tests of common.py. That is the
-    case when those tests run after the test file of a module. The functions
-    that the modules under test get from common.py, see real_name_helpers(),
-    compare no versions. Imported here, common.py is the same in every run.
+    case when those tests run after the test file of a module. Of the
+    functions that the modules under test get from common.py, see
+    real_name_helpers(), the read of a realm compares REST versions as well.
+    Imported here, common.py is the same in every run.
     """
     importlib.import_module("plugins.module_utils.common")
 
@@ -91,6 +96,11 @@ def real_name_helpers():
     for it only for a task without a context on a member of a fleet: a test
     of such a task gives its client the answer of the array, with its
     status code.
+
+    And for the read of the realm that a removing task names. A module asks
+    for it only after the array answered "does not exist" for an object
+    named realm::name: a test of such a task gives its client the answer of
+    the array to the read of that realm.
     """
     modules = [
         module

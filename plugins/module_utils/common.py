@@ -23,6 +23,10 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
     LooseVersion,
 )
 
+# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
+REALM_API_VERSION = "2.19"
+REALM_CONTEXT_API_VERSION = "2.24"
+
 
 def _findstr(text, match):
     """Find first line in text containing match string.
@@ -250,6 +254,73 @@ def local_array_name(module, blade):
         )
         return None
     return getattr(array, "name", None)
+
+
+def fail_if_realm_is_not_shown(
+    module, blade, realm, what, api_version, context_kwargs=None
+):
+    """Fail a removing task when the realm it names is not shown to the
+    identity of the task.
+
+    The array answers "does not exist" for an object that is missing and
+    for an object of a realm outside the scope of the identity of the task.
+    A read of the realm by name tells the two apart: the array lists a realm
+    outside that scope as nothing, and answers "does not exist" for a realm
+    that does not exist. An object in a realm that is listed as nothing may
+    exist, so the task cannot report that there is nothing to remove, and
+    fails. A realm that is shown, or that does not exist, has no such
+    object.
+
+    A caller asks this only after the read of the object itself was
+    answered with "does not exist", and only for a name that carries a
+    realm: a bare name is not resolved to the realm of the identity. One
+    request is sent, a read, so check mode and a real run agree.
+
+    Args:
+        module: Ansible module object of the task
+        blade: FlashBlade client object
+        realm: Name of the realm the task names, without the ``::`` that
+            follows it. Empty for a name outside of any realm.
+        what: The object of the task as the failure names it, such as
+            ``Bucket realm1::bucket1``
+        api_version: REST API version of the array
+        context_kwargs: The fleet context of the task as the keyword
+            arguments of a read, ``{"context_names": [...]}``, or nothing
+            for a task without one
+
+    Returns:
+        bool: True when the realm was read and is shown or does not exist.
+        False when nothing was read: the task names no realm, the array has
+        no realms (REST API below 2.19), or the read of a realm cannot carry
+        the fleet context of the task (REST API below 2.24). The task fails
+        with "<what> cannot be looked up: realm <realm> is not shown to the
+        identity of this task." for a realm that is listed as nothing, and
+        with "Failed to get realm <realm>. Error: <message of the array>"
+        for a read that is refused for another reason than "does not exist".
+    """
+    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
+        return False
+    kwargs = dict(context_kwargs or {})
+    if kwargs and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
+        return False
+    res = blade.get_realms(names=[realm], **kwargs)
+    if res.status_code == 200:
+        # The items are read to their end: the SDK fetches a listing page by
+        # page, and the length of its items says nothing of a later page.
+        if not ([] if res.items is None else list(res.items)):
+            module.fail_json(
+                msg="{0} cannot be looked up: realm {1} is not shown to the "
+                "identity of this task.".format(what, realm)
+            )
+            return False
+        return True
+    reason = get_error_message(res)
+    if "does not exist" not in str(reason).lower():
+        module.fail_json(
+            msg="Failed to get realm {0}. Error: {1}".format(realm, reason)
+        )
+        return False
+    return True
 
 
 def _no_object_name_reason(value):

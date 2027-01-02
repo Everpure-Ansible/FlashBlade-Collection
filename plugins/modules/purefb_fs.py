@@ -311,6 +311,10 @@ options:
       - See Purity//FB documentation for detailed description.
       - Defaults to C(true) when the filesystem is created. On an existing
         filesystem the setting is only changed when this option is set.
+      - The array keeps no ACL safeguard with I(access_control) C(independent)
+        or C(mode-bits), and turns it off when a filesystem changes to one of
+        them. C(true) together with such an I(access_control) fails the task
+        before anything is changed.
     type: bool
   export_policy:
     description:
@@ -1664,6 +1668,17 @@ def modify_fs(module, blade):
             new_fsys[key] = module.params[param]
     if module.params["access_control"] != fsys.multi_protocol.access_control_style:
         new_fsys["acs"] = module.params["access_control"]
+    # The array keeps no ACL safeguard on a style of mode bits: it refuses
+    # the flag there, and turns it off itself when the style changes to one.
+    # A task that asks for both would be refused after its first writes, or
+    # would report a change that leaves the safeguard off.
+    if (
+        module.params["safeguard_acls"]
+        and module.params["access_control"] in MODE_BITS_ACCESS_CONTROL
+    ):
+        module.fail_json(
+            msg="ACL Safeguarding cannot be enabled if access_control is mode-bits or independent."
+        )
     # The confirmation is sent only with the change that needs it. The array
     # refuses the change without it, and would do so after the recovery and
     # the policy membership of the task were written.

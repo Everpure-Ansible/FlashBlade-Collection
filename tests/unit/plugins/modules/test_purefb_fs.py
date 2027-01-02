@@ -9650,3 +9650,103 @@ class TestPurefbFs:
                     (current, wanted) in self._discarding()
                 )
         assert _discards_detailed_permissions(None, "mode-bits") is False
+
+    # ---- safeguard_acls with a style of mode bits ----
+
+    SAFEGUARD_REFUSED = (
+        "ACL Safeguarding cannot be enabled if access_control is mode-bits or "
+        "independent."
+    )
+
+    def test_safeguard_acls_with_a_mode_bits_style_is_refused(self):
+        """The array keeps no ACL safeguard on independent or mode-bits. On
+        an existing filesystem the task fails before anything is sent, in
+        check mode as in a real run, whatever the style of the filesystem
+        is and whether or not the change of the style is confirmed."""
+        for current in self.STYLES:
+            for wanted in self.MODE_BITS_STYLES:
+                for check_mode in (False, True):
+                    for given in ({}, {"discard_detailed_permissions": True}):
+                        fs = self._styled_fs(
+                            current, safeguard_acls=current in self.DETAILED_STYLES
+                        )
+                        mock_module, mock_blade, models = self._modify(
+                            fs,
+                            check_mode=check_mode,
+                            prepare=self._array_rules(fs),
+                            access_control=wanted,
+                            safeguard_acls=True,
+                            **given
+                        )
+
+                        mock_module.fail_json.assert_called_once_with(
+                            msg=self.SAFEGUARD_REFUSED
+                        )
+                        mock_module.exit_json.assert_not_called()
+                        assert self._writes(mock_blade) == []
+
+    def test_refused_safeguard_acls_leaves_the_rest_of_the_task_unsent(self):
+        """A confirmed change of the style with safeguard_acls true is not
+        sent: the array would make the change and turn the safeguard off.
+        The recovery and the policy membership are not written either."""
+        for check_mode in (False, True):
+            fs = self._styled_fs("shared", destroyed=True)
+            mock_module, mock_blade, models = self._modify(
+                fs,
+                check_mode=check_mode,
+                prepare=self._array_rules(fs),
+                access_control="mode-bits",
+                discard_detailed_permissions=True,
+                safeguard_acls=True,
+                policy="snap",
+                size="2G",
+            )
+
+            mock_module.fail_json.assert_called_once_with(msg=self.SAFEGUARD_REFUSED)
+            mock_blade.get_policies_file_systems.assert_not_called()
+            assert self._writes(mock_blade) == []
+            assert fs.destroyed is True
+            assert fs.multi_protocol.access_control_style == "shared"
+
+    def test_safeguard_acls_is_refused_for_a_mode_bits_style_only(self):
+        """safeguard_acls true with a style that keeps access control
+        lists, and false or left out with a style of mode bits, are sent as
+        they were."""
+        for current in self.STYLES:
+            for wanted in self.DETAILED_STYLES:
+                fs = self._styled_fs(current, safeguard_acls=False)
+                mock_module, mock_blade, models = self._modify(
+                    fs,
+                    prepare=self._array_rules(fs),
+                    access_control=wanted,
+                    safeguard_acls=True,
+                    discard_detailed_permissions=True,
+                )
+
+                mock_module.fail_json.assert_not_called()
+                expected = {"safeguard_acls": True}
+                if current != wanted:
+                    expected["access_control_style"] = wanted
+                models["MultiProtocol"].assert_called_once_with(**expected)
+                assert self._confirmations(mock_blade) == ["not sent"]
+                mock_module.exit_json.assert_called_once_with(changed=True)
+            for wanted in self.MODE_BITS_STYLES:
+                for given in (None, False):
+                    fs = self._styled_fs(current, safeguard_acls=False)
+                    mock_module, mock_blade, models = self._modify(
+                        fs,
+                        prepare=self._array_rules(fs),
+                        access_control=wanted,
+                        safeguard_acls=given,
+                        discard_detailed_permissions=True,
+                    )
+
+                    mock_module.fail_json.assert_not_called()
+                    changes = current != wanted
+                    if changes:
+                        models["MultiProtocol"].assert_called_once_with(
+                            access_control_style=wanted
+                        )
+                    else:
+                        assert self._writes(mock_blade) == []
+                    mock_module.exit_json.assert_called_once_with(changed=changes)

@@ -1,0 +1,10 @@
+bugfixes:
+  - purefb_connect - a ``default_limit`` or ``window_limit`` that is not a size fails with a message that names the
+    option and the value, before the array is contacted and in check mode too, instead of a traceback.
+  - purefb_connect - the connection a fleet holds to a member (type ``fleet-management``) is no longer taken for the
+    replication connection to the array at ``target_url``.
+  - purefb_connect - an update sends only the settings that differ, instead of the whole connection.
+  - purefb_fleet - ``state=create`` without ``name`` on an array that is in no fleet fails with a message, in check
+    mode too, instead of asking the array for a fleet called ``None``.
+  - purefb_fleet - ``members`` leaves out an array that is already a member when its ``name`` is given in another
+    letter case, instead of sending it to the array again.

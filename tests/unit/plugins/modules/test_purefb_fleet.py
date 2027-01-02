@@ -2879,3 +2879,168 @@ class TestFleetAbsent:
             )
             module.exit_json.assert_not_called()
             _assert_no_write(blade)
+
+
+class TestFleetCreateName:
+    """state=create creates the fleet under the name of the task"""
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [None, "", "  "])
+    def test_create_without_a_name_fails_and_sends_nothing(self, name, check_mode):
+        blade = Mock()
+        blade.get_fleets.return_value = _response([])
+        module = _run_main(
+            _base_params(state="create", name=name), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_called_once_with(
+            msg="name is required to create a fleet."
+        )
+        module.exit_json.assert_not_called()
+        blade.post_fleets.assert_not_called()
+        assert [
+            call[0] for call in blade.method_calls if not call[0].startswith("get_")
+        ] == []
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    def test_create_with_a_name_is_sent_as_before(self, check_mode):
+        blade = Mock()
+        blade.get_fleets.return_value = _response([])
+        blade.post_fleets.return_value = _response()
+        module = _run_main(
+            _base_params(state="create", name="fleet1"), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        if check_mode:
+            blade.post_fleets.assert_not_called()
+        else:
+            blade.post_fleets.assert_called_once_with(names=["fleet1"])
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("name", [None, "", "fleet1", "fleet2"])
+    def test_create_on_an_array_in_a_fleet_is_unchanged_whatever_the_name(
+        self, name, check_mode
+    ):
+        """Nothing is created there, so no name is needed, as before."""
+        blade = Mock()
+        blade.get_fleets.return_value = _response([_fleet("fleet1")])
+        module = _run_main(
+            _base_params(state="create", name=name), blade, check_mode=check_mode
+        )
+        module.fail_json.assert_not_called()
+        blade.post_fleets.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+def _batch_entries(*names):
+    """Entries of members; the address of an entry ends in its position"""
+    return [
+        {
+            "management_address": "10.0.0.{0}".format(index + 2),
+            "name": name,
+            "username": None,
+            "password": None,
+            "ca_certificate": None,
+            "ca_certificate_group": None,
+        }
+        for index, name in enumerate(names)
+    ]
+
+
+def _run_batch(listed, names, check_mode=False):
+    """Run a batch join against a fleet that lists I(listed) and return the
+    module, the client and the addresses that were sent"""
+    blade = Mock()
+    blade.get_fleets.return_value = _response([_fleet("fleet1")])
+    blade.get_fleets_members.return_value = _response(
+        [_member("local", is_local=True)] + list(listed)
+    )
+    blade.post_fleets_members_batch.return_value = _response([])
+    with patch(MODULE + ".AuthenticationCredentials"), patch(
+        MODULE + ".FleetMemberBatchPost", side_effect=lambda **fields: fields
+    ):
+        module = _run_main(
+            _base_params(
+                members=_batch_entries(*names),
+                member_username="admin",
+                member_password="pw",
+                wait=False,
+            ),
+            blade,
+            check_mode=check_mode,
+        )
+    sent = []
+    if blade.post_fleets_members_batch.called:
+        sent = [
+            entry["management_address"]
+            for entry in blade.post_fleets_members_batch.call_args[1][
+                "fleet_member_batch_post"
+            ]
+        ]
+    return module, blade, sent
+
+
+class TestFleetBatchLetterCase:
+    """The fleet compares names without regard to letter case and lists a
+    member in the spelling it stores: a batch join finds a member in
+    whatever letter case the task names it."""
+
+    def test_module_compares_names_with_the_helper_of_the_collection(self):
+        real_common = sys.modules["plugins.module_utils.common"]
+        assert sys.modules[MODULE].same_object_name is real_common.same_object_name
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @pytest.mark.parametrize("status", ["joined", "joining"])
+    @pytest.mark.parametrize("name", ["ARRAY2", "array2", " Array2 ", "aRRAY2"])
+    def test_member_in_another_letter_case_is_not_added_again(
+        self, name, status, check_mode
+    ):
+        module, blade, sent = _run_batch(
+            [_member("Array2", status)], [name], check_mode
+        )
+        module.fail_json.assert_not_called()
+        blade.post_fleets_members_batch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False, members=[])
+
+    @pytest.mark.parametrize("name", ["Array2", "ARRAY2"])
+    def test_only_the_member_that_is_listed_is_left_out(self, name):
+        module, blade, sent = _run_batch(
+            [_member("Array2")], [name, "array3", "ARRAY4"]
+        )
+        assert sent == ["10.0.0.3", "10.0.0.4"]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    @pytest.mark.parametrize("name", ["Array2", "ARRAY2"])
+    def test_member_that_has_not_joined_is_sent_in_any_letter_case(self, name):
+        module, blade, sent = _run_batch([_member("Array2", "failed")], [name])
+        assert sent == ["10.0.0.2"]
+
+    @pytest.mark.parametrize("name", ["array22", "array", "Array2,", "Arr*", "array3"])
+    def test_another_name_is_not_taken_for_the_member(self, name):
+        module, blade, sent = _run_batch([_member("Array2")], [name])
+        assert sent == ["10.0.0.2"]
+
+    def test_entry_without_a_name_is_sent_as_before(self):
+        module, blade, sent = _run_batch([_member("Array2")], [None])
+        assert sent == ["10.0.0.2"]
+
+    def test_member_listed_as_the_name_is_given_decides(self):
+        """The member spelled as the task names it is the one of the task,
+        whatever another member in another letter case reports."""
+        listed = [_member("Array2", "failed"), _member("ARRAY2", "joined")]
+        module, blade, sent = _run_batch(listed, ["Array2"])
+        assert sent == ["10.0.0.2"]
+        module, blade, sent = _run_batch(listed, ["ARRAY2"])
+        assert sent == []
+        module, blade, sent = _run_batch(listed, ["array2"])
+        assert sent == []
+
+    def test_second_run_in_another_letter_case_is_unchanged(self):
+        """The member list of a second run holds the stored spelling."""
+        module, blade, sent = _run_batch([], ["array2", "array3"])
+        assert sent == ["10.0.0.2", "10.0.0.3"]
+        module, blade, sent = _run_batch(
+            [_member("Array2"), _member("Array3", "joining")], ["array2", "array3"]
+        )
+        assert sent == []
+        module.exit_json.assert_called_once_with(changed=False, members=[])

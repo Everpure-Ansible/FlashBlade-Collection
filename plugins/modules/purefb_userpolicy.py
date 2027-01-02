@@ -168,6 +168,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.version import
 from ansible_collections.everpure.flashblade.plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
+    fail_if_realm_is_not_shown,
     get_error_message,
     get_rest_api_version,
     local_array_name,
@@ -175,9 +176,6 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
-# Realms arrived with REST 2.19; their read takes a fleet context from 2.24.
-REALM_API_VERSION = "2.19"
-REALM_CONTEXT_API_VERSION = "2.24"
 ONE_NAME = {
     "account": "account must be the name of one Object Store Account",
     "name": "name must be the name of one Object Store User",
@@ -330,25 +328,14 @@ def _check_realm_is_shown(module, blade, username, api_version):
     nothing to remove. A realm that does not exist has no user.
     """
     account = module.params["account"]
-    realm = account.split("::")[0] if "::" in account else ""
-    if not realm or LooseVersion(REALM_API_VERSION) > LooseVersion(api_version):
-        return
-    ctx = _context_kwargs(module, api_version)
-    if ctx and LooseVersion(REALM_CONTEXT_API_VERSION) > LooseVersion(api_version):
-        return
-    res = blade.get_realms(names=[realm], **ctx)
-    if res.status_code == 200:
-        if not list(res.items):
-            module.fail_json(
-                msg="Account User {0} cannot be looked up: realm {1} is not shown "
-                "to the identity of this task.".format(username, realm)
-            )
-        return
-    reason = get_error_message(res)
-    if "does not exist" not in reason:
-        module.fail_json(
-            msg="Failed to get realm {0}. Error: {1}".format(realm, reason)
-        )
+    fail_if_realm_is_not_shown(
+        module,
+        blade,
+        account.split("::")[0] if "::" in account else "",
+        "Account User {0}".format(username),
+        api_version,
+        _context_kwargs(module, api_version),
+    )
 
 
 def _get_policy(module, blade, policy, ctx, removing=False):

@@ -20,6 +20,7 @@ from plugins.module_utils.common import (
     absent_unless_one_object_name,
     context_not_in_fleet,
     drop_unless_one_object_name,
+    fail_if_realm_is_not_shown,
     get_error_message,
     get_filesystem,
     get_rest_api_version,
@@ -604,6 +605,241 @@ class TestLocalArrayOrReason:
         client = array_client(answer)
         assert _local_array_or_reason(client, "no array") == (None, reason)
         assert client.mock_calls == [call.get_arrays()]
+
+
+class RealmItem:
+    """One realm as GET /realms lists it."""
+
+    def __init__(self, name, destroyed=False):
+        self.name = name
+        self.destroyed = destroyed
+
+
+class PagedItems:
+    """The items of a listing as the SDK hands them over.
+
+    The SDK fetches the next page when the items are read beyond the page
+    it has. Asked for its length, it gives the total the array sent and,
+    without one, the length of the page it has.
+    """
+
+    def __init__(self, *pages):
+        self.pages = list(pages)
+
+    def __len__(self):
+        return len(self.pages[0])
+
+    def __iter__(self):
+        return iter([item for page in self.pages for item in page])
+
+
+def realm_client(answer):
+    """A client that answers the read of a realm and has nothing else."""
+    client = Mock(spec=["get_realms"])
+    client.get_realms.return_value = answer
+    return client
+
+
+# What the array answers to the read of a realm that does not exist
+NO_REALM = "Realm does not exist."
+CONTEXT = {"context_names": ["array2"]}
+
+
+class TestFailIfRealmIsNotShown:
+    """Tests for fail_if_realm_is_not_shown function."""
+
+    WHAT = "Bucket realm1::bucket1"
+    HIDDEN = (
+        "Bucket realm1::bucket1 cannot be looked up: realm realm1 is not shown "
+        "to the identity of this task."
+    )
+    FAILED = "Failed to get realm realm1. Error: {0}"
+
+    def _read(self, module, client, realm="realm1", api_version="2.30", **kwargs):
+        return fail_if_realm_is_not_shown(
+            module, client, realm, self.WHAT, api_version, **kwargs
+        )
+
+    @pytest.mark.parametrize(
+        "answer",
+        [ValidResponse([]), ValidResponse(iter([])), ValidResponse(None)],
+        ids=["empty", "empty_iterator", "items_none"],
+    )
+    def test_realm_listed_as_nothing_fails_the_task(self, answer):
+        """The object may exist: the task cannot report that it is absent."""
+        module = task_module(state="absent")
+        client = realm_client(answer)
+        with pytest.raises(SystemExit):
+            self._read(module, client)
+        module.fail_json.assert_called_once_with(msg=self.HIDDEN)
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            ValidResponse([RealmItem("realm1")]),
+            ValidResponse(iter([RealmItem("realm1")])),
+            ValidResponse([RealmItem("Realm1")]),
+            ValidResponse([RealmItem("realm1", destroyed=True)]),
+        ],
+        ids=["shown", "iterator", "stored_case", "destroyed"],
+    )
+    def test_realm_that_is_shown_has_no_such_object(self, answer):
+        module = task_module(state="absent")
+        client = realm_client(answer)
+        assert self._read(module, client) is True
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    def test_realm_on_a_later_page_of_the_listing_is_shown(self):
+        """The items are read to their end: a first page without the realm
+        does not say that the realm is not shown."""
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse(PagedItems([], [RealmItem("realm1")])))
+        assert self._read(module, client) is True
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    def test_realm_on_no_page_of_the_listing_fails_the_task(self):
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse(PagedItems([], [])))
+        with pytest.raises(SystemExit):
+            self._read(module, client)
+        module.fail_json.assert_called_once_with(msg=self.HIDDEN)
+
+    @pytest.mark.parametrize("message", [NO_REALM, "Realm Does Not Exist."])
+    def test_realm_that_does_not_exist_has_no_object(self, message):
+        """The answer is read without regard to letter case."""
+        module = task_module(state="absent")
+        client = realm_client(refused(400, message))
+        assert self._read(module, client) is True
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    @pytest.mark.parametrize(
+        "answer,reason",
+        [
+            (refused(403, "Operation not permitted."), "Operation not permitted."),
+            (refused(500, "Internal error."), "Internal error."),
+            (refused(503, "Services are restarting."), "Services are restarting."),
+            (no_message(403), "Unknown error"),
+            (ErrorResponse(500, []), "Unknown error"),
+            (ErrorResponse(500, None), "Unknown error"),
+        ],
+        ids=[
+            "refused",
+            "server_error",
+            "restarting",
+            "no_message",
+            "no_error",
+            "errors_none",
+        ],
+    )
+    def test_refused_read_fails_with_the_message_of_the_array(self, answer, reason):
+        """Only "does not exist" says that there is no realm."""
+        module = task_module(state="absent")
+        client = realm_client(answer)
+        with pytest.raises(SystemExit):
+            self._read(module, client)
+        module.fail_json.assert_called_once_with(msg=self.FAILED.format(reason))
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [ValidResponse([]), refused(403, "Operation not permitted.")],
+        ids=["hidden", "refused"],
+    )
+    def test_task_is_failed_once(self, answer):
+        """Also where fail_json does not end the task, as in a test."""
+        module = Mock()
+        assert self._read(module, realm_client(answer)) is False
+        module.fail_json.assert_called_once()
+        module.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("realm", ["", None])
+    def test_name_without_a_realm_reads_nothing(self, realm):
+        """A bare name is not resolved to the realm of the identity."""
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse([]))
+        assert self._read(module, client, realm=realm) is False
+        assert self._read(module, client, realm=realm, context_kwargs=CONTEXT) is False
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == []
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.16", "2.17", "2.18"])
+    @pytest.mark.parametrize("context_kwargs", [None, {}, CONTEXT])
+    def test_array_without_realms_is_not_asked_for_one(
+        self, api_version, context_kwargs
+    ):
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse([]))
+        answer = self._read(
+            module, client, api_version=api_version, context_kwargs=context_kwargs
+        )
+        assert answer is False
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == []
+
+    @pytest.mark.parametrize("api_version", ["2.19", "2.23", "2.24", "2.30", "2.100"])
+    @pytest.mark.parametrize("context_kwargs", [None, {}])
+    def test_task_without_a_context_reads_the_realm_from_rest_2_19(
+        self, api_version, context_kwargs
+    ):
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse([]))
+        with pytest.raises(SystemExit):
+            self._read(
+                module, client, api_version=api_version, context_kwargs=context_kwargs
+            )
+        module.fail_json.assert_called_once_with(msg=self.HIDDEN)
+        assert client.mock_calls == [call.get_realms(names=["realm1"])]
+
+    @pytest.mark.parametrize("api_version", ["2.19", "2.20", "2.23"])
+    def test_read_that_cannot_carry_the_context_is_not_sent(self, api_version):
+        """The read of a realm takes a fleet context from REST 2.24: without
+        it the realm of another array would be read."""
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse([]))
+        answer = self._read(
+            module, client, api_version=api_version, context_kwargs=CONTEXT
+        )
+        assert answer is False
+        module.fail_json.assert_not_called()
+        assert client.mock_calls == []
+
+    @pytest.mark.parametrize("api_version", ["2.24", "2.30", "2.100"])
+    def test_read_carries_the_context_of_the_task(self, api_version):
+        module = task_module(state="absent")
+        client = realm_client(ValidResponse([RealmItem("realm1")]))
+        context_kwargs = dict(CONTEXT)
+        answer = self._read(
+            module, client, api_version=api_version, context_kwargs=context_kwargs
+        )
+        assert answer is True
+        assert client.mock_calls == [
+            call.get_realms(names=["realm1"], context_names=["array2"])
+        ]
+        assert context_kwargs == CONTEXT
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_check_mode_and_the_options_of_the_task_are_not_looked_at(self, check_mode):
+        """One read and nothing else, so check mode agrees with a real run."""
+        module = Mock(spec=["fail_json", "check_mode"])
+        module.check_mode = check_mode
+        module.fail_json.side_effect = SystemExit("fail_json called")
+        client = realm_client(ValidResponse([]))
+        with pytest.raises(SystemExit):
+            self._read(module, client)
+        module.fail_json.assert_called_once_with(msg=self.HIDDEN)
+
+    def test_error_of_the_client_is_not_caught(self):
+        """As for every other request of a module."""
+        client = Mock(spec=["get_realms"])
+        client.get_realms.side_effect = PureError("connection refused")
+        module = task_module(state="absent")
+        with pytest.raises(PureError):
+            self._read(module, client)
+        module.fail_json.assert_not_called()
 
 
 # Values that are the name of one object, with the name they give

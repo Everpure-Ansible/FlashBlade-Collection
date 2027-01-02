@@ -506,9 +506,9 @@ def absent_unless_one_object_name(module, options, skip_empty=False, removing=No
     A value that holds one name with a stray comma, such as ``name,``, is
     that name, see ``removed_object_name()``: for an option given by name
     the name replaces the value in module.params, as
-    ``use_removed_object_name()`` does, and the task goes on with it. A value of
-    a mapping is not used as module.params holds it and is checked as it
-    is given.
+    ``use_removed_object_name()`` does, and the task goes on with it. A
+    value of a mapping is not used as module.params holds it and is
+    checked as it is given.
 
     The values alone decide this and nothing is read, so this is called
     before the array is contacted and before check mode is looked at:
@@ -570,7 +570,9 @@ def drop_unless_one_object_name(module, option, values=None, removing=None):
     ``one_object_name()``, names nothing that is there, so it is left out
     and the other entries are removed. One warning names the option, shows
     the entries left out as given and says that nothing was removed for
-    them. Nothing is read and the task is not ended: a caller that is left
+    them. An entry that holds one name with a stray comma, such as
+    ``name,``, is that name, see ``removed_object_name()``, and is not left
+    out. Nothing is read and the task is not ended: a caller that is left
     with no name reports ``changed=False``.
 
     Args:
@@ -584,7 +586,8 @@ def drop_unless_one_object_name(module, option, values=None, removing=None):
 
     Returns:
         list: The entries that can be the name of one object, each without
-        the white space around it, in the order given. The value as given,
+        the white space and the stray commas around it, in the order given.
+        The value as given,
         which can be None, for an option that is not given and for a task
         that does not remove.
 

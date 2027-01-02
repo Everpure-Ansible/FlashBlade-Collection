@@ -1332,7 +1332,7 @@ class TestAbsentNamesOfNoObject:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("option", ["name", "target_array", "policy"])
-    @pytest.mark.parametrize("value", ["fs1,fs2", "fs1,", ",fs1", "fs1*", "*"])
+    @pytest.mark.parametrize("value", ["fs1,fs2", "fs1*", "*"])
     def test_list_or_pattern_ends_the_removal_unchanged(
         self, value, option, check_mode
     ):

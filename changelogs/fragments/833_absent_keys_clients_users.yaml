@@ -1,16 +1,16 @@
 bugfixes:
   - purefb_apiclient - ``state=absent`` reports no change for a client the array does not have, whatever its
-    name, and, with a warning, for a ``name`` that is empty, is realm-qualified or holds a comma or ``*``.
+    name, and, with a warning, for a ``name`` that is empty, is realm-qualified or holds a list of names or ``*``.
   - purefb_apiclient - ``state=absent`` does not validate ``issuer`` or ``access_policies``.
-  - purefb_public_key - ``state=absent`` with ``force`` and a ``name`` that holds a comma or ``*`` no longer
+  - purefb_public_key - ``state=absent`` with ``force`` and a ``name`` that holds a list of names or ``*`` no longer
     deletes the SSH certificate authority policies of every key the array matches.
-  - purefb_public_key - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change
+  - purefb_public_key - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no change
     with a warning and deletes nothing.
-  - purefb_ssh_ca_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+  - purefb_ssh_ca_policy - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no
     change with a warning and deletes nothing.
   - purefb_ssh_ca_policy - a ``context`` that names no array of the fleet is reported as that.
   - purefb_user - ``state=absent`` reports no change for an account the array does not have, whatever its name,
-    and, with a warning, for a ``name`` that is empty, is realm-qualified or holds a comma or ``*``.
+    and, with a warning, for a ``name`` that is empty, is realm-qualified or holds a list of names or ``*``.
   - purefb_user - ``state=absent`` does not validate the options of an account.
   - purefb_user - ``state=absent`` of a remote user that has no cached entry reports no change instead of
     failing, and check mode reports the change that a real run makes.

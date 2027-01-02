@@ -2047,9 +2047,7 @@ class TestRemovalNamesOfNoObject:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("task", REMOVALS)
-    @pytest.mark.parametrize(
-        "name", ["case-42,case-43", "case-42,", ",case-42", "case-4*", "*"]
-    )
+    @pytest.mark.parametrize("name", ["case-42,case-43", "case-4*", "*"])
     def test_list_or_pattern_as_name_ends_the_task_unchanged(
         self, name, task, check_mode
     ):
@@ -2098,7 +2096,6 @@ class TestRemovalNamesOfNoObject:
         [
             ("evidence,evidence2", "file_system", NO_NAME),
             ("evid*", "file_system", NO_NAME),
-            ("evidence,", "file_system", NO_NAME),
             ("", "file_system", EMPTY_NAME),
             ("  ", "file_system", EMPTY_NAME),
         ],

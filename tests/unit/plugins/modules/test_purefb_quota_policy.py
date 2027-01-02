@@ -1179,7 +1179,7 @@ class TestPurefbQuotaPolicyAbsent:
     """state=absent reports ok for what is not there and deletes nothing that
     the task does not name"""
 
-    NO_NAMES = ["qp1,qp2", "qp1,", ",qp1", "qp*", "qp1*", "*", "", "  ", "qp1\nqp2"]
+    NO_NAMES = ["qp1,qp2", "qp*", "qp1*", "*", ",", "", "  ", "qp1\nqp2"]
 
     @staticmethod
     def _two_policies():
@@ -1213,7 +1213,6 @@ class TestPurefbQuotaPolicyAbsent:
         "name, shown",
         [
             ("realm1::qp*", "name 'qp*'"),
-            ("realm1::qp1,", "name 'qp1,'"),
             ("realm1::", "name ''"),
             ("::qp1", "realm of name ''"),
             ("realm*::qp1", "realm of name 'realm*'"),

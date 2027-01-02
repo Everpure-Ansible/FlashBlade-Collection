@@ -979,11 +979,8 @@ A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a 
 NO_OBJECT_NAMES = [
     ("lag2,lag3", A_LIST_OR_PATTERN),
     ("lag2, lag3", A_LIST_OR_PATTERN),
-    ("lag2,", A_LIST_OR_PATTERN),
-    (",lag2", A_LIST_OR_PATTERN),
     ("lag2,lag2", A_LIST_OR_PATTERN),
     ("lag2,uplink", A_LIST_OR_PATTERN),
-    ("uplink,", A_LIST_OR_PATTERN),
     ("lag*", A_LIST_OR_PATTERN),
     ("*", A_LIST_OR_PATTERN),
     ("", "it is empty"),
@@ -1023,7 +1020,13 @@ class TestPurefbLagAbsent:
         assert blade.mock_calls == []
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", ["lag*", "*", "lag2,"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "lag*",
+            "*",
+        ],
+    )
     def test_name_the_array_would_answer_with_one_lag_removes_nothing(
         self, name, check_mode
     ):

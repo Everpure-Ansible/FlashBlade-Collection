@@ -33,7 +33,8 @@ description:
 - With I(state=absent) a I(name) that no mapping can have reports no change
   and removes nothing. For a realm-qualified name that is all. For an empty
   name without I(role), a name of blanks only and a name with a comma or a
-  C(*) the task also gives a warning.
+  C(*) the task also gives a warning. A task that removes reads one name with a
+  comma before or after it, such as C(name,), as that name, as the array does.
 - Access to a realm is granted by naming in I(policies) a management access
   policy whose rules are scoped to that realm, created with
   M(everpure.flashblade.purefb_mgmt_policy). Such a policy is an array-level

@@ -2268,8 +2268,6 @@ class TestRemovalOfWhatIsNotThere:
         "name, reason",
         [
             ("ssh-mfa,ssh-key", LIST_OR_PATTERN),
-            ("ssh-mfa,", LIST_OR_PATTERN),
-            (",ssh-mfa", LIST_OR_PATTERN),
             ("ssh-mfa*", LIST_OR_PATTERN),
             ("*", LIST_OR_PATTERN),
             ("zz*", LIST_OR_PATTERN),
@@ -2328,7 +2326,7 @@ class TestRemovalOfWhatIsNotThere:
         blade.get_management_authentication_policies_members.assert_not_called()
         blade.delete_management_authentication_policies.assert_not_called()
 
-    @pytest.mark.parametrize("name", ["ssh-*", "ssh-mfa,", "*"])
+    @pytest.mark.parametrize("name", ["ssh-*", "*"])
     def test_pattern_or_list_with_one_match_removes_nothing(self, name):
         """The read would answer with the one policy that matches"""
         blade = _reading_array(policies=("ssh-mfa",))

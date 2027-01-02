@@ -2590,8 +2590,6 @@ class TestPurefbS3accExportAbsent:
         "account,server,label,shown,reason",
         [
             ("acme,beta", "fb-01", "account", "'acme,beta'", LIST_OR_PATTERN),
-            ("acme,", "fb-01", "account", "'acme,'", LIST_OR_PATTERN),
-            (",acme", "fb-01", "account", "',acme'", LIST_OR_PATTERN),
             ("acm*", "fb-01", "account", "'acm*'", LIST_OR_PATTERN),
             ("acme*", "fb-01", "account", "'acme*'", LIST_OR_PATTERN),
             ("*", "fb-01", "account", "'*'", LIST_OR_PATTERN),
@@ -2599,7 +2597,6 @@ class TestPurefbS3accExportAbsent:
             ("  ", "fb-01", "account", "'  '", EMPTY),
             ("acme\tbeta", "fb-01", "account", "'acme\\tbeta'", CONTROL_CHARACTER),
             ("acme", "fb-01,fb-02", "server", "'fb-01,fb-02'", LIST_OR_PATTERN),
-            ("acme", "fb-01,", "server", "'fb-01,'", LIST_OR_PATTERN),
             ("acme", "fb-*", "server", "'fb-*'", LIST_OR_PATTERN),
             ("acme", "", "server", "''", EMPTY),
             ("tenant1::", "tenant1::fb-01", "account", "''", EMPTY),

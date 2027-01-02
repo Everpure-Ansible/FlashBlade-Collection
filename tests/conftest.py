@@ -23,7 +23,9 @@ NAME_HELPERS = (
     "absent_unless_one_object_name",
     "drop_unless_one_object_name",
     "one_object_name",
+    "removed_object_name",
     "same_object_name",
+    "use_removed_object_name",
 )
 # The function of the same file that reads the name of the array, which a
 # module takes as the context of a task without one on a member of a fleet.

@@ -46,7 +46,9 @@ options:
         I(state=present).
       - With I(state=absent) a I(name), I(target_array) or I(policy) that
         cannot be the name of one object names nothing that is there. The
-        task reports no change, with a warning, and removes nothing.
+        task reports no change, with a warning, and removes nothing. A task
+        that removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
     required: true
     type: str
   state:

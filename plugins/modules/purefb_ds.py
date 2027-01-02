@@ -133,7 +133,9 @@ options:
     - With I(state=absent) a value that no server can have as its name (a
       comma or a C(*) in it, blanks only, an empty realm or server part) is
       the name of no directory service, so the task reports no change with
-      a warning and clears nothing.
+      a warning and clears nothing. A task that clears reads one name with a
+      comma before or after it, such as C(name,), as that name, as the array
+      does.
     - Only used when I(dstype) is C(nfs).
     type: str
     version_added: 1.23.0
@@ -295,6 +297,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     one_object_name,
     same_object_name,
+    use_removed_object_name,
 )
 
 
@@ -603,10 +606,13 @@ def main():
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
-    nfs_server = module.params["nfs_server"]
     # A removing task for a server name that no server can have is settled
     # here: no directory service is there to clear, and nothing is read.
+    # The array drops an empty entry of a list of names, so a server name
+    # with a stray comma is that name and the task goes on with it.
     clears_nfs = module.params["state"] == "absent" and module.params["dstype"] == "nfs"
+    use_removed_object_name(module, ["nfs_server"], removing=clears_nfs)
+    nfs_server = module.params["nfs_server"]
     absent_unless_one_object_name(
         module, _server_parts(nfs_server), removing=clears_nfs
     )

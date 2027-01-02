@@ -1186,7 +1186,10 @@ class TestNameIsOneFileSystem:
         _not_contacted(blade)
         assert blade.quotas == quotas
 
-    @pytest.mark.parametrize("name", NAMES + ["", "   ", "proj*,", "projects\nother"])
+    # without the two names of NAMES that hold one name and a stray comma
+    @pytest.mark.parametrize(
+        "name", NAMES[:2] + NAMES[4:] + ["", "   ", "proj*,", "projects\nother"]
+    )
     @pytest.mark.parametrize("group", [{"gid": GID}, {"gname": GROUP}])
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_absent_has_nothing_to_remove(self, name, group, check_mode):
@@ -1270,7 +1273,7 @@ class TestAbsentGroup:
 
     @pytest.mark.parametrize(
         "gname",
-        ["staff,students", "staff,", ",staff", "st*", "staff*", "*", "", "  ", "a\nb"],
+        ["staff,students", "st*", "staff*", "*", "", "  ", "a\nb"],
     )
     @pytest.mark.parametrize("check_mode", [False, True])
     def test_name_of_no_group_ends_the_removal_unchanged(self, gname, check_mode):

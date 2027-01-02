@@ -2151,8 +2151,6 @@ ABSENT_WARNING = "{0} {1!r} is not the name of one object: {2}. Nothing was remo
 A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 NO_OBJECT_NAMES = [
     ("aserver,myserver", "name", "aserver,myserver", A_LIST_OR_PATTERN),
-    ("myserver,", "name", "myserver,", A_LIST_OR_PATTERN),
-    (",myserver", "name", ",myserver", A_LIST_OR_PATTERN),
     ("myserver,myserver", "name", "myserver,myserver", A_LIST_OR_PATTERN),
     ("my*", "name", "my*", A_LIST_OR_PATTERN),
     ("*", "name", "*", A_LIST_OR_PATTERN),

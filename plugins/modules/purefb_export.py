@@ -36,7 +36,8 @@ description:
       names of the task cannot be the names of an export, a file system and
       a server. A I(name), I(filesystem) or I(server) that is empty or holds
       a comma or a C(*) ends such a task with a warning. I(rename) and the
-      policies are not used.
+      policies are not used. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     - Exports require FlashBlade REST API version 2.16 or later.
       I(state=present) fails on an older array. I(state=absent) reports no
       change there, because such an array has no exports.

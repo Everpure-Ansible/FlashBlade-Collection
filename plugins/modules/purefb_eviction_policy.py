@@ -42,7 +42,9 @@ options:
     - No policy has a name that is empty or holds a comma, C(*) or a
       control character such as a line break, also as the realm or the
       policy of C(realm::policy). With I(state=absent) the task reports no
-      change for such a name, with a warning, and deletes nothing.
+      change for such a name, with a warning, and deletes nothing. A task that
+      removes reads one name with a comma before or after it, such as C(name,),
+      as that name, as the array does.
     - With I(state=present), a name with a C(*) or with two or more names
       separated by commas, which the array reads as a pattern or as a list
       of names, is refused before the array is contacted. A task creates or

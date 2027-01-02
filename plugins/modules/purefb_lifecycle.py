@@ -35,7 +35,8 @@ options:
     - No bucket has a name that is empty or holds a comma or a C(*), and no
       rule has a name that is empty or holds a comma. For such a I(bucket)
       or I(name) C(absent) reports no change, with a warning, and deletes
-      nothing.
+      nothing. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     - C(absent) reports no change, with a message, when the array says that
       the bucket does not exist, which is also its answer when the account
       or the realm of the bucket does not exist. Any other failure to read

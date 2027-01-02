@@ -3403,11 +3403,7 @@ _CONTROL = "it holds a control character"
 # A name that no bucket can have, and why.
 _NO_BUCKET_NAMES = [
     ("bkt,bkt2", _LIST_OR_PATTERN),
-    ("bkt,", _LIST_OR_PATTERN),
-    (",bkt", _LIST_OR_PATTERN),
-    (" bkt , ", _LIST_OR_PATTERN),
     (",", _LIST_OR_PATTERN),
-    ("realm1::bkt,", _LIST_OR_PATTERN),
     ("bk*", _LIST_OR_PATTERN),
     ("*", _LIST_OR_PATTERN),
     ("realm1::bk*", _LIST_OR_PATTERN),
@@ -3563,8 +3559,6 @@ class TestAbsentNameOfNoBucket:
         "rule, reason",
         [
             ("rule1,rule2", _LIST_OR_PATTERN),
-            ("rule1,", _LIST_OR_PATTERN),
-            (" ,rule1 ", _LIST_OR_PATTERN),
             ("rule*", _LIST_OR_PATTERN),
             ("*", _LIST_OR_PATTERN),
             ("rule1\nrule2", _CONTROL),

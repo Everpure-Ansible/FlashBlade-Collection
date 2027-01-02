@@ -893,8 +893,6 @@ CONTROL_CHARACTER = "it holds a control character"
 # of it that is no name, what the warning calls that part, and why.
 NO_SERVER_NAMES = [
     ("nas1,nas2", "nas1,nas2", "nfs_server", LIST_OR_PATTERN),
-    ("nas1,", "nas1,", "nfs_server", LIST_OR_PATTERN),
-    (",nas1", ",nas1", "nfs_server", LIST_OR_PATTERN),
     ("nas*", "nas*", "nfs_server", LIST_OR_PATTERN),
     ("*", "*", "nfs_server", LIST_OR_PATTERN),
     ("  ", "  ", "nfs_server", EMPTY),
@@ -945,7 +943,7 @@ class TestAbsentNames:
             assert blade.store[name].nfs.nis_domains == ["example.com"]
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("nfs_server", ["nas*", "*1", "nas1,", "tenant*::nas1"])
+    @pytest.mark.parametrize("nfs_server", ["nas*", "*1", "tenant*::nas1"])
     def test_server_name_that_reads_one_service_clears_nothing(
         self, nfs_server, check_mode
     ):

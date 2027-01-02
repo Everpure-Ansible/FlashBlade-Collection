@@ -1928,8 +1928,6 @@ class TestPurefbSnapAbsent:
         "option, value",
         [
             ("name", "fs,fs2"),
-            ("name", "fs,"),
-            ("name", ",fs"),
             ("name", "f*"),
             ("name", "fs*"),
             ("name", "*"),
@@ -1937,7 +1935,6 @@ class TestPurefbSnapAbsent:
             ("name", "  "),
             ("name", "fs\nfs2"),
             ("suffix", "snap,snap2"),
-            ("suffix", "snap,"),
             ("suffix", "sna*"),
             ("suffix", "snap2*"),
             ("suffix", "*"),

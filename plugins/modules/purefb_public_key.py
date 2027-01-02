@@ -40,7 +40,8 @@ options:
     - C(absent) deletes one public key. No public key has a I(name) that is
       empty or holds a comma, C(*) or a control character such as a line
       break, so for such a name the task reports no change, with a warning,
-      and deletes nothing.
+      and deletes nothing. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     type: str
     default: present
     choices: [ absent, present ]

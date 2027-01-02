@@ -999,9 +999,6 @@ class TestAbsent:
             "KT.1,kt.2",
             "kt.9,kt.2",
             "kt.1,nosrv::kt.1",
-            "KT.1,",
-            ",kt.1",
-            " kt.1 , ",
             # a pattern that matches one keytab, several, every one and none
             "KT.1*",
             "realm1::srv1::kt.1*",

@@ -66,7 +66,9 @@ options:
     - A I(name) or I(target) that is empty or holds a comma or C(*) is the
       name of no credential and of no target. With C(absent) there is
       nothing to delete, so the task reports no change with a warning. With
-      C(present) the task fails.
+      C(present) the task fails. A task that removes reads one name with a
+      comma before or after it, such as C(name,), as that name, as the array
+      does.
     default: present
     choices: [ absent, present ]
     type: str
@@ -187,6 +189,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    use_removed_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -237,6 +240,9 @@ def _names_of_removal(module):
     Otherwise the task goes on with the names without the blanks around
     them, which the array ignores.
     """
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name.
+    use_removed_object_name(module, ["name", "target"])
     realm, separator, name = module.params["name"].rpartition("::")
     parts = {"name": name}
     if separator:

@@ -58,7 +58,9 @@ options:
       provider can have (empty, with a C(*) or a comma, which the array
       reads as a pattern and as a separator of names, or realm-qualified)
       removes nothing and the task reports no change, with a warning unless
-      the name is realm-qualified.
+      the name is realm-qualified. A task that removes reads one name with a
+      comma before or after it, such as C(name,), as that name, as the array
+      does.
     - With I(state=present) a name with a C(*), or with a comma between two
       names, is refused, because a task manages one provider.
     type: str

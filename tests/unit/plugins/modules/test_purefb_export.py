@@ -2481,9 +2481,7 @@ class TestAbsentNamesOfNoObject:
 
     @pytest.mark.parametrize("check_mode", [True, False])
     @pytest.mark.parametrize("option", ["name", "filesystem", "server"])
-    @pytest.mark.parametrize(
-        "value", ["a,b", "exp1,", ",exp1", "exp*", "*", "", "  ", "a\nb"]
-    )
+    @pytest.mark.parametrize("value", ["a,b", "exp*", "*", "", "  ", "a\nb"])
     def test_name_of_no_object_ends_the_removal_unchanged(
         self, value, option, check_mode
     ):

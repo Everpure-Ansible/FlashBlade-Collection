@@ -1,5 +1,5 @@
 bugfixes:
-  - purefb_bucket - ``state=absent`` with a ``name`` or an ``account`` that is empty or holds a comma, ``*`` or a
+  - purefb_bucket - ``state=absent`` with a ``name`` or an ``account`` that is empty or holds a list of names, ``*`` or a
     control character reports no change, with a warning, and removes no bucket.
   - purefb_bucket - ``state=absent`` no longer removes a bucket when ``account`` is a pattern or a list that the array
     reads as the account of the bucket.
@@ -10,8 +10,8 @@ bugfixes:
     another account, and no longer changes or recovers the bucket of that account.
   - purefb_bucket - a bucket is destroyed and eradicated under the name the array returned for it.
   - purefb_bucket - a ``context`` that names no array of the fleet fails with a message that says so.
-  - purefb_bucket_lifecycle - ``state=absent`` with a ``bucket`` that is empty or holds a comma, ``*`` or a control
-    character, or with a ``name`` that is empty or holds a comma or a control character, reports no change, with a
+  - purefb_bucket_lifecycle - ``state=absent`` with a ``bucket`` that is empty or holds a list of names, ``*`` or a control
+    character, or with a ``name`` that is empty or holds a list of names or a control character, reports no change, with a
     warning, and deletes no rule.
   - purefb_bucket_lifecycle - ``state=absent`` no longer deletes the rule of a bucket that a pattern in ``bucket``
     matches.
@@ -23,8 +23,8 @@ bugfixes:
     holds a comma, and no longer creates or changes a rule of the bucket, or the rule, the array reads the value as.
   - purefb_bucket_lifecycle - a read of the bucket that the array refuses fails with the message of the array.
   - purefb_bucket_lifecycle - a ``context`` that names no array of the fleet fails with a message that says so.
-  - purefb_lifecycle - ``state=absent`` with a ``bucket`` that is empty or holds a comma, ``*`` or a control character,
-    or with a ``name`` that is empty or holds a comma or a control character, reports no change, with a warning, and
+  - purefb_lifecycle - ``state=absent`` with a ``bucket`` that is empty or holds a list of names, ``*`` or a control character,
+    or with a ``name`` that is empty or holds a list of names or a control character, reports no change, with a warning, and
     deletes no rule.
   - purefb_lifecycle - ``state=absent`` reads ``name`` without the blanks around it.
   - purefb_lifecycle - a ``context`` that names no array of the fleet fails with a message that says so.

@@ -53,7 +53,9 @@ options:
       white space around it is ignored, as the array ignores it. An
       address that is not the address of an alert watcher removes nothing
       and the task reports no change, with a warning for an address that no
-      alert watcher can have (empty, or with a comma or a C(*)).
+      alert watcher can have (empty, or with a comma or a C(*)). A task that
+      removes reads one name with a comma before or after it, such as C(name,),
+      as that name, as the array does.
     required: true
   enabled:
     type: bool

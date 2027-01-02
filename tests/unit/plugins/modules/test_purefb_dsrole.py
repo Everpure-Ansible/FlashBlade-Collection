@@ -1059,8 +1059,6 @@ NO_NAME = "Missing or invalid parameter."
 # Values that no mapping can have as its name.
 NO_OBJECT_NAMES = [
     "cc44-map,cc44-other",
-    "cc44-map,",
-    ",cc44-map",
     "cc44-map*",
     "cc44-*",
     "*",
@@ -1191,7 +1189,14 @@ class TestAbsentNames:
         module.exit_json.assert_called_once_with(changed=True)
 
     @pytest.mark.parametrize("check_mode", [False, True])
-    @pytest.mark.parametrize("name", ["cc44*", "cc44-map*", "*map", "cc44-map,"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "cc44*",
+            "cc44-map*",
+            "*map",
+        ],
+    )
     def test_name_that_reads_one_mapping_removes_nothing(self, name, check_mode):
         blade = _array("cc44-map")
         module = _run(_absent(name), blade, check_mode=check_mode)

@@ -1311,10 +1311,11 @@ class TestPurefbApiclientDocumentation:
 
 
 MODULE = "plugins.modules.purefb_apiclient"
+# One name with a comma before or after it: a task that removes takes it for
+# that name, a task that creates refuses it
+STRAY_COMMA_NAMES = ["ansible-client,", ",ansible-client"]
 NO_NAMES = [
     "ansible-client,other-client",
-    "ansible-client,",
-    ",ansible-client",
     "ansible-client*",
     "ansible-*",
     "*",
@@ -1419,7 +1420,9 @@ class TestPurefbApiclientAbsent:
         get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("name", NO_NAMES + OTHER_NAMES + ["tenant1::client"])
+    @pytest.mark.parametrize(
+        "name", NO_NAMES + STRAY_COMMA_NAMES + OTHER_NAMES + ["tenant1::client"]
+    )
     def test_only_a_removing_task_is_settled_by_its_name(self, name):
         blade = _array()
         module, get_system = _task(blade, check_mode=True, name=name)

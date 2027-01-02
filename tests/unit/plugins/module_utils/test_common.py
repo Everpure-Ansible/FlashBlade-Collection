@@ -27,7 +27,9 @@ from plugins.module_utils.common import (
     human_to_bytes,
     human_to_real,
     one_object_name,
+    removed_object_name,
     same_object_name,
+    use_removed_object_name,
     wait_for,
 )
 
@@ -873,6 +875,35 @@ LIST_OR_PATTERN = [
     "account1/bucket*",
     "fs*,fs2",
     "fs1,\nfs2",
+    "fs1,,",
+    ",,fs1,",
+    "realm1::fs1,",
+    "account1/bucket1 ,",
+    "fs*,",
+    ",f*1",
+    ",,",
+    " , ",
+]
+# Values that hold one name and a comma before or after it, which the array
+# drops as an empty entry of a list, with the name they give a removing task
+STRAY_COMMA = [
+    ("fs1,", "fs1"),
+    (",fs1", "fs1"),
+    ("fs1,,", "fs1"),
+    (" fs1 , ", "fs1"),
+    (",,fs1,", "fs1"),
+    ("FS1,", "FS1"),
+    ("my fs,", "my fs"),
+    ("realm1::fs1,", "realm1::fs1"),
+    ("account1/bucket1 ,", "account1/bucket1"),
+    ("fs1,\n", "fs1"),
+]
+# Values that are a list of two or more names, a pattern or commas only: the
+# name of no object for a removing task too
+NO_ONE_NAME = [
+    value
+    for value in LIST_OR_PATTERN
+    if value not in [stray for stray, name in STRAY_COMMA]
 ]
 # Values that hold no name
 EMPTY = ["", " ", "   ", "\t", "\n"]
@@ -947,6 +978,122 @@ class TestOneObjectName:
             one_object_name(value)
 
 
+class TestRemovedObjectName:
+    """The name of the one object that a removing task names."""
+
+    @pytest.mark.parametrize("value,name", STRAY_COMMA)
+    def test_stray_comma_is_dropped(self, value, name):
+        """The array drops an empty entry of a list of names."""
+        assert removed_object_name(value) == name
+        assert one_object_name(value) is None
+
+    @pytest.mark.parametrize("value,name", ONE_NAME)
+    def test_name_without_a_comma_is_that_name(self, value, name):
+        assert removed_object_name(value) == name
+
+    @pytest.mark.parametrize("value", NO_ONE_NAME)
+    def test_list_pattern_or_commas_only_is_no_name(self, value):
+        """Two or more names, a * next to a stray comma, nothing but commas."""
+        assert removed_object_name(value) is None
+
+    @pytest.mark.parametrize("value", EMPTY)
+    def test_empty_value_is_no_name(self, value):
+        assert removed_object_name(value) is None
+
+    @pytest.mark.parametrize(
+        "value", CONTROL_CHARACTER + ["fs1\nfs2,", ",fs\t1", "fs1\x00,,"]
+    )
+    def test_value_with_a_control_character_is_no_name(self, value):
+        """Also next to a stray comma."""
+        assert removed_object_name(value) is None
+
+    def test_option_that_is_not_given_is_no_name(self):
+        assert removed_object_name(None) is None
+
+    @pytest.mark.parametrize("value", NO_STRING)
+    def test_value_that_is_no_string_is_an_error(self, value):
+        with pytest.raises(TypeError, match="is a string, not "):
+            removed_object_name(value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "account1,/user1",
+            "account1/,user1",
+            "realm1,::fs1",
+            "realm1::,fs1",
+            "fs1,::fs2",
+        ],
+    )
+    def test_comma_inside_a_name_of_several_parts_is_no_name(self, value):
+        """The array reads two names: the comma is not next to one name."""
+        assert removed_object_name(value) is None
+
+    @pytest.mark.parametrize(
+        "value,name",
+        [
+            (",realm1::fs1", "realm1::fs1"),
+            ("account1/user1,,", "account1/user1"),
+            ("realm1::,", "realm1::"),
+        ],
+    )
+    def test_stray_comma_is_dropped_from_the_whole_value(self, value, name):
+        """What is left is not split: a module checks the parts of a name."""
+        assert removed_object_name(value) == name
+
+
+class TestUseRemovedObjectName:
+    """A removing task goes on with the name a stray comma leaves."""
+
+    @pytest.mark.parametrize("value,name", STRAY_COMMA)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_name_replaces_the_value_of_the_option(self, value, name, check_mode):
+        module = removing_module(check_mode=check_mode, name=value, other=value)
+        assert use_removed_object_name(module, ["name"]) is None
+        assert module.params == {"name": name, "other": value, "state": "absent"}
+        assert module.mock_calls == []
+
+    def test_one_option_can_be_named_without_a_list(self):
+        module = removing_module(name="fs1,", account=",account1")
+        use_removed_object_name(module, "name")
+        assert module.params["name"] == "fs1"
+        assert module.params["account"] == ",account1"
+        use_removed_object_name(module, ["name", "account"])
+        assert module.params["account"] == "account1"
+
+    @pytest.mark.parametrize(
+        "value",
+        [value for value, name in ONE_NAME]
+        + NO_ONE_NAME
+        + EMPTY
+        + CONTROL_CHARACTER
+        + ["fs1\nfs2,", None, ["fs1,"], 5],
+    )
+    def test_any_other_value_is_left_as_it_is(self, value):
+        """A name without a comma keeps the white space around it. A value
+        that is no string, such as a list option, is no error here."""
+        module = removing_module(name=value)
+        assert use_removed_object_name(module, ["name"]) is None
+        assert module.params == {"name": value, "state": "absent"}
+        assert module.mock_calls == []
+
+    def test_nothing_is_reported_and_the_task_is_not_ended(self):
+        module = removing_module(name="fs1,", account="a1,a2", policy="p*")
+        assert use_removed_object_name(module, ["name", "account", "policy"]) is None
+        assert module.mock_calls == []
+        assert module.params["name"] == "fs1"
+        assert module.params["account"] == "a1,a2"
+        assert module.params["policy"] == "p*"
+
+    @pytest.mark.parametrize("state", ["absent", "present"])
+    def test_option_that_the_task_does_not_have_is_an_error(self, state):
+        module = removing_module(state=state, name="fs1,")
+        with pytest.raises(KeyError):
+            use_removed_object_name(module, ["nmae"])
+        with pytest.raises(KeyError):
+            use_removed_object_name(module, "nmae")
+
+
 class TestAbsentUnlessOneObjectName:
     """A removing task for a value that no object can have as its name."""
 
@@ -959,7 +1106,7 @@ class TestAbsentUnlessOneObjectName:
         assert module.mock_calls == []
         assert module.params == {"name": value, "state": "absent"}
 
-    @pytest.mark.parametrize("value", LIST_OR_PATTERN)
+    @pytest.mark.parametrize("value", NO_ONE_NAME)
     @pytest.mark.parametrize("check_mode", [True, False])
     def test_list_or_pattern_ends_the_task_unchanged(self, value, check_mode):
         """One warning with the option and the value as given, then ok."""
@@ -971,6 +1118,58 @@ class TestAbsentUnlessOneObjectName:
             "warn",
             "exit_json",
         ]
+        assert module.params == {"name": value, "state": "absent"}
+
+    def test_every_class_of_value_is_in_the_lists_of_these_tests(self):
+        """A list of names, a pattern, a pattern with a stray comma and
+        commas only end the task. One name with a stray comma does not."""
+        for value in ("fs1,fs2", "*", "fs*", "fs*,", ",", ",,", " , "):
+            assert value in NO_ONE_NAME
+        for value in ("fs1,", ",fs1", "fs1,,", " fs1 , "):
+            assert value in LIST_OR_PATTERN
+            assert value not in NO_ONE_NAME
+            assert value in [stray for stray, name in STRAY_COMMA]
+
+    @pytest.mark.parametrize("value,name", STRAY_COMMA)
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_stray_comma_is_dropped_and_the_task_goes_on(self, value, name, check_mode):
+        """The array drops an empty entry of a list: the value is that name,
+        and the module goes on with it. No warning is given."""
+        module = removing_module(check_mode=check_mode, name=value)
+        assert absent_unless_one_object_name(module, ["name"]) is None
+        assert module.mock_calls == []
+        assert module.params == {"name": name, "state": "absent"}
+
+    def test_stray_comma_is_dropped_in_every_option_named(self):
+        module = removing_module(name="fs1,", account=",account1", policy="p1,")
+        assert absent_unless_one_object_name(module, ["name", "account"]) is None
+        assert absent_unless_one_object_name(module, "policy", skip_empty=True) is None
+        assert module.mock_calls == []
+        assert module.params == {
+            "name": "fs1",
+            "account": "account1",
+            "policy": "p1",
+            "state": "absent",
+        }
+
+    def test_stray_comma_is_dropped_before_a_later_value_ends_the_task(self):
+        """Every option named has its name, whichever value ends the task."""
+        module = removing_module(name="fs1,", account="a1,a2", policy="p1,")
+        warning = ended_unchanged(module, ["name", "account", "policy"])
+        assert warning.startswith("account 'a1,a2' is not the name of one object: ")
+        assert module.params["name"] == "fs1"
+        assert module.params["policy"] == "p1"
+        assert module.params["account"] == "a1,a2"
+
+    def test_mapping_value_is_checked_as_it_is_given(self):
+        """A part of a name is not read as a list: the module drops the stray
+        comma of the whole value before it splits it."""
+        module = removing_module(name="account1,/user1")
+        warning = ended_unchanged(module, {"account": "account1,", "user": "user1"})
+        assert warning == NOT_ONE_NAME.format(
+            "account", "account1,", LIST_OR_PATTERN_REASON
+        )
+        assert module.params == {"name": "account1,/user1", "state": "absent"}
 
     def test_warning_shows_the_value_as_the_task_gives_it(self):
         module = removing_module(name=" fs1 , fs2 ")
@@ -1110,13 +1309,21 @@ class TestRemovingTask:
     @pytest.mark.parametrize(
         "state", ["present", "import", "export", "rotate", "test", "copy", None]
     )
-    @pytest.mark.parametrize("value", ["fs1,fs2", "fs*", "", "fs1\nfs2"])
+    @pytest.mark.parametrize(
+        "value", ["fs1,fs2", "fs*", "", "fs1\nfs2", "fs1,", ",fs1", "fs1,,", " fs1 , "]
+    )
     def test_task_that_does_not_remove_is_left_alone(self, state, value):
-        """By default only state=absent removes."""
+        """By default only state=absent removes. A stray comma stays too."""
         module = removing_module(state=state, name=value, members=[value, "m1"])
         assert absent_unless_one_object_name(module, ["name"]) is None
+        assert use_removed_object_name(module, ["name"]) is None
         assert drop_unless_one_object_name(module, "members") == [value, "m1"]
         assert module.mock_calls == []
+        assert module.params == {
+            "name": value,
+            "members": [value, "m1"],
+            "state": state,
+        }
 
     def test_task_without_a_state_is_left_alone(self):
         module = Mock()
@@ -1135,6 +1342,16 @@ class TestRemovingTask:
         assert drop_unless_one_object_name(module, "members", removing=True) == ["m1"]
         module.warn.assert_called_once()
 
+    @pytest.mark.parametrize("state", ["present", "remove_key", None])
+    def test_stray_comma_is_dropped_where_the_module_says_the_task_removes(self, state):
+        module = removing_module(state=state, name="fs1,", key=",k1", members=["m1,"])
+        assert absent_unless_one_object_name(module, ["name"], removing=True) is None
+        assert use_removed_object_name(module, "key", removing=True) is None
+        assert drop_unless_one_object_name(module, "members", removing=True) == ["m1"]
+        assert module.mock_calls == []
+        assert module.params["name"] == "fs1"
+        assert module.params["key"] == "k1"
+
     def test_module_says_that_state_absent_does_not_remove_what_is_named(self):
         module = removing_module(name="fs*", members=["m*", "m1"])
         assert absent_unless_one_object_name(module, ["name"], removing=False) is None
@@ -1143,6 +1360,14 @@ class TestRemovingTask:
             "m1",
         ]
         assert module.mock_calls == []
+
+    def test_stray_comma_stays_where_state_absent_does_not_remove_what_is_named(self):
+        module = removing_module(name="fs1,", members=["m1,"])
+        assert absent_unless_one_object_name(module, ["name"], removing=False) is None
+        assert use_removed_object_name(module, ["name"], removing=False) is None
+        assert drop_unless_one_object_name(module, "members", removing=False) == ["m1,"]
+        assert module.mock_calls == []
+        assert module.params["name"] == "fs1,"
 
 
 class TestDropUnlessOneObjectName:
@@ -1164,17 +1389,42 @@ class TestDropUnlessOneObjectName:
         """The other entries stay, in the order given; the task goes on."""
         module = removing_module(
             check_mode=check_mode,
-            members=["m1", "m2,m3", "", "m*", " m4 ", "  ", "m5\nm6", "m7,"],
+            members=["m1", "m2,m3", "", "m*", " m4 ", "  ", "m5\nm6", "m7*,", ","],
         )
         assert drop_unless_one_object_name(module, "members") == ["m1", "m4"]
         module.warn.assert_called_once_with(
             "members entries left out, none is the name of one object: "
-            "'m2,m3', 'm*', 'm7,' (the array reads a comma as a separator of "
-            "names and * as a pattern); '', '  ' (it is empty); 'm5\\nm6' (it "
+            "'m2,m3', 'm*', 'm7*,', ',' (the array reads a comma as a separator "
+            "of names and * as a pattern); '', '  ' (it is empty); 'm5\\nm6' (it "
             "holds a control character). Nothing was removed for them."
         )
         module.exit_json.assert_not_called()
         module.fail_json.assert_not_called()
+
+    @pytest.mark.parametrize("check_mode", [True, False])
+    def test_entry_with_a_stray_comma_is_the_name_next_to_the_comma(self, check_mode):
+        """The array drops an empty entry of a list: no warning for it."""
+        members = ["m1", "m7,", ",m8", "m9,,", " m10 , ", "realm1::m11,"]
+        module = removing_module(check_mode=check_mode, members=list(members))
+        assert drop_unless_one_object_name(module, "members") == [
+            "m1",
+            "m7",
+            "m8",
+            "m9",
+            "m10",
+            "realm1::m11",
+        ]
+        assert module.mock_calls == []
+        assert module.params["members"] == members
+
+    def test_entry_with_a_stray_comma_stays_next_to_entries_left_out(self):
+        module = removing_module(members=["m1,", "m2,m3", "m4"])
+        assert drop_unless_one_object_name(module, "members") == ["m1", "m4"]
+        module.warn.assert_called_once_with(
+            "members entries left out, none is the name of one object: 'm2,m3' "
+            "(the array reads a comma as a separator of names and * as a "
+            "pattern). Nothing was removed for them."
+        )
 
     def test_no_entry_that_is_a_name_leaves_an_empty_list(self):
         """The caller reports no change for it."""

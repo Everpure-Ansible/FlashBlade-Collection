@@ -66,7 +66,9 @@ options:
       quota policies, unless I(context) is given. No policy has a I(name)
       that is empty or holds a comma, a C(*) or a control character such as
       a line break, so for such a name the task reports no change, with a
-      warning, and deletes nothing. The other options are not used.
+      warning, and deletes nothing. The other options are not used. A task that
+      removes reads one name with a comma before or after it, such as C(name,),
+      as that name, as the array does.
     type: str
     default: present
     choices: [ absent, present ]
@@ -362,6 +364,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -1237,6 +1240,9 @@ def main():
     # No policy has a name that is empty or holds a comma, * or a control
     # character: for state=absent such a policy is absent, which is settled
     # before the array is contacted. Any other state is left alone.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name"])
     absent_unless_one_object_name(module, _named_objects(module))
     if state == "present":
         # decided by the task alone, so before the array is contacted

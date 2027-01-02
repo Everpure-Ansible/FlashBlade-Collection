@@ -1662,8 +1662,6 @@ CONTROL_NAME = (
 # A name that cannot be the name of one realm, each with its warning
 NO_REALM_NAMES = [
     ("tenant1,tenant2", NOT_ONE_NAME),
-    ("tenant1,", NOT_ONE_NAME),
-    (",tenant1", NOT_ONE_NAME),
     ("tenant1*", NOT_ONE_NAME),
     ("tenant*", NOT_ONE_NAME),
     ("*", NOT_ONE_NAME),
@@ -1732,7 +1730,7 @@ class TestPurefbRealmAbsentIsIdempotent:
         assert [array.is_destroyed(realm) for realm in realms] == [False] * len(realms)
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["tenant1,", "tenant1*", "tenant*", "*"])
+    @pytest.mark.parametrize("name", ["tenant1*", "tenant*", "*"])
     def test_name_of_no_realm_eradicates_no_destroyed_realm(self, name, check_mode):
         array = _Array(realms=(), destroyed=("tenant1",))
         module = _run(

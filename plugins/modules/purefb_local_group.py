@@ -47,7 +47,8 @@ options:
     - No group has a name that is empty or holds C(::), a comma, a C(*) or a
       control character such as a line break. With I(state=absent) the task
       reports no change for such a name, with a warning, and deletes
-      nothing.
+      nothing. A task that removes reads one name with a comma before or after
+      it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:

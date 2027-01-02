@@ -970,8 +970,6 @@ CONTROL_CHARACTER = (
 )
 NO_NAMES = [
     ("okta,auth0", LIST_OR_PATTERN),
-    ("okta,", LIST_OR_PATTERN),
-    (",okta", LIST_OR_PATTERN),
     ("okta,missing", LIST_OR_PATTERN),
     ("okt*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
@@ -1081,7 +1079,7 @@ class TestPurefbOidcAbsentNames:
         assert blade.removed == []
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["okt*", "okta,", "*"])
+    @pytest.mark.parametrize("name", ["okt*", "*"])
     def test_pattern_or_list_of_one_provider_removes_nothing(self, check_mode, name):
         blade = _array("okta")
         params = _base_params(state="absent", name=name)

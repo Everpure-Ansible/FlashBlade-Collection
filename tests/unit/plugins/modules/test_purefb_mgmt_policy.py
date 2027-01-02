@@ -3814,8 +3814,6 @@ class TestRemovalOfWhatIsNotThere:
         "name, reason",
         [
             ("tenant-a-ops,tenant-b-ops", LIST_OR_PATTERN),
-            ("tenant-a-ops,", LIST_OR_PATTERN),
-            (",tenant-a-ops", LIST_OR_PATTERN),
             ("tenant-a*", LIST_OR_PATTERN),
             ("*", LIST_OR_PATTERN),
             ("zz*", LIST_OR_PATTERN),
@@ -3876,7 +3874,7 @@ class TestRemovalOfWhatIsNotThere:
         blade.get_management_access_policies_members.assert_not_called()
         blade.delete_management_access_policies.assert_not_called()
 
-    @pytest.mark.parametrize("name", ["tenant-*", "tenant-a-ops,", "*"])
+    @pytest.mark.parametrize("name", ["tenant-*", "*"])
     def test_pattern_or_list_with_one_match_removes_nothing(self, name):
         """The read would answer with the one policy that matches"""
         blade = _reading_array(policies=("tenant-a-ops",))

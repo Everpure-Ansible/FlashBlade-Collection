@@ -34,7 +34,8 @@ options:
       is refused.
     - With I(state=absent) such a name, like an empty one, is the name of
       no certificate. Nothing is deleted and the task reports no change,
-      with a warning.
+      with a warning. A task that removes reads one name with a comma before or
+      after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:

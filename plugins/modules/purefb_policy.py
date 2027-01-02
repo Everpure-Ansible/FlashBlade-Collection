@@ -52,7 +52,10 @@ options:
     - With I(absent) a policy, rule, user or member that does not exist is
       reported as unchanged. A value that cannot be the name of one policy,
       account, rule or user, because it is empty or holds a comma or C(*),
-      is reported as unchanged with a warning, and nothing is removed.
+      is reported as unchanged with a warning, and nothing is removed. With
+      I(state=absent) one name with a comma before or after it, such as
+      C(name,), is that name, as the array reads it, also as an entry of a
+      list.
     - With I(absent) the whole policy is removed only when none of the
       options that select a part of it is given. These are I(rule) and
       I(user) for an access policy, I(client) for an NFS, SMB client or
@@ -825,6 +828,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_rest_api_version,
     one_object_name,
+    removed_object_name,
     same_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.time_utils import (
@@ -1164,6 +1168,21 @@ def _settle_removal(module):
     for option in names + members:
         if module.params[option]:
             module.params[option] = one_object_name(module.params[option])
+    if policy_type == "snapshot":
+        # A member to detach is found by its name among the members of the
+        # policy. The array drops an empty entry of a list of names, so a
+        # member named with a stray comma is that member. A member without
+        # a comma is left as it is given.
+        for option in ("filesystem", "replica_link"):
+            if module.params[option]:
+                module.params[option] = [
+                    (
+                        (removed_object_name(member) or member)
+                        if isinstance(member, str) and "," in member
+                        else member
+                    )
+                    for member in module.params[option]
+                ]
     if (
         policy_type in ("nfs", "smb_client", "network")
         and module.params["client"]

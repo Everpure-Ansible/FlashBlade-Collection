@@ -1916,8 +1916,6 @@ class TestAbsentNames:
         [
             ("rule1,rule2", "pattern"),
             ("rule1,bkt2/rule1", "pattern"),
-            ("rule1,", "pattern"),
-            (",rule1", "pattern"),
             ("rule1*,", "pattern"),
             ("rule1*,rule2", "pattern"),
             ("", "empty"),
@@ -1974,8 +1972,6 @@ class TestAbsentNames:
         "bucket,why",
         [
             ("bkt,bkt2", "pattern"),
-            ("bkt,", "pattern"),
-            (",bkt", "pattern"),
             ("bkt2*", "pattern"),
             ("bk*", "pattern"),
             ("realm1::*", "pattern"),

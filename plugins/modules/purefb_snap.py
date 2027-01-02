@@ -45,7 +45,9 @@ options:
       comma, a C(*) or a control character such as a line break. With
       I(state=absent), and in a task that detaches policies, the task
       reports no change for such a value, with a warning, and removes
-      nothing. I(target_fs) is not used by such a task.
+      nothing. I(target_fs) is not used by such a task. A task that removes
+      reads one name with a comma before or after it, such as C(name,), as that
+      name, as the array does.
     required: true
     type: str
   suffix:
@@ -152,7 +154,8 @@ options:
     - A policy that is not attached to the snapshot is ignored, so a
       second run reports no change. An empty list detaches nothing. An
       entry that is empty or holds a comma or a C(*) is the name of no
-      policy and is left out with a warning.
+      policy and is left out with a warning. An entry that is one name with a
+      comma before or after it, such as C(name,), is that name.
     - Each policy is detached with its own request. The array may refuse
       one, for example a retention-locked (SafeMode) policy or a
       replication baseline snapshot; the task then fails naming that
@@ -334,6 +337,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     local_array_name,
     one_object_name,
     same_object_name,
+    use_removed_object_name,
 )
 
 from datetime import datetime
@@ -1114,6 +1118,9 @@ def main():
     # character, so for such a task there is nothing to remove, which is
     # settled before the array is contacted. Any other task is left alone.
     removing = state == "absent" or detach
+    # The array drops an empty entry of a list of names, so a name or
+    # suffix with a stray comma is that name.
+    use_removed_object_name(module, ["name", "suffix"], removing=removing)
     absent_unless_one_object_name(module, _named_objects(module), removing=removing)
     _check_names(module, removing)
     if detach:

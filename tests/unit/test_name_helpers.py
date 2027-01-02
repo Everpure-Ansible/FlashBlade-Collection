@@ -66,7 +66,9 @@ class TestNameHelpersReachTheModules:
             "absent_unless_one_object_name",
             "drop_unless_one_object_name",
             "one_object_name",
+            "removed_object_name",
             "same_object_name",
+            "use_removed_object_name",
         ]
 
     def test_module_gets_every_name_helper_itself(self, probe):
@@ -97,6 +99,29 @@ class TestNameHelpersReachTheModules:
             probe.absent_unless_one_object_name(task, ["name"])
         task.warn.assert_called_once()
         task.exit_json.assert_called_once_with(changed=False)
+
+    @pytest.mark.parametrize("given", ["fs1,", ",fs1", "fs1,,", " fs1 , "])
+    def test_module_under_test_takes_a_stray_comma_for_the_name(self, probe, given):
+        """A stand-in would leave the value as it is and end nothing."""
+        task = MagicMock()
+        task.params = {"state": "absent", "name": given, "account": given}
+        task.exit_json.side_effect = SystemExit
+        probe.absent_unless_one_object_name(task, ["name"])
+        probe.use_removed_object_name(task, ["account"])
+        assert task.params == {"state": "absent", "name": "fs1", "account": "fs1"}
+        assert probe.removed_object_name(given) == "fs1"
+        task.warn.assert_not_called()
+        task.exit_json.assert_not_called()
+
+    @pytest.mark.parametrize("given", ["fs1,", ",fs1", "fs1,,", " fs1 , "])
+    def test_module_under_test_leaves_a_task_that_does_not_remove(self, probe, given):
+        task = MagicMock()
+        task.params = {"state": "present", "name": given, "account": given}
+        probe.absent_unless_one_object_name(task, ["name"])
+        probe.use_removed_object_name(task, ["account"])
+        assert task.params == {"state": "present", "name": given, "account": given}
+        task.warn.assert_not_called()
+        task.exit_json.assert_not_called()
 
     def test_module_gets_the_read_of_the_array_name_itself(self, probe):
         assert inspect.isfunction(getattr(_common(), ARRAY_NAME_HELPER))

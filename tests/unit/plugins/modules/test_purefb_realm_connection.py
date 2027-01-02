@@ -1408,8 +1408,6 @@ CONTROL_NAME = (
 # A value that cannot be the name of one realm, each with its warning
 NO_REALM_NAMES = [
     ("finance,sales", NOT_ONE_NAME),
-    ("finance,", NOT_ONE_NAME),
-    (",finance", NOT_ONE_NAME),
     ("finance*", NOT_ONE_NAME),
     ("fin*", NOT_ONE_NAME),
     ("*", NOT_ONE_NAME),

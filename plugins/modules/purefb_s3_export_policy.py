@@ -48,6 +48,8 @@ options:
     - With I(state=absent) a policy that does not exist reports no change. A
       I(name) that no policy can have, which is one that is empty or holds a
       comma or C(*), reports no change with a warning, and nothing is deleted.
+      A task that removes reads one name with a comma before or after it, such
+      as C(name,), as that name, as the array does.
     default: present
     choices: [ absent, present ]
     type: str
@@ -212,6 +214,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     local_array_name,
     one_object_name,
     same_object_name,
+    use_removed_object_name,
 )
 from ansible_collections.everpure.flashblade.plugins.module_utils.version import (
     LooseVersion,
@@ -636,6 +639,9 @@ def main():
     # character, in either part of realm::policy. For state=absent such a
     # policy is absent, which is settled before the array is contacted. Any
     # other state is left alone.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name"])
     absent_unless_one_object_name(module, _name_parts(module.params["name"]))
     if state == "absent":
         # the array ignores the blanks around a name

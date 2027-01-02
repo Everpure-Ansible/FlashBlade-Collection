@@ -780,6 +780,8 @@ class TestPurefbCertgrpNameForms:
         assert sorted(blade.groups) == sorted([GROUP, REALM_GROUP, OTHER_GROUP])
 
 
+# One name with a comma before or after it
+STRAY_COMMA_NAMES = ("ca-group,", ",ca-group")
 LIST_NAMES = (
     "ca-group,other",
     "ca-group, other",
@@ -827,6 +829,9 @@ class TestPurefbCertgrpOneName:
             module.warn.assert_not_called()
             # refused before the login
             assert module.logins == 0
+            if name in STRAY_COMMA_NAMES:
+                # a task that removes takes such a name for the name itself
+                continue
             module = _run(
                 blade, check_mode=check_mode, name=name, state="absent", **params
             )
@@ -1333,7 +1338,6 @@ class TestPurefbCertgrpRemovalOfNothing:
             ("", "name", EMPTY),
             ("  ", "name", EMPTY),
             ("ca\ngroup", "name", CONTROL_CHARACTER),
-            ("ca-group,", "name", LIST_OR_PATTERN),
             ("ca-group*", "name", LIST_OR_PATTERN),
             ("realm1::", "group of name", EMPTY),
             ("realm1:: ", "group of name", EMPTY),
@@ -1507,7 +1511,6 @@ class TestPurefbCertgrpCertificatesToRemove:
         "certificates, left_out",
         [
             (["ca1,ca2"], "'ca1,ca2' ({0})".format(LIST_OR_PATTERN)),
-            (["ca1,"], "'ca1,' ({0})".format(LIST_OR_PATTERN)),
             (["ca*"], "'ca*' ({0})".format(LIST_OR_PATTERN)),
             (["*"], "'*' ({0})".format(LIST_OR_PATTERN)),
             (
@@ -1570,9 +1573,26 @@ class TestPurefbCertgrpCertificatesToRemove:
         assert _writes(blade) == []
         assert blade.groups == {GROUP: ["ca1"]}
 
+    @BOTH_MODES
+    @pytest.mark.parametrize("entry", ["ca1,", ",ca1", "ca1,,", " ca1 , "])
+    def test_entry_with_a_stray_comma_is_the_certificate_next_to_it(
+        self, check_mode, entry
+    ):
+        """The array drops an empty entry of a list of names: the certificate
+        is removed from the group, under its name, and no warning is given."""
+        blade = _blade({GROUP: ["ca1", "ca2", "ca3"]})
+        module = _run(
+            blade, check_mode=check_mode, state="absent", certificates=[entry]
+        )
+        module.fail_json.assert_not_called()
+        module.warn.assert_not_called()
+        assert _changed(module) is True
+        expected = ["ca1", "ca2", "ca3"] if check_mode else ["ca2", "ca3"]
+        assert blade.groups == {GROUP: expected}
+
     def test_list_that_names_no_certificate_never_deletes_the_group(self):
         """Only a task without certificates deletes the group"""
-        for certificates in (["ca1,"], ["*"], [""], [" "]):
+        for certificates in (["ca1,ca2"], ["*"], [""], [" "]):
             blade = _blade({GROUP: ["ca1"]})
             module = _run(blade, state="absent", certificates=certificates)
             assert _changed(module) is False

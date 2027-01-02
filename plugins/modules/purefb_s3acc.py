@@ -35,7 +35,8 @@ options:
       reports no change, with a warning, for a I(name) that no account can
       have, which is one that is empty or holds a comma or a C(*). The
       options that only apply to an account that is created or changed are
-      not looked at.
+      not looked at. A task that removes reads one name with a comma before or
+      after it, such as C(name,), as that name, as the array does.
     default: present
     choices: [ absent, present ]
     type: str
@@ -246,6 +247,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_rest_api_version,
     local_array_name,
     one_object_name,
+    use_removed_object_name,
 )
 
 PUBLIC_API_VERSION = "2.12"
@@ -882,6 +884,9 @@ def main():
     state = module.params["state"]
     # No account has a name that is empty or holds a comma or a *: a task
     # that removes such a name ends here, before the array is contacted.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name.
+    use_removed_object_name(module, ["name"])
     absent_unless_one_object_name(module, _name_parts(module.params["name"]))
     module.params["name"] = _one_account_name(module)
     blade = get_system(module)

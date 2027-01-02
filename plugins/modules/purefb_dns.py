@@ -49,7 +49,8 @@ options:
       value of white space only is refused with I(state=present).
     - No configuration has a name with a comma or of white space only, so
       with I(state=absent) such a name reports no change, with a warning,
-      and nothing is removed.
+      and nothing is removed. A task that removes reads one name with a comma
+      before or after it, such as C(name,), as that name, as the array does.
     default: management
     type: str
   state:
@@ -239,6 +240,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     get_error_message,
     get_rest_api_version,
     remove_duplicates,
+    use_removed_object_name,
 )
 
 NON_MGMT_DNS = "2.15"
@@ -794,6 +796,9 @@ def main():
     )
 
     state = module.params["state"]
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name"])
     _check_one_name(module)
     _strip_names(module)
     blade = get_system(module)

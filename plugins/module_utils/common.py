@@ -370,7 +370,8 @@ def one_object_name(value):
     it drops an empty entry of a list, so ``name,`` removes ``name``, and
     for some objects it removes the first or every name of a list. No
     object has a name that is empty or holds a comma, ``*`` or a control
-    character such as a line break.
+    character such as a line break. A task that removes takes ``name,`` for
+    ``name`` as the array does, see ``removed_object_name()``.
 
     This is for the names of objects of the array only. A value in which a
     comma or ``*`` has a meaning of its own, such as a client pattern, a
@@ -402,6 +403,96 @@ def one_object_name(value):
     return value.strip()
 
 
+def _one_name_of_list(value):
+    """Return the one name of a value that the array reads as a list of
+    names with a single name in it.
+
+    Args:
+        value: Value of an option
+
+    Returns:
+        str: The name, without the white space around it, for a string that
+        holds a comma and, split at its commas, exactly one entry that is
+        not empty, when that entry can be the name of one object, see
+        ``one_object_name()``. None for any other value.
+    """
+    if not isinstance(value, str) or "," not in value:
+        return None
+    names = [entry.strip() for entry in value.split(",") if entry.strip()]
+    if len(names) != 1 or _no_object_name_reason(names[0]):
+        return None
+    return names[0]
+
+
+def removed_object_name(value):
+    """Return a value as the name of the one object that a removing task
+    names, or None when it names no object or more than one.
+
+    The array drops an empty entry of a list of names, in a read and in a
+    removing request, so a name with a comma before or after it, such as
+    ``name,``, is that name to the array. A removing task is read the same
+    way: the stray comma is dropped and the task removes the object of the
+    name that is left. A list of two or more names and a pattern stay the
+    name of no object, as in ``one_object_name()``.
+
+    Args:
+        value: Value of an option, as the task gives it: a string, or None
+            for an option that is not given
+
+    Returns:
+        str: The one name the value holds, without the white space around
+        it and without its stray commas, or None for a value that
+        ``one_object_name()`` gives None for once its stray commas are
+        dropped
+
+    Raises:
+        TypeError: For a value that is neither a string nor None
+    """
+    name = _one_name_of_list(value)
+    if name is not None:
+        return name
+    return one_object_name(value)
+
+
+def use_removed_object_name(module, options, removing=None):
+    """Give the options of a removing task that hold one name with a stray
+    comma that name as their value.
+
+    A removing task reads ``name,`` as ``name``, see
+    ``removed_object_name()``. The object is read, compared and removed
+    under that name, so the name replaces the value in module.params and
+    every later use of the option has it. Any other value is left as it
+    is: a name without a comma, also one with white space around it, a
+    list of two or more names, a pattern and a value of commas only.
+    Nothing is done for a task that does not remove.
+
+    ``absent_unless_one_object_name()`` does this itself for the options it
+    is given by name. A module calls this for the option whose value it
+    splits into parts and checks as a mapping, before it splits the value.
+
+    Args:
+        module: Ansible module object of the task
+        options: Name of the option or a list of such names, whose values
+            are taken from module.params. A value that is no string, such
+            as an option that is not given, is left as it is.
+        removing: Whether the task removes what the options name. By
+            default that is the case for state=absent. A module that
+            removes on another state or option says so here.
+
+    Raises:
+        KeyError: For an option that the task does not have
+    """
+    if isinstance(options, str):
+        options = [options]
+    given = [(option, module.params[option]) for option in options]
+    if not _removing_task(module, removing):
+        return
+    for option, value in given:
+        name = _one_name_of_list(value)
+        if name is not None:
+            module.params[option] = name
+
+
 def absent_unless_one_object_name(module, options, skip_empty=False, removing=None):
     """End a removing task without a change when a value cannot be the name
     of one object.
@@ -411,6 +502,13 @@ def absent_unless_one_object_name(module, options, skip_empty=False, removing=No
     name, see ``one_object_name()``. For the first such value the task ends
     with ``changed=False`` after one warning that names the option, shows
     the value as given and says that nothing was removed.
+
+    A value that holds one name with a stray comma, such as ``name,``, is
+    that name, see ``removed_object_name()``: for an option given by name
+    the name replaces the value in module.params, as
+    ``use_removed_object_name()`` does, and the task goes on with it. A
+    value of a mapping is not used as module.params holds it and is
+    checked as it is given.
 
     The values alone decide this and nothing is read, so this is called
     before the array is contacted and before check mode is looked at:
@@ -443,9 +541,10 @@ def absent_unless_one_object_name(module, options, skip_empty=False, removing=No
     """
     if isinstance(options, dict):
         given = list(options.items())
-    elif isinstance(options, str):
-        given = [(options, module.params[options])]
     else:
+        if isinstance(options, str):
+            options = [options]
+        use_removed_object_name(module, options, removing=removing)
         given = [(option, module.params[option]) for option in options]
     if not _removing_task(module, removing):
         return
@@ -471,7 +570,9 @@ def drop_unless_one_object_name(module, option, values=None, removing=None):
     ``one_object_name()``, names nothing that is there, so it is left out
     and the other entries are removed. One warning names the option, shows
     the entries left out as given and says that nothing was removed for
-    them. Nothing is read and the task is not ended: a caller that is left
+    them. An entry that holds one name with a stray comma, such as
+    ``name,``, is that name, see ``removed_object_name()``, and is not left
+    out. Nothing is read and the task is not ended: a caller that is left
     with no name reports ``changed=False``.
 
     Args:
@@ -485,7 +586,8 @@ def drop_unless_one_object_name(module, option, values=None, removing=None):
 
     Returns:
         list: The entries that can be the name of one object, each without
-        the white space around it, in the order given. The value as given,
+        the white space and the stray commas around it, in the order given.
+        The value as given,
         which can be None, for an option that is not given and for a task
         that does not remove.
 
@@ -505,7 +607,7 @@ def drop_unless_one_object_name(module, option, values=None, removing=None):
     names = []
     left_out = {}
     for value in values:
-        name = one_object_name(value)
+        name = removed_object_name(value)
         if name is not None:
             names.append(name)
             continue

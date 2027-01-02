@@ -64,7 +64,9 @@ options:
     - A name that is empty or holds a comma or C(*) is not the name of one
       topology group or member. With I(state=absent) such a I(name) reports
       no change with a warning, and such an entry of I(array) or I(tgroup)
-      is left out with a warning.
+      is left out with a warning. With I(state=absent) one name with a comma
+      before or after it, such as C(name,), is that name, as the array reads
+      it, also as an entry of a list.
     type: str
     default: present
     choices: [ absent, present ]

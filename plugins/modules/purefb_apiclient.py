@@ -49,7 +49,9 @@ options:
       whatever its name. No API client has a I(name) that is empty, is
       realm-qualified or holds a comma, C(*) or a control character such as
       a line break, so for such a name the task reports no change, with a
-      warning, and deletes nothing.
+      warning, and deletes nothing. A task that removes reads one name with a
+      comma before or after it, such as C(name,), as that name, as the array
+      does.
     default: present
     choices: [ absent, present ]
     type: str

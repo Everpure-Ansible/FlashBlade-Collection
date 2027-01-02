@@ -2327,10 +2327,11 @@ class TestMain:
 MODULE = "plugins.modules.purefb_user"
 NO_ADMIN = "Admin does not exist."
 NO_CACHE_ENTRY = "Unable to find specified user."
+# One name with a comma before or after it: a task that removes takes it for
+# that name, a task that creates refuses it
+STRAY_COMMA_NAMES = ["qa-admin,", ",qa-admin"]
 NO_NAMES = [
     "qa-admin,other-admin",
-    "qa-admin,",
-    ",qa-admin",
     "qa-admin*",
     "qa-*",
     "*",
@@ -2458,7 +2459,7 @@ class TestRemovalNamesOneAccount:
         get_system.assert_not_called()
         assert blade.mock_calls == []
 
-    @pytest.mark.parametrize("name", NO_NAMES + OTHER_NAMES)
+    @pytest.mark.parametrize("name", NO_NAMES + STRAY_COMMA_NAMES + OTHER_NAMES)
     def test_only_a_removing_task_is_settled_by_its_name(self, name):
         blade = _array(admins=[_user()])
         module, get_system = _task(blade, check_mode=True, name=name)

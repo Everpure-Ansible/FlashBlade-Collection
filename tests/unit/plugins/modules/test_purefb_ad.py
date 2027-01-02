@@ -2209,8 +2209,6 @@ CONTROL_CHARACTER = "it holds a control character"
 # options, the part that is no name, what the warning calls it, and why.
 NO_ACCOUNT_NAMES = [
     ("acct1,acct2", None, "acct1,acct2", "name", LIST_OR_PATTERN),
-    ("acct1,", None, "acct1,", "name", LIST_OR_PATTERN),
-    (",acct1", None, ",acct1", "name", LIST_OR_PATTERN),
     ("acct*", None, "acct*", "name", LIST_OR_PATTERN),
     ("*", None, "*", "name", LIST_OR_PATTERN),
     ("acct1\nacct2", None, "acct1\nacct2", "name", CONTROL_CHARACTER),
@@ -2227,7 +2225,6 @@ NO_ACCOUNT_NAMES = [
     ("srv1::acct1,srv2::acct2", None, "acct1,srv2", "server in name", LIST_OR_PATTERN),
     ("acct1,acct2", "srv1,srv2", "acct1,acct2", "name", LIST_OR_PATTERN),
     ("acct1", "srv1,srv2", "srv1,srv2", "server", LIST_OR_PATTERN),
-    ("acct1", "srv1,", "srv1,", "server", LIST_OR_PATTERN),
     ("acct1", "srv*", "srv*", "server", LIST_OR_PATTERN),
     ("acct1", "  ", "  ", "server", EMPTY),
     ("acct1", "realm1::", "", "server", EMPTY),
@@ -2360,7 +2357,6 @@ class TestAbsentNames:
         [
             ("acct*", None),
             ("*1", None),
-            ("acct1,", None),
             ("acct*", "srv1"),
             ("acct1", "srv*"),
             ("srv*::acct1", None),

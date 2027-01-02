@@ -41,7 +41,9 @@ options:
       - A task manages one bucket. A name with a C(*) or a comma, which the
         array reads as a pattern or as a list of names, is refused.
       - No bucket has such a name or an empty one, so I(state=absent)
-        reports no change for it, with a warning, and removes nothing.
+        reports no change for it, with a warning, and removes nothing. A task
+        that removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
       - A bucket in a realm is named C(realm::bucket) and belongs to an
         account of the same realm, so I(account) carries the same realm
         prefix.
@@ -68,7 +70,9 @@ options:
         I(state=absent), which then reports no change. See I(state).
       - With I(state=absent) an account name that is empty or holds a C(*)
         or a comma is the name of no account. The task reports no change,
-        with a warning, and removes nothing.
+        with a warning, and removes nothing. A task that removes reads one name
+        with a comma before or after it, such as C(name,), as that name, as the
+        array does.
     required: true
     type: str
   versioning:

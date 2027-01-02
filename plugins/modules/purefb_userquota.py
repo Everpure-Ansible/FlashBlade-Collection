@@ -44,7 +44,9 @@ options:
         file system that does not exist. No file system and no user has a
         name that is empty or holds a comma, a C(*) or a control character
         such as a line break, so for such a I(name) or I(uname) the task
-        reports no change, with a warning, and deletes nothing.
+        reports no change, with a warning, and deletes nothing. A task that
+        removes reads one name with a comma before or after it, such as
+        C(name,), as that name, as the array does.
     required: false
     default: present
     type: str
@@ -168,6 +170,7 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
     local_array_name,
     one_object_name,
     same_object_name,
+    use_removed_object_name,
 )
 
 CONTEXT_API_VERSION = "2.17"
@@ -579,6 +582,9 @@ def main():
     # No file system and no user has a name that is empty or holds a comma,
     # * or a control character: for state=absent its quota is absent, which
     # is settled before the array is contacted. Any other state is left alone.
+    # The array drops an empty entry of a list of names, so a name with a
+    # stray comma is that name: a removing task goes on with it.
+    use_removed_object_name(module, ["name", "uname"])
     absent_unless_one_object_name(module, _named_objects(module))
     _check_name(module)
     _check_quota(module)

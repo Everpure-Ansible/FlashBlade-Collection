@@ -68,7 +68,9 @@ options:
       there. That is a role, an admin or a role mapping that does not exist,
       a name that is empty or holds a comma or a C(*), which is reported
       with a warning, and an array that has no custom roles or no management
-      access policies. Nothing is removed.
+      access policies. Nothing is removed. A task that removes reads one name
+      with a comma before or after it, such as C(name,), as that name, as the
+      array does.
     default: present
     choices: [ absent, present ]
     type: str

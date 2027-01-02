@@ -1,12 +1,12 @@
 bugfixes:
-  - purefb_local_ds - ``state=absent`` with a ``name`` that is empty or holds a comma, ``*`` or a control
+  - purefb_local_ds - ``state=absent`` with a ``name`` that is empty or holds a list of names, ``*`` or a control
     character reports no change, with a warning, and deletes nothing.
   - purefb_local_ds - ``state=absent`` reports no change on an array that is older than local directory
     services.
   - purefb_local_ds - ``state=absent`` finds the server of an attached local directory service when the
     name has blanks around it.
   - purefb_local_group - ``state=absent`` with a ``name`` or ``local_directory_service`` that is empty or
-    holds a comma, ``*`` or a control character, or a ``name`` with a realm prefix, reports no change, with
+    holds a list of names, ``*`` or a control character, or a ``name`` with a realm prefix, reports no change, with
     a warning, and deletes nothing.
   - purefb_local_group - ``state=absent`` reports no change on an array that is older than local groups.
   - purefb_local_group - ``state=absent`` finds the group when ``local_directory_service`` has blanks around
@@ -14,7 +14,7 @@ bugfixes:
   - purefb_local_group - a ``context`` that names no array of the fleet fails the task with a message that
     says so.
   - purefb_local_user - ``state=absent`` with a ``name`` or ``local_directory_service`` that is empty or
-    holds a comma, ``*`` or a control character reports no change, with a warning, and deletes nothing.
+    holds a list of names, ``*`` or a control character reports no change, with a warning, and deletes nothing.
   - purefb_local_user - ``state=absent`` reports no change on an array that is older than local users.
   - purefb_local_user - ``state=absent`` finds the user when ``local_directory_service`` has blanks around
     it, instead of reporting no change.

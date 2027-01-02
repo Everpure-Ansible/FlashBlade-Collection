@@ -43,7 +43,9 @@ options:
     - With I(state=absent) a name that no realm can have reports no change
       and nothing is destroyed or eradicated. That is a name that is empty or
       holds a comma or C(*), which the array reads as a list of names and as
-      a pattern and which is reported with a warning, and a name with C(::).
+      a pattern and which is reported with a warning, and a name with C(::). A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     type: str
     required: true
   without_default_access_list:

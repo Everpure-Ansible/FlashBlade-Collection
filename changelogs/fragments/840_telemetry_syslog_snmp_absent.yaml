@@ -3,10 +3,10 @@ bugfixes:
     passphrases, which decide nothing for a removal.
   - purefb_snmp_mgr - ``state=absent`` with a ``name`` that differs only in letter case from a stored manager reports
     no change, with a warning, instead of failing.
-  - purefb_snmp_mgr - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with
+  - purefb_snmp_mgr - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no change, with
     a warning.
   - purefb_snmp_mgr - the ``community`` string is no longer shown in the invocation of a verbose run or in the logs.
-  - purefb_syslog - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no change, with a
+  - purefb_syslog - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no change, with a
     warning, instead of failing for a comma.
   - purefb_syslog_settings - ``ca_certificate`` together with ``ca_certificate_group`` is refused only when both name
     an object, so ``state=absent`` ignores them and one can be set while the other is cleared.
@@ -16,7 +16,7 @@ bugfixes:
     of the settings object, instead of failing.
   - purefb_telemetry_policy - ``state=absent`` does not fail for an empty ``targets`` list or on an array whose REST
     API version has no telemetry metrics policies.
-  - purefb_telemetry_policy - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+  - purefb_telemetry_policy - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no
     change, with a warning, and deletes no policy.
   - purefb_telemetry_policy - ``state=present`` refuses a ``name`` or ``rename`` that is empty or holds a comma or
     ``*``, so a list of names no longer reaches a request that changes policies.
@@ -31,7 +31,7 @@ bugfixes:
     the certificate options, which decide nothing for a removal.
   - purefb_telemetry_target - ``state=absent`` reports no change on an array whose REST API version has no telemetry
     targets, instead of failing.
-  - purefb_telemetry_target - ``state=absent`` with a ``name`` that is empty or holds a comma or ``*`` reports no
+  - purefb_telemetry_target - ``state=absent`` with a ``name`` that is empty or holds a list of names or ``*`` reports no
     change, with a warning, and deletes no target.
   - purefb_telemetry_target - a ``context`` that names an array that is not in the fleet fails with a message that
     says so, also for ``state=absent``, which reported no change.

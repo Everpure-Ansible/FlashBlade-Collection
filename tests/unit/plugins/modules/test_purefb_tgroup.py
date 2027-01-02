@@ -1260,8 +1260,6 @@ LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pa
 NO_NAMES = [
     ("tg1,tg2", LIST_OR_PATTERN),
     ("tg1,tg9", LIST_OR_PATTERN),
-    ("tg1,", LIST_OR_PATTERN),
-    (",tg1", LIST_OR_PATTERN),
     ("tg*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("", "it is empty"),
@@ -1436,7 +1434,7 @@ class TestPurefbTgroupAbsent:
             (["fb-*"], None, 1),
             (["fb-a,fa-b"], None, 1),
             ([""], None, 1),
-            (None, ["chi*", "child,"], 1),
+            (None, ["chi*", "child,other"], 1),
             (["*"], ["*"], 2),
         ],
     )

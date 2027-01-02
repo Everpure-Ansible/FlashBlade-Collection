@@ -1631,8 +1631,6 @@ class TestNames:
 NO_NAMES = [
     ("{0},{1}", "pattern"),
     ("{1},{0}", "pattern"),
-    ("{0},", "pattern"),
-    (",{0}", "pattern"),
     ("{0}*", "pattern"),
     ("*", "pattern"),
     ("", "empty"),

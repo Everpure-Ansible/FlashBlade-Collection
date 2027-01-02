@@ -2415,8 +2415,6 @@ class TestPurefbS3accAbsent:
         "name",
         [
             "acme,other",
-            "acme,",
-            ",acme",
             "acme*",
             "acm*",
             "*",
@@ -2446,7 +2444,6 @@ class TestPurefbS3accAbsent:
         "name,label,shown,reason",
         [
             ("acme*", "name", "'acme*'", LIST_OR_PATTERN),
-            ("acme,", "name", "'acme,'", LIST_OR_PATTERN),
             ("", "name", "''", EMPTY),
             ("  ", "name", "'  '", EMPTY),
             ("a\nb", "name", "'a\\nb'", CONTROL_CHARACTER),
@@ -2465,7 +2462,13 @@ class TestPurefbS3accAbsent:
         )
 
     @pytest.mark.parametrize("check_mode", [True, False])
-    @pytest.mark.parametrize("name", ["acme*", "acm*", "acme,", ",acme"])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "acme*",
+            "acm*",
+        ],
+    )
     def test_pattern_or_list_with_one_match_removes_nothing(self, check_mode, name):
         """The array answers such a read with the one account that fits"""
         blade = _array("acme")

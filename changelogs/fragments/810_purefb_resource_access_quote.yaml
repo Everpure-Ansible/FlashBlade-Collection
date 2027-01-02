@@ -7,5 +7,5 @@ bugfixes:
   - purefb_resource_access - an existing resource access is found only under the resource type,
     scope type and scope name of the task, so a pattern or a list in one of them no longer selects
     another resource access.
-  - purefb_resource_access - ``state=absent`` with a comma in a realm ``scope_name`` or in the
+  - purefb_resource_access - ``state=absent`` with a list of names in a realm ``scope_name`` or in the
     ``resource_name`` of a shared resource reports no change instead of failing.

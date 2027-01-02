@@ -1007,8 +1007,6 @@ ABSENT_WARNING = "name {0!r} is not the name of one object: {1}. Nothing was rem
 A_LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 NO_OBJECT_NAMES = [
     ("prod-net,mgmt", A_LIST_OR_PATTERN),
-    ("prod-net,", A_LIST_OR_PATTERN),
-    (",prod-net", A_LIST_OR_PATTERN),
     ("prod-net,prod-net", A_LIST_OR_PATTERN),
     ("prod-net*", A_LIST_OR_PATTERN),
     ("*", A_LIST_OR_PATTERN),

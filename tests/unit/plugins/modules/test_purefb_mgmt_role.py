@@ -4132,8 +4132,6 @@ def _removal(blade, api_version="2.30", check_mode=False, **params):
 
 NO_NAMES = [
     ("{0},{1}", LIST_OR_PATTERN),
-    ("{0},", LIST_OR_PATTERN),
-    (",{0}", LIST_OR_PATTERN),
     ("{0}*", LIST_OR_PATTERN),
     ("*", LIST_OR_PATTERN),
     ("zz*", LIST_OR_PATTERN),
@@ -4213,7 +4211,7 @@ class TestRemovalOfWhatIsNotThere:
         assert "must be the name of one" in module.fail_json.call_args[1]["msg"]
         assert _writes(blade) == []
 
-    @pytest.mark.parametrize("template", ["{0}*", "{0},", "*"])
+    @pytest.mark.parametrize("template", ["{0}*", "*"])
     @pytest.mark.parametrize("obj, option, first, second", SUBJECTS)
     def test_pattern_or_list_with_one_match_removes_nothing(
         self, obj, option, first, second, template

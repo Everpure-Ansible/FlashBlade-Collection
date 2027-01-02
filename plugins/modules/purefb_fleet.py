@@ -51,7 +51,9 @@ options:
     - When the array is in no fleet, or in a fleet of another name, the
       fleet of the task is not there, so nothing is removed and the task
       reports no change. A I(name) that is empty or holds a comma or C(*)
-      is the name of no fleet, so the task reports no change with a warning.
+      is the name of no fleet, so the task reports no change with a warning. A
+      task that removes reads one name with a comma before or after it, such as
+      C(name,), as that name, as the array does.
     - With I(state=absent) a I(member_name) or I(member_url) that is given
       empty names no member. Nothing is removed and the task reports no
       change with a warning. It does not delete the fleet.
@@ -175,7 +177,8 @@ options:
       regard to letter case; the task fails when more than one member
       matches that way.
     - An entry that is empty or holds a comma or C(*) is the name of no
-      member and is left out with a warning.
+      member and is left out with a warning. An entry that is one name with a
+      comma before or after it, such as C(name,), is that name.
     - Only valid with I(state=absent). Mutually exclusive with I(member_url),
       I(members) and I(rename).
     type: list

@@ -51,7 +51,8 @@ options:
     - With I(state=absent) a name that no provider can have (empty, with a
       C(*) or a comma, or realm-qualified) is not refused. Nothing is removed
       and the task reports no change, with a warning unless the name is
-      realm-qualified.
+      realm-qualified. A task that removes reads one name with a comma before
+      or after it, such as C(name,), as that name, as the array does.
     type: str
     required: true
   state:

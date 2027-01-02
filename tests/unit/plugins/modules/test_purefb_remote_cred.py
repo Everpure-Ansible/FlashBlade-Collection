@@ -96,6 +96,9 @@ REALM_ON_ARRAY_CONNECTION = (
     "Remote credentials using an array connection cannot be created in a "
     "realm scope."
 )
+# Stands for the answer of an array without realms (REST below 2.19) to a
+# name with ::, which is not known: not an array text
+OLDER_ARRAY_ANSWER = "refused by an array without realms"
 LIST_OR_PATTERN = "the array reads a comma as a separator of names and * as a pattern"
 KEY = "FAKEACCESSKEY0000001"
 OTHER_KEY = "FAKEACCESSKEY0000002"
@@ -1625,14 +1628,65 @@ class TestRealmCredentialOnAConnectedArray:
         )
         _no_writes(blade)
 
+    @pytest.mark.parametrize("check_mode", [True, False])
+    @pytest.mark.parametrize("api_version", ["2.19", "2.24", "2.31"])
+    def test_every_rest_version_that_has_realms(self, api_version, check_mode):
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            api_version=api_version,
+            check_mode=check_mode,
+        )
+        assert _failure(module) == _realm_on_array()
+        _no_writes(blade)
+
+    @pytest.mark.parametrize("target", ["arrayb", "ARRAYB", "10.10.10.30"])
+    @pytest.mark.parametrize("api_version", ["2.15", "2.17", "2.18"])
+    def test_array_without_realms_is_left_to_answer(self, api_version, target):
+        """An array below REST 2.19 has no realms: a name with :: is sent to
+        it as before and the answer is the array's."""
+        blade = _blade()
+        blade.post_object_store_remote_credentials.side_effect = lambda **kw: _error(
+            OLDER_ARRAY_ANSWER
+        )
+        module = _apply(
+            blade, name="realm1::cred1", target=target, api_version=api_version
+        )
+        assert _failure(module) == (
+            "Failed to create remote credential arrayb/realm1::cred1. "
+            "Error: " + OLDER_ARRAY_ANSWER
+        )
+        blade.post_object_store_remote_credentials.assert_called_once_with(
+            names=["arrayb/realm1::cred1"], remote_credentials=BODY
+        )
+        blade.get_realms.assert_not_called()
+
+    @pytest.mark.parametrize("api_version", ["2.15", "2.17", "2.18"])
+    def test_array_without_realms_in_check_mode(self, api_version):
+        blade = _blade()
+        module = _apply(
+            blade,
+            name="realm1::cred1",
+            target="arrayb",
+            api_version=api_version,
+            check_mode=True,
+        )
+        assert _changed(module) is True
+        _no_writes(blade)
+
     def test_target_documents_the_rule(self):
         options = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)["options"]
         description = " ".join(options["target"]["description"])
         assert (
-            "The array does not create a remote credential in a realm for a "
-            "connected array." in description
+            "Purity//FB 4.8.8 and 4.8.9 do not create a remote credential in a "
+            "realm for a connected array." in description
         )
+        assert "On an array that has realms (REST API 2.19 or later)" in description
         assert "fails before anything is sent, in check mode as well" in description
+        # the rule is given for the versions it was seen on, not for every array
+        assert "The array does not create a remote credential" not in description
 
     def test_target_documents_what_a_realm_administrator_is_shown(self):
         options = yaml.safe_load(purefb_remote_cred.DOCUMENTATION)["options"]

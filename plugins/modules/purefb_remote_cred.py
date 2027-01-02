@@ -100,11 +100,12 @@ options:
       I(resource_type=targets) and I(scope_type=realms). The array refuses
       the credential until the target is shared, which check mode cannot
       foresee.
-    - The array does not create a remote credential in a realm for a
-      connected array. With I(state=present) a credential named
+    - Purity//FB 4.8.8 and 4.8.9 do not create a remote credential in a
+      realm for a connected array. On an array that has realms (REST API
+      2.19 or later) a task with I(state=present) for a credential named
       C(realm::name) that does not exist yet, with a connected array as
-      I(target), given by name or by management address, fails before
-      anything is sent, in check mode as well.
+      I(target), given by name or by management address, therefore fails
+      before anything is sent, in check mode as well.
     - A realm-scoped administrator sees only the S3 targets that are shared
       with its realm. An administrator whose realm has a realm connection is
       shown the connected array as well, without its addresses.
@@ -196,6 +197,8 @@ from ansible_collections.everpure.flashblade.plugins.module_utils.common import 
 )
 
 CONTEXT_API_VERSION = "2.17"
+# Realms arrived with REST 2.19; an older array has no credential in a realm.
+REALM_API_VERSION = "2.19"
 CONNECTED = ("connected", "connecting", "partially_connected")
 
 
@@ -413,9 +416,11 @@ def _fail_realm_on_array_connection(module):
     """Fail for a new credential in a realm whose target is a connected array
 
     The array creates a remote credential in a realm for an S3 target that
-    is shared with the realm and refuses one for an array connection. The
-    names of the task decide that once the target is resolved, so the task
-    fails before the check-mode exit and before anything is sent.
+    is shared with the realm and refuses one for an array connection, as
+    seen on Purity//FB 4.8.8 and 4.8.9. The names of the task decide that
+    once the target is resolved, so the task fails before the check-mode
+    exit and before anything is sent. Not called for an array without
+    realms, which is left to answer such a name itself.
     """
     module.fail_json(
         msg="Remote credential {0} is in a realm and target {1} is a connected "
@@ -655,7 +660,11 @@ def main():
     remote_cred = get_remote_cred(module, blade)
 
     if state == "present" and not remote_cred:
-        if array_connection and _realm_of(module.params["name"]):
+        if (
+            array_connection
+            and _realm_of(module.params["name"])
+            and LooseVersion(REALM_API_VERSION) <= LooseVersion(api_version)
+        ):
             _fail_realm_on_array_connection(module)
         create_credential(module, blade)
     elif state == "present":

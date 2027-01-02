@@ -1201,3 +1201,81 @@ class TestListOrPatternUnderARemovingTask:
         warnings = [call[0][0] for call in module.warn.call_args_list]
         assert len(warnings) == 1
         assert WARNING.search(warnings[0]), warnings[0]
+
+
+# A name in several parts: module, task, option, the name, the name with a
+# stray comma, and the name with a comma inside, which the array reads as two
+# names
+SEVERAL_PARTS = [
+    ("purefb_fs", 0, "name", "realm1::object1", "realm1::object1,", "realm1,::object1"),
+    (
+        "purefb_fs_junction",
+        0,
+        "name",
+        "realm1::object1",
+        ",realm1::object1",
+        "realm1,::object1",
+    ),
+    ("purefb_snap", 0, "name", "realm1::fs1", "realm1::fs1,,", "realm1,::fs1"),
+    (
+        "purefb_s3user",
+        0,
+        "account",
+        "realm1::account1",
+        "realm1::account1,",
+        "realm1,::account1",
+    ),
+    (
+        "purefb_bucket_lifecycle",
+        0,
+        "bucket",
+        "realm1::bucket1",
+        " realm1::bucket1 , ",
+        "realm1,::bucket1",
+    ),
+]
+EVERY_NAME_IN_PARTS = pytest.mark.parametrize(
+    "name,index,option,plain,stray,inside",
+    SEVERAL_PARTS,
+    ids=["{0}: {1}".format(case[0], case[2]) for case in SEVERAL_PARTS],
+)
+
+
+class TestStrayCommaAndANameInSeveralParts:
+    """The stray comma is dropped from the whole value, before a module
+    splits the name into its parts."""
+
+    @CHECK_MODE
+    @EVERY_NAME_IN_PARTS
+    def test_stray_comma_around_the_whole_name_is_dropped(
+        self, name, index, option, plain, stray, inside, check_mode
+    ):
+        """realm1::name, is realm1::name: the same requests, the same end."""
+        params = dict(TASKS[name][index]["params"])
+        params[option] = plain
+        plain_module, plain_client = run(
+            name, index, check_mode=check_mode, params=params
+        )
+        params = dict(params)
+        params[option] = stray
+        module, client = run(name, index, check_mode=check_mode, params=params)
+        assert sent(client) == sent(plain_client)
+        assert ended(module) == ended(plain_module)
+        assert module.exit_json.call_args[1]["changed"] is True
+        assert bool(writes(client)) is not check_mode
+        module.warn.assert_not_called()
+        module.fail_json.assert_not_called()
+
+    @CHECK_MODE
+    @EVERY_NAME_IN_PARTS
+    def test_comma_inside_the_name_is_the_name_of_no_object(
+        self, name, index, option, plain, stray, inside, check_mode
+    ):
+        """realm1,::name is two names to the array: nothing is removed."""
+        params = dict(TASKS[name][index]["params"])
+        params[option] = inside
+        module, client = run(name, index, check_mode=check_mode, params=params)
+        module.fail_json.assert_not_called()
+        assert writes(client) == []
+        assert module.exit_json.call_args[1]["changed"] is False
+        assert len(module.warn.call_args_list) == 1

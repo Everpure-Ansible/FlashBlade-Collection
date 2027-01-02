@@ -1015,6 +1015,32 @@ class TestRemovedObjectName:
         with pytest.raises(TypeError, match="is a string, not "):
             removed_object_name(value)
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "account1,/user1",
+            "account1/,user1",
+            "realm1,::fs1",
+            "realm1::,fs1",
+            "fs1,::fs2",
+        ],
+    )
+    def test_comma_inside_a_name_of_several_parts_is_no_name(self, value):
+        """The array reads two names: the comma is not next to one name."""
+        assert removed_object_name(value) is None
+
+    @pytest.mark.parametrize(
+        "value,name",
+        [
+            (",realm1::fs1", "realm1::fs1"),
+            ("account1/user1,,", "account1/user1"),
+            ("realm1::,", "realm1::"),
+        ],
+    )
+    def test_stray_comma_is_dropped_from_the_whole_value(self, value, name):
+        """What is left is not split: a module checks the parts of a name."""
+        assert removed_object_name(value) == name
+
 
 class TestUseRemovedObjectName:
     """A removing task goes on with the name a stray comma leaves."""

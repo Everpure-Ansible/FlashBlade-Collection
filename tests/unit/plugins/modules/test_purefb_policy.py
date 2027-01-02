@@ -2998,6 +2998,33 @@ class TestSnapMemberRealmsInMain:
         module.fail_json.assert_not_called()
         module.exit_json.assert_called_once_with(changed=False)
 
+    @pytest.mark.parametrize("option", ["filesystem", "replica_link"])
+    def test_absent_drops_a_stray_comma_and_leaves_any_other_member(self, option):
+        """A member with a stray comma is that member. A member without a
+        comma goes on as it is given, with the blanks around it, and a list
+        of names or a pattern is left for the comparison with the members
+        of the policy, which it does not pass."""
+        import plugins.modules.purefb_policy as pol
+
+        members = [" fs1 ", "fs2,", ",fs3", " fs4 , ", "fs5", "fs6,fs7", "fs*"]
+        module = _main_module(
+            policy_type="snapshot", state="absent", name="snap", **{option: members}
+        )
+
+        pol._settle_removal(module)
+
+        assert module.params[option] == [
+            " fs1 ",
+            "fs2",
+            "fs3",
+            "fs4",
+            "fs5",
+            "fs6,fs7",
+            "fs*",
+        ]
+        module.exit_json.assert_not_called()
+        module.warn.assert_not_called()
+
     def test_absent_hands_a_member_of_another_scope_to_the_detach_path(self):
         """With an existing policy the member list is still reconciled."""
         module = _main_module(

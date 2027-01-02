@@ -1171,13 +1171,14 @@ def _settle_removal(module):
     if policy_type == "snapshot":
         # A member to detach is found by its name among the members of the
         # policy. The array drops an empty entry of a list of names, so a
-        # member named with a stray comma is that member.
+        # member named with a stray comma is that member. A member without
+        # a comma is left as it is given.
         for option in ("filesystem", "replica_link"):
             if module.params[option]:
                 module.params[option] = [
                     (
                         (removed_object_name(member) or member)
-                        if isinstance(member, str)
+                        if isinstance(member, str) and "," in member
                         else member
                     )
                     for member in module.params[option]
